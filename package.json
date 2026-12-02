@@ -123,5 +123,14 @@
     "@modelcontextprotocol/sdk": "^1.27.1",
     "z3-solver": "^4.15.8",
     "zod": "^4.3.6"
+  },
+  "overrides": {
+    "typescript-json-schema": {
+      "glob": "^14.0.6",
+      "minimatch": "^11.0.8"
+    },
+    "miniflare": {
+      "ws": "^8.23.1"
+    }
   }
 }
