@@ -75,7 +75,8 @@ if [ "$TESTS_CHANGED" = true ] && [ -n "$PYTHON" ]; then
   TMPFILE=$(mktemp)
   trap 'rm -f "$TMPFILE"' EXIT
 
-  if ! npx vitest run --reporter=json > "$TMPFILE" 2>/dev/null; then
+  # vitest.config.ts sets outputFile, so the JSON goes to a file, not stdout.
+  if ! npx vitest run --reporter=json --outputFile="$TMPFILE" >/dev/null 2>&1; then
     echo "WARNING: vitest run failed — skipping test count update" >&2
   else
     TEST_COUNT=$($PYTHON -c "import json,sys
