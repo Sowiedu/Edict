@@ -29,3 +29,7 @@ quickjs-feasibility-results.json
 
 # Benchmarks (untracked)
 benchmarks/
+
+# Test reports (vitest writes these on every run)
+test-results.json
+test-verbose.log
