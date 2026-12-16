@@ -3,6 +3,8 @@ name: CI
 on:
   pull_request:
     branches: [main]
+  push:
+    branches: [main]
 
 permissions:
   pull-requests: write
@@ -48,7 +50,7 @@ jobs:
         run: npm run validate-examples
 
       - name: Post structured CI feedback
-        if: always()
+        if: always() && github.event_name == 'pull_request'
         uses: actions/github-script@v9
         with:
           script: |
