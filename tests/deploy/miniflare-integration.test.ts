@@ -90,11 +90,19 @@ describe("Miniflare integration: edge deployment pipeline", { timeout: 30_000 },
         // Uses the modules-array API — provides worker.js and program.wasm
         // directly in memory. No temp directory needed.
         mf = new Miniflare({
-            modules: [
-                { type: "ESModule", path: "worker.js", contents: workerScript },
-                { type: "CompiledWasm", path: "./program.wasm", contents: wasmBytes },
-            ],
-            compatibilityDate: "2024-01-01",
+            workers: [{
+                config: {
+                    name: "edict-test",
+                    compatibilityDate: "2024-01-01",
+                    manifest: {
+                        mainModule: "worker.js",
+                        modules: {
+                            "worker.js": { type: "esm", contents: workerScript },
+                            "program.wasm": { type: "wasm", contents: wasmBytes },
+                        },
+                    },
+                },
+            }],
         });
 
         // ── Step 4: Dispatch HTTP request and validate response ───────
