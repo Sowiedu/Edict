@@ -2,6 +2,14 @@
 # Run full local CI before pushing — mirrors the GitHub Actions CI pipeline.
 # This ensures nothing reaches GitHub that hasn't been fully validated locally.
 
+# Skip when the push only deletes remote branches: nothing new is uploaded.
+zero=0000000000000000000000000000000000000000
+only_deletes=true
+while read -r _local_ref local_sha _remote_ref _remote_sha; do
+  [ "$local_sha" = "$zero" ] || only_deletes=false
+done
+[ "$only_deletes" = true ] && exit 0
+
 echo "🔍 Running full local CI before push..."
 npm run ci:local || {
   echo "❌ Local CI failed. Push aborted."
