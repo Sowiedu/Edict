@@ -6,12 +6,12 @@
     "url": "https://github.com/Sowiedu/Edict",
     "source": "github"
   },
-  "version": "1.23.2",
+  "version": "1.23.3",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "edict-lang",
-      "version": "1.23.2",
+      "version": "1.23.3",
       "transport": {
         "type": "stdio"
       }
