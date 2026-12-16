@@ -96,10 +96,10 @@
     "@types/express": "^5.0.6",
     "@vitest/coverage-v8": "^4.0.18",
     "esbuild": "^0.28.0",
-    "fast-check": "^4.5.3",
+    "fast-check": "^4.11.0",
     "miniflare": "^4.20260312.0",
     "quickjs-emscripten": "^0.32.0",
-    "tsx": "^4.19.0",
+    "tsx": "^4.23.16",
     "typescript": "^6.0.2",
     "typescript-json-schema": "^0.68.0",
     "vitest": "^4.0.18"
@@ -120,9 +120,9 @@
     }
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.27.1",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "z3-solver": "^4.15.8",
-    "zod": "^4.3.6"
+    "zod": "^4.6.7"
   },
   "overrides": {
     "typescript-json-schema": {
