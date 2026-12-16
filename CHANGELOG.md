@@ -3,11 +3,14 @@
 ## [1.23.3](https://github.com/Sowiedu/Edict/compare/v1.23.2...v1.23.3) (2026-12-16)
 
 
+### ⚠ Requirements
+
+* Node.js 22.12 or newer is now required. Node.js 20 reached end of life in April 2026 ([609e051](https://github.com/Sowiedu/Edict/commit/609e051))
+
 ### Bug Fixes
 
-* **deps:** move Docker image to Node 24.24.0 for the 9 Dec 2026 security release ([4b458ef](https://github.com/Sowiedu/Edict/commit/4b458ef3ec05e58d7bb31b2c900eadee705cb288))
+* **deps:** update @modelcontextprotocol/sdk, zod, and the MCP server's HTTP dependencies past published security advisories ([78078f8](https://github.com/Sowiedu/Edict/commit/78078f8))
 * **deps:** move Docker image to Node 24.24.0 for the 9 Dec 2026 security release ([05375f0](https://github.com/Sowiedu/Edict/commit/05375f0e0f116add3826c97947216978d7051d6b))
-* **deps:** move Docker image to patched Node for CVE-2026-111497 ([2dbed48](https://github.com/Sowiedu/Edict/commit/2dbed48beda84d43e746ebec8bc3d98bcdcc63b0))
 * **deps:** move Docker image to patched Node for CVE-2026-111497 ([cace202](https://github.com/Sowiedu/Edict/commit/cace202067923384926d9acfa757897cb3106307))
 * **mcp:** restore lost tool descriptions and keep server.json in sync ([c178bd5](https://github.com/Sowiedu/Edict/commit/c178bd5f8b62dbe6bd57f6c4ab334b09dab55372))
 * **scripts:** make update-doc-stats read the vitest JSON report ([7eb206d](https://github.com/Sowiedu/Edict/commit/7eb206d086c08e8f6de94152942c78f2b21d099d))
