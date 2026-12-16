@@ -73,7 +73,7 @@ npx edict-lang          # start MCP server
 
 ```bash
 npm install
-npm test          # 2677 tests across 137 files
+npm test          # 2679 tests across 137 files
 npm run mcp       # start MCP server (stdio transport)
 ```
 
@@ -154,7 +154,7 @@ See [docs/quickjs-feasibility-report.md](docs/quickjs-feasibility-report.md) for
 | `edict_lint` | Runs non-blocking quality analysis and returns warnings |
 | `edict_debug` | Execution tracing and crash diagnostics |
 | `edict_compose` | Combines composable program fragments into a module |
-| `edict_explain` | Explains AST nodes, errors, or compiler behavior |
+| `edict_explain` | Turns a structured error into repair context: stage, field metadata, example ASTs, strategy |
 | `edict_export` | Packages a program as a UASF portable skill |
 | `edict_import_skill` | Imports and executes a UASF skill package |
 | `edict_generate_tests` | Generates tests from Z3-verified contracts |
@@ -163,7 +163,7 @@ See [docs/quickjs-feasibility-report.md](docs/quickjs-feasibility-report.md) for
 | `edict_invoke` | Invokes a deployed Edict WASM service via HTTP |
 | `edict_invoke_skill` | Invokes a UASF skill package directly |
 | `edict_package` | Packages a compiled program as a deployable skill bundle |
-| `edict_support` | Returns diagnostics and environment info for troubleshooting |
+| `edict_support` | Returns sponsorship and support information for the project |
 
 ### MCP Resources
 
@@ -175,7 +175,7 @@ See [docs/quickjs-feasibility-report.md](docs/quickjs-feasibility-report.md) for
 | `edict://errors` | Machine-readable error catalog |
 | `edict://schema/patch` | JSON Schema for the AST patch protocol |
 | `edict://guide` | Agent bootstrap guide for MCP-first onboarding |
-| `edict://support` | Diagnostics and environment info |
+| `edict://support` | Sponsorship and support information |
 
 ## Example Program
 
@@ -274,7 +274,7 @@ src/
 ├── mcp/           # MCP server (tools + resources + prompts)
 └── errors/        # Structured error types
 
-tests/             # 2677 tests across 137 files
+tests/             # 2679 tests across 137 files
 examples/          # 41 example programs (⭐→⭐⭐⭐ difficulty in README)
 schema/            # Auto-generated JSON Schema
 ```

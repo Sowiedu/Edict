@@ -110,6 +110,7 @@ CORE_DOCS=(
   README.md
   CONTRIBUTING.md
   AGENTS.md
+  llms.txt
 )
 
 for doc in "${CORE_DOCS[@]}"; do

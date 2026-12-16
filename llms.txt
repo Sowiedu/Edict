@@ -21,7 +21,7 @@ That's it. Schema → write AST → check → fix errors → compile → run.
 | Tool | What it does |
 |------|-------------|
 | `edict_schema` | Returns the AST JSON Schema — the spec for writing programs (full/minimal/compact) |
-| `edict_examples` | Returns 38 example programs as JSON ASTs |
+| `edict_examples` | Returns 41 example programs as JSON ASTs |
 | `edict_check` | Full pipeline: validate → resolve → typecheck → effects → contracts |
 | `edict_compile` | Compiles a checked module to WASM (returns base64) |
 | `edict_run` | Executes WASM in sandboxed runtime with configurable limits |
@@ -30,6 +30,18 @@ That's it. Schema → write AST → check → fix errors → compile → run.
 | `edict_errors` | Machine-readable catalog of all structured error types |
 | `edict_lint` | Non-blocking quality warnings |
 | `edict_version` | Compiler version and capability info |
+| `edict_debug` | Runs a program with call-stack tracing and returns structured crash diagnostics |
+| `edict_explain` | Turns a structured error into repair context: stage, field metadata, example ASTs, strategy |
+| `edict_compose` | Combines program fragments that declare what they provide and require into one module |
+| `edict_generate_tests` | Generates test cases from Z3-verified contracts (boundary values, counterexamples) |
+| `edict_replay` | Re-runs WASM with a recorded replay token for deterministic reproduction |
+| `edict_export` | Exports an AST as a portable WASM skill package with a manifest |
+| `edict_package` | Packages a compiled module and its WASM into a portable skill package |
+| `edict_import_skill` | Imports and runs a skill package after checking its checksum |
+| `edict_invoke_skill` | Runs a packaged skill after verifying its integrity checksum |
+| `edict_deploy` | Compiles and packages a program for a target (`wasm_binary` or `cloudflare` Worker) |
+| `edict_invoke` | Calls a deployed Edict WASM service over HTTP |
+| `edict_support` | Sponsorship and support information for the project |
 
 ## MCP Resources
 
@@ -40,6 +52,8 @@ That's it. Schema → write AST → check → fix errors → compile → run.
 | `edict://examples` | All example programs |
 | `edict://errors` | Machine-readable error catalog |
 | `edict://schema/patch` | Patch protocol schema |
+| `edict://guide` | Agent bootstrap guide: workflow, template, error recovery, builtins, tool reference |
+| `edict://support` | Sponsorship and support information |
 
 ## The Agent Loop
 
@@ -132,13 +146,13 @@ Failure: { ok: false, phase: "check" | "compile", errors: StructuredError[] }
 - **Type system**: Int, Int64, Float, String, Bool, Array<T>, Option<T>, Result<T,E>, records, enums, refinement types, function types
 - **Effect system**: pure, reads, writes, io, fails — compiler-enforced
 - **Contract verification**: Pre/postconditions verified at compile time by Z3/SMT with counterexamples
-- **WASM compilation**: Compiles to WebAssembly via binaryen, sandboxed execution
+- **WASM compilation**: Compiles to WebAssembly with a pure-JS encoder, sandboxed execution
 - **Security model**: No ambient authority — host capabilities via pluggable `EdictHostAdapter`
 
 ## Key Resources
 
 - [AST JSON Schema](https://github.com/Sowiedu/Edict/blob/main/schema/edict.schema.json): The formal schema for writing programs
-- [Examples](https://github.com/Sowiedu/Edict/tree/main/examples): 38 example programs as JSON ASTs
+- [Examples](https://github.com/Sowiedu/Edict/tree/main/examples): 41 example programs as JSON ASTs
 - [Agent Guide](https://github.com/Sowiedu/Edict/blob/main/AGENTS.md): Agent-facing entry point with quick orientation
 - [Feature Specification](https://github.com/Sowiedu/Edict/blob/main/FEATURE_SPEC.md): Full language spec
 - [Contributing](https://github.com/Sowiedu/Edict/blob/main/CONTRIBUTING.md): Setup, coding standards, PR workflow
@@ -147,4 +161,4 @@ Failure: { ok: false, phase: "check" | "compile", errors: StructuredError[] }
 
 - Package: [edict-lang](https://www.npmjs.com/package/edict-lang)
 - License: MIT
-- Node.js: ≥20.0.0
+- Node.js: ≥22.12.0

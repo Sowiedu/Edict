@@ -1,9 +1,9 @@
 // =============================================================================
-// server.json staleness guard
+// MCP listing staleness guard
 // =============================================================================
-// server.json is the MCP registry listing. It must match package.json and the
-// registered tools, prompts, and resources. Fix drift with
-// `npm run sync-server-json`.
+// server.json (MCP registry), llms.txt, and README.md tell agents what the
+// server offers. They must match the registered tools, prompts, and resources.
+// Fix server.json drift with `npm run sync-server-json`; edit the docs by hand.
 
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
@@ -27,5 +27,17 @@ describe("server.json", () => {
         expect(server.tools).toEqual(ALL_TOOLS.map(t => ({ name: t.name, description: t.description })));
         expect(server.prompts).toEqual(ALL_PROMPTS.map(p => ({ name: p.name, description: p.description })));
         expect(server.resources).toEqual(ALL_RESOURCES.map(r => ({ uri: r.uri, description: r.description })));
+    });
+});
+
+describe.each(["llms.txt", "README.md"])("%s", (file) => {
+    const text = readFileSync(resolve(root, file), "utf8");
+
+    it("mentions every registered tool and resource", () => {
+        const missing = [
+            ...ALL_TOOLS.map(t => t.name),
+            ...ALL_RESOURCES.map(r => r.uri),
+        ].filter(name => !text.includes(`\`${name}\``));
+        expect(missing).toEqual([]);
     });
 });
