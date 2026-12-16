@@ -3,6 +3,7 @@ import { handleVersion } from "../handlers.js";
 
 export const versionTool: EdictMcpTool = {
     name: "edict_version",
+    description: "Return compiler version and capability info.",
     schema: {},
     handler: async () => {
         const result = handleVersion();

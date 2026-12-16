@@ -41,13 +41,8 @@ export function createEdictServer(): McpServer {
     // Tools — auto-register from declarative definitions
     // -------------------------------------------------------------------------
     for (const tool of ALL_TOOLS) {
-        if (tool.description) {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            server.tool(tool.name, tool.description, tool.schema, tool.handler as any);
-        } else {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            server.tool(tool.name, tool.schema, tool.handler as any);
-        }
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        server.tool(tool.name, tool.description, tool.schema, tool.handler as any);
     }
 
     // -------------------------------------------------------------------------

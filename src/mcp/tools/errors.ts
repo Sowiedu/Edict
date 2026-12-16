@@ -3,6 +3,7 @@ import { handleErrorCatalog } from "../handlers.js";
 
 export const errorsTool: EdictMcpTool = {
     name: "edict_errors",
+    description: "Return machine-readable catalog of all structured error types.",
     schema: {},
     handler: async () => {
         const result = handleErrorCatalog();

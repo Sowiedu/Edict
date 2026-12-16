@@ -10,7 +10,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 /** Declarative MCP tool definition */
 export interface EdictMcpTool {
     name: string;
-    description?: string;
+    description: string;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     schema: Record<string, any>;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any

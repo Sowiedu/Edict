@@ -6,12 +6,12 @@
     "url": "https://github.com/Sowiedu/Edict",
     "source": "github"
   },
-  "version": "1.23.1",
+  "version": "1.23.2",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "edict-lang",
-      "version": "1.23.1",
+      "version": "1.23.2",
       "transport": {
         "type": "stdio"
       }
@@ -20,7 +20,7 @@
   "tools": [
     {
       "name": "edict_schema",
-      "description": "Return the JSON Schema defining valid Edict AST programs. Use format 'minimal' for reduced token cost (strips descriptions)."
+      "description": "Return the JSON Schema defining valid Edict AST programs. Use format 'agent' for one-call bootstrapping (minimal schema + compact maps + builtins + effects)."
     },
     {
       "name": "edict_version",
@@ -36,19 +36,19 @@
     },
     {
       "name": "edict_check",
-      "description": "Run the full semantic checker (name resolution, type checking, effect checking, contract verification) on an AST. Supports single module or multi-module input."
+      "description": "Run the full semantic checker (name resolution, type checking, effect checking, contract verification) on an AST. Supports single module (ast) or multi-module (modules array) input."
     },
     {
       "name": "edict_compile",
-      "description": "Compile a semantically valid Edict AST into a WebAssembly module. Returns the WASM binary encoded as a base64 string. Supports single module or multi-module input."
+      "description": "Compile a semantically valid Edict AST into a WebAssembly module. Returns the WASM binary encoded as a base64 string. Supports single module (ast) or multi-module (modules array) input."
     },
     {
       "name": "edict_run",
-      "description": "Execute a compiled WebAssembly module (provided as base64) in a sandboxed runtime with configurable limits."
+      "description": "Execute a compiled WebAssembly module (provided as base64) in a sandboxed runtime. The WASM VM has no ambient authority — filesystem, network, and crypto access are provided exclusively through host adapters. Returns standard output, exit code, and any sandbox limit errors. Supports optional execution limits (timeout, memory, sandbox directory) and external WASM modules for import interop. Set record: true to capture all non-deterministic host responses in a replay token for deterministic reproduction."
     },
     {
       "name": "edict_patch",
-      "description": "Apply surgical patches to an Edict AST by nodeId, then run the full check pipeline. Fix errors without resubmitting the entire AST."
+      "description": "Apply surgical patches to an Edict AST by nodeId, then run the full check pipeline. Use this to fix errors without resubmitting the entire AST. Each patch specifies a nodeId, an operation (replace/delete/insert), and the relevant field/value."
     },
     {
       "name": "edict_errors",
@@ -56,19 +56,15 @@
     },
     {
       "name": "edict_lint",
-      "description": "Run non-blocking lint analysis on an Edict AST. Returns quality warnings without blocking compilation."
-    },
-    {
-      "name": "edict_debug",
-      "description": "Execute an Edict program with debug instrumentation. Returns structured crash diagnostics including call stack, crash location with nodeId, and step count."
+      "description": "Run non-blocking lint analysis on an Edict AST. Returns quality warnings (unused variables, missing contracts, oversized functions, redundant effects, etc.) without blocking compilation. Warnings use the same structured format as errors but with severity: 'warning'."
     },
     {
       "name": "edict_compose",
-      "description": "Compose multiple Edict program fragments into a single module. Fragments declare what they provide and require."
+      "description": "Compose multiple Edict program fragments into a single module. Fragments declare what they provide and require, enabling independent validation and incremental program generation."
     },
     {
-      "name": "edict_explain",
-      "description": "Given a structured error, returns enriched repair context: pipeline stage, field metadata, example ASTs, and repair strategy."
+      "name": "edict_debug",
+      "description": "Execute an Edict program with debug instrumentation. Compiles the AST with call-stack tracing, runs it, and returns structured crash diagnostics including call stack at crash time, crash location with nodeId, and step count. Use this instead of edict_compile + edict_run when debugging runtime failures — the crash location and call stack enable targeted fixes without guessing."
     },
     {
       "name": "edict_export",
@@ -79,16 +75,36 @@
       "description": "Import and execute a compiled Edict WASM skill package, validating its checksum."
     },
     {
+      "name": "edict_package",
+      "description": "Package a compiled Edict module + WASM binary into a portable SkillPackage. Input: the module AST (same one sent to edict_compile) + the base64 WASM string returned by edict_compile. Output: a SkillPackage JSON with interface metadata, verification info, integrity checksum, and the embedded WASM."
+    },
+    {
+      "name": "edict_invoke_skill",
+      "description": "Execute a packaged Edict skill — load WASM from a SkillPackage, verify integrity checksum, and run it. Returns structured output with exit code and return value."
+    },
+    {
       "name": "edict_generate_tests",
-      "description": "Auto-generate structured test cases from Z3-verified contracts. Extracts boundary values and counterexamples as regression tests."
+      "description": "Auto-generate structured test cases from Z3-verified contracts. For proven contracts, extracts boundary input values and expected outputs from Z3 models. For failing contracts, extracts counterexample inputs as regression tests. Returns an array of GeneratedTest objects — each with function name, input values, expected output, and source (boundary/counterexample). Use this to get free tests from formal specifications without writing them manually."
+    },
+    {
+      "name": "edict_explain",
+      "description": "Given a structured error, returns enriched repair context: pipeline stage, field metadata, example ASTs, and repair strategy."
     },
     {
       "name": "edict_replay",
-      "description": "Re-execute a WASM module using a previously recorded replay token for deterministic reproduction of runtime behavior."
+      "description": "Re-execute a WASM module using a previously recorded replay token for deterministic reproduction of runtime behavior. All non-deterministic host responses (random values, timestamps, HTTP responses, file IO) are replayed from the token instead of calling real host functions. Use this to reproduce exact failures or verify fixes against known execution traces."
     },
     {
       "name": "edict_support",
-      "description": "Returns structured sponsorship and support information for the Edict project."
+      "description": "Returns structured sponsorship and support information for the Edict project"
+    },
+    {
+      "name": "edict_deploy",
+      "description": "Deploy an Edict program to a target. Runs the full pipeline (validate → check → compile) then packages for the specified target. Targets: 'wasm_binary' (returns WASM + metadata), 'cloudflare' (generates Worker bundle)."
+    },
+    {
+      "name": "edict_invoke",
+      "description": "Invoke a deployed Edict WASM service via HTTP. Sends a request to the given URL with optional input and returns the structured result. Completes the deploy → invoke round-trip."
     }
   ],
   "prompts": [
@@ -112,27 +128,31 @@
   "resources": [
     {
       "uri": "edict://schema",
-      "description": "The full JSON Schema defining valid Edict AST programs."
+      "description": "The full JSON Schema defining valid Edict AST programs"
     },
     {
       "uri": "edict://schema/minimal",
-      "description": "Token-optimized schema with descriptions stripped."
+      "description": "Token-optimized JSON Schema (descriptions stripped) for minimal context window usage"
     },
     {
       "uri": "edict://examples",
-      "description": "All example programs as JSON ASTs."
+      "description": "10 example Edict programs as JSON ASTs"
     },
     {
       "uri": "edict://errors",
-      "description": "Machine-readable catalog of all structured error types."
+      "description": "Machine-readable catalog of all structured error types with fields, pipeline stages, and example cause/fix ASTs"
     },
     {
       "uri": "edict://schema/patch",
-      "description": "JSON Schema for the AST patch protocol."
+      "description": "JSON Schema defining the AST diff/patch protocol for the edict_patch tool (replace, insert, delete operations)"
     },
     {
       "uri": "edict://support",
-      "description": "Sponsorship and support information for the Edict project."
+      "description": "Sponsorship and support information for the Edict project"
+    },
+    {
+      "uri": "edict://guide",
+      "description": "Agent bootstrap guide — workflow, template, error recovery, builtins, tool reference"
     }
   ]
 }
