@@ -51,7 +51,8 @@ const HELLO_WORLD_AST = {
 };
 
 /**
- * Exponential-time fibonacci — fib(40) takes several seconds without memoization.
+ * Exponential-time fibonacci — fib(45) takes seconds even on fast hardware
+ * (fib(40) finished in ~300ms on an M5 Max and slipped under the timeout).
  * Used to test timeout: the computation runs long enough to exceed short timeouts
  * without causing stack overflow (unlike infinite recursion).
  */
@@ -72,7 +73,7 @@ const SLOW_PROGRAM_AST = {
             kind: "call",
             id: "c-fib",
             fn: { kind: "ident", id: "i-fib", name: "fib" },
-            args: [{ kind: "literal", id: "l-40", value: 40 }],
+            args: [{ kind: "literal", id: "l-45", value: 45 }],
         }],
     }, {
         kind: "fn",

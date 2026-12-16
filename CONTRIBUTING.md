@@ -82,7 +82,7 @@ npm run test:coverage # coverage report
 
 - Keep PRs focused — one feature or fix per PR
 - Fill out the PR template
-- All CI checks must pass (tests + example compilation on Node 20 and 22)
+- All CI checks must pass (tests + example compilation on Node 22 and 24)
 - Test/example counts in docs are auto-updated by the pre-commit hook — don't update manually
 - Link the related issue if one exists
 
