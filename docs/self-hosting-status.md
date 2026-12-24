@@ -10,7 +10,14 @@
 
 ## Executive Summary
 
-**The Edict compiler is fully self-hosted inside QuickJS-WASM.** The complete pipeline — schema validation, name resolution, type checking, effect checking, contract verification (QF-LIA), WASM codegen, and WASM execution — runs entirely within a QuickJS sandbox via `EdictQuickJS.compileAndRun()`.
+**Edict is now truly self-hosted in two ways:**
+
+1. **Edict compiling Edict (fixed-point bootstrap):** [`bootstrap/compiler.edict.json`](../bootstrap/compiler.edict.json) is a complete Edict compiler written in pure functional Edict JSON AST (76 definitions, ~10.7k AST nodes). Stage 0 (TypeScript) compiles it to `stage1.wasm` (48.8 KB); `stage1.wasm` compiles itself to `stage2.wasm` (42.3 KB); `stage2.wasm` compiles itself to `stage3.wasm` (42.3 KB), reaching a **bit-for-bit identical fixed point (`stage2 === stage3`)**. Enabled by:
+   - Dynamic WASM linear-memory growth (`__alloc` using `memory.size`/`memory.grow`)
+   - Automatic self-tail-call optimization (TCO) in both Stage 0 and the Edict-in-Edict compiler
+   - Value-based string equality (`__string_eq`) for `==`, `!=`, and `match` patterns
+   - Persistent immutable `json_*`, `map_*`, `bytes_*`, `bit_*`, and `string_charCodeAt`/`string_fromCharCode` builtins
+2. **TypeScript compiler inside QuickJS-WASM:** The full TypeScript pipeline (phases 1–6) also runs inside a QuickJS sandbox via `EdictQuickJS.compileAndRun()`.
 
 This was achieved through three key innovations:
 1. **Pure-JS WASM encoder** (#198) — replaced binaryen, enabling WASM codegen without `WebAssembly` API
