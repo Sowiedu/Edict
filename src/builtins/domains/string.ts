@@ -133,4 +133,26 @@ export const STRING_BUILTINS: BuiltinDef[] = [
             },
         },
     },
+    {
+        name: "string_charCodeAt",
+        type: { kind: "fn_type", params: [STRING_TYPE, INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: {
+            kind: "host",
+            factory: (ctx: HostContext) => (ptr: number, idx: number): number => {
+                const str = readString(ctx.state, ptr, ctx.decoder);
+                if (idx < 0 || idx >= str.length) return -1;
+                return str.charCodeAt(idx);
+            },
+        },
+    },
+    {
+        name: "string_fromCharCode",
+        type: { kind: "fn_type", params: [INT_TYPE], effects: ["pure"], returnType: STRING_TYPE },
+        impl: {
+            kind: "host",
+            factory: (ctx: HostContext) => (code: number): number => {
+                return writeStringResult(ctx.state, String.fromCharCode(code), ctx.encoder);
+            },
+        },
+    },
 ];

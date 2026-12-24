@@ -1,0 +1,223 @@
+// =============================================================================
+// Bytes domain — persistent immutable O(1) rope byte buffers
+// =============================================================================
+// Supports O(1) push, concat, and len for binary encoding (e.g. WASM emission)
+// with zero mutation. Pure JS (Node-free) so it runs in Node, browser, and QuickJS.
+
+import type { BuiltinDef } from "../builtin-types.js";
+import { INT_TYPE, FLOAT_TYPE, STRING_TYPE } from "../../ast/type-constants.js";
+import {
+    readString,
+    writeStringResult,
+    type HostContext,
+    type RuntimeState,
+} from "../host-helpers.js";
+
+type BytesNode =
+    | { kind: "empty"; len: 0 }
+    | { kind: "leaf"; data: Uint8Array; len: number }
+    | { kind: "push"; prev: BytesNode; byte: number; len: number }
+    | { kind: "concat"; left: BytesNode; right: BytesNode; len: number };
+
+const EMPTY_NODE: BytesNode = { kind: "empty", len: 0 };
+
+function getBytesStore(state: RuntimeState): BytesNode[] {
+    if (!state.bytesNodes) state.bytesNodes = [];
+    return state.bytesNodes as BytesNode[];
+}
+
+function pushBytesNode(state: RuntimeState, node: BytesNode): number {
+    const store = getBytesStore(state);
+    store.push(node);
+    return store.length - 1;
+}
+
+function getBytesNode(state: RuntimeState, handle: number): BytesNode {
+    const store = state.bytesNodes as BytesNode[] | undefined;
+    if (!store || handle < 0 || handle >= store.length) return EMPTY_NODE;
+    return store[handle]!;
+}
+
+/** Flatten a persistent rope into a single Uint8Array (iterative, stack-safe). */
+function flattenBytes(root: BytesNode): Uint8Array {
+    const out = new Uint8Array(root.len);
+    if (root.len === 0) return out;
+    // Iterative traversal writing from right-to-left for push chains, or explicit stack with offsets
+    const stack: { node: BytesNode; offset: number }[] = [{ node: root, offset: 0 }];
+    while (stack.length > 0) {
+        const item = stack.pop()!;
+        let cur = item.node;
+        let off = item.offset;
+        // Unroll linear push chains iteratively so 100k pushes never blow JS stack
+        while (cur.kind === "push") {
+            out[off + cur.len - 1] = cur.byte;
+            cur = cur.prev;
+        }
+        if (cur.kind === "leaf") {
+            out.set(cur.data, off);
+        } else if (cur.kind === "concat") {
+            stack.push({ node: cur.right, offset: off + cur.left.len });
+            stack.push({ node: cur.left, offset: off });
+        }
+    }
+    return out;
+}
+
+const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+function uint8ToBase64(bytes: Uint8Array): string {
+    const chunks: string[] = [];
+    const len = bytes.length;
+    for (let i = 0; i < len; i += 3) {
+        const b0 = bytes[i]!;
+        const b1 = i + 1 < len ? bytes[i + 1]! : 0;
+        const b2 = i + 2 < len ? bytes[i + 2]! : 0;
+        const triple = (b0 << 16) | (b1 << 8) | b2;
+        chunks.push(
+            B64_CHARS[(triple >>> 18) & 0x3F]!
+            + B64_CHARS[(triple >>> 12) & 0x3F]!
+            + (i + 1 < len ? B64_CHARS[(triple >>> 6) & 0x3F]! : "=")
+            + (i + 2 < len ? B64_CHARS[triple & 0x3F]! : "="),
+        );
+    }
+    return chunks.join("");
+}
+
+function base64ToUint8(b64: string): Uint8Array {
+    const clean = b64.replace(/[^A-Za-z0-9+/=]/g, "");
+    const out: number[] = [];
+    for (let i = 0; i < clean.length; i += 4) {
+        const c0 = B64_CHARS.indexOf(clean[i] ?? "");
+        const c1 = B64_CHARS.indexOf(clean[i + 1] ?? "");
+        const c2 = clean[i + 2] === "=" ? -1 : B64_CHARS.indexOf(clean[i + 2] ?? "");
+        const c3 = clean[i + 3] === "=" ? -1 : B64_CHARS.indexOf(clean[i + 3] ?? "");
+        if (c0 < 0 || c1 < 0) break;
+        out.push(((c0 << 2) | (c1 >>> 4)) & 0xFF);
+        if (c2 >= 0) {
+            out.push((((c1 & 0xF) << 4) | (c2 >>> 2)) & 0xFF);
+            if (c3 >= 0) {
+                out.push((((c2 & 0x3) << 6) | c3) & 0xFF);
+            }
+        }
+    }
+    return new Uint8Array(out);
+}
+
+export const BYTES_BUILTINS: BuiltinDef[] = [
+    {
+        name: "bytes_new",
+        type: { kind: "fn_type", params: [], effects: ["pure"], returnType: INT_TYPE },
+        impl: {
+            kind: "host",
+            factory: (ctx: HostContext) => (): number => {
+                return pushBytesNode(ctx.state, EMPTY_NODE);
+            },
+        },
+    },
+    {
+        name: "bytes_push",
+        type: { kind: "fn_type", params: [INT_TYPE, INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: {
+            kind: "host",
+            factory: (ctx: HostContext) => (handle: number, byte: number): number => {
+                const prev = getBytesNode(ctx.state, handle);
+                return pushBytesNode(ctx.state, {
+                    kind: "push",
+                    prev,
+                    byte: byte & 0xFF,
+                    len: prev.len + 1,
+                });
+            },
+        },
+    },
+    {
+        name: "bytes_concat",
+        type: { kind: "fn_type", params: [INT_TYPE, INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: {
+            kind: "host",
+            factory: (ctx: HostContext) => (aHandle: number, bHandle: number): number => {
+                const left = getBytesNode(ctx.state, aHandle);
+                const right = getBytesNode(ctx.state, bHandle);
+                if (left.len === 0) return pushBytesNode(ctx.state, right);
+                if (right.len === 0) return pushBytesNode(ctx.state, left);
+                return pushBytesNode(ctx.state, {
+                    kind: "concat",
+                    left,
+                    right,
+                    len: left.len + right.len,
+                });
+            },
+        },
+    },
+    {
+        name: "bytes_len",
+        type: { kind: "fn_type", params: [INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: {
+            kind: "host",
+            factory: (ctx: HostContext) => (handle: number): number => {
+                return getBytesNode(ctx.state, handle).len;
+            },
+        },
+    },
+    {
+        name: "bytes_get",
+        type: { kind: "fn_type", params: [INT_TYPE, INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: {
+            kind: "host",
+            factory: (ctx: HostContext) => (handle: number, idx: number): number => {
+                const node = getBytesNode(ctx.state, handle);
+                if (idx < 0 || idx >= node.len) return -1;
+                const flat = flattenBytes(node);
+                return flat[idx]!;
+            },
+        },
+    },
+    {
+        name: "bytes_from_string",
+        type: { kind: "fn_type", params: [STRING_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: {
+            kind: "host",
+            factory: (ctx: HostContext) => (ptr: number): number => {
+                const str = readString(ctx.state, ptr, ctx.decoder);
+                const data = ctx.encoder.encode(str);
+                return pushBytesNode(ctx.state, { kind: "leaf", data, len: data.length });
+            },
+        },
+    },
+    {
+        name: "bytes_from_f64_le",
+        type: { kind: "fn_type", params: [FLOAT_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: {
+            kind: "host",
+            factory: (ctx: HostContext) => (val: number): number => {
+                const buf = new ArrayBuffer(8);
+                new DataView(buf).setFloat64(0, val, true);
+                const data = new Uint8Array(buf);
+                return pushBytesNode(ctx.state, { kind: "leaf", data, len: 8 });
+            },
+        },
+    },
+    {
+        name: "bytes_to_base64",
+        type: { kind: "fn_type", params: [INT_TYPE], effects: ["pure"], returnType: STRING_TYPE },
+        impl: {
+            kind: "host",
+            factory: (ctx: HostContext) => (handle: number): number => {
+                const flat = flattenBytes(getBytesNode(ctx.state, handle));
+                return writeStringResult(ctx.state, uint8ToBase64(flat), ctx.encoder);
+            },
+        },
+    },
+    {
+        name: "bytes_from_base64",
+        type: { kind: "fn_type", params: [STRING_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: {
+            kind: "host",
+            factory: (ctx: HostContext) => (ptr: number): number => {
+                const str = readString(ctx.state, ptr, ctx.decoder);
+                const data = base64ToUint8(str);
+                return pushBytesNode(ctx.state, { kind: "leaf", data, len: data.length });
+            },
+        },
+    },
+];

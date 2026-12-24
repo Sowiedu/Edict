@@ -22,6 +22,9 @@ import { ARRAY_BUILTINS } from "./domains/array.js";
 import { OPTION_BUILTINS } from "./domains/option.js";
 import { RESULT_BUILTINS } from "./domains/result.js";
 import { JSON_BUILTINS } from "./domains/json.js";
+import { MAP_BUILTINS } from "./domains/map.js";
+import { BYTES_BUILTINS } from "./domains/bytes.js";
+import { BITWISE_BUILTINS } from "./domains/bitwise.js";
 import { RANDOM_BUILTINS } from "./domains/random.js";
 import { DATETIME_BUILTINS } from "./domains/datetime.js";
 import { REGEX_BUILTINS } from "./domains/regex.js";
@@ -44,6 +47,9 @@ export const ALL_BUILTINS: readonly BuiltinDef[] = [
     ...OPTION_BUILTINS,
     ...RESULT_BUILTINS,
     ...JSON_BUILTINS,
+    ...MAP_BUILTINS,
+    ...BYTES_BUILTINS,
+    ...BITWISE_BUILTINS,
     ...RANDOM_BUILTINS,
     ...DATETIME_BUILTINS,
     ...REGEX_BUILTINS,

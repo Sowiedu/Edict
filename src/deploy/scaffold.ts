@@ -87,7 +87,28 @@ function readString(memory, ptr) {
 function allocateHeap(exports, size) {
     const ptr = exports.__get_heap_ptr();
     const aligned = Math.ceil(size / 8) * 8;
-    exports.__set_heap_ptr(ptr + aligned);
+    const newPtr = ptr + aligned;
+    if (newPtr > exports.memory.buffer.byteLength) {
+        const pages = Math.ceil((newPtr - exports.memory.buffer.byteLength) / 65536);
+        exports.memory.grow(pages);
+    }
+    exports.__set_heap_ptr(newPtr);
+    return ptr;
+}
+
+function writeArray(exports, elems) {
+    const ptr = allocateHeap(exports, 4 + elems.length * 4);
+    const view = new DataView(exports.memory.buffer);
+    view.setInt32(ptr, elems.length, true);
+    for (let i = 0; i < elems.length; i++) view.setInt32(ptr + 4 + i * 4, elems[i], true);
+    return ptr;
+}
+
+function writeResult(exports, tag, val) {
+    const ptr = allocateHeap(exports, 16);
+    const view = new DataView(exports.memory.buffer);
+    view.setInt32(ptr, tag, true);
+    view.setInt32(ptr + 8, val, true);
     return ptr;
 }
 
@@ -105,6 +126,24 @@ function writeString(exports, str) {
 export default {
     async fetch(request, env) {
         const outputParts = [];
+        const jsonNodes = [];
+        const mapNodes = [];
+        const bytesNodes = [];
+        const flattenBytes = (node) => {
+            if (!node || node.len === 0) return new Uint8Array(0);
+            const out = new Uint8Array(node.len);
+            const stack = [{ node, offset: 0 }];
+            while (stack.length > 0) {
+                let { node: cur, offset: off } = stack.pop();
+                while (cur.kind === "push") { out[off + cur.len - 1] = cur.byte; cur = cur.prev; }
+                if (cur.kind === "leaf") out.set(cur.data, off);
+                else if (cur.kind === "concat") {
+                    stack.push({ node: cur.right, offset: off + cur.left.len });
+                    stack.push({ node: cur.left, offset: off });
+                }
+            }
+            return out;
+        };
         let wasmExports = null;
 
         // ── Host import functions ──────────────────────────────────────
@@ -138,6 +177,11 @@ export default {
             string_endsWith: (s, p) => readString(wasmExports.memory, s).endsWith(readString(wasmExports.memory, p)) ? 1 : 0,
             string_contains: (hay, needle) => readString(wasmExports.memory, hay).includes(readString(wasmExports.memory, needle)) ? 1 : 0,
             string_repeat: (ptr, n) => writeString(wasmExports, readString(wasmExports.memory, ptr).repeat(n)),
+            string_charCodeAt: (ptr, idx) => {
+                const s = readString(wasmExports.memory, ptr);
+                return idx >= 0 && idx < s.length ? s.charCodeAt(idx) : -1;
+            },
+            string_fromCharCode: (code) => writeString(wasmExports, String.fromCharCode(code)),
             string_eq: (a, b) => readString(wasmExports.memory, a) === readString(wasmExports.memory, b) ? 1 : 0,
 
             // Type conversion
@@ -313,6 +357,128 @@ export default {
                 const str = readString(wasmExports.memory, ptr);
                 return writeString(wasmExports, JSON.stringify(str));
             },
+            json_parse: (ptr) => {
+                try {
+                    const v = JSON.parse(readString(wasmExports.memory, ptr));
+                    jsonNodes.push(v);
+                    return writeResult(wasmExports, 0, jsonNodes.length - 1);
+                } catch (e) {
+                    return writeResult(wasmExports, 1, writeString(wasmExports, String(e)));
+                }
+            },
+            json_kind: (h) => {
+                if (h < 0 || h >= jsonNodes.length) return writeString(wasmExports, "invalid");
+                const v = jsonNodes[h];
+                const k = v === null ? "null" : typeof v === "boolean" ? "bool" : typeof v === "number" ? "number" : typeof v === "string" ? "string" : Array.isArray(v) ? "array" : typeof v === "object" ? "object" : "invalid";
+                return writeString(wasmExports, k);
+            },
+            json_bool: (h) => (h >= 0 && h < jsonNodes.length && jsonNodes[h] === true) ? 1 : 0,
+            json_int: (h) => (h >= 0 && h < jsonNodes.length && typeof jsonNodes[h] === "number") ? (jsonNodes[h] | 0) : 0,
+            json_float: (h) => (h >= 0 && h < jsonNodes.length && typeof jsonNodes[h] === "number") ? jsonNodes[h] : 0.0,
+            json_is_int: (h) => (h >= 0 && h < jsonNodes.length && typeof jsonNodes[h] === "number" && Number.isInteger(jsonNodes[h])) ? 1 : 0,
+            json_str: (h) => writeString(wasmExports, (h >= 0 && h < jsonNodes.length && typeof jsonNodes[h] === "string") ? jsonNodes[h] : ""),
+            json_len: (h) => {
+                if (h < 0 || h >= jsonNodes.length || jsonNodes[h] === null) return 0;
+                const v = jsonNodes[h];
+                return Array.isArray(v) ? v.length : typeof v === "object" ? Object.keys(v).length : 0;
+            },
+            json_at: (h, idx) => {
+                const v = jsonNodes[h];
+                if (!Array.isArray(v) || idx < 0 || idx >= v.length) return -1;
+                jsonNodes.push(v[idx]);
+                return jsonNodes.length - 1;
+            },
+            json_has: (h, kPtr) => {
+                const v = jsonNodes[h];
+                if (!v || typeof v !== "object" || Array.isArray(v)) return 0;
+                return Object.hasOwn(v, readString(wasmExports.memory, kPtr)) ? 1 : 0;
+            },
+            json_field: (h, kPtr) => {
+                const v = jsonNodes[h];
+                if (!v || typeof v !== "object" || Array.isArray(v)) return -1;
+                const k = readString(wasmExports.memory, kPtr);
+                if (!Object.hasOwn(v, k)) return -1;
+                jsonNodes.push(v[k]);
+                return jsonNodes.length - 1;
+            },
+            json_keys: (h) => {
+                const v = jsonNodes[h];
+                if (!v || typeof v !== "object" || Array.isArray(v)) return writeArray(wasmExports, []);
+                return writeArray(wasmExports, Object.keys(v).map((k) => writeString(wasmExports, k)));
+            },
+
+            // Map (immutable string-keyed maps)
+            map_new: () => { mapNodes.push(new Map()); return mapNodes.length - 1; },
+            map_set: (h, kPtr, val) => {
+                const next = new Map(mapNodes[h] || []);
+                next.set(readString(wasmExports.memory, kPtr), val);
+                mapNodes.push(next);
+                return mapNodes.length - 1;
+            },
+            map_get: (h, kPtr, def) => {
+                const m = mapNodes[h];
+                const k = readString(wasmExports.memory, kPtr);
+                return m && m.has(k) ? m.get(k) : def;
+            },
+            map_has: (h, kPtr) => (mapNodes[h] && mapNodes[h].has(readString(wasmExports.memory, kPtr))) ? 1 : 0,
+            map_size: (h) => mapNodes[h] ? mapNodes[h].size : 0,
+            map_keys: (h) => {
+                const m = mapNodes[h];
+                if (!m) return writeArray(wasmExports, []);
+                return writeArray(wasmExports, Array.from(m.keys()).map((k) => writeString(wasmExports, k)));
+            },
+
+            // Bytes (persistent rope buffers)
+            bytes_new: () => { bytesNodes.push({ kind: "empty", len: 0 }); return bytesNodes.length - 1; },
+            bytes_push: (h, b) => {
+                const prev = bytesNodes[h] || { kind: "empty", len: 0 };
+                bytesNodes.push({ kind: "push", prev, byte: b & 0xFF, len: prev.len + 1 });
+                return bytesNodes.length - 1;
+            },
+            bytes_concat: (a, b) => {
+                const left = bytesNodes[a] || { kind: "empty", len: 0 };
+                const right = bytesNodes[b] || { kind: "empty", len: 0 };
+                bytesNodes.push({ kind: "concat", left, right, len: left.len + right.len });
+                return bytesNodes.length - 1;
+            },
+            bytes_len: (h) => (bytesNodes[h] ? bytesNodes[h].len : 0),
+            bytes_get: (h, idx) => {
+                const flat = flattenBytes(bytesNodes[h]);
+                return idx >= 0 && idx < flat.length ? flat[idx] : -1;
+            },
+            bytes_from_string: (ptr) => {
+                const data = encoder.encode(readString(wasmExports.memory, ptr));
+                bytesNodes.push({ kind: "leaf", data, len: data.length });
+                return bytesNodes.length - 1;
+            },
+            bytes_from_f64_le: (val) => {
+                const buf = new ArrayBuffer(8);
+                new DataView(buf).setFloat64(0, val, true);
+                bytesNodes.push({ kind: "leaf", data: new Uint8Array(buf), len: 8 });
+                return bytesNodes.length - 1;
+            },
+            bytes_to_base64: (h) => {
+                const flat = flattenBytes(bytesNodes[h]);
+                let bin = "";
+                for (let i = 0; i < flat.length; i++) bin += String.fromCharCode(flat[i]);
+                return writeString(wasmExports, btoa(bin));
+            },
+            bytes_from_base64: (ptr) => {
+                const bin = atob(readString(wasmExports.memory, ptr));
+                const data = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) data[i] = bin.charCodeAt(i);
+                bytesNodes.push({ kind: "leaf", data, len: data.length });
+                return bytesNodes.length - 1;
+            },
+
+            // Bitwise
+            bit_and: (a, b) => (a & b) | 0,
+            bit_or: (a, b) => (a | b) | 0,
+            bit_xor: (a, b) => (a ^ b) | 0,
+            bit_not: (a) => (~a) | 0,
+            bit_shl: (a, n) => (a << n) | 0,
+            bit_shr: (a, n) => (a >> n) | 0,
+            bit_ushr: (a, n) => (a >>> n) | 0,
 
             // Random
             randomInt: (min, max) => Math.floor(Math.random() * (max - min + 1)) + min,
