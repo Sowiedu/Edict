@@ -22,6 +22,7 @@ import type { TypeExpr } from "../ast/types.js";
 import { wasmValidationError } from "../errors/structured-errors.js";
 import {
     type CompilationContext,
+    type TcoContext,
     FunctionContext,
     edictTypeToWasm,
 } from "./types.js";
@@ -205,15 +206,14 @@ export function compileIRBinop(
     const isFloat = opWasmType === binaryen.f64;
     const isInt64 = opWasmType === binaryen.i64;
 
-    // Detect string concat via resolvedOperandType — eliminates isStringExpr heuristic
-    const isStringBinop = expr.op === "+"
-        && !isFloat && !isInt64
+    // Detect string operands via resolvedOperandType
+    const isStringOperand = !isFloat && !isInt64
         && expr.resolvedOperandType.kind === "basic"
         && expr.resolvedOperandType.name === "String";
 
     switch (expr.op) {
         case "+":
-            if (isStringBinop) {
+            if (isStringOperand) {
                 return mod.call("string_concat", [left, right], binaryen.i32);
             }
             return isFloat ? mod.f64.add(left, right) : isInt64 ? mod.i64.add(left, right) : mod.i32.add(left, right);
@@ -230,8 +230,14 @@ export function compileIRBinop(
             }
             return isInt64 ? mod.i64.rem_s(left, right) : mod.i32.rem_s(left, right);
         case "==":
+            if (isStringOperand) {
+                return mod.call("__string_eq", [left, right], binaryen.i32);
+            }
             return isFloat ? mod.f64.eq(left, right) : isInt64 ? mod.i64.eq(left, right) : mod.i32.eq(left, right);
         case "!=":
+            if (isStringOperand) {
+                return mod.i32.eqz(mod.call("__string_eq", [left, right], binaryen.i32));
+            }
             return isFloat ? mod.f64.ne(left, right) : isInt64 ? mod.i64.ne(left, right) : mod.i32.ne(left, right);
         case "<":
             return isFloat ? mod.f64.lt(left, right) : isInt64 ? mod.i64.lt_s(left, right) : mod.i32.lt_s(left, right);
@@ -294,6 +300,7 @@ export function compileIRIf(
     expr: IRIf,
     cc: CompilationContext,
     ctx: FunctionContext,
+    tco?: TcoContext,
 ): binaryen.ExpressionRef {
     const { mod } = cc;
     const cond = compileIRExpr(expr.condition, cc, ctx);
@@ -303,21 +310,28 @@ export function compileIRIf(
         ? irExprWasmType(expr.then[expr.then.length - 1]!)
         : binaryen.i32;
 
-    const thenExprs = expr.then.map(e => compileIRExpr(e, cc, ctx));
-    const thenBody = thenExprs.length === 1
-        ? thenExprs[0]!
-        : mod.block(null, thenExprs, resultType);
+    const compileBranch = (branch: typeof expr.then, branchTco?: TcoContext): binaryen.ExpressionRef => {
+        const compiled = branch.map((e, i) => {
+            const isLast = i === branch.length - 1;
+            const c = compileIRExpr(e, cc, ctx, isLast ? branchTco : undefined);
+            if (!isLast && e.kind !== "ir_let") {
+                return mod.drop(c);
+            }
+            return c;
+        });
+        if (compiled.length === 1) return compiled[0]!;
+        return mod.block(null, compiled, resultType);
+    };
 
-    // if-with-else: standard branch
+    // if-with-else: standard branch (both branches are in tail position)
     if (expr.else.length > 0) {
-        const elseExprs = expr.else.map(e => compileIRExpr(e, cc, ctx));
-        const elseBody = elseExprs.length === 1
-            ? elseExprs[0]!
-            : mod.block(null, elseExprs, resultType);
+        const thenBody = compileBranch(expr.then, tco);
+        const elseBody = compileBranch(expr.else, tco);
         return mod.if(cond, thenBody, elseBody);
     }
 
     // if-without-else: produces Option<T> — Some(value) on true, None on false
+    const thenBody = compileBranch(expr.then, undefined);
     const optLayout = cc.enumLayouts.get("Option");
     const someVariant = optLayout?.variants.find(v => v.name === "Some");
     const optSize = someVariant?.totalSize ?? 16;
@@ -332,17 +346,13 @@ export function compileIRIf(
         : mod.i32.store(8, 0, mod.local.get(optPtrIdx, binaryen.i32), thenBody);
 
     const someBranch = mod.block(null, [
-        mod.local.set(optPtrIdx, mod.global.get("__heap_ptr", binaryen.i32)),
-        mod.global.set("__heap_ptr", mod.i32.add(
-            mod.local.get(optPtrIdx, binaryen.i32), mod.i32.const(optSize))),
+        mod.local.set(optPtrIdx, mod.call("__alloc", [mod.i32.const(optSize)], binaryen.i32)),
         mod.i32.store(0, 0, mod.local.get(optPtrIdx, binaryen.i32), mod.i32.const(1)),
         storeValue,
     ], binaryen.none);
 
     const noneBranch = mod.block(null, [
-        mod.local.set(optPtrIdx, mod.global.get("__heap_ptr", binaryen.i32)),
-        mod.global.set("__heap_ptr", mod.i32.add(
-            mod.local.get(optPtrIdx, binaryen.i32), mod.i32.const(optSize))),
+        mod.local.set(optPtrIdx, mod.call("__alloc", [mod.i32.const(optSize)], binaryen.i32)),
         mod.i32.store(0, 0, mod.local.get(optPtrIdx, binaryen.i32), mod.i32.const(0)),
     ], binaryen.none);
 
@@ -384,9 +394,17 @@ export function compileIRBlock(
     expr: IRBlock,
     cc: CompilationContext,
     ctx: FunctionContext,
+    tco?: TcoContext,
 ): binaryen.ExpressionRef {
     const { mod } = cc;
-    const bodyExprs = expr.body.map(e => compileIRExpr(e, cc, ctx));
+    const bodyExprs = expr.body.map((e, i) => {
+        const isLast = i === expr.body.length - 1;
+        const c = compileIRExpr(e, cc, ctx, isLast ? tco : undefined);
+        if (!isLast && e.kind !== "ir_let") {
+            return mod.drop(c);
+        }
+        return c;
+    });
 
     if (bodyExprs.length === 0) return mod.nop();
     if (bodyExprs.length === 1) {

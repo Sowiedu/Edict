@@ -39,13 +39,10 @@ export function generateArrayMap(mod: binaryen.Module): void {
         mod.local.set(tableIdx, mod.i32.load(0, 0, mod.local.get(closurePtr, binaryen.i32))),
         // envPtr = i32.load(closurePtr, 4)
         mod.local.set(envPtr, mod.i32.load(4, 0, mod.local.get(closurePtr, binaryen.i32))),
-        // resultPtr = __heap_ptr
-        mod.local.set(resultPtr, mod.global.get("__heap_ptr", binaryen.i32)),
-        // __heap_ptr += 4 + length * 4
-        mod.global.set("__heap_ptr", mod.i32.add(
-            mod.global.get("__heap_ptr", binaryen.i32),
+        // resultPtr = __alloc(4 + length * 4)
+        mod.local.set(resultPtr, mod.call("__alloc", [
             mod.i32.add(mod.i32.const(4), mod.i32.mul(mod.local.get(length, binaryen.i32), mod.i32.const(4))),
-        )),
+        ], binaryen.i32)),
         // i32.store(resultPtr, 0, length)
         mod.i32.store(0, 0, mod.local.get(resultPtr, binaryen.i32), mod.local.get(length, binaryen.i32)),
         // i = 0
@@ -118,12 +115,10 @@ export function generateArrayFilter(mod: binaryen.Module): void {
         mod.local.set(tableIdx, mod.i32.load(0, 0, mod.local.get(closurePtr, binaryen.i32))),
         // envPtr = i32.load(closurePtr, 4)
         mod.local.set(envPtr, mod.i32.load(4, 0, mod.local.get(closurePtr, binaryen.i32))),
-        // resultPtr = __heap_ptr (overalloc: 4 + length*4)
-        mod.local.set(resultPtr, mod.global.get("__heap_ptr", binaryen.i32)),
-        mod.global.set("__heap_ptr", mod.i32.add(
-            mod.global.get("__heap_ptr", binaryen.i32),
+        // resultPtr = __alloc(4 + length * 4)
+        mod.local.set(resultPtr, mod.call("__alloc", [
             mod.i32.add(mod.i32.const(4), mod.i32.mul(mod.local.get(length, binaryen.i32), mod.i32.const(4))),
-        )),
+        ], binaryen.i32)),
         // count = 0, i = 0
         mod.local.set(count, mod.i32.const(0)),
         mod.local.set(idx, mod.i32.const(0)),
@@ -300,11 +295,7 @@ export function generateArrayFind(mod: binaryen.Module): void {
                         ),
                         mod.block(null, [
                             // Allocate Some(elem): [tag=1][pad][value][pad] = 16 bytes
-                            mod.local.set(resultPtr, mod.global.get("__heap_ptr", binaryen.i32)),
-                            mod.global.set("__heap_ptr", mod.i32.add(
-                                mod.global.get("__heap_ptr", binaryen.i32),
-                                mod.i32.const(16),
-                            )),
+                            mod.local.set(resultPtr, mod.call("__alloc", [mod.i32.const(16)], binaryen.i32)),
                             // Write tag = 1 (Some)
                             mod.i32.store(0, 0, mod.local.get(resultPtr, binaryen.i32), mod.i32.const(1)),
                             // Write value at offset 8
@@ -319,21 +310,13 @@ export function generateArrayFind(mod: binaryen.Module): void {
                     mod.br("find_loop", mod.i32.lt_s(mod.local.get(idx, binaryen.i32), mod.local.get(length, binaryen.i32))),
                 ], binaryen.none)),
                 // If we reach here, no match found → allocate None
-                mod.local.set(resultPtr, mod.global.get("__heap_ptr", binaryen.i32)),
-                mod.global.set("__heap_ptr", mod.i32.add(
-                    mod.global.get("__heap_ptr", binaryen.i32),
-                    mod.i32.const(8),
-                )),
+                mod.local.set(resultPtr, mod.call("__alloc", [mod.i32.const(8)], binaryen.i32)),
                 // Write tag = 0 (None)
                 mod.i32.store(0, 0, mod.local.get(resultPtr, binaryen.i32), mod.i32.const(0)),
             ], binaryen.none),
             // Empty array → allocate None
             mod.block(null, [
-                mod.local.set(resultPtr, mod.global.get("__heap_ptr", binaryen.i32)),
-                mod.global.set("__heap_ptr", mod.i32.add(
-                    mod.global.get("__heap_ptr", binaryen.i32),
-                    mod.i32.const(8),
-                )),
+                mod.local.set(resultPtr, mod.call("__alloc", [mod.i32.const(8)], binaryen.i32)),
                 mod.i32.store(0, 0, mod.local.get(resultPtr, binaryen.i32), mod.i32.const(0)),
             ], binaryen.none),
         ),
@@ -398,11 +381,9 @@ export function generateArraySort(mod: binaryen.Module): void {
         mod.local.set(envPtr, mod.i32.load(4, 0, mod.local.get(closurePtr, binaryen.i32))),
 
         // Allocate result array: [length][elem0]...[elemN-1]
-        mod.local.set(resultPtr, mod.global.get("__heap_ptr", binaryen.i32)),
-        mod.global.set("__heap_ptr", mod.i32.add(
-            mod.global.get("__heap_ptr", binaryen.i32),
+        mod.local.set(resultPtr, mod.call("__alloc", [
             mod.i32.add(mod.i32.const(4), mod.i32.mul(mod.local.get(length, binaryen.i32), mod.i32.const(4))),
-        )),
+        ], binaryen.i32)),
         // Write length header
         mod.i32.store(0, 0, mod.local.get(resultPtr, binaryen.i32), mod.local.get(length, binaryen.i32)),
 

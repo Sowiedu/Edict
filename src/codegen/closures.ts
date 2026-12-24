@@ -90,16 +90,8 @@ export function allocClosurePair(
     const ptrIndex = ctx.addLocal(`__closure_ptr_${uniqueId}`, binaryen.i32);
 
     return mod.block(null, [
-        // ptr = __heap_ptr
-        mod.local.set(ptrIndex, mod.global.get("__heap_ptr", binaryen.i32)),
-        // __heap_ptr += 8
-        mod.global.set(
-            "__heap_ptr",
-            mod.i32.add(
-                mod.local.get(ptrIndex, binaryen.i32),
-                mod.i32.const(8),
-            ),
-        ),
+        // ptr = __alloc(8)
+        mod.local.set(ptrIndex, mod.call("__alloc", [mod.i32.const(8)], binaryen.i32)),
         // store table_index at offset 0
         mod.i32.store(0, 0,
             mod.local.get(ptrIndex, binaryen.i32),

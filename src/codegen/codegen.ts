@@ -23,6 +23,7 @@ import {
     type CompileOptions,
     type FunctionSig,
     type DebugMetadata,
+    type TcoContext,
 
     type FieldLayout,
     type EnumVariantLayout,
@@ -64,7 +65,7 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
     const mod = new binaryen.Module();
     const strings = new StringTable();
     const errors: StructuredError[] = [];
-    const maxPages = options?.maxMemoryPages ?? 16;
+    const maxPages = options?.maxMemoryPages ?? 256;
 
     try {
         // ─── IR Pipeline: lower AST → optimize → codegen ──────────────
@@ -304,6 +305,10 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
             compileFunctionFromIR(irFn, cc, options?.debugMode ? debugFnNamePtrs : undefined);
         }
 
+        // Generate internal WASM runtime helpers (__alloc with memory.grow, __string_eq)
+        generateAllocHelper(mod);
+        generateStringEqHelper(mod);
+
         // Generate WASM-native HOF builtins from the unified registry
         generateWasmBuiltins(mod);
 
@@ -442,13 +447,41 @@ function compileFunctionFromIR(
         ? binaryen.createType(paramTypes)
         : binaryen.none;
 
+    // Detect self-tail-call optimization eligibility (disabled in debugMode to preserve traces)
+    const canTco = !debugFnNamePtrs
+        && irFn.body.length > 0
+        && hasSelfTailCall(irFn.body, irFn.name);
+
+    let tco: TcoContext | undefined;
+    if (canTco) {
+        const paramLocalIndices: number[] = [];
+        const tempLocalIndices: number[] = [];
+        const paramWasmTypes: binaryen.Type[] = [];
+        for (let i = 0; i < irFn.params.length; i++) {
+            const p = irFn.params[i]!;
+            const wt = edictTypeToWasm(p.resolvedType);
+            paramLocalIndices.push(i + 1); // +1 because local 0 is __env
+            tempLocalIndices.push(ctx.addLocal(`__tco_arg_${i}`, wt));
+            paramWasmTypes.push(wt);
+        }
+        tco = {
+            fnName: irFn.name,
+            loopLabel: "__tco_loop",
+            paramLocalIndices,
+            tempLocalIndices,
+            paramWasmTypes,
+            returnType,
+        };
+    }
+
     // Compile body from IR expressions
     const bodyExprs = [
         ...closureEnvLoads,
         ...irFn.body.map((irExpr, i) => {
-            const compiled = compileIRExpr(irExpr, cc, ctx);
+            const isLast = i === irFn.body.length - 1;
+            const compiled = compileIRExpr(irExpr, cc, ctx, isLast ? tco : undefined);
             // Non-final expressions that produce values must be dropped
-            if (i < irFn.body.length - 1 && irExpr.kind !== "ir_let") {
+            if (!isLast && irExpr.kind !== "ir_let") {
                 return mod.drop(compiled);
             }
             return compiled;
@@ -495,7 +528,139 @@ function compileFunctionFromIR(
         body = mod.block(null, bodyExprs, returnType);
     }
 
+    if (tco) {
+        body = mod.loop(tco.loopLabel, body, returnType);
+    }
+
     mod.addFunction(irFn.name, paramType, returnType, ctx.varTypes, body);
+}
+
+
+// =============================================================================
+// Self-Tail-Call Detection & Internal Runtime Helpers
+// =============================================================================
+
+function hasSelfTailCall(exprs: IRExpr[], fnName: string): boolean {
+    if (exprs.length === 0) return false;
+    const last = exprs[exprs.length - 1]!;
+    switch (last.kind) {
+        case "ir_call":
+            return last.callKind === "direct"
+                && last.fn.kind === "ir_ident"
+                && last.fn.name === fnName;
+        case "ir_if":
+            return last.else.length > 0
+                && (hasSelfTailCall(last.then, fnName) || hasSelfTailCall(last.else, fnName));
+        case "ir_block":
+            return hasSelfTailCall(last.body, fnName);
+        case "ir_match":
+            return last.arms.some(arm => hasSelfTailCall(arm.body, fnName));
+        default:
+            return false;
+    }
+}
+
+/**
+ * Emit internal `__alloc(size: i32) -> i32` helper.
+ * 8-byte aligns size, grows WASM linear memory via memory.grow if needed,
+ * traps on OOM, and advances __heap_ptr.
+ */
+function generateAllocHelper(mod: binaryen.Module): void {
+    const size = 0, ptr = 1, newPtr = 2, curBytes = 3, pagesNeeded = 4;
+    const body = mod.block(null, [
+        mod.local.set(ptr, mod.global.get("__heap_ptr", binaryen.i32)),
+        mod.local.set(
+            newPtr,
+            mod.i32.add(
+                mod.local.get(ptr, binaryen.i32),
+                mod.i32.and(
+                    mod.i32.add(mod.local.get(size, binaryen.i32), mod.i32.const(7)),
+                    mod.i32.const(-8),
+                ),
+            ),
+        ),
+        mod.local.set(curBytes, mod.i32.mul(mod.mem.size(), mod.i32.const(65536))),
+        mod.if(
+            mod.i32.gt_s(mod.local.get(newPtr, binaryen.i32), mod.local.get(curBytes, binaryen.i32)),
+            mod.block(null, [
+                mod.local.set(
+                    pagesNeeded,
+                    mod.i32.div_s(
+                        mod.i32.add(
+                            mod.i32.sub(mod.local.get(newPtr, binaryen.i32), mod.local.get(curBytes, binaryen.i32)),
+                            mod.i32.const(65535),
+                        ),
+                        mod.i32.const(65536),
+                    ),
+                ),
+                mod.if(
+                    mod.i32.eq(mod.mem.grow(mod.local.get(pagesNeeded, binaryen.i32)), mod.i32.const(-1)),
+                    mod.unreachable(),
+                ),
+            ], binaryen.none),
+        ),
+        mod.global.set("__heap_ptr", mod.local.get(newPtr, binaryen.i32)),
+        mod.local.get(ptr, binaryen.i32),
+    ], binaryen.i32);
+    mod.addFunction(
+        "__alloc",
+        binaryen.createType([binaryen.i32]),
+        binaryen.i32,
+        [binaryen.i32, binaryen.i32, binaryen.i32, binaryen.i32],
+        body,
+    );
+}
+
+/**
+ * Emit internal `__string_eq(a: i32, b: i32) -> i32` helper.
+ * Compares length-prefixed UTF-8 strings by value ([len:i32][bytes...]).
+ */
+function generateStringEqHelper(mod: binaryen.Module): void {
+    const a = 0, b = 1, lenA = 2, i = 3, res = 4;
+    const check = mod.block("__streq_done", [
+        mod.if(
+            mod.i32.eq(mod.local.get(a, binaryen.i32), mod.local.get(b, binaryen.i32)),
+            mod.block(null, [
+                mod.local.set(res, mod.i32.const(1)),
+                mod.br("__streq_done"),
+            ], binaryen.none),
+        ),
+        mod.local.set(lenA, mod.i32.load(0, 0, mod.local.get(a, binaryen.i32))),
+        mod.if(
+            mod.i32.ne(mod.local.get(lenA, binaryen.i32), mod.i32.load(0, 0, mod.local.get(b, binaryen.i32))),
+            mod.block(null, [
+                mod.local.set(res, mod.i32.const(0)),
+                mod.br("__streq_done"),
+            ], binaryen.none),
+        ),
+        mod.local.set(res, mod.i32.const(1)),
+        mod.local.set(i, mod.i32.const(0)),
+        mod.if(
+            mod.i32.gt_s(mod.local.get(lenA, binaryen.i32), mod.i32.const(0)),
+            mod.loop("__streq_loop", mod.block(null, [
+                mod.if(
+                    mod.i32.ne(
+                        mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(a, binaryen.i32), mod.local.get(i, binaryen.i32))),
+                        mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(b, binaryen.i32), mod.local.get(i, binaryen.i32))),
+                    ),
+                    mod.block(null, [
+                        mod.local.set(res, mod.i32.const(0)),
+                        mod.br("__streq_done"),
+                    ], binaryen.none),
+                ),
+                mod.local.set(i, mod.i32.add(mod.local.get(i, binaryen.i32), mod.i32.const(1))),
+                mod.br("__streq_loop", mod.i32.lt_s(mod.local.get(i, binaryen.i32), mod.local.get(lenA, binaryen.i32))),
+            ], binaryen.none)),
+        ),
+    ], binaryen.none);
+    const body = mod.block(null, [check, mod.local.get(res, binaryen.i32)], binaryen.i32);
+    mod.addFunction(
+        "__string_eq",
+        binaryen.createType([binaryen.i32, binaryen.i32]),
+        binaryen.i32,
+        [binaryen.i32, binaryen.i32, binaryen.i32],
+        body,
+    );
 }
 
 
@@ -545,6 +710,9 @@ function collectIRStringExpr(expr: IRExpr, strings: StringTable): void {
         case "ir_match":
             collectIRStringExpr(expr.target, strings);
             for (const arm of expr.arms) {
+                if (arm.pattern.kind === "literal_pattern" && typeof arm.pattern.value === "string") {
+                    strings.intern(arm.pattern.value);
+                }
                 for (const e of arm.body) collectIRStringExpr(e, strings);
             }
             break;

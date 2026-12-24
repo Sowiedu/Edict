@@ -487,7 +487,7 @@ describe("compileIRExpr — if", () => {
         const ref = compileIRExpr(expr, cc, ctx);
         mod.addFunction("test", binaryen.none, binaryen.i32, ctx.varTypes, ref);
         const wat = mod.emitText();
-        expect(wat).toContain("global.get $__heap_ptr");
+        expect(wat).toContain("call $__alloc");
         expect(cc.errors).toHaveLength(0);
     });
 });
@@ -793,7 +793,7 @@ describe("compileIRRecord", () => {
         expect(cc.errors).toHaveLength(0);
         const wat = mod.emitText();
         expect(wat).toContain("i32.store");
-        expect(wat).toContain("global.get $__heap_ptr");
+        expect(wat).toContain("call $__alloc");
     });
 
     it("should produce error for unknown record type", () => {
@@ -848,7 +848,7 @@ describe("compileIREnumConstructor", () => {
         expect(cc.errors).toHaveLength(0);
         const wat = mod.emitText();
         expect(wat).toContain("i32.store"); // tag and field stores
-        expect(wat).toContain("global.get $__heap_ptr");
+        expect(wat).toContain("call $__alloc");
     });
 
     it("should produce error for unknown enum layout", () => {
@@ -942,7 +942,7 @@ describe("compileIRTuple", () => {
         expect(cc.errors).toHaveLength(0);
         const wat = mod.emitText();
         expect(wat).toContain("i32.store");
-        expect(wat).toContain("global.get $__heap_ptr");
+        expect(wat).toContain("call $__alloc");
     });
 });
 
@@ -971,7 +971,7 @@ describe("compileIRArray", () => {
         const wat = mod.emitText();
         // Verify length store and element stores
         expect(wat).toContain("i32.store");
-        expect(wat).toContain("global.get $__heap_ptr");
+        expect(wat).toContain("call $__alloc");
     });
 });
 
@@ -1185,7 +1185,7 @@ describe("compileIRLambdaRef", () => {
         const wat = mod.emitText();
         // Closure pair stores table index and env pointer
         expect(wat).toContain("i32.store");
-        expect(wat).toContain("global.get $__heap_ptr");
+        expect(wat).toContain("call $__alloc");
     });
 
     it("should compile lambda ref with captures (env allocation)", () => {
@@ -1204,7 +1204,7 @@ describe("compileIRLambdaRef", () => {
         expect(cc.errors).toHaveLength(0);
         const wat = mod.emitText();
         expect(wat).toContain("i32.store"); // env field store + closure pair stores
-        expect(wat).toContain("global.get $__heap_ptr");
+        expect(wat).toContain("call $__alloc");
     });
 });
 

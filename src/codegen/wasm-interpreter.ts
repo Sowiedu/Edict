@@ -372,7 +372,7 @@ function execute(
     args: WasmValue[],
     allFuncs: RuntimeFunc[],
     memory: ArrayBuffer | null,
-    memoryObj: { buffer: ArrayBuffer } | null,
+    memoryObj: { buffer: ArrayBuffer; grow?: (delta: number) => number } | null,
     globals: RuntimeGlobal[],
     table: (RuntimeFunc | null)[],
     types: FuncType[],
@@ -682,6 +682,23 @@ function execute(
                 break;
             }
 
+            case 0x3F: { // memory.size
+                readCodeU32(); // reserved 0x00
+                const buf = memoryObj ? memoryObj.buffer : memory;
+                if (!buf) throw new Error("wasm_trap: no memory");
+                valueStack.push((buf.byteLength / 65536) | 0);
+                break;
+            }
+            case 0x40: { // memory.grow
+                readCodeU32(); // reserved 0x00
+                const delta = valueStack.pop()! as number;
+                if (memoryObj?.grow) {
+                    valueStack.push(memoryObj.grow(delta));
+                } else {
+                    valueStack.push(-1);
+                }
+                break;
+            }
             // --- Constants ---
             case 0x41: valueStack.push(readCodeI32()); break; // i32.const
             case 0x42: valueStack.push(readCodeI64()); break; // i64.const
@@ -731,6 +748,10 @@ function execute(
             }
             case 0x71: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push(a & b); break; } // i32.and
             case 0x72: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push(a | b); break; } // i32.or
+            case 0x73: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push(a ^ b); break; } // i32.xor
+            case 0x74: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push(a << b); break; } // i32.shl
+            case 0x75: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push(a >> b); break; } // i32.shr_s
+            case 0x76: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push((a >>> b) | 0); break; } // i32.shr_u
 
             // --- i64 arithmetic ---
             case 0x7C: { const b = valueStack.pop()! as bigint, a = valueStack.pop()! as bigint; valueStack.push(BigInt.asIntN(64, a + b)); break; }
@@ -779,8 +800,10 @@ function execute(
         const frame = controlStack[targetIdx]!;
 
         if (frame.kind === "loop") {
-            // Branch to loop = restart loop body
+            // Branch to loop = restart loop body; unwind inner frames & stack
             pc = frame.startPc;
+            controlStack.length = targetIdx + 1;
+            valueStack.length = frame.stackHeight;
         } else {
             // Branch to block/if = jump to end
             pc = frame.endPc + 1;
@@ -804,12 +827,13 @@ function instrLength(code: Uint8Array, pos: number): number {
         case 0x51: case 0x52: case 0x53: case 0x55: case 0x57: case 0x59:
         case 0x61: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66:
         case 0x6A: case 0x6B: case 0x6C: case 0x6D: case 0x6F: case 0x71: case 0x72:
+        case 0x73: case 0x74: case 0x75: case 0x76:
         case 0x7C: case 0x7D: case 0x7E: case 0x7F: case 0x81:
         case 0x9A: case 0xA0: case 0xA1: case 0xA2: case 0xA3: case 0xB7:
             return 1;
 
-        // block/loop/if: opcode + blocktype byte
-        case 0x02: case 0x03: case 0x04:
+        // block/loop/if: opcode + blocktype byte; memory.size/grow: opcode + 0x00
+        case 0x02: case 0x03: case 0x04: case 0x3F: case 0x40:
             return 2;
 
         // br, br_if, call: opcode + LEB128 u32
@@ -896,7 +920,22 @@ export function wasmInstantiate(
 
     // --- Memory ---
     let memory: ArrayBuffer | null = null;
-    const memoryObj: { buffer: ArrayBuffer } = { buffer: null as any };
+    const maxMemoryPages = mod.memoryMax > 0 ? mod.memoryMax : 65536;
+    const memoryObj: { buffer: ArrayBuffer; grow: (delta: number) => number } = {
+        buffer: null as any,
+        grow(delta: number): number {
+            if (!memoryObj.buffer || delta < 0) return -1;
+            const oldPages = (memoryObj.buffer.byteLength / 65536) | 0;
+            const newPages = oldPages + delta;
+            if (newPages > maxMemoryPages) return -1;
+            if (delta === 0) return oldPages;
+            const next = new ArrayBuffer(newPages * 65536);
+            new Uint8Array(next).set(new Uint8Array(memoryObj.buffer));
+            memoryObj.buffer = next;
+            memory = next;
+            return oldPages;
+        },
+    };
     if (mod.hasMemory) {
         memory = new ArrayBuffer(mod.memoryInitial * 65536);
         memoryObj.buffer = memory;

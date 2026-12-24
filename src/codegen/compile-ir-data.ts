@@ -47,16 +47,12 @@ export function compileIRRecord(
         return mod.unreachable();
     }
 
-    // Allocate heap space: ptr = __heap_ptr; __heap_ptr += totalSize
+    // Allocate heap space via __alloc (8-byte aligned, grows memory as needed)
     const ptrIndex = ctx.addLocal(`__record_ptr_${expr.sourceId}`, binaryen.i32);
 
-    const setPtr = mod.local.set(ptrIndex, mod.global.get("__heap_ptr", binaryen.i32));
-    const incrementHeap = mod.global.set(
-        "__heap_ptr",
-        mod.i32.add(
-            mod.local.get(ptrIndex, binaryen.i32),
-            mod.i32.const(layout.totalSize),
-        ),
+    const setPtr = mod.local.set(
+        ptrIndex,
+        mod.call("__alloc", [mod.i32.const(layout.totalSize)], binaryen.i32),
     );
 
     // Store each field at its layout offset
@@ -79,7 +75,7 @@ export function compileIRRecord(
     }
 
     return mod.block(null, [
-        setPtr, incrementHeap, ...stores,
+        setPtr, ...stores,
         mod.local.get(ptrIndex, binaryen.i32),
     ], binaryen.i32);
 }
@@ -99,13 +95,9 @@ export function compileIRTuple(
 
     const ptrIndex = ctx.addLocal(`__tuple_ptr_${expr.sourceId}`, binaryen.i32);
 
-    const setPtr = mod.local.set(ptrIndex, mod.global.get("__heap_ptr", binaryen.i32));
-    const incrementHeap = mod.global.set(
-        "__heap_ptr",
-        mod.i32.add(
-            mod.local.get(ptrIndex, binaryen.i32),
-            mod.i32.const(totalSize),
-        ),
+    const setPtr = mod.local.set(
+        ptrIndex,
+        mod.call("__alloc", [mod.i32.const(totalSize)], binaryen.i32),
     );
 
     const stores: binaryen.ExpressionRef[] = [];
@@ -124,7 +116,7 @@ export function compileIRTuple(
     }
 
     return mod.block(null, [
-        setPtr, incrementHeap, ...stores,
+        setPtr, ...stores,
         mod.local.get(ptrIndex, binaryen.i32),
     ], binaryen.i32);
 }
@@ -154,13 +146,9 @@ export function compileIREnumConstructor(
 
     const ptrIndex = ctx.addLocal(`__enum_ptr_${expr.sourceId}`, binaryen.i32);
 
-    const setPtr = mod.local.set(ptrIndex, mod.global.get("__heap_ptr", binaryen.i32));
-    const incrementHeap = mod.global.set(
-        "__heap_ptr",
-        mod.i32.add(
-            mod.local.get(ptrIndex, binaryen.i32),
-            mod.i32.const(variantLayout.totalSize),
-        ),
+    const setPtr = mod.local.set(
+        ptrIndex,
+        mod.call("__alloc", [mod.i32.const(variantLayout.totalSize)], binaryen.i32),
     );
 
     const stores: binaryen.ExpressionRef[] = [];
@@ -186,7 +174,7 @@ export function compileIREnumConstructor(
     }
 
     return mod.block(null, [
-        setPtr, incrementHeap, ...stores,
+        setPtr, ...stores,
         mod.local.get(ptrIndex, binaryen.i32),
     ], binaryen.i32);
 }
@@ -275,13 +263,9 @@ export function compileIRArray(
 
     const ptrIndex = ctx.addLocal(`__array_ptr_${expr.sourceId}`, binaryen.i32);
 
-    const setPtr = mod.local.set(ptrIndex, mod.global.get("__heap_ptr", binaryen.i32));
-    const incrementHeap = mod.global.set(
-        "__heap_ptr",
-        mod.i32.add(
-            mod.local.get(ptrIndex, binaryen.i32),
-            mod.i32.const(totalSize),
-        ),
+    const setPtr = mod.local.set(
+        ptrIndex,
+        mod.call("__alloc", [mod.i32.const(totalSize)], binaryen.i32),
     );
 
     const storeLength = mod.i32.store(
@@ -305,7 +289,6 @@ export function compileIRArray(
 
     return mod.block(null, [
         setPtr,
-        incrementHeap,
         storeLength,
         ...stores,
         mod.local.get(ptrIndex, binaryen.i32),

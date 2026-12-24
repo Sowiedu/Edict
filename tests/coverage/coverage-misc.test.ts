@@ -125,10 +125,8 @@ describe("collectStrings — quantifier expressions", () => {
             } as any,
         ];
         collectStrings(exprs, strings);
-        // The array case should NOT process strings (ident/array comment says "no string literals directly")
-        // But actually the function falls through to default for "array" which does nothing
-        // The string is inside an element though — array case IS handled via the ident/array comment
-        expect(strings.totalBytes).toBe(0); // array branch is a no-op
+        // Array elements are walked so string literals inside array literals are interned
+        expect(strings.totalBytes).toBeGreaterThan(0);
     });
 });
 

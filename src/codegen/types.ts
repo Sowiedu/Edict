@@ -109,7 +109,7 @@ export type CompileResult = CompileSuccess | CompileFailure;
 
 /** Options for WASM code generation */
 export interface CompileOptions {
-    /** Maximum WASM memory pages (64KB each). Default: 16 (= 1MB) */
+    /** Maximum WASM memory pages (64KB each). Default: 256 (= 16MB) */
     maxMemoryPages?: number;
     /** Emit WAT text alongside binary. Default: false */
     emitWat?: boolean;
@@ -117,6 +117,16 @@ export interface CompileOptions {
     typeInfo?: TypedModuleInfo;
     /** Enable debug instrumentation — injects __trace_enter/__trace_exit calls for call stack tracking */
     debugMode?: boolean;
+}
+
+/** Context for automatic self-tail-call optimization (TCO). */
+export interface TcoContext {
+    readonly fnName: string;
+    readonly loopLabel: string;
+    readonly paramLocalIndices: number[];
+    readonly tempLocalIndices: number[];
+    readonly paramWasmTypes: binaryen.Type[];
+    readonly returnType: binaryen.Type;
 }
 
 // =============================================================================

@@ -44,7 +44,12 @@ function collectStringExpr(expr: Expression, strings: StringTable): void {
             break;
         case "match":
             collectStringExpr(expr.target, strings);
-            for (const arm of expr.arms) collectStrings(arm.body, strings);
+            for (const arm of expr.arms) {
+                if (arm.pattern.kind === "literal_pattern" && typeof arm.pattern.value === "string") {
+                    strings.intern(arm.pattern.value);
+                }
+                collectStrings(arm.body, strings);
+            }
             break;
         case "lambda":
             collectStrings(expr.body, strings);
@@ -52,6 +57,11 @@ function collectStringExpr(expr: Expression, strings: StringTable): void {
         case "record_expr":
             for (const field of expr.fields) {
                 collectStringExpr(field.value, strings);
+            }
+            break;
+        case "array":
+            for (const el of expr.elements) {
+                collectStringExpr(el, strings);
             }
             break;
         case "tuple_expr":

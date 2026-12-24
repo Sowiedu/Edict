@@ -21,12 +21,21 @@ export interface RuntimeState {
     sandboxDir?: string;
     /** Optional list of allowed hostnames for HTTP requests. If unset, all hosts are allowed. */
     allowedHosts?: string[];
+    /** Per-execution arena for parsed JSON value handles (json_* builtins). */
+    jsonNodes?: unknown[];
+    /** Per-execution arena for persistent immutable string maps (map_* builtins). */
+    mapNodes?: unknown[];
+    /** Per-execution arena for persistent immutable byte ropes (bytes_* builtins). */
+    bytesNodes?: unknown[];
 }
 
 interface WasmInstance {
     readonly exports: {
         [key: string]: unknown;
-        memory?: { readonly buffer: ArrayBuffer };
+        memory?: {
+            readonly buffer: ArrayBuffer;
+            grow?: (delta: number) => number;
+        };
     };
 }
 
@@ -72,9 +81,25 @@ export function allocateHeap(state: RuntimeState, size: number): number {
     const ptr = getHeapPtr();
     const aligned = Math.ceil(size / 8) * 8;
     const newPtr = ptr + aligned;
-    const memorySize = getMemoryBuffer(state).byteLength;
+    let memorySize = getMemoryBuffer(state).byteLength;
     if (newPtr > memorySize) {
-        throw new EdictOomError(ptr, memorySize);
+        const mem = state.instance!.exports.memory;
+        if (mem?.grow) {
+            const pagesNeeded = Math.ceil((newPtr - memorySize) / 65536);
+            try {
+                const prev = mem.grow(pagesNeeded);
+                if (prev === -1) {
+                    throw new EdictOomError(ptr, memorySize);
+                }
+                memorySize = getMemoryBuffer(state).byteLength;
+            } catch (e) {
+                if (e instanceof EdictOomError) throw e;
+                throw new EdictOomError(ptr, memorySize);
+            }
+        }
+        if (newPtr > memorySize) {
+            throw new EdictOomError(ptr, memorySize);
+        }
     }
     setHeapPtr(newPtr);
     return ptr;

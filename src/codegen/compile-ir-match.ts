@@ -13,6 +13,7 @@ import type { Pattern } from "../ast/nodes.js";
 import { wasmValidationError } from "../errors/structured-errors.js";
 import {
     type CompilationContext,
+    type TcoContext,
     FunctionContext,
 } from "./types.js";
 import { compileIRExpr, irExprWasmType } from "./compile-ir-expr.js";
@@ -22,6 +23,7 @@ export function compileIRMatch(
     expr: IRMatch,
     cc: CompilationContext,
     ctx: FunctionContext,
+    tco?: TcoContext,
 ): binaryen.ExpressionRef {
     const { mod, strings, errors } = cc;
 
@@ -40,7 +42,14 @@ export function compileIRMatch(
 
     // Compile body of a match arm (list of IR expressions)
     function compileArmBody(body: IRExpr[]): binaryen.ExpressionRef {
-        const compiled = body.map(e => compileIRExpr(e, cc, ctx));
+        const compiled = body.map((e, i) => {
+            const isLast = i === body.length - 1;
+            const c = compileIRExpr(e, cc, ctx, isLast ? tco : undefined);
+            if (!isLast && e.kind !== "ir_let") {
+                return mod.drop(c);
+            }
+            return c;
+        });
         if (compiled.length === 0) return mod.nop();
         if (compiled.length === 1) return compiled[0]!;
         const bodyType = body.length > 0
@@ -73,7 +82,7 @@ export function compileIRMatch(
                 }
                 if (typeof val === "string") {
                     const interned = strings.intern(val);
-                    return mod.i32.eq(getTarget(), mod.i32.const(interned.offset));
+                    return mod.call("__string_eq", [getTarget(), mod.i32.const(interned.offset)], binaryen.i32);
                 }
                 return null;
             }

@@ -15,6 +15,7 @@ import * as binaryen from "./wasm-encoder.js";
 import type { IRCall, IRLambdaRef } from "../ir/types.js";
 import {
     type CompilationContext,
+    type TcoContext,
     FunctionContext,
     edictTypeToWasm,
 } from "./types.js";
@@ -39,6 +40,7 @@ export function compileIRCall(
     expr: IRCall,
     cc: CompilationContext,
     ctx: FunctionContext,
+    tco?: TcoContext,
 ): binaryen.ExpressionRef {
     const { mod, fnSigs } = cc;
 
@@ -79,6 +81,30 @@ export function compileIRCall(
                 }
                 return compiled;
             });
+
+            // Self-tail-call optimization: evaluate args into temp locals,
+            // assign back to parameter locals, and branch to loop start.
+            if (
+                tco
+                && isUserFn
+                && fnName === tco.fnName
+                && args.length === tco.paramLocalIndices.length
+            ) {
+                const stmts: binaryen.ExpressionRef[] = [];
+                for (let i = 0; i < args.length; i++) {
+                    stmts.push(mod.local.set(tco.tempLocalIndices[i]!, args[i]!));
+                }
+                for (let i = 0; i < args.length; i++) {
+                    stmts.push(
+                        mod.local.set(
+                            tco.paramLocalIndices[i]!,
+                            mod.local.get(tco.tempLocalIndices[i]!, tco.paramWasmTypes[i]!),
+                        ),
+                    );
+                }
+                stmts.push(mod.br(tco.loopLabel));
+                return mod.block(null, stmts, tco.returnType);
+            }
 
             // Prepend dummy __env = 0 for user-defined functions (not builtins)
             const callArgs = isUserFn ? [mod.i32.const(0), ...args] : args;
@@ -156,16 +182,8 @@ export function compileIRLambdaRef(
         const envPtrLocal = ctx.addLocal(`__env_ptr_${lambdaName}`, binaryen.i32);
 
         const envStores: binaryen.ExpressionRef[] = [
-            // envPtr = __heap_ptr
-            mod.local.set(envPtrLocal, mod.global.get("__heap_ptr", binaryen.i32)),
-            // __heap_ptr += envSize
-            mod.global.set(
-                "__heap_ptr",
-                mod.i32.add(
-                    mod.local.get(envPtrLocal, binaryen.i32),
-                    mod.i32.const(envSize),
-                ),
-            ),
+            // envPtr = __alloc(envSize)
+            mod.local.set(envPtrLocal, mod.call("__alloc", [mod.i32.const(envSize)], binaryen.i32)),
         ];
 
         let offset = 0;

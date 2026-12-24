@@ -140,6 +140,7 @@ const OP = {
     LOCAL_GET: 0x20, LOCAL_SET: 0x21, GLOBAL_GET: 0x23, GLOBAL_SET: 0x24,
     I32_LOAD: 0x28, I64_LOAD: 0x29, F64_LOAD: 0x2B, I32_LOAD8_U: 0x2D,
     I32_STORE: 0x36, I64_STORE: 0x37, F64_STORE: 0x39, I32_STORE8: 0x3A,
+    MEMORY_SIZE: 0x3F, MEMORY_GROW: 0x40,
     I32_CONST: 0x41, I64_CONST: 0x42, F64_CONST: 0x44,
     I32_EQZ: 0x45, I32_EQ: 0x46, I32_NE: 0x47,
     I32_LT_S: 0x48, I32_GT_S: 0x4A, I32_LE_S: 0x4C, I32_GE_S: 0x4E, I32_GE_U: 0x4F,
@@ -148,7 +149,8 @@ const OP = {
     F64_EQ: 0x61, F64_NE: 0x62, F64_LT: 0x63, F64_GT: 0x64,
     F64_LE: 0x65, F64_GE: 0x66,
     I32_ADD: 0x6A, I32_SUB: 0x6B, I32_MUL: 0x6C, I32_DIV_S: 0x6D,
-    I32_REM_S: 0x6F, I32_AND: 0x71, I32_OR: 0x72,
+    I32_REM_S: 0x6F, I32_AND: 0x71, I32_OR: 0x72, I32_XOR: 0x73,
+    I32_SHL: 0x74, I32_SHR_S: 0x75, I32_SHR_U: 0x76,
     I64_ADD: 0x7C, I64_SUB: 0x7D, I64_MUL: 0x7E, I64_DIV_S: 0x7F,
     I64_REM_S: 0x81,
     F64_NEG: 0x9A, F64_ADD: 0xA0, F64_SUB: 0xA1, F64_MUL: 0xA2, F64_DIV: 0xA3,
@@ -163,7 +165,9 @@ const OP_NAMES: Record<number, string> = {
     [OP.I32_LE_S]: "i32.le_s", [OP.I32_GE_S]: "i32.ge_s",
     [OP.I32_ADD]: "i32.add", [OP.I32_SUB]: "i32.sub", [OP.I32_MUL]: "i32.mul",
     [OP.I32_DIV_S]: "i32.div_s", [OP.I32_REM_S]: "i32.rem_s",
-    [OP.I32_AND]: "i32.and", [OP.I32_OR]: "i32.or",
+    [OP.I32_AND]: "i32.and", [OP.I32_OR]: "i32.or", [OP.I32_XOR]: "i32.xor",
+    [OP.I32_SHL]: "i32.shl", [OP.I32_SHR_S]: "i32.shr_s", [OP.I32_SHR_U]: "i32.shr_u",
+    [OP.MEMORY_SIZE]: "memory.size", [OP.MEMORY_GROW]: "memory.grow",
     [OP.I64_EQ]: "i64.eq", [OP.I64_NE]: "i64.ne",
     [OP.I64_LT_S]: "i64.lt_s", [OP.I64_GT_S]: "i64.gt_s",
     [OP.I64_LE_S]: "i64.le_s", [OP.I64_GE_S]: "i64.ge_s",
@@ -310,6 +314,14 @@ export class Module {
             this.addNode({ op: OP.I32_AND, children: [a, b] }),
         or: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
             this.addNode({ op: OP.I32_OR, children: [a, b] }),
+        xor: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I32_XOR, children: [a, b] }),
+        shl: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I32_SHL, children: [a, b] }),
+        shr_s: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I32_SHR_S, children: [a, b] }),
+        shr_u: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I32_SHR_U, children: [a, b] }),
         eqz: (a: ExpressionRef): ExpressionRef =>
             this.addNode({ op: OP.I32_EQZ, children: [a] }),
         load: (offset: number, align: number, ptr: ExpressionRef): ExpressionRef =>
@@ -386,6 +398,14 @@ export class Module {
             this.addNode({ op: OP.F64_STORE, children: [ptr, value], memOffset: offset, memAlign: align }),
     };
 
+    // ─── Linear memory operations ────────────────────────────────────
+    readonly mem = {
+        size: (): ExpressionRef =>
+            this.addNode({ op: OP.MEMORY_SIZE, children: [] }),
+        grow: (delta: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.MEMORY_GROW, children: [delta] }),
+    };
+
     // ─── Local variable operations ───────────────────────────────────
     readonly local = {
         get: (index: number, type: Type): ExpressionRef =>
@@ -432,7 +452,10 @@ export class Module {
             case OP.I32_CONST: case OP.I32_ADD: case OP.I32_SUB: case OP.I32_MUL:
             case OP.I32_DIV_S: case OP.I32_REM_S: case OP.I32_EQ: case OP.I32_NE:
             case OP.I32_LT_S: case OP.I32_GT_S: case OP.I32_LE_S: case OP.I32_GE_S:
-            case OP.I32_AND: case OP.I32_OR: case OP.I32_EQZ: case OP.I32_LOAD:
+            case OP.I32_AND: case OP.I32_OR: case OP.I32_XOR:
+            case OP.I32_SHL: case OP.I32_SHR_S: case OP.I32_SHR_U:
+            case OP.I32_EQZ: case OP.I32_LOAD: case OP.I32_LOAD8_U:
+            case OP.MEMORY_SIZE: case OP.MEMORY_GROW:
                 return i32;
             case OP.I64_CONST: case OP.I64_ADD: case OP.I64_SUB: case OP.I64_MUL:
             case OP.I64_DIV_S: case OP.I64_REM_S: case OP.I64_EQ: case OP.I64_NE:
@@ -456,18 +479,19 @@ export class Module {
                 return node.blockType ?? none;
             case OP.IF:
                 return node.blockType ?? none;
+            case OP.LOOP:
+                return node.blockType ?? none;
             case OP.I32_STORE: case OP.I64_STORE: case OP.F64_STORE:
             case OP.LOCAL_SET: case OP.GLOBAL_SET: case OP.DROP:
             case OP.NOP: case OP.UNREACHABLE: case OP.BR: case OP.BR_IF:
-            case OP.LOOP:
                 return none;
             default:
                 return none;
         }
     }
 
-    loop(label: string, body: ExpressionRef): ExpressionRef {
-        return this.addNode({ op: OP.LOOP, children: [body], label, blockType: none });
+    loop(label: string, body: ExpressionRef, type: Type = none): ExpressionRef {
+        return this.addNode({ op: OP.LOOP, children: [body], label, blockType: type });
     }
 
     br(label: string, condition?: ExpressionRef): ExpressionRef {
@@ -830,7 +854,9 @@ export class Module {
             case OP.I32_ADD: case OP.I32_SUB: case OP.I32_MUL: case OP.I32_DIV_S:
             case OP.I32_REM_S: case OP.I32_EQ: case OP.I32_NE:
             case OP.I32_LT_S: case OP.I32_GT_S: case OP.I32_LE_S: case OP.I32_GE_S:
-            case OP.I32_AND: case OP.I32_OR: case OP.I32_GE_U:
+            case OP.I32_AND: case OP.I32_OR: case OP.I32_XOR:
+            case OP.I32_SHL: case OP.I32_SHR_S: case OP.I32_SHR_U:
+            case OP.I32_GE_U:
             case OP.I64_ADD: case OP.I64_SUB: case OP.I64_MUL: case OP.I64_DIV_S:
             case OP.I64_REM_S: case OP.I64_EQ: case OP.I64_NE:
             case OP.I64_LT_S: case OP.I64_GT_S: case OP.I64_LE_S: case OP.I64_GE_S:
@@ -911,6 +937,15 @@ export class Module {
                 this.emitExpr(out, node.children[0]!, funcIndex, globalIndex, callIndirectTypeIndex, labelStack);
                 this.emitExpr(out, node.children[1]!, funcIndex, globalIndex, callIndirectTypeIndex, labelStack);
                 out.push(OP.I32_STORE8, ...encodeU32(0), ...encodeU32(node.memOffset ?? 0)); // align=0 (1 byte)
+                break;
+
+            case OP.MEMORY_SIZE:
+                out.push(OP.MEMORY_SIZE, 0x00);
+                break;
+
+            case OP.MEMORY_GROW:
+                this.emitExpr(out, node.children[0]!, funcIndex, globalIndex, callIndirectTypeIndex, labelStack);
+                out.push(OP.MEMORY_GROW, 0x00);
                 break;
 
             // Drop
@@ -1164,9 +1199,10 @@ export class Module {
             }
 
             case OP.LOOP: {
+                const bt = node.blockType !== none && node.blockType !== undefined ? ` (result ${TYPE_NAMES[node.blockType] ?? "i32"})` : "";
                 const label = node.label ? ` $${node.label}` : "";
                 const body = this.watExpr(node.children[0]!, indent + 1);
-                return `${pad}loop${label}\n${body}\n${pad}end`;
+                return `${pad}loop${label}${bt}\n${body}\n${pad}end`;
             }
 
             case OP.IF: {

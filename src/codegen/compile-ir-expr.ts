@@ -12,6 +12,7 @@ import type { IRExpr } from "../ir/types.js";
 import { wasmValidationError } from "../errors/structured-errors.js";
 import {
     type CompilationContext,
+    type TcoContext,
     FunctionContext,
     edictTypeToWasm,
 } from "./types.js";
@@ -67,6 +68,7 @@ export function compileIRExpr(
     expr: IRExpr,
     cc: CompilationContext,
     ctx: FunctionContext,
+    tco?: TcoContext,
 ): binaryen.ExpressionRef {
     switch (expr.kind) {
         case "ir_literal":
@@ -82,19 +84,19 @@ export function compileIRExpr(
             return compileIRUnop(expr, cc, ctx);
 
         case "ir_if":
-            return compileIRIf(expr, cc, ctx);
+            return compileIRIf(expr, cc, ctx, tco);
 
         case "ir_let":
             return compileIRLet(expr, cc, ctx);
 
         case "ir_block":
-            return compileIRBlock(expr, cc, ctx);
+            return compileIRBlock(expr, cc, ctx, tco);
 
         case "ir_call":
-            return compileIRCall(expr, cc, ctx);
+            return compileIRCall(expr, cc, ctx, tco);
 
         case "ir_match":
-            return compileIRMatch(expr, cc, ctx);
+            return compileIRMatch(expr, cc, ctx, tco);
 
         case "ir_record":
             return compileIRRecord(expr, cc, ctx);

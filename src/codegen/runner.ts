@@ -22,6 +22,7 @@ import { createReplayAdapter } from "./replay-adapter.js";
 declare namespace WebAssembly {
     interface Memory {
         readonly buffer: ArrayBuffer;
+        grow(delta: number): number;
     }
     interface Exports {
         [key: string]: unknown;
