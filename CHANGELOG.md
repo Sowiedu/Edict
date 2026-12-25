@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.31.0](https://github.com/Sowiedu/Edict/compare/v1.30.0...v1.31.0) (2026-12-25)
+
+
+### Features
+
+* **codegen:** add pure-WASM structured JSON DOM builders and node serializer (p5-7) ([7d15f5e](https://github.com/Sowiedu/Edict/commit/7d15f5efb5d85ac1218eabebca54f9b15836c2f3))
+* **codegen:** add zero-import WASM datetime_parse_iso, string_split, uri_encode, sha256, md5, hmac ([57ce55e](https://github.com/Sowiedu/Edict/commit/57ce55e3e46959d691cb48142e73d9733c1b1046))
+* **contracts:** add Tier-1 nonlinear/separable UNSAT passes and Array&lt;Record&gt; contract coverage (p5-4, p5-5) ([2aabe2c](https://github.com/Sowiedu/Edict/commit/2aabe2cf8141c77c21f649444b404b19407b8fbd))
+* **stage2,json,crypto:** wire Round 5 zero-import WASM builtins and JSON DOM builders into Stage 2 ([1cfd446](https://github.com/Sowiedu/Edict/commit/1cfd4467a48ae4fe4137c9d91f5c6a566c236a18))
+
+
+### Bug Fixes
+
+* **compact,stage2,multi-module:** prototype-safe compactAst, Stage 2 Float match & malformed guard, __string_cmp tree-shake, shared types (p5-1, p5-2, p5-6) ([9117acc](https://github.com/Sowiedu/Edict/commit/9117acc184ac8fea67b3b6757442f5d22cca9abd))
+
 ## [1.30.0](https://github.com/Sowiedu/Edict/compare/v1.29.0...v1.30.0) (2026-12-25)
 
 
