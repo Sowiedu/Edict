@@ -181,6 +181,19 @@ export function compileIRCall(
                 if (fnName === "bit_shl" && args.length === 2) return mod.i32.shl(args[0]!, args[1]!);
                 if (fnName === "bit_shr" && args.length === 2) return mod.i32.shr_s(args[0]!, args[1]!);
                 if (fnName === "bit_ushr" && args.length === 2) return mod.i32.shr_u(args[0]!, args[1]!);
+                // Proof-guided bounds-check elimination: inline proven-safe array_get
+                // as a direct unchecked i32.load (zero function call, zero bounds branch)
+                if (
+                    fnName === "array_get"
+                    && args.length === 2
+                    && cc.provenSafeNodes?.has(expr.sourceId)
+                ) {
+                    return mod.i32.load(
+                        4,
+                        0,
+                        mod.i32.add(args[0]!, mod.i32.shl(args[1]!, mod.i32.const(2))),
+                    );
+                }
             }
 
             // Prepend dummy __env = 0 for user-defined functions (not builtins)

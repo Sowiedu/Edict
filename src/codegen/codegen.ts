@@ -73,7 +73,8 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
         && envBackend !== "typescript"
         && !options?.emitWat
         && !options?.debugMode
-        && options?.maxMemoryPages === undefined;
+        && options?.maxMemoryPages === undefined
+        && !options?.provenSafeNodes?.size;
 
     if (useSelfHosted) {
         const sh = compileWithSelfHosted(module);
@@ -228,7 +229,7 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
 
         // Collect all referenced builtins (both host imports and WASM-native helpers)
         // so unused host imports are tree-shaken (pure modules emit imports: []).
-        const usedBuiltins = collectUsedWasmBuiltins(irModule);
+        const usedBuiltins = collectUsedWasmBuiltins(irModule, options?.provenSafeNodes);
 
         // Import referenced host builtins only
         for (const [name, builtin] of BUILTIN_FUNCTIONS) {
@@ -301,6 +302,7 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
             constGlobals, recordLayouts, enumLayouts, fnTableIndices, tableFunctions,
             lambdaCounter: 0,
             typeInfo: options?.typeInfo,
+            provenSafeNodes: options?.provenSafeNodes,
         };
 
         for (const irConst of irModule.constants) {
@@ -819,7 +821,10 @@ function collectIRStringExpr(expr: IRExpr, strings: StringTable): void {
  * Collect all WASM-native builtin names referenced by an IRModule so unused
  * WASM runtime functions are not emitted into small binaries.
  */
-function collectUsedWasmBuiltins(irModule: IRModuleType): Set<string> {
+function collectUsedWasmBuiltins(
+    irModule: IRModuleType,
+    provenSafeNodes?: ReadonlySet<string>,
+): Set<string> {
     const used = new Set<string>();
     const visit = (expr: IRExpr): void => {
         switch (expr.kind) {
@@ -844,7 +849,12 @@ function collectUsedWasmBuiltins(irModule: IRModuleType): Set<string> {
                 break;
             case "ir_call":
                 if (expr.callKind === "builtin" && expr.fn.kind === "ir_ident") {
-                    used.add(expr.fn.name);
+                    const isInlinedArrayGet = expr.fn.name === "array_get"
+                        && expr.args.length === 2
+                        && Boolean(provenSafeNodes?.has(expr.sourceId));
+                    if (!isInlinedArrayGet) {
+                        used.add(expr.fn.name);
+                    }
                     if (expr.fn.name === "array_push") used.add("__array_push_cow");
                     if (expr.fn.name === "array_set") used.add("__array_set_cow");
                     if (expr.fn.name === "array_pop") used.add("__array_pop_cow");
