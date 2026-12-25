@@ -4,7 +4,23 @@
 // Validates, resolves cross-module imports, detects circular imports, merges
 // into a single virtual module, and runs the full single-module pipeline.
 
-import type { EdictModule, Import, Definition } from "./ast/nodes.js";
+import type {
+    EdictModule,
+    Import,
+    Definition,
+    FunctionDef,
+    ConstDef,
+    RecordDef,
+    EnumDef,
+    TypeDef,
+    ToolDef,
+    RecordField,
+    Contract,
+    Expression,
+    Pattern,
+    IntentDeclaration,
+} from "./ast/nodes.js";
+import type { TypeExpr } from "./ast/types.js";
 import type { StructuredError, AnalysisDiagnostic, VerificationCoverage } from "./errors/structured-errors.js";
 import type { TypedModuleInfo } from "./checker/check.js";
 import type { VerificationVerdict } from "./contracts/verdict.js";
@@ -369,9 +385,719 @@ function disambiguateCrossModuleIds<T>(
     return copy as T;
 }
 
+// =============================================================================
+// Module-private symbol classification & AST rewriting
+// =============================================================================
+
+function sanitizeModuleName(name: string): string {
+    const cleaned = name.replace(/[^A-Za-z0-9_]/g, "_");
+    return cleaned.length > 0 ? cleaned : "mod";
+}
+
+function collectTypeNamesInTypeExpr(type: TypeExpr, out: Set<string>): void {
+    switch (type.kind) {
+        case "named":
+            out.add(type.name);
+            break;
+        case "refined":
+            collectTypeNamesInTypeExpr(type.base, out);
+            collectTypeNamesInExpr(type.predicate, out);
+            break;
+        case "array":
+            collectTypeNamesInTypeExpr(type.element, out);
+            break;
+        case "option":
+            collectTypeNamesInTypeExpr(type.inner, out);
+            break;
+        case "result":
+            collectTypeNamesInTypeExpr(type.ok, out);
+            collectTypeNamesInTypeExpr(type.err, out);
+            break;
+        case "fn_type":
+            for (const p of type.params) collectTypeNamesInTypeExpr(p, out);
+            collectTypeNamesInTypeExpr(type.returnType, out);
+            break;
+        case "tuple":
+            for (const el of type.elements) collectTypeNamesInTypeExpr(el, out);
+            break;
+        case "confidence":
+        case "provenance":
+        case "fresh":
+            collectTypeNamesInTypeExpr(type.base, out);
+            break;
+        case "basic":
+        case "unit_type":
+        case "capability":
+        case "type_var":
+            break;
+    }
+}
+
+function collectTypeNamesInExpr(expr: Expression, out: Set<string>): void {
+    switch (expr.kind) {
+        case "literal":
+            if (expr.type) collectTypeNamesInTypeExpr(expr.type, out);
+            break;
+        case "ident":
+            break;
+        case "binop":
+            collectTypeNamesInExpr(expr.left, out);
+            collectTypeNamesInExpr(expr.right, out);
+            break;
+        case "unop":
+            collectTypeNamesInExpr(expr.operand, out);
+            break;
+        case "call":
+            collectTypeNamesInExpr(expr.fn, out);
+            for (const a of expr.args) collectTypeNamesInExpr(a, out);
+            break;
+        case "if":
+            collectTypeNamesInExpr(expr.condition, out);
+            for (const e of expr.then) collectTypeNamesInExpr(e, out);
+            if (expr.else) {
+                for (const e of expr.else) collectTypeNamesInExpr(e, out);
+            }
+            break;
+        case "let":
+            if (expr.type) collectTypeNamesInTypeExpr(expr.type, out);
+            collectTypeNamesInExpr(expr.value, out);
+            break;
+        case "match":
+            collectTypeNamesInExpr(expr.target, out);
+            for (const arm of expr.arms) {
+                for (const e of arm.body) collectTypeNamesInExpr(e, out);
+            }
+            break;
+        case "array":
+        case "tuple_expr":
+            for (const el of expr.elements) collectTypeNamesInExpr(el, out);
+            break;
+        case "record_expr":
+            out.add(expr.name);
+            for (const f of expr.fields) collectTypeNamesInExpr(f.value, out);
+            break;
+        case "enum_constructor":
+            out.add(expr.enumName);
+            for (const f of expr.fields) collectTypeNamesInExpr(f.value, out);
+            break;
+        case "access":
+            collectTypeNamesInExpr(expr.target, out);
+            break;
+        case "lambda":
+            for (const p of expr.params) {
+                if (p.type) collectTypeNamesInTypeExpr(p.type, out);
+            }
+            for (const e of expr.body) collectTypeNamesInExpr(e, out);
+            break;
+        case "block":
+            for (const e of expr.body) collectTypeNamesInExpr(e, out);
+            break;
+        case "string_interp":
+            for (const p of expr.parts) collectTypeNamesInExpr(p, out);
+            break;
+        case "forall":
+        case "exists":
+            collectTypeNamesInExpr(expr.range.from, out);
+            collectTypeNamesInExpr(expr.range.to, out);
+            collectTypeNamesInExpr(expr.body, out);
+            break;
+        case "tool_call":
+            for (const a of expr.args) collectTypeNamesInExpr(a.value, out);
+            if (expr.fallback) collectTypeNamesInExpr(expr.fallback, out);
+            break;
+    }
+}
+
+function collectTypeNamesInTypeDef(def: RecordDef | EnumDef | TypeDef, out: Set<string>): void {
+    switch (def.kind) {
+        case "type":
+            collectTypeNamesInTypeExpr(def.definition, out);
+            break;
+        case "record":
+            for (const f of def.fields) {
+                collectTypeNamesInTypeExpr(f.type, out);
+                if (f.defaultValue) collectTypeNamesInExpr(f.defaultValue, out);
+            }
+            if (def.invariants) {
+                for (const inv of def.invariants) {
+                    if (inv.condition) collectTypeNamesInExpr(inv.condition, out);
+                }
+            }
+            break;
+        case "enum":
+            for (const v of def.variants) {
+                for (const f of v.fields) {
+                    collectTypeNamesInTypeExpr(f.type, out);
+                    if (f.defaultValue) collectTypeNamesInExpr(f.defaultValue, out);
+                }
+            }
+            break;
+    }
+}
+
+function collectPatternBindings(pattern: Pattern, out: Set<string>): void {
+    switch (pattern.kind) {
+        case "binding":
+            out.add(pattern.name);
+            break;
+        case "constructor":
+            for (const field of pattern.fields) {
+                collectPatternBindings(field, out);
+            }
+            break;
+        case "wildcard":
+        case "literal_pattern":
+            break;
+    }
+}
+
+function rewriteTypeExpr(
+    type: TypeExpr,
+    valueRenames: ReadonlyMap<string, string>,
+    typeRenames: ReadonlyMap<string, string>,
+    shadowed: ReadonlySet<string>,
+): TypeExpr {
+    switch (type.kind) {
+        case "named": {
+            const renamed = typeRenames.get(type.name);
+            return renamed ? { ...type, name: renamed } : type;
+        }
+        case "refined": {
+            const predShadowed = new Set(shadowed);
+            predShadowed.add(type.variable);
+            return {
+                ...type,
+                base: rewriteTypeExpr(type.base, valueRenames, typeRenames, shadowed),
+                predicate: rewriteExpr(type.predicate, valueRenames, typeRenames, predShadowed),
+            };
+        }
+        case "array":
+            return { ...type, element: rewriteTypeExpr(type.element, valueRenames, typeRenames, shadowed) };
+        case "option":
+            return { ...type, inner: rewriteTypeExpr(type.inner, valueRenames, typeRenames, shadowed) };
+        case "result":
+            return {
+                ...type,
+                ok: rewriteTypeExpr(type.ok, valueRenames, typeRenames, shadowed),
+                err: rewriteTypeExpr(type.err, valueRenames, typeRenames, shadowed),
+            };
+        case "fn_type":
+            return {
+                ...type,
+                params: type.params.map(p => rewriteTypeExpr(p, valueRenames, typeRenames, shadowed)),
+                returnType: rewriteTypeExpr(type.returnType, valueRenames, typeRenames, shadowed),
+            };
+        case "tuple":
+            return {
+                ...type,
+                elements: type.elements.map(e => rewriteTypeExpr(e, valueRenames, typeRenames, shadowed)),
+            };
+        case "confidence":
+        case "provenance":
+        case "fresh":
+            return { ...type, base: rewriteTypeExpr(type.base, valueRenames, typeRenames, shadowed) };
+        case "basic":
+        case "unit_type":
+        case "capability":
+        case "type_var":
+            return type;
+    }
+}
+
+function rewriteExprList(
+    exprs: Expression[],
+    valueRenames: ReadonlyMap<string, string>,
+    typeRenames: ReadonlyMap<string, string>,
+    shadowed: ReadonlySet<string>,
+): Expression[] {
+    let curShadowed = shadowed;
+    const result: Expression[] = [];
+    for (const expr of exprs) {
+        result.push(rewriteExpr(expr, valueRenames, typeRenames, curShadowed));
+        if (expr.kind === "let") {
+            const next = new Set(curShadowed);
+            next.add(expr.name);
+            curShadowed = next;
+        }
+    }
+    return result;
+}
+
+function rewriteExpr(
+    expr: Expression,
+    valueRenames: ReadonlyMap<string, string>,
+    typeRenames: ReadonlyMap<string, string>,
+    shadowed: ReadonlySet<string>,
+): Expression {
+    switch (expr.kind) {
+        case "literal":
+            return expr.type
+                ? { ...expr, type: rewriteTypeExpr(expr.type, valueRenames, typeRenames, shadowed) }
+                : expr;
+
+        case "ident": {
+            if (!shadowed.has(expr.name)) {
+                const renamed = valueRenames.get(expr.name);
+                if (renamed) {
+                    return { ...expr, name: renamed };
+                }
+            }
+            return expr;
+        }
+
+        case "binop":
+            return {
+                ...expr,
+                left: rewriteExpr(expr.left, valueRenames, typeRenames, shadowed),
+                right: rewriteExpr(expr.right, valueRenames, typeRenames, shadowed),
+            };
+
+        case "unop":
+            return {
+                ...expr,
+                operand: rewriteExpr(expr.operand, valueRenames, typeRenames, shadowed),
+            };
+
+        case "call":
+            return {
+                ...expr,
+                fn: rewriteExpr(expr.fn, valueRenames, typeRenames, shadowed),
+                args: expr.args.map(a => rewriteExpr(a, valueRenames, typeRenames, shadowed)),
+            };
+
+        case "if":
+            return {
+                ...expr,
+                condition: rewriteExpr(expr.condition, valueRenames, typeRenames, shadowed),
+                then: rewriteExprList(expr.then, valueRenames, typeRenames, shadowed),
+                ...(expr.else
+                    ? { else: rewriteExprList(expr.else, valueRenames, typeRenames, shadowed) }
+                    : {}),
+            };
+
+        case "let":
+            return {
+                ...expr,
+                ...(expr.type
+                    ? { type: rewriteTypeExpr(expr.type, valueRenames, typeRenames, shadowed) }
+                    : {}),
+                value: rewriteExpr(expr.value, valueRenames, typeRenames, shadowed),
+            };
+
+        case "match":
+            return {
+                ...expr,
+                target: rewriteExpr(expr.target, valueRenames, typeRenames, shadowed),
+                arms: expr.arms.map(arm => {
+                    const armShadowed = new Set(shadowed);
+                    collectPatternBindings(arm.pattern, armShadowed);
+                    return {
+                        ...arm,
+                        body: rewriteExprList(arm.body, valueRenames, typeRenames, armShadowed),
+                    };
+                }),
+            };
+
+        case "array":
+            return {
+                ...expr,
+                elements: expr.elements.map(e => rewriteExpr(e, valueRenames, typeRenames, shadowed)),
+            };
+
+        case "tuple_expr":
+            return {
+                ...expr,
+                elements: expr.elements.map(e => rewriteExpr(e, valueRenames, typeRenames, shadowed)),
+            };
+
+        case "record_expr":
+            return {
+                ...expr,
+                name: typeRenames.get(expr.name) ?? expr.name,
+                fields: expr.fields.map(f => ({
+                    ...f,
+                    value: rewriteExpr(f.value, valueRenames, typeRenames, shadowed),
+                })),
+            };
+
+        case "enum_constructor":
+            return {
+                ...expr,
+                enumName: typeRenames.get(expr.enumName) ?? expr.enumName,
+                fields: expr.fields.map(f => ({
+                    ...f,
+                    value: rewriteExpr(f.value, valueRenames, typeRenames, shadowed),
+                })),
+            };
+
+        case "access":
+            return {
+                ...expr,
+                target: rewriteExpr(expr.target, valueRenames, typeRenames, shadowed),
+            };
+
+        case "lambda": {
+            const lamShadowed = new Set(shadowed);
+            const params = expr.params.map(p => {
+                lamShadowed.add(p.name);
+                return p.type
+                    ? { ...p, type: rewriteTypeExpr(p.type, valueRenames, typeRenames, shadowed) }
+                    : p;
+            });
+            return {
+                ...expr,
+                params,
+                body: rewriteExprList(expr.body, valueRenames, typeRenames, lamShadowed),
+            };
+        }
+
+        case "block":
+            return {
+                ...expr,
+                body: rewriteExprList(expr.body, valueRenames, typeRenames, shadowed),
+            };
+
+        case "string_interp":
+            return {
+                ...expr,
+                parts: expr.parts.map(p => rewriteExpr(p, valueRenames, typeRenames, shadowed)),
+            };
+
+        case "forall":
+        case "exists": {
+            const qShadowed = new Set(shadowed);
+            qShadowed.add(expr.variable);
+            return {
+                ...expr,
+                range: {
+                    from: rewriteExpr(expr.range.from, valueRenames, typeRenames, shadowed),
+                    to: rewriteExpr(expr.range.to, valueRenames, typeRenames, shadowed),
+                },
+                body: rewriteExpr(expr.body, valueRenames, typeRenames, qShadowed),
+            };
+        }
+
+        case "tool_call":
+            return {
+                ...expr,
+                tool: valueRenames.get(expr.tool) ?? expr.tool,
+                args: expr.args.map(a => ({
+                    ...a,
+                    value: rewriteExpr(a.value, valueRenames, typeRenames, shadowed),
+                })),
+                ...(expr.fallback
+                    ? { fallback: rewriteExpr(expr.fallback, valueRenames, typeRenames, shadowed) }
+                    : {}),
+            };
+    }
+}
+
+function rewriteContract(
+    contract: Contract,
+    valueRenames: ReadonlyMap<string, string>,
+    typeRenames: ReadonlyMap<string, string>,
+    shadowed: ReadonlySet<string>,
+): Contract {
+    if (!contract.condition) return contract;
+    const condShadowed = contract.kind === "post"
+        ? new Set([...shadowed, "result"])
+        : shadowed;
+    return {
+        ...contract,
+        condition: rewriteExpr(contract.condition, valueRenames, typeRenames, condShadowed),
+    };
+}
+
+function rewriteIntent(
+    intent: IntentDeclaration,
+    valueRenames: ReadonlyMap<string, string>,
+    typeRenames: ReadonlyMap<string, string>,
+    shadowed: ReadonlySet<string>,
+): IntentDeclaration {
+    const invShadowed = new Set([...shadowed, "result"]);
+    return {
+        ...intent,
+        invariants: intent.invariants.map(inv =>
+            inv.kind === "expression"
+                ? {
+                    ...inv,
+                    expression: rewriteExpr(inv.expression, valueRenames, typeRenames, invShadowed),
+                }
+                : inv,
+        ),
+    };
+}
+
+function rewriteRecordField(
+    field: RecordField,
+    valueRenames: ReadonlyMap<string, string>,
+    typeRenames: ReadonlyMap<string, string>,
+    emptyShadowed: ReadonlySet<string>,
+): RecordField {
+    return {
+        ...field,
+        type: rewriteTypeExpr(field.type, valueRenames, typeRenames, emptyShadowed),
+        ...(field.defaultValue
+            ? { defaultValue: rewriteExpr(field.defaultValue, valueRenames, typeRenames, emptyShadowed) }
+            : {}),
+    };
+}
+
+function rewriteDefinitions(
+    defs: Definition[],
+    valueRenames: ReadonlyMap<string, string>,
+    typeRenames: ReadonlyMap<string, string>,
+): Definition[] {
+    if (valueRenames.size === 0 && typeRenames.size === 0) return defs;
+    const emptyShadowed: ReadonlySet<string> = new Set();
+
+    return defs.map((def): Definition => {
+        switch (def.kind) {
+            case "fn": {
+                const fnShadowed = new Set(def.params.map(p => p.name));
+                const fn: FunctionDef = {
+                    ...def,
+                    name: valueRenames.get(def.name) ?? def.name,
+                    params: def.params.map(p =>
+                        p.type
+                            ? { ...p, type: rewriteTypeExpr(p.type, valueRenames, typeRenames, emptyShadowed) }
+                            : p,
+                    ),
+                    ...(def.returnType
+                        ? { returnType: rewriteTypeExpr(def.returnType, valueRenames, typeRenames, emptyShadowed) }
+                        : {}),
+                    contracts: def.contracts.map(c => rewriteContract(c, valueRenames, typeRenames, fnShadowed)),
+                    ...(def.intent
+                        ? { intent: rewriteIntent(def.intent, valueRenames, typeRenames, fnShadowed) }
+                        : {}),
+                    body: rewriteExprList(def.body, valueRenames, typeRenames, fnShadowed),
+                };
+                return fn;
+            }
+            case "const": {
+                const c: ConstDef = {
+                    ...def,
+                    name: valueRenames.get(def.name) ?? def.name,
+                    type: rewriteTypeExpr(def.type, valueRenames, typeRenames, emptyShadowed),
+                    value: rewriteExpr(def.value, valueRenames, typeRenames, emptyShadowed),
+                };
+                return c;
+            }
+            case "record": {
+                const invShadowed = new Set(def.fields.map(f => f.name));
+                const r: RecordDef = {
+                    ...def,
+                    name: typeRenames.get(def.name) ?? def.name,
+                    fields: def.fields.map(f => rewriteRecordField(f, valueRenames, typeRenames, emptyShadowed)),
+                    ...(def.invariants
+                        ? {
+                            invariants: def.invariants.map(inv =>
+                                inv.condition
+                                    ? {
+                                        ...inv,
+                                        condition: rewriteExpr(inv.condition, valueRenames, typeRenames, invShadowed),
+                                    }
+                                    : inv,
+                            ),
+                        }
+                        : {}),
+                };
+                return r;
+            }
+            case "enum": {
+                const e: EnumDef = {
+                    ...def,
+                    name: typeRenames.get(def.name) ?? def.name,
+                    variants: def.variants.map(v => ({
+                        ...v,
+                        fields: v.fields.map(f => rewriteRecordField(f, valueRenames, typeRenames, emptyShadowed)),
+                    })),
+                };
+                return e;
+            }
+            case "type": {
+                const t: TypeDef = {
+                    ...def,
+                    name: typeRenames.get(def.name) ?? def.name,
+                    definition: rewriteTypeExpr(def.definition, valueRenames, typeRenames, emptyShadowed),
+                };
+                return t;
+            }
+            case "tool": {
+                const tool: ToolDef = {
+                    ...def,
+                    name: valueRenames.get(def.name) ?? def.name,
+                    params: def.params.map(p =>
+                        p.type
+                            ? { ...p, type: rewriteTypeExpr(p.type, valueRenames, typeRenames, emptyShadowed) }
+                            : p,
+                    ),
+                    returnType: rewriteTypeExpr(def.returnType, valueRenames, typeRenames, emptyShadowed),
+                };
+                return tool;
+            }
+        }
+    });
+}
+
+/**
+ * Determine which symbol names in each module are PUBLIC/SHARED (must stay
+ * unmangled) versus MODULE-PRIVATE (eligible for deterministic mangling when
+ * colliding with a symbol of the same name in another module).
+ */
+function classifyPublicSymbols(
+    modules: EdictModule[],
+    internalModules: Set<string>,
+): Map<string, Set<string>> {
+    // 1. Collect explicit cross-module imports per source module
+    const importedFrom = new Map<string, Set<string>>();
+    for (const mod of modules) {
+        for (const imp of mod.imports) {
+            if (internalModules.has(imp.module)) {
+                let set = importedFrom.get(imp.module);
+                if (!set) {
+                    set = new Set();
+                    importedFrom.set(imp.module, set);
+                }
+                for (const name of imp.names) {
+                    set.add(name);
+                }
+            }
+        }
+    }
+
+    // 2. Detect structurally identical shared record/enum/type definitions across modules
+    const typeDefCanonModules = new Map<string, Set<string>>(); // "kind:name::canon" -> Set<modName>
+    for (const mod of modules) {
+        for (const def of mod.definitions) {
+            if (def.kind === "record" || def.kind === "enum" || def.kind === "type") {
+                const fullKey = `${def.kind}:${def.name}::${canonicalDefKey(def)}`;
+                let set = typeDefCanonModules.get(fullKey);
+                if (!set) {
+                    set = new Set();
+                    typeDefCanonModules.set(fullKey, set);
+                }
+                set.add(mod.name);
+            }
+        }
+    }
+
+    // 3. Classify each module's public symbols
+    const publicByMod = new Map<string, Set<string>>();
+
+    for (const mod of modules) {
+        const pub = new Set<string>();
+        const imported = importedFrom.get(mod.name);
+        const typeDefByName = new Map<string, RecordDef | EnumDef | TypeDef>();
+
+        for (const def of mod.definitions) {
+            if (def.kind === "record" || def.kind === "enum" || def.kind === "type") {
+                typeDefByName.set(def.name, def);
+                const fullKey = `${def.kind}:${def.name}::${canonicalDefKey(def)}`;
+                const isSharedIdentical = (typeDefCanonModules.get(fullKey)?.size ?? 0) > 1;
+                if (imported?.has(def.name) || isSharedIdentical) {
+                    pub.add(def.name);
+                }
+            } else if (def.kind === "fn") {
+                if (def.export === true || def.name === "main" || imported?.has(def.name)) {
+                    pub.add(def.name);
+                }
+            } else {
+                // const, tool
+                if (imported?.has(def.name)) {
+                    pub.add(def.name);
+                }
+            }
+        }
+
+        // Types referenced in signatures of public value defs (transitively) are also public
+        const publicTypeQueue: string[] = [];
+        const enqueueTypes = (names: Set<string>) => {
+            for (const n of names) publicTypeQueue.push(n);
+        };
+
+        for (const def of mod.definitions) {
+            if (!pub.has(def.name)) continue;
+            const refs = new Set<string>();
+            if (def.kind === "fn" || def.kind === "tool") {
+                for (const p of def.params) {
+                    if (p.type) collectTypeNamesInTypeExpr(p.type, refs);
+                }
+                if (def.returnType) collectTypeNamesInTypeExpr(def.returnType, refs);
+            } else if (def.kind === "const") {
+                collectTypeNamesInTypeExpr(def.type, refs);
+            } else if (def.kind === "record" || def.kind === "enum" || def.kind === "type") {
+                collectTypeNamesInTypeDef(def, refs);
+            }
+            enqueueTypes(refs);
+        }
+
+        while (publicTypeQueue.length > 0) {
+            const tName = publicTypeQueue.pop()!;
+            if (pub.has(tName)) continue;
+            const td = typeDefByName.get(tName);
+            if (!td) continue;
+            pub.add(tName);
+            const nested = new Set<string>();
+            collectTypeNamesInTypeDef(td, nested);
+            enqueueTypes(nested);
+        }
+
+        // Standalone type definitions not referenced by any fn/const/tool in the module
+        // (e.g. a types-only module) are public type exports, so incompatible duplicates still error.
+        const usedInValueDefs = new Set<string>();
+        for (const def of mod.definitions) {
+            if (def.kind === "fn") {
+                for (const p of def.params) {
+                    if (p.type) collectTypeNamesInTypeExpr(p.type, usedInValueDefs);
+                }
+                if (def.returnType) collectTypeNamesInTypeExpr(def.returnType, usedInValueDefs);
+                for (const c of def.contracts) {
+                    if (c.condition) collectTypeNamesInExpr(c.condition, usedInValueDefs);
+                }
+                for (const e of def.body) collectTypeNamesInExpr(e, usedInValueDefs);
+            } else if (def.kind === "const") {
+                collectTypeNamesInTypeExpr(def.type, usedInValueDefs);
+                collectTypeNamesInExpr(def.value, usedInValueDefs);
+            } else if (def.kind === "tool") {
+                for (const p of def.params) {
+                    if (p.type) collectTypeNamesInTypeExpr(p.type, usedInValueDefs);
+                }
+                collectTypeNamesInTypeExpr(def.returnType, usedInValueDefs);
+            }
+        }
+        // Propagate internal usage transitively across type defs
+        const internalQueue = [...usedInValueDefs];
+        while (internalQueue.length > 0) {
+            const tName = internalQueue.pop()!;
+            const td = typeDefByName.get(tName);
+            if (!td) continue;
+            const nested = new Set<string>();
+            collectTypeNamesInTypeDef(td, nested);
+            for (const n of nested) {
+                if (!usedInValueDefs.has(n)) {
+                    usedInValueDefs.add(n);
+                    internalQueue.push(n);
+                }
+            }
+        }
+        for (const tName of typeDefByName.keys()) {
+            if (!usedInValueDefs.has(tName)) {
+                pub.add(tName);
+            }
+        }
+
+        publicByMod.set(mod.name, pub);
+    }
+
+    return publicByMod;
+}
+
 /**
  * Merge multiple modules into a single virtual module.
  * - Concatenates definitions in topological order, preserving `export: true` flags
+ * - Scopes colliding module-private definitions with deterministic mangled names
+ *   (`__m_<mod>__<name>`) and rewrites all internal references (respecting shadowing)
  * - Deduplicates structurally identical shared `record` / `enum` / `type` definitions
  * - Disambiguates colliding cross-module node IDs (e.g. from independent compact expansion)
  * - Removes cross-module imports (they become internal references)
@@ -385,6 +1111,30 @@ function mergeModules(
     const moduleByName = new Map<string, EdictModule>();
     for (const mod of modules) {
         moduleByName.set(mod.name, mod);
+    }
+
+    // Classify public/shared vs module-private symbols and find cross-module name collisions
+    const publicByMod = classifyPublicSymbols(modules, internalModules);
+    const symbolModuleOccurrences = new Map<string, Set<string>>();
+    const allExistingNames = new Set<string>();
+
+    for (const mod of modules) {
+        for (const def of mod.definitions) {
+            allExistingNames.add(def.name);
+            let occ = symbolModuleOccurrences.get(def.name);
+            if (!occ) {
+                occ = new Set();
+                symbolModuleOccurrences.set(def.name, occ);
+            }
+            occ.add(mod.name);
+        }
+        for (const imp of mod.imports) {
+            if (!internalModules.has(imp.module)) {
+                for (const impName of imp.names) {
+                    allExistingNames.add(impName);
+                }
+            }
+        }
     }
 
     const allDefinitions: Definition[] = [];
@@ -406,8 +1156,33 @@ function mergeModules(
             }
         }
 
-        // Collect definitions (deduplicating structurally identical shared type/record/enum defs)
+        // Compute deterministic mangled names for colliding module-private symbols in this module
+        const modPublic = publicByMod.get(name) ?? new Set<string>();
+        const valueRenames = new Map<string, string>();
+        const typeRenames = new Map<string, string>();
+        const safeMod = sanitizeModuleName(name);
+
         for (const def of mod.definitions) {
+            if (modPublic.has(def.name)) continue;
+            if ((symbolModuleOccurrences.get(def.name)?.size ?? 0) <= 1) continue;
+
+            let mangled = `__m_${safeMod}__${def.name}`;
+            let suffix = 2;
+            while (allExistingNames.has(mangled)) {
+                mangled = `__m_${safeMod}__${def.name}_${suffix++}`;
+            }
+            allExistingNames.add(mangled);
+            if (def.kind === "record" || def.kind === "enum" || def.kind === "type") {
+                typeRenames.set(def.name, mangled);
+            } else {
+                valueRenames.set(def.name, mangled);
+            }
+        }
+
+        const scopedDefs = rewriteDefinitions(mod.definitions, valueRenames, typeRenames);
+
+        // Collect definitions (deduplicating structurally identical shared type/record/enum defs)
+        for (const def of scopedDefs) {
             if (def.kind === "record" || def.kind === "enum" || def.kind === "type") {
                 const key = `${def.kind}:${def.name}`;
                 const canon = canonicalDefKey(def);

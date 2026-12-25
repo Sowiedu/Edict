@@ -48,6 +48,14 @@ export interface TsBridgeOptions {
      * Defaults to `"EdictBridge"`.
      */
     bridgeInterfaceName?: string;
+    /**
+     * Optional compiled WASM binary to embed directly as base64 inside the
+     * generated TypeScript bridge. When provided, the generated file exports
+     * `getEmbeddedWasmBytes()` and makes the WASM binary argument optional in
+     * `loadBridge()` and `loadBridgeSync()`, enabling zero-config single-file
+     * imports in browsers, Vite, Vitest, Node.js, Deno, Bun, and edge workers.
+     */
+    embedWasm?: Uint8Array;
 }
 
 /** WASM signature entry for a single exported function in an ABI manifest. */
@@ -827,6 +835,34 @@ function emitEnumWriter(en: EnumDef, index: ModuleTypeIndex): string[] {
     return lines;
 }
 
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/**
+ * Encode raw bytes to standard base64 with zero external or Node-only imports.
+ */
+function encodeBase64(bytes: Uint8Array): string {
+    const g = globalThis as unknown as {
+        Buffer?: {
+            from(data: ArrayBufferLike, byteOffset?: number, length?: number): { toString(encoding: string): string };
+        };
+    };
+    if (typeof g.Buffer !== "undefined" && typeof g.Buffer.from === "function") {
+        return g.Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+    }
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 3) {
+        const b0 = bytes[i]!;
+        const b1 = i + 1 < bytes.length ? bytes[i + 1]! : 0;
+        const b2 = i + 2 < bytes.length ? bytes[i + 2]! : 0;
+        const n = (b0 << 16) | (b1 << 8) | b2;
+        out += BASE64_ALPHABET[(n >>> 18) & 63];
+        out += BASE64_ALPHABET[(n >>> 12) & 63];
+        out += i + 1 < bytes.length ? BASE64_ALPHABET[(n >>> 6) & 63] : "=";
+        out += i + 2 < bytes.length ? BASE64_ALPHABET[n & 63] : "=";
+    }
+    return out;
+}
+
 // =============================================================================
 // Public Generator Entry Point
 // =============================================================================
@@ -837,9 +873,12 @@ function emitEnumWriter(en: EnumDef, index: ModuleTypeIndex): string[] {
  * The generated file has zero external imports and includes:
  * - TypeScript interfaces and discriminated unions for all module `RecordDef`,
  *   `EnumDef`, and `TypeDef` definitions.
- * - `createBridge(instance, options?)` and `loadBridge(wasmBytes, imports?, options?)`
- *   returning typed wrappers for `'main'` (if present) and every `FunctionDef`
- *   with `export: true`, invoked via clean `__env`-free WASM export signatures.
+ * - `createBridge(instance, options?)`, `loadBridge(wasmBytes?, imports?, options?)`,
+ *   and `loadBridgeSync(wasmBytes?, imports?, options?)` returning typed wrappers
+ *   for `'main'` (if present) and every `FunctionDef` with `export: true`, invoked
+ *   via clean `__env`-free WASM export signatures.
+ * - Optional self-contained base64-embedded WASM (`options.embedWasm`) with
+ *   `getEmbeddedWasmBytes()` and zero-argument `loadBridge()` / `loadBridgeSync()`.
  * - Full ABI marshalling for `Int`, `Int64` (`bigint`), `Float`, `Bool`, `String`,
  *   `Record`, `Enum`, `Array<T>`, `Option<T>`, `Result<T, E>`, and `Tuple`.
  * - `resetHeap(): void` and `autoResetHeap` (default `true`) for leak-free
@@ -855,6 +894,7 @@ export function generateTsBridge(
 ): string {
     const defaultAutoResetHeap = options?.defaultAutoResetHeap ?? true;
     const bridgeInterfaceName = options?.bridgeInterfaceName ?? "EdictBridge";
+    const hasEmbeddedWasm = options?.embedWasm !== undefined;
 
     const records: RecordDef[] = [];
     const enums: EnumDef[] = [];
@@ -940,6 +980,41 @@ export function generateTsBridge(
     lines.push(`/** Expected exported WASM function names for module "${module.name}". */`);
     lines.push(`export const EXPECTED_EXPORTS: readonly string[] = ${JSON.stringify(abiManifest.exports.map((e) => e.name))};`);
     lines.push(``);
+
+    // --- Optional Embedded WASM Binary ---
+    if (hasEmbeddedWasm) {
+        const encodedWasm = encodeBase64(options!.embedWasm!);
+        lines.push(`const __EMBEDDED_WASM_BASE64 = ${JSON.stringify(encodedWasm)};`);
+        lines.push(``);
+        lines.push(`function __decodeEmbeddedWasm(): Uint8Array {`);
+        lines.push(`    const g = globalThis as unknown as {`);
+        lines.push(`        Buffer?: {`);
+        lines.push(`            from(input: string, encoding: string): Uint8Array;`);
+        lines.push(`        };`);
+        lines.push(`        atob?: (data: string) => string;`);
+        lines.push(`    };`);
+        lines.push(`    if (typeof g.Buffer !== "undefined" && typeof g.Buffer.from === "function") {`);
+        lines.push(`        return new Uint8Array(g.Buffer.from(__EMBEDDED_WASM_BASE64, "base64"));`);
+        lines.push(`    }`);
+        lines.push(`    if (typeof g.atob === "function") {`);
+        lines.push(`        const binary = g.atob(__EMBEDDED_WASM_BASE64);`);
+        lines.push(`        const bytes = new Uint8Array(binary.length);`);
+        lines.push(`        for (let i = 0; i < binary.length; i++) {`);
+        lines.push(`            bytes[i] = binary.charCodeAt(i);`);
+        lines.push(`        }`);
+        lines.push(`        return bytes;`);
+        lines.push(`    }`);
+        lines.push(`    throw new Error("Unable to decode embedded WASM: neither globalThis.Buffer nor globalThis.atob is available");`);
+        lines.push(`}`);
+        lines.push(``);
+        lines.push(`/**`);
+        lines.push(` * Decode and return a fresh Uint8Array copy of the embedded Edict WASM binary.`);
+        lines.push(` */`);
+        lines.push(`export function getEmbeddedWasmBytes(): Uint8Array {`);
+        lines.push(`    return __decodeEmbeddedWasm();`);
+        lines.push(`}`);
+        lines.push(``);
+    }
 
     // --- Shared utility types ---
     if (usage.needsResultType) {
@@ -1265,33 +1340,65 @@ export function generateTsBridge(
     lines.push(``);
 
     // --- loadBridge ---
-    lines.push(`/**`);
-    lines.push(` * Instantiate a compiled Edict WASM binary and return a typed bridge.`);
-    lines.push(` */`);
-    lines.push(`export async function loadBridge(`);
-    lines.push(`    wasmBytes: Uint8Array,`);
-    lines.push(`    imports?: WebAssembly.Imports,`);
-    lines.push(`    options?: BridgeOptions,`);
-    lines.push(`): Promise<${bridgeInterfaceName}> {`);
-    lines.push(`    const { instance } = await WebAssembly.instantiate(wasmBytes as unknown as BufferSource, imports ?? {});`);
-    lines.push(`    return createBridge(instance, options);`);
-    lines.push(`}`);
-    lines.push(``);
+    if (hasEmbeddedWasm) {
+        lines.push(`/**`);
+        lines.push(` * Instantiate a compiled Edict WASM binary (or the embedded WASM binary when omitted) and return a typed bridge.`);
+        lines.push(` */`);
+        lines.push(`export async function loadBridge(`);
+        lines.push(`    wasmBytes?: Uint8Array,`);
+        lines.push(`    imports?: WebAssembly.Imports,`);
+        lines.push(`    options?: BridgeOptions,`);
+        lines.push(`): Promise<${bridgeInterfaceName}> {`);
+        lines.push(`    const __wasmSource = wasmBytes ?? __decodeEmbeddedWasm();`);
+        lines.push(`    const { instance } = await WebAssembly.instantiate(__wasmSource as unknown as BufferSource, imports ?? {});`);
+        lines.push(`    return createBridge(instance, options);`);
+        lines.push(`}`);
+        lines.push(``);
 
-    // --- loadBridgeSync ---
-    lines.push(`/**`);
-    lines.push(` * Synchronously instantiate a compiled Edict WASM binary and return a typed bridge.`);
-    lines.push(` */`);
-    lines.push(`export function loadBridgeSync(`);
-    lines.push(`    wasmBytes: Uint8Array,`);
-    lines.push(`    imports?: WebAssembly.Imports,`);
-    lines.push(`    options?: BridgeOptions,`);
-    lines.push(`): ${bridgeInterfaceName} {`);
-    lines.push(`    const mod = new WebAssembly.Module(wasmBytes as unknown as BufferSource);`);
-    lines.push(`    const instance = new WebAssembly.Instance(mod, imports ?? {});`);
-    lines.push(`    return createBridge(instance, options);`);
-    lines.push(`}`);
-    lines.push(``);
+        // --- loadBridgeSync ---
+        lines.push(`/**`);
+        lines.push(` * Synchronously instantiate a compiled Edict WASM binary (or the embedded WASM binary when omitted) and return a typed bridge.`);
+        lines.push(` */`);
+        lines.push(`export function loadBridgeSync(`);
+        lines.push(`    wasmBytes?: Uint8Array,`);
+        lines.push(`    imports?: WebAssembly.Imports,`);
+        lines.push(`    options?: BridgeOptions,`);
+        lines.push(`): ${bridgeInterfaceName} {`);
+        lines.push(`    const __wasmSource = wasmBytes ?? __decodeEmbeddedWasm();`);
+        lines.push(`    const mod = new WebAssembly.Module(__wasmSource as unknown as BufferSource);`);
+        lines.push(`    const instance = new WebAssembly.Instance(mod, imports ?? {});`);
+        lines.push(`    return createBridge(instance, options);`);
+        lines.push(`}`);
+        lines.push(``);
+    } else {
+        lines.push(`/**`);
+        lines.push(` * Instantiate a compiled Edict WASM binary and return a typed bridge.`);
+        lines.push(` */`);
+        lines.push(`export async function loadBridge(`);
+        lines.push(`    wasmBytes: Uint8Array,`);
+        lines.push(`    imports?: WebAssembly.Imports,`);
+        lines.push(`    options?: BridgeOptions,`);
+        lines.push(`): Promise<${bridgeInterfaceName}> {`);
+        lines.push(`    const { instance } = await WebAssembly.instantiate(wasmBytes as unknown as BufferSource, imports ?? {});`);
+        lines.push(`    return createBridge(instance, options);`);
+        lines.push(`}`);
+        lines.push(``);
+
+        // --- loadBridgeSync ---
+        lines.push(`/**`);
+        lines.push(` * Synchronously instantiate a compiled Edict WASM binary and return a typed bridge.`);
+        lines.push(` */`);
+        lines.push(`export function loadBridgeSync(`);
+        lines.push(`    wasmBytes: Uint8Array,`);
+        lines.push(`    imports?: WebAssembly.Imports,`);
+        lines.push(`    options?: BridgeOptions,`);
+        lines.push(`): ${bridgeInterfaceName} {`);
+        lines.push(`    const mod = new WebAssembly.Module(wasmBytes as unknown as BufferSource);`);
+        lines.push(`    const instance = new WebAssembly.Instance(mod, imports ?? {});`);
+        lines.push(`    return createBridge(instance, options);`);
+        lines.push(`}`);
+        lines.push(``);
+    }
 
     return lines.join("\n");
 }

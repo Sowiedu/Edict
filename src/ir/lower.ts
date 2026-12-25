@@ -462,9 +462,9 @@ function lowerLiteral(
 ): IRExpr {
     let resolvedType: TypeExpr;
     if (expr.type) {
-        resolvedType = expr.type;
-    } else if (ctx.typeInfo.inferredLiteralTypes?.has(expr.id)) {
-        resolvedType = ctx.typeInfo.inferredLiteralTypes.get(expr.id)!;
+        resolvedType = resolveTypeAlias(expr.type, ctx);
+    } else if (ctx.typeInfo?.inferredLiteralTypes?.has(expr.id)) {
+        resolvedType = resolveTypeAlias(ctx.typeInfo.inferredLiteralTypes.get(expr.id)!, ctx);
     } else if (typeof expr.value === "boolean") {
         resolvedType = BOOL_TYPE;
     } else if (typeof expr.value === "string") {
@@ -765,7 +765,18 @@ function lowerRecordExpr(
                     resolvedType: fieldDef.type,
                 });
             } else if (fieldDef.defaultValue) {
-                const value = lowerExpr(fieldDef.defaultValue, ctx, scope);
+                let value = lowerExpr(fieldDef.defaultValue, ctx, scope);
+                const unwrappedFieldType = unwrapRuntimeType(fieldDef.type, ctx);
+                if (
+                    unwrappedFieldType.kind === "basic"
+                    && unwrappedFieldType.name === "Float"
+                    && fieldDef.defaultValue.kind === "literal"
+                    && !fieldDef.defaultValue.type
+                    && typeof fieldDef.defaultValue.value === "number"
+                    && value.kind === "ir_literal"
+                ) {
+                    value = { ...value, resolvedType: FLOAT_TYPE };
+                }
                 fields.push({
                     name: fieldDef.name,
                     value,
@@ -812,7 +823,7 @@ function lowerEnumConstructor(
 
     const fields: IRFieldInit[] = expr.fields.map((init, i) => {
         const value = lowerExpr(init.value, ctx, scope);
-        const fieldDef = variant?.fields[i];
+        const fieldDef = variant?.fields.find(f => f.name === init.name) ?? variant?.fields[i];
         return {
             name: init.name,
             value,
@@ -1010,9 +1021,9 @@ function resolveExprType(
 ): TypeExpr {
     switch (expr.kind) {
         case "literal": {
-            if (expr.type) return expr.type;
-            const inferred = ctx.typeInfo.inferredLiteralTypes?.get(expr.id);
-            if (inferred) return inferred;
+            if (expr.type) return resolveTypeAlias(expr.type, ctx);
+            const inferred = ctx.typeInfo?.inferredLiteralTypes?.get(expr.id);
+            if (inferred) return resolveTypeAlias(inferred, ctx);
             if (typeof expr.value === "boolean") return BOOL_TYPE;
             if (typeof expr.value === "string") return STRING_TYPE;
             if (typeof expr.value === "number") {

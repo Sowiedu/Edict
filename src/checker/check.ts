@@ -228,7 +228,18 @@ function checkFunction(
     }
 
     // Infer body type first (needed when returnType is omitted)
-    const bodyType = inferExprList(fn.body, fnEnv, errors, typeInfo);
+    let bodyType = inferExprList(fn.body, fnEnv, errors, typeInfo);
+
+    // Bidirectional whole-number Float literal coercion for explicit Float return types
+    if (fn.returnType && fn.body.length > 0) {
+        bodyType = coerceExpectedFloat(
+            fn.body[fn.body.length - 1]!,
+            bodyType,
+            fn.returnType,
+            fnEnv,
+            typeInfo,
+        );
+    }
 
     // Determine effective return type: explicit annotation or inferred from body
     const hadExplicitReturnType = !!fn.returnType;
@@ -265,7 +276,8 @@ function checkConst(
     errors: StructuredError[],
     typeInfo: TypedModuleInfo,
 ): void {
-    const valType = inferExpr(def.value, env, errors, typeInfo);
+    let valType = inferExpr(def.value, env, errors, typeInfo);
+    valType = coerceExpectedFloat(def.value, valType, def.type, env, typeInfo);
     checkExpectedType(valType, def.type, def.id, env, errors);
 }
 
@@ -386,11 +398,143 @@ function isFloatType(type: TypeExpr, env: TypeEnv): boolean {
     return resolved.kind === "basic" && resolved.name === "Float";
 }
 
+function isIntType(type: TypeExpr, env: TypeEnv): boolean {
+    const resolved = resolveType(type, env);
+    return resolved.kind === "basic" && resolved.name === "Int";
+}
+
 function isUnannotatedIntLiteral(expr: Expression): boolean {
     return expr.kind === "literal"
         && typeof expr.value === "number"
         && Number.isInteger(expr.value)
         && !expr.type;
+}
+
+/**
+ * Check whether an expression (whose inferred type is Int) consists solely of
+ * unannotated whole-number literals in its value-producing tail positions,
+ * so it can be safely coerced to Float without ever coercing Int variables or
+ * explicitly Int-annotated literals.
+ */
+function canCoerceWholeNumberToFloat(expr: Expression): boolean {
+    if (isUnannotatedIntLiteral(expr)) return true;
+    switch (expr.kind) {
+        case "unop":
+            return expr.op === "-" && canCoerceWholeNumberToFloat(expr.operand);
+        case "block":
+            return expr.body.length > 0 && canCoerceWholeNumberToFloat(expr.body[expr.body.length - 1]!);
+        case "if":
+            return !!expr.else
+                && expr.then.length > 0
+                && expr.else.length > 0
+                && canCoerceWholeNumberToFloat(expr.then[expr.then.length - 1]!)
+                && canCoerceWholeNumberToFloat(expr.else[expr.else.length - 1]!);
+        case "match":
+            return expr.arms.length > 0
+                && expr.arms.every(
+                    (arm) => arm.body.length > 0 && canCoerceWholeNumberToFloat(arm.body[arm.body.length - 1]!),
+                );
+        default:
+            return false;
+    }
+}
+
+function applyCoerceWholeNumberToFloat(expr: Expression, typeInfo: TypedModuleInfo): void {
+    if (isUnannotatedIntLiteral(expr)) {
+        typeInfo.inferredLiteralTypes?.set(expr.id, FLOAT_TYPE);
+        return;
+    }
+    switch (expr.kind) {
+        case "unop":
+            if (expr.op === "-") applyCoerceWholeNumberToFloat(expr.operand, typeInfo);
+            break;
+        case "block":
+            if (expr.body.length > 0) {
+                applyCoerceWholeNumberToFloat(expr.body[expr.body.length - 1]!, typeInfo);
+            }
+            break;
+        case "if":
+            if (expr.then.length > 0) {
+                applyCoerceWholeNumberToFloat(expr.then[expr.then.length - 1]!, typeInfo);
+            }
+            if (expr.else && expr.else.length > 0) {
+                applyCoerceWholeNumberToFloat(expr.else[expr.else.length - 1]!, typeInfo);
+            }
+            break;
+        case "match":
+            for (const arm of expr.arms) {
+                if (arm.body.length > 0) {
+                    applyCoerceWholeNumberToFloat(arm.body[arm.body.length - 1]!, typeInfo);
+                }
+            }
+            break;
+    }
+}
+
+/**
+ * Coerce an unannotated whole-number integer literal (or compound if/match/block/unary-minus
+ * whose tail values are all unannotated whole-number literals) to Float, recording each
+ * coerced literal nodeId in `typeInfo.inferredLiteralTypes`.
+ */
+function coerceWholeNumberToFloat(expr: Expression, typeInfo: TypedModuleInfo): boolean {
+    if (!canCoerceWholeNumberToFloat(expr)) return false;
+    applyCoerceWholeNumberToFloat(expr, typeInfo);
+    return true;
+}
+
+/**
+ * When `expectedType` resolves to Float (or Array<Float> / Option<Float>) and
+ * `actualType` resolves to Int (or Array<Int> / Option<Int>), coerce eligible
+ * unannotated whole-number literals inside `expr` to Float and return the
+ * coerced type; otherwise return `actualType` unchanged.
+ */
+function coerceExpectedFloat(
+    expr: Expression,
+    actualType: TypeExpr,
+    expectedType: TypeExpr,
+    env: TypeEnv,
+    typeInfo: TypedModuleInfo,
+): TypeExpr {
+    if (isUnknown(actualType) || isUnknown(expectedType)) return actualType;
+
+    if (isFloatType(expectedType, env) && isIntType(actualType, env)) {
+        if (coerceWholeNumberToFloat(expr, typeInfo)) {
+            return FLOAT_TYPE;
+        }
+        return actualType;
+    }
+
+    const resolvedExpected = resolveType(expectedType, env);
+    const resolvedActual = resolveType(actualType, env);
+    if (
+        resolvedExpected.kind === "array"
+        && isFloatType(resolvedExpected.element, env)
+        && resolvedActual.kind === "array"
+        && isIntType(resolvedActual.element, env)
+        && expr.kind === "array"
+        && expr.elements.length > 0
+        && expr.elements.every((el) => canCoerceWholeNumberToFloat(el))
+    ) {
+        for (const el of expr.elements) {
+            applyCoerceWholeNumberToFloat(el, typeInfo);
+        }
+        return { kind: "array", element: FLOAT_TYPE };
+    }
+
+    if (
+        resolvedExpected.kind === "option"
+        && isFloatType(resolvedExpected.inner, env)
+        && resolvedActual.kind === "option"
+        && isIntType(resolvedActual.inner, env)
+        && expr.kind === "if"
+        && !expr.else
+        && expr.then.length > 0
+        && coerceWholeNumberToFloat(expr.then[expr.then.length - 1]!, typeInfo)
+    ) {
+        return { kind: "option", inner: FLOAT_TYPE };
+    }
+
+    return actualType;
 }
 
 function inferBinop(
@@ -412,12 +556,10 @@ function inferBinop(
     // operand resolves to Float and the other is an unannotated integer literal,
     // treat that literal as Float and record the inferred type for IR/codegen.
     if (FLOAT_LITERAL_COERCION_OPS.has(op)) {
-        if (isFloatType(leftType, env) && isUnannotatedIntLiteral(expr.right)) {
+        if (isFloatType(leftType, env) && isIntType(rightType, env) && coerceWholeNumberToFloat(expr.right, typeInfo)) {
             rightType = FLOAT_TYPE;
-            typeInfo.inferredLiteralTypes?.set(expr.right.id, FLOAT_TYPE);
-        } else if (isFloatType(rightType, env) && isUnannotatedIntLiteral(expr.left)) {
+        } else if (isFloatType(rightType, env) && isIntType(leftType, env) && coerceWholeNumberToFloat(expr.left, typeInfo)) {
             leftType = FLOAT_TYPE;
-            typeInfo.inferredLiteralTypes?.set(expr.left.id, FLOAT_TYPE);
         }
     }
 
@@ -555,9 +697,12 @@ function inferCall(
         const expectedParamType = resolved.params[i]!;
         // If arg is a lambda and expected param is fn_type, propagate param types
         const resolvedExpected = resolveType(expectedParamType, env);
-        const argType = (arg.kind === "lambda" && resolvedExpected.kind === "fn_type")
+        let argType = (arg.kind === "lambda" && resolvedExpected.kind === "fn_type")
             ? inferLambdaWithContext(arg, resolvedExpected as FunctionType, env, errors, typeInfo)
             : inferExpr(arg, env, errors, typeInfo);
+
+        // Bidirectional whole-number Float literal coercion for Float-typed params
+        argType = coerceExpectedFloat(arg, argType, expectedParamType, env, typeInfo);
         argTypes.push(argType);
 
         // Auto-coerce printable primitives for print/println/toString
@@ -637,8 +782,10 @@ function inferCall(
             const rawParam = resolved.params[i]!;
             if (!containsTypeVars(rawParam)) continue; // skip params without type vars
             const concreteParam = substituteTypeVars(rawParam, typeVarBindings);
-            const argType = argTypes[i]!;
+            let argType = argTypes[i]!;
             if (!isUnknown(argType)) {
+                argType = coerceExpectedFloat(expr.args[i]!, argType, concreteParam, env, typeInfo);
+                argTypes[i] = argType;
                 checkExpectedType(argType, concreteParam, expr.args[i]!.id, env, errors);
             }
         }
@@ -668,11 +815,21 @@ function inferIf(
     const condType = inferExpr(expr.condition, env, errors, typeInfo);
     checkExpectedType(condType, BOOL_TYPE, expr.id, env, errors);
 
-    const thenType = inferExprList(expr.then, env.child(), errors, typeInfo);
+    let thenType = inferExprList(expr.then, env.child(), errors, typeInfo);
 
     if (expr.else) {
-        const elseType = inferExprList(expr.else, env.child(), errors, typeInfo);
+        let elseType = inferExprList(expr.else, env.child(), errors, typeInfo);
         if (!isUnknown(thenType) && !isUnknown(elseType)) {
+            // Bidirectional whole-number Float literal coercion across if branches
+            if (isFloatType(thenType, env) && isIntType(elseType, env) && expr.else.length > 0) {
+                if (coerceWholeNumberToFloat(expr.else[expr.else.length - 1]!, typeInfo)) {
+                    elseType = FLOAT_TYPE;
+                }
+            } else if (isFloatType(elseType, env) && isIntType(thenType, env) && expr.then.length > 0) {
+                if (coerceWholeNumberToFloat(expr.then[expr.then.length - 1]!, typeInfo)) {
+                    thenType = FLOAT_TYPE;
+                }
+            }
             if (!typesEqual(thenType, elseType, env)) {
                 errors.push(typeMismatch(expr.id, thenType, elseType));
             }
@@ -690,9 +847,10 @@ function inferLet(
     errors: StructuredError[],
     typeInfo: TypedModuleInfo,
 ): TypeExpr {
-    const valType = inferExpr(expr.value, env, errors, typeInfo);
+    let valType = inferExpr(expr.value, env, errors, typeInfo);
 
     if (expr.type) {
+        valType = coerceExpectedFloat(expr.value, valType, expr.type, env, typeInfo);
         checkExpectedType(valType, expr.type, expr.id, env, errors);
         return expr.type;
     }
@@ -712,13 +870,32 @@ function inferMatch(
     typeInfo: TypedModuleInfo,
 ): TypeExpr {
     const targetType = inferExpr(expr.target, env, errors, typeInfo);
-    let resultType: TypeExpr | null = null;
+    const armTypes: TypeExpr[] = [];
 
     for (const arm of expr.arms) {
         const armEnv = env.child();
         inferPattern(arm.pattern, targetType, armEnv, env, errors);
-        const bodyType = inferExprList(arm.body, armEnv, errors, typeInfo);
+        armTypes.push(inferExprList(arm.body, armEnv, errors, typeInfo));
+    }
 
+    // Bidirectional whole-number Float literal coercion across match arms
+    const hasFloatArm = armTypes.some((t) => !isUnknown(t) && isFloatType(t, env));
+    if (hasFloatArm) {
+        for (let i = 0; i < expr.arms.length; i++) {
+            const arm = expr.arms[i]!;
+            const t = armTypes[i]!;
+            if (!isUnknown(t) && isIntType(t, env) && arm.body.length > 0) {
+                if (coerceWholeNumberToFloat(arm.body[arm.body.length - 1]!, typeInfo)) {
+                    armTypes[i] = FLOAT_TYPE;
+                }
+            }
+        }
+    }
+
+    let resultType: TypeExpr | null = null;
+    for (let i = 0; i < expr.arms.length; i++) {
+        const arm = expr.arms[i]!;
+        const bodyType = armTypes[i]!;
         if (resultType === null) {
             resultType = bodyType;
         } else if (!isUnknown(resultType) && !isUnknown(bodyType)) {
@@ -812,10 +989,24 @@ function inferArray(
         return { kind: "array", element: UNKNOWN_TYPE };
     }
 
-    const firstType = inferExpr(expr.elements[0]!, env, errors, typeInfo);
+    const elemTypes = expr.elements.map((el) => inferExpr(el, env, errors, typeInfo));
 
+    // Bidirectional whole-number Float literal coercion for mixed Float arrays (e.g. [0, 1.5, 2])
+    const hasFloatElem = elemTypes.some((t) => !isUnknown(t) && isFloatType(t, env));
+    if (hasFloatElem) {
+        for (let i = 0; i < expr.elements.length; i++) {
+            const t = elemTypes[i]!;
+            if (!isUnknown(t) && isIntType(t, env)) {
+                if (coerceWholeNumberToFloat(expr.elements[i]!, typeInfo)) {
+                    elemTypes[i] = FLOAT_TYPE;
+                }
+            }
+        }
+    }
+
+    const firstType = elemTypes[0]!;
     for (let i = 1; i < expr.elements.length; i++) {
-        const elType = inferExpr(expr.elements[i]!, env, errors, typeInfo);
+        const elType = elemTypes[i]!;
         if (!isUnknown(firstType) && !isUnknown(elType)) {
             if (!typesEqual(firstType, elType, env)) {
                 errors.push(typeMismatch(expr.elements[i]!.id, firstType, elType));
@@ -896,7 +1087,8 @@ function inferRecordExpr(
             continue;
         }
 
-        const valType = inferExpr(fieldInit.value, env, errors, typeInfo);
+        let valType = inferExpr(fieldInit.value, env, errors, typeInfo);
+        valType = coerceExpectedFloat(fieldInit.value, valType, fieldDef.type, env, typeInfo);
         checkExpectedType(valType, fieldDef.type, expr.id, env, errors);
     }
 
@@ -967,7 +1159,8 @@ function inferEnumConstructor(
             inferExpr(fieldInit.value, env, errors, typeInfo);
             continue;
         }
-        const valType = inferExpr(fieldInit.value, env, errors, typeInfo);
+        let valType = inferExpr(fieldInit.value, env, errors, typeInfo);
+        valType = coerceExpectedFloat(fieldInit.value, valType, fieldDef.type, env, typeInfo);
         checkExpectedType(valType, fieldDef.type, expr.id, env, errors);
     }
 
@@ -1085,7 +1278,16 @@ function inferLambdaWithContext(
         }
     }
 
-    const bodyType = inferExprList(expr.body, lamEnv, errors, typeInfo);
+    let bodyType = inferExprList(expr.body, lamEnv, errors, typeInfo);
+    if (expr.body.length > 0 && !isUnknown(expectedType.returnType)) {
+        bodyType = coerceExpectedFloat(
+            expr.body[expr.body.length - 1]!,
+            bodyType,
+            expectedType.returnType,
+            lamEnv,
+            typeInfo,
+        );
+    }
     const effects = collectLambdaEffects(expr.body, lamEnv);
     return {
         kind: "fn_type",
