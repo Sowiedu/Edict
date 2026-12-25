@@ -1,0 +1,197 @@
+{
+  "project": "edict-lang",
+  "flows": [
+    {
+      "id": "F1",
+      "name": "Shipped library pipeline: check, verifyVerdictIntegrity, compile via dist/compiler.wasm, runDirect",
+      "critical": true,
+      "door": "Dynamic ESM import of shipped dist/index.js package entry point",
+      "real_input": "Mission Control OPCON readiness calculator with integer division, print IO, and Z3-verified pre/post contracts",
+      "effect": "Tamper-evident VerificationVerdict authenticates genuine AST and rejects mutated AST; compiled WASM runs via runDirect emitting exact stdout 'OPCON-3 READY' and returnValue 80",
+      "tests": [
+        {
+          "id": "tests/e2e/shipped-build-flows.test.ts::F1: dist/index.js checks, verifies verdict integrity, compiles via dist/compiler.wasm, and executes via runDirect",
+          "file": "tests/e2e/shipped-build-flows.test.ts"
+        }
+      ],
+      "attestations": {
+        "uses_users_door": true,
+        "uses_users_door_note": "Dynamically imports dist/index.js public package entry point and calls check, verifyVerdictIntegrity, compile, and runDirect",
+        "runs_shipped_build": true,
+        "runs_shipped_build_note": "Executes built dist/index.js with default self-hosted Stage 2 dist/compiler.wasm backend (verified via isSelfHostedCompilerAvailable)",
+        "reads_effect_back": true,
+        "reads_effect_back_note": "Reads back verdict integrity check on original and tampered ASTs, WASM magic bytes, exact stdout string, and numeric returnValue from WebAssembly execution"
+      },
+      "standin_exclusions": [],
+      "toy_data_exclusions": []
+    },
+    {
+      "id": "F2",
+      "name": "Shipped MCP stdio server JSON-RPC workflow: initialize, edict_schema, edict_check, edict_compile, edict_run",
+      "critical": true,
+      "door": "Spawned child process `node dist/mcp/server.js` speaking newline-delimited MCP JSON-RPC 2.0 over stdin/stdout",
+      "real_input": "Warehouse pallet dispatch module printing 'DISPATCH-742 CLEARED' and summing 518 + 224",
+      "effect": "Real child process returns MCP serverInfo, minimal JSON schema with tokenEstimate, semantic check pass, valid base64 WASM starting with AGFzbQ, and execution output 'DISPATCH-742 CLEARED' with returnValue 742",
+      "tests": [
+        {
+          "id": "tests/e2e/shipped-build-flows.test.ts::F2: spawned node dist/mcp/server.js speaks stdio JSON-RPC for schema, check, compile, and run",
+          "file": "tests/e2e/shipped-build-flows.test.ts"
+        }
+      ],
+      "attestations": {
+        "uses_users_door": true,
+        "uses_users_door_note": "Spawns `node dist/mcp/server.js` as a separate OS process and communicates exclusively over stdin/stdout MCP JSON-RPC frames",
+        "runs_shipped_build": true,
+        "runs_shipped_build_note": "Runs the compiled bin entry point dist/mcp/server.js directly via Node",
+        "reads_effect_back": true,
+        "reads_effect_back_note": "Parses JSON-RPC responses from child stdout for initialize, edict_schema, edict_check, edict_compile, and edict_run including stdout and returnValue"
+      },
+      "standin_exclusions": [],
+      "toy_data_exclusions": []
+    },
+    {
+      "id": "F3",
+      "name": "Zero-import multi-export pure WASM library with generated zero-dependency TypeScript bridge",
+      "critical": true,
+      "door": "Shipped dist/index.js check(), compile(), and generateTsBridge() consumed via real tsc compilation and WebAssembly.Instance",
+      "real_input": "Pure logistics_manifest module defining CargoManifest record, ClearanceStatus tagged enum, and 3 exported functions handling strings, records, enums, booleans, and integers",
+      "effect": "Compiled WASM has zero host imports (WebAssembly.Module.imports length 0), instantiates with empty {}, generated TS bridge has zero external imports, compiles under strict tsc, and returns exact strings, enum variants, and integers",
+      "tests": [
+        {
+          "id": "tests/e2e/shipped-build-flows.test.ts::F3: multi-export zero-import pure string+enum+record WASM library runs through compiled TS bridge",
+          "file": "tests/e2e/shipped-build-flows.test.ts"
+        }
+      ],
+      "attestations": {
+        "uses_users_door": true,
+        "uses_users_door_note": "Imports dist/index.js, compiles generated TypeScript bridge with real tsc --strict, and invokes exported bridge methods directly",
+        "runs_shipped_build": true,
+        "runs_shipped_build_note": "Runs dist/index.js check/compile/generateTsBridge and instantiates emitted WASM directly with WebAssembly.Instance(mod, {})",
+        "reads_effect_back": true,
+        "reads_effect_back_note": "Asserts WebAssembly.Module.imports(mod).length === 0 and reads back marshaled strings, enum variants, and integer results from live WASM calls"
+      },
+      "standin_exclusions": [],
+      "toy_data_exclusions": []
+    },
+    {
+      "id": "F4",
+      "name": "Contract, RecordDef invariant, termination soundness, and Stage 2 fail-closed enforcement",
+      "critical": true,
+      "door": "Shipped dist/index.js check() and checkAndCompileWithSelfHosted()",
+      "real_input": "Violated 3-param OPCON panel alert contract, violated OpconSitrep RecordDef invariant, non-terminating total:true telemetry poller, and nonlinear kinetic energy contract",
+      "effect": "check() rejects all three invalid modules with structured contract_failure/record_invariant_violation/termination_not_proven errors and concrete counterexamples; Stage 2 checkAndCompileWithSelfHosted() fails closed (ok: false) on violated and unprovable contracts",
+      "tests": [
+        {
+          "id": "tests/e2e/shipped-build-flows.test.ts::F4: check() rejects violated multi-param contract, RecordDef invariant, non-terminating total fn, and Stage 2 fails closed",
+          "file": "tests/e2e/shipped-build-flows.test.ts"
+        }
+      ],
+      "attestations": {
+        "uses_users_door": true,
+        "uses_users_door_note": "Calls exported check() and checkAndCompileWithSelfHosted() from shipped dist/index.js",
+        "runs_shipped_build": true,
+        "runs_shipped_build_note": "Runs shipped dist/index.js Z3/invariant/termination verifiers and shipped dist/compiler.wasm Stage 2 self-hosted checker",
+        "reads_effect_back": true,
+        "reads_effect_back_note": "Reads structured error codes, failing function/record/invariant identifiers, and concrete counterexample assignments back from check() and Stage 2 results"
+      },
+      "standin_exclusions": [],
+      "toy_data_exclusions": []
+    },
+    {
+      "id": "F5",
+      "name": "Proof-guided bounds-check elimination and 100,000-push COW tail-recursive loop without OOM",
+      "critical": true,
+      "door": "Shipped dist/index.js check(), compile({ provenSafeNodes, emitWat: true }), compile(), and runDirect()",
+      "real_input": "Sensor window array_get guarded by 0 <= slot && slot < array_length(samples) precondition, plus 100,000-iteration tail-recursive array_push telemetry ring builder",
+      "effect": "check() proves array_get safe (provenSafeNodes.size >= 1), WAT omits call $array_get and uses direct i32.load offset=4 returning 1035, and 100,000-push COW TCO loop completes in real WASM returning 100000 without OOM",
+      "tests": [
+        {
+          "id": "tests/e2e/shipped-build-flows.test.ts::F5: bounds-check elimination removes array_get call in WAT and 100,000-push COW TCO loop succeeds without OOM",
+          "file": "tests/e2e/shipped-build-flows.test.ts"
+        }
+      ],
+      "attestations": {
+        "uses_users_door": true,
+        "uses_users_door_note": "Calls dist/index.js check(), compile(), and runDirect() end-to-end",
+        "runs_shipped_build": true,
+        "runs_shipped_build_note": "Runs shipped dist/index.js bounds analysis, WAT/WASM codegen, and dist/compiler.wasm COW TCO compilation",
+        "reads_effect_back": true,
+        "reads_effect_back_note": "Inspects provenSafeNodes set, emitted WAT text for absence of call $array_get, and live WASM execution returnValues (1035 and 100000)"
+      },
+      "standin_exclusions": [],
+      "toy_data_exclusions": []
+    },
+    {
+      "id": "F6",
+      "name": "Compact zero-ID AST expansion, surgical patching, incrementalCheck, and direct Stage 2 compilation",
+      "critical": false,
+      "door": "Shipped dist/index.js expandCompact(), check(), applyPatches(), incrementalCheck(), compileWithSelfHosted(), and runDirect()",
+      "real_input": "Compact zero-ID freight_tariff module patched from 450 to 620 cents with an untouched audit_checksum function",
+      "effect": "Auto-assigned node IDs expand and pass check(), surgical patch modifies base_tariff_cents, incrementalCheck rechecks base_tariff_cents and main while skipping audit_checksum, and Stage 2 compiled WASM returns 695",
+      "tests": [
+        {
+          "id": "tests/e2e/shipped-build-flows.test.ts::F6: compact zero-ID AST expands, checks, patches surgically, runs incrementalCheck, and compiles with Stage 2",
+          "file": "tests/e2e/shipped-build-flows.test.ts"
+        }
+      ],
+      "attestations": {
+        "uses_users_door": true,
+        "uses_users_door_note": "Calls dist/index.js expandCompact, check, applyPatches, incrementalCheck, compileWithSelfHosted, and runDirect in sequence",
+        "runs_shipped_build": true,
+        "runs_shipped_build_note": "Executes shipped dist/index.js pipeline and compiles directly through shipped dist/compiler.wasm",
+        "reads_effect_back": true,
+        "reads_effect_back_note": "Reads auto_ IDs, incrementalCheck rechecked/skipped function lists, and patched WASM runtime returnValue 695"
+      },
+      "standin_exclusions": [],
+      "toy_data_exclusions": []
+    },
+    {
+      "id": "F7",
+      "name": "Self-hosted compiler fixed point: dist/compiler.wasm compiles bootstrap/compiler.edict.json to byte-for-byte identical Stage 3",
+      "critical": true,
+      "door": "Shipped dist/compiler.wasm binary executed via shipped dist/index.js runDirect() over bootstrap/compiler.edict.json",
+      "real_input": "Full self-hosted compiler AST bootstrap/compiler.edict.json written to a real temp sandbox directory",
+      "effect": "Stage 2 dist/compiler.wasm exits 0 with returnValue 0 and emits base64 Stage 3 WASM whose bytes are byte-for-byte identical to dist/compiler.wasm and pass WebAssembly.compile",
+      "tests": [
+        {
+          "id": "tests/e2e/shipped-build-flows.test.ts::F7: shipped dist/compiler.wasm compiles bootstrap/compiler.edict.json to byte-for-byte identical Stage 3 binary",
+          "file": "tests/e2e/shipped-build-flows.test.ts"
+        }
+      ],
+      "attestations": {
+        "uses_users_door": true,
+        "uses_users_door_note": "Loads shipped dist/compiler.wasm from disk and feeds bootstrap/compiler.edict.json through a real sandbox directory via runDirect",
+        "runs_shipped_build": true,
+        "runs_shipped_build_note": "Executes the exact shipped dist/compiler.wasm binary built by npm run build",
+        "reads_effect_back": true,
+        "reads_effect_back_note": "Decodes emitted Stage 3 WASM bytes, checks Buffer.compare(stage2, stage3) === 0, and validates Stage 3 with WebAssembly.compile"
+      },
+      "standin_exclusions": [],
+      "toy_data_exclusions": []
+    },
+    {
+      "id": "F8",
+      "name": "Browser bundle (dist/browser.bundle.js) zero node: imports & checkBrowser(), plus QuickJS sandbox (dist/edict-quickjs-check.js)",
+      "critical": false,
+      "door": "Direct ESM import of shipped dist/browser.bundle.js and QuickJS-WASM execution of shipped dist/edict-quickjs-check.js via dist/quickjs/index.js",
+      "real_input": "Satcom signal_margin_db valid AST, type-mismatch AST, and pure-function IO effect-violation AST",
+      "effect": "dist/browser.bundle.js has zero top-level node: imports and synchronously accepts valid AST / rejects type_mismatch; QuickJS-WASM evaluates dist/edict-quickjs-check.js and accepts valid AST / rejects effect_in_pure",
+      "tests": [
+        {
+          "id": "tests/e2e/shipped-build-flows.test.ts::F8: shipped dist/browser.bundle.js has zero node: imports & runs checkBrowser(), and dist/edict-quickjs-check.js runs inside QuickJS",
+          "file": "tests/e2e/shipped-build-flows.test.ts"
+        }
+      ],
+      "attestations": {
+        "uses_users_door": true,
+        "uses_users_door_note": "Imports shipped dist/browser.bundle.js directly and loads shipped dist/edict-quickjs-check.js via shipped dist/quickjs/index.js EdictQuickJS.create",
+        "runs_shipped_build": true,
+        "runs_shipped_build_note": "Executes esbuild-bundled dist/browser.bundle.js and IIFE dist/edict-quickjs-check.js inside a real QuickJS-WASM runtime",
+        "reads_effect_back": true,
+        "reads_effect_back_note": "Reads bundle source for zero node: imports, synchronous checkBrowser() results, and QuickJS-WASM check() pass and structured effect_in_pure failure"
+      },
+      "standin_exclusions": [],
+      "toy_data_exclusions": []
+    }
+  ]
+}

@@ -1,0 +1,180 @@
+{
+  "flows": {
+    "F1": {
+      "breaks": [
+        {
+          "name": "Bypass tamper-evident verdict hash verification",
+          "target": "dist/contracts/verdict.js:517",
+          "mutation": "Replaced computeModuleContentHash(module) === verdict.contentHash with return true",
+          "test_id": "tests/e2e/shipped-build-flows.test.ts::F1: dist/index.js checks, verifies verdict integrity, compiles via dist/compiler.wasm, and executes via runDirect",
+          "failed_under_break": true,
+          "failure_excerpt": "AssertionError: expected true to be false // Object.is equality | - Expected | + Received | - false",
+          "passed_after_revert": true
+        },
+        {
+          "name": "Drop stdout capture in runDirect",
+          "target": "dist/codegen/runner.js:350",
+          "mutation": "Returned empty string instead of state.outputParts.join('') in runDirect result",
+          "test_id": "tests/e2e/shipped-build-flows.test.ts::F1: dist/index.js checks, verifies verdict integrity, compiles via dist/compiler.wasm, and executes via runDirect",
+          "failed_under_break": true,
+          "failure_excerpt": "AssertionError: expected '' to be 'OPCON-3 READY' // Object.is equality | - Expected | + Received | - OPCON-3 READY",
+          "passed_after_revert": true
+        }
+      ]
+    },
+    "F2": {
+      "breaks": [
+        {
+          "name": "Truncate base64 WASM payload in MCP edict_compile handler",
+          "target": "dist/mcp/handlers/pipeline.js:48",
+          "mutation": "Stripped leading 4 base64 characters from handleCompile wasm output",
+          "test_id": "tests/e2e/shipped-build-flows.test.ts::F2: spawned node dist/mcp/server.js speaks stdio JSON-RPC for schema, check, compile, and run",
+          "failed_under_break": true,
+          "failure_excerpt": "AssertionError: expected false to be true // Object.is equality | - Expected | + Received | - true",
+          "passed_after_revert": true
+        },
+        {
+          "name": "Corrupt returnValue in MCP edict_run handler",
+          "target": "dist/mcp/handlers/pipeline.js:91",
+          "mutation": "Incremented result.returnValue by 1 inside handleRun response",
+          "test_id": "tests/e2e/shipped-build-flows.test.ts::F2: spawned node dist/mcp/server.js speaks stdio JSON-RPC for schema, check, compile, and run",
+          "failed_under_break": true,
+          "failure_excerpt": "AssertionError: expected 743 to be 742 // Object.is equality | - Expected | + Received | - 742",
+          "passed_after_revert": true
+        }
+      ]
+    },
+    "F3": {
+      "breaks": [
+        {
+          "name": "Inject external edict-lang import into generated TypeScript bridge",
+          "target": "dist/codegen/ts-bridge.js:814",
+          "mutation": "Prepended import { runtime } from \"edict-lang\"; to generateTsBridge output",
+          "test_id": "tests/e2e/shipped-build-flows.test.ts::F3: multi-export zero-import pure string+enum+record WASM library runs through compiled TS bridge",
+          "failed_under_break": true,
+          "failure_excerpt": "AssertionError: expected 'import { runtime } from \"edict-lang\";…' not to match /^\\s*import\\s+/m | - Expected: | /^\\s*import\\s+/m | + Received:",
+          "passed_after_revert": true
+        },
+        {
+          "name": "Corrupt zero-field enum variant tag decoding in generated TypeScript bridge",
+          "target": "dist/codegen/ts-bridge.js:525",
+          "mutation": "Replaced emitted enum variant tag with \"CORRUPTED\" in generateTsBridge decoder",
+          "test_id": "tests/e2e/shipped-build-flows.test.ts::F3: multi-export zero-import pure string+enum+record WASM library runs through compiled TS bridge",
+          "failed_under_break": true,
+          "failure_excerpt": "Error: Command failed: /Users/patrickprobst/.gui-cloudroom/plugins/environment-git-worktree/host-data/worktrees/thr_9g6bratx3z-1/Edict/node_modules/.bin/tsc --strict --noUnusedLocals --noUnusedParameters --noUncheckedIndexedAccess --target ES2022 --module ESNext --lib ES2022,DOM --outDir /var/folders/53/j2hnkn396nqc48cb_3zb8m8r0000gn/T/edict-f3-bridge-xiRuh1 /var/folders/53/j2hnkn396nqc48cb_3zb8m8",
+          "passed_after_revert": true
+        }
+      ]
+    },
+    "F4": {
+      "breaks": [
+        {
+          "name": "Bypass RecordDef invariant verification in check pipeline",
+          "target": "dist/contracts/record-invariants.js:437",
+          "mutation": "Early-returned [] from verifyRecordInvariants(module)",
+          "test_id": "tests/e2e/shipped-build-flows.test.ts::F4: check() rejects violated multi-param contract, RecordDef invariant, non-terminating total fn, and Stage 2 fails closed",
+          "failed_under_break": true,
+          "failure_excerpt": "AssertionError: expected true to be false // Object.is equality | - Expected | + Received | - false",
+          "passed_after_revert": true
+        },
+        {
+          "name": "Bypass static termination verification for total functions",
+          "target": "dist/contracts/termination.js:600",
+          "mutation": "Early-returned { errors: [], totalFunctions: [] } from verifyTermination(module)",
+          "test_id": "tests/e2e/shipped-build-flows.test.ts::F4: check() rejects violated multi-param contract, RecordDef invariant, non-terminating total fn, and Stage 2 fails closed",
+          "failed_under_break": true,
+          "failure_excerpt": "AssertionError: expected true to be false // Object.is equality | - Expected | + Received | - false",
+          "passed_after_revert": true
+        }
+      ]
+    },
+    "F5": {
+      "breaks": [
+        {
+          "name": "Disable proven-safe array bounds analysis",
+          "target": "dist/contracts/proven-safe.js:39",
+          "mutation": "Early-returned empty provenArrayGetIds Set from analyzeProvenSafeChecks(module)",
+          "test_id": "tests/e2e/shipped-build-flows.test.ts::F5: bounds-check elimination removes array_get call in WAT and 100,000-push COW TCO loop succeeds without OOM",
+          "failed_under_break": true,
+          "failure_excerpt": "AssertionError: expected 0 to be greater than or equal to 1 | ❯ tests/e2e/shipped-build-flows.test.ts:776:50 | 774|         expect(bceChecked.ok, JSON.stringify(bceChecked.errors)).toBe(… | 775|         expect(bceChecked.provenSafeNodes).toBeDefined();",
+          "passed_after_revert": true
+        },
+        {
+          "name": "Ignore provenSafeNodes during IR codegen so runtime array_get call stays emitted",
+          "target": "dist/codegen/codegen.js:238",
+          "mutation": "Passed empty Set instead of options?.provenSafeNodes into CompilationContext",
+          "test_id": "tests/e2e/shipped-build-flows.test.ts::F5: bounds-check elimination removes array_get call in WAT and 100,000-push COW TCO loop succeeds without OOM",
+          "failed_under_break": true,
+          "failure_excerpt": "AssertionError: expected '(module\\n  (type $t0 (func (param i32…' not to contain 'call $array_get' | - Expected | + Received | - call $array_get",
+          "passed_after_revert": true
+        }
+      ]
+    },
+    "F6": {
+      "breaks": [
+        {
+          "name": "Turn applyPatches into a silent no-op clone",
+          "target": "dist/patch/apply.js:21",
+          "mutation": "Early-returned { ok: true, ast: structuredClone(ast), errors: [] } from applyPatches",
+          "test_id": "tests/e2e/shipped-build-flows.test.ts::F6: compact zero-ID AST expands, checks, patches surgically, runs incrementalCheck, and compiles with Stage 2",
+          "failed_under_break": true,
+          "failure_excerpt": "AssertionError: expected [] to include 'base_tariff_cents' | ❯ tests/e2e/shipped-build-flows.test.ts:902:32 | 900|         const incr = await edict.incrementalCheck(initialCheck.module!… | 901|         expect(incr.ok, JSON.stringify(incr.errors)).toBe(true);",
+          "passed_after_revert": true
+        },
+        {
+          "name": "Drop transitive dependent propagation in incrementalCheck",
+          "target": "dist/incremental/check.js:236",
+          "mutation": "Replaced transitiveDependents(depGraph, changedNames) with new Set(changedNames) on cached incrementalCheck path",
+          "test_id": "tests/e2e/shipped-build-flows.test.ts::F6: compact zero-ID AST expands, checks, patches surgically, runs incrementalCheck, and compiles with Stage 2",
+          "failed_under_break": true,
+          "failure_excerpt": "AssertionError: expected [ 'base_tariff_cents' ] to include 'main' | ❯ tests/e2e/shipped-build-flows.test.ts:903:32 | 901|         expect(incr.ok, JSON.stringify(incr.errors)).toBe(true); | 902|         expect(incr.rechecked).toContain(\"base_tariff_cents\");",
+          "passed_after_revert": true
+        }
+      ]
+    },
+    "F7": {
+      "breaks": [
+        {
+          "name": "Append 4-byte WASM custom section to dist/compiler.wasm breaking Stage 2 === Stage 3 fixed point",
+          "target": "dist/compiler.wasm:EOF",
+          "mutation": "Appended valid 4-byte WASM custom section [0x00, 0x02, 0x01, 0x61] to shipped dist/compiler.wasm",
+          "test_id": "tests/e2e/shipped-build-flows.test.ts::F7: shipped dist/compiler.wasm compiles bootstrap/compiler.edict.json to byte-for-byte identical Stage 3 binary",
+          "failed_under_break": true,
+          "failure_excerpt": "AssertionError: expected 109027 to be 109031 // Object.is equality | - Expected | + Received | - 109031",
+          "passed_after_revert": true
+        },
+        {
+          "name": "Break sandboxed readFile in NodeHostAdapter preventing Stage 2 from loading compiler.edict.json",
+          "target": "dist/codegen/node-host-adapter.js:118",
+          "mutation": "Returned { ok: false, error: \"file_read_sabotaged\" } inside NodeHostAdapter.readFile",
+          "test_id": "tests/e2e/shipped-build-flows.test.ts::F7: shipped dist/compiler.wasm compiles bootstrap/compiler.edict.json to byte-for-byte identical Stage 3 binary",
+          "failed_under_break": true,
+          "failure_excerpt": "AssertionError: {\"error\":\"io_error\",\"detail\":\"file_read_sabotaged\"}: expected 1 to be +0 // Object.is equality | - Expected | + Received | - 0",
+          "passed_after_revert": true
+        }
+      ]
+    },
+    "F8": {
+      "breaks": [
+        {
+          "name": "Inject top-level node:fs import into dist/browser.bundle.js",
+          "target": "dist/browser.bundle.js:1",
+          "mutation": "Prepended top-level import \"node:fs\"; to shipped dist/browser.bundle.js",
+          "test_id": "tests/e2e/shipped-build-flows.test.ts::F8: shipped dist/browser.bundle.js has zero node: imports & runs checkBrowser(), and dist/edict-quickjs-check.js runs inside QuickJS",
+          "failed_under_break": true,
+          "failure_excerpt": "AssertionError: expected [ 'import \"node:fs\";' ] to deeply equal [] | - Expected | + Received | - []",
+          "passed_after_revert": true
+        },
+        {
+          "name": "Skip effect checking inside shipped dist/edict-quickjs-check.js",
+          "target": "dist/edict-quickjs-check.js:10836",
+          "mutation": "Replaced effectCheck(module, typeInfo) call with empty errors/diagnostics inside QuickJS bundle",
+          "test_id": "tests/e2e/shipped-build-flows.test.ts::F8: shipped dist/browser.bundle.js has zero node: imports & runs checkBrowser(), and dist/edict-quickjs-check.js runs inside QuickJS",
+          "failed_under_break": true,
+          "failure_excerpt": "AssertionError: expected true to be false // Object.is equality | - Expected | + Received | - false",
+          "passed_after_revert": true
+        }
+      ]
+    }
+  }
+}
