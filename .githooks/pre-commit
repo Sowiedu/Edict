@@ -13,5 +13,8 @@ for f in README.md CONTRIBUTING.md AGENTS.md ROADMAP.md FEATURE_SPEC.md llms.txt
   git diff --quiet -- "$f" 2>/dev/null || git add "$f"
 done
 
+# Fast language-generality guard (no proving-ground leaks, locked builtin/AST surface)
+npx tsx scripts/check-language-generality.ts || exit 1
+
 # Fast type check (catches most issues without a full build)
 npm run typecheck || exit 1

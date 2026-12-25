@@ -1,0 +1,23 @@
+{
+  "edict-language-generality": {
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ../scripts/hooks/language-generality-hook.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ../scripts/hooks/language-generality-hook.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}
