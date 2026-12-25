@@ -138,22 +138,24 @@ export function wrapExpr(e: Expr, sort: Sort): any {
     };
 
     if (sort === "Int" || sort === "Real") {
-        wrapped.add = (other: any) => wrapExpr(
-            { tag: "binop", op: "add", left: e, right: unwrap(other), sort },
-            sort,
-        );
-        wrapped.sub = (other: any) => wrapExpr(
-            { tag: "binop", op: "sub", left: e, right: unwrap(other), sort },
-            sort,
-        );
-        wrapped.mul = (other: any) => wrapExpr(
-            { tag: "binop", op: "mul", left: e, right: unwrap(other), sort },
-            sort,
-        );
-        wrapped.div = (other: any) => wrapExpr(
-            { tag: "binop", op: "div", left: e, right: unwrap(other), sort },
-            sort,
-        );
+        const promote = (other: any): Sort =>
+            (sort === "Real" || other?.sort?.name?.() === "Real") ? "Real" : sort;
+        wrapped.add = (other: any) => {
+            const s = promote(other);
+            return wrapExpr({ tag: "binop", op: "add", left: e, right: unwrap(other), sort: s }, s);
+        };
+        wrapped.sub = (other: any) => {
+            const s = promote(other);
+            return wrapExpr({ tag: "binop", op: "sub", left: e, right: unwrap(other), sort: s }, s);
+        };
+        wrapped.mul = (other: any) => {
+            const s = promote(other);
+            return wrapExpr({ tag: "binop", op: "mul", left: e, right: unwrap(other), sort: s }, s);
+        };
+        wrapped.div = (other: any) => {
+            const s = promote(other);
+            return wrapExpr({ tag: "binop", op: "div", left: e, right: unwrap(other), sort: s }, s);
+        };
         if (sort === "Int") {
             wrapped.mod = (other: any) => wrapExpr(
                 { tag: "binop", op: "mod", left: e, right: unwrap(other), sort: "Int" },

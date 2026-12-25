@@ -561,12 +561,18 @@ function translateQuantifier(
     if (expr.kind === "forall") {
         // ∀ variable ∈ [from, to) → body
         // Encoded as: ForAll([variable], range => body)
-        if (!ctx.ForAll) return null; // Built-in solver lacks quantifier support
+        if (!ctx.ForAll) {
+            tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "forall" });
+            return null;
+        }
         return ctx.ForAll([boundVar], ctx.Implies(rangeConstraint, bodyZ3));
     } else {
         // ∃ variable ∈ [from, to) ∧ body
         // Encoded as: Exists([variable], range ∧ body)
-        if (!ctx.Exists) return null; // Built-in solver lacks quantifier support
+        if (!ctx.Exists) {
+            tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "exists" });
+            return null;
+        }
         return ctx.Exists([boundVar], ctx.And(rangeConstraint, bodyZ3));
     }
 }

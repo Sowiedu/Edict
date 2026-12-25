@@ -23,6 +23,7 @@ import {
     type AnalysisDiagnostic,
 } from "../errors/structured-errors.js";
 import { getZ3 } from "./z3-context.js";
+import { createSoundBuiltinSolver } from "./solver/sound-solver.js";
 import { walkExpression } from "../ast/walk.js";
 import {
     createParamVariables,
@@ -160,45 +161,70 @@ export async function contractVerify(
         }
     }
 
-    // If everything was cached, return immediately (no worker needed)
+    // If everything was cached, return immediately (no solver needed)
     if (uncachedWork.length === 0) {
         return { errors, diagnostics, cacheStats: { hits: cacheHits, misses: cacheMisses } };
     }
 
-    // Run uncached verifications — either in worker or directly
-    let freshResults: VerifyFunctionResult;
-    if (useWorker) {
-        freshResults = await verifyInWorker(module, uncachedWork);
-    } else {
-        freshResults = await verifyDirect(module, uncachedWork);
+    // Tier 1: Try the synchronous 100%-sound built-in solver first (< 1ms, zero Z3 load).
+    // Any work item that hits "unknown" (verification_timeout), undecidable Z3-only
+    // constructs (quantifiers/arrays), or semantic assertions falls back to Tier 2 (Z3).
+    const soundCtx = createSoundBuiltinSolver();
+    const z3FallbackWork: UncachedWork[] = [];
+
+    for (const work of uncachedWork) {
+        const needsZ3Semantic = work.phase === "post" && work.fn.contracts.some(c => c.semantic !== undefined);
+        if (needsZ3Semantic || fnUsesQuantifiers(work.fn, work.phase === "callsite" ? functionDefs : undefined)) {
+            z3FallbackWork.push(work);
+            continue;
+        }
+
+        const fastRes = work.phase === "post"
+            ? verifyFunctionSync(soundCtx, work.fn, module)
+            : verifyCallSitePreconditionsSync(soundCtx, work.fn, functionDefs, module);
+
+        const needsZ3 = fastRes.errors.some(
+            e => e.error === "verification_timeout" || e.error === "undecidable_predicate",
+        );
+
+        if (needsZ3) {
+            z3FallbackWork.push(work);
+        } else {
+            // Tier 1 decided with 100% soundness (either proven UNSAT or verified SAT counterexample)
+            errors.push(...fastRes.errors);
+            diagnostics.push(...fastRes.diagnostics);
+            if (fastRes.errors.length === 0) {
+                verificationCache.set(work.hash, { errors: [], diagnostics: [...fastRes.diagnostics] });
+            }
+        }
     }
 
-    // Map fresh results back to cache entries
-    // We send the whole module to the worker, so we need to re-hash to
-    // match up worker results. Since the worker verifies everything, we
-    // store results per-function from the batch.
-    // For simplicity, the worker returns flat errors/diagnostics — we
-    // merge them and cache the per-function results via a second pass.
-    errors.push(...freshResults.errors);
-    diagnostics.push(...freshResults.diagnostics);
+    // Tier 2: Run only remaining hard/Z3-only work in persistent warm Z3 worker (or direct)
+    if (z3FallbackWork.length > 0) {
+        let freshResults: VerifyFunctionResult;
+        if (useWorker) {
+            freshResults = await verifyInWorker(module, z3FallbackWork);
+        } else {
+            freshResults = await verifyDirect(module, z3FallbackWork);
+        }
 
-    // Cache proven results: for each uncached function, if the fresh results
-    // contain no errors for that function, cache it as proven.
-    // Error types use different field names: contract_failure/verification_timeout
-    // use `functionName`, while precondition_not_met uses `callerName`.
-    for (const work of uncachedWork) {
-        const fnName = work.fn.name;
-        const fnErrors = freshResults.errors.filter(e => {
-            const rec = e as unknown as Record<string, unknown>;
-            if ("functionName" in rec && rec.functionName === fnName) return true;
-            if ("callerName" in rec && rec.callerName === fnName) return true;
-            return false;
-        });
-        const fnDiags = freshResults.diagnostics.filter(d =>
-            d.functionName === fnName,
-        );
-        if (fnErrors.length === 0) {
-            verificationCache.set(work.hash, { errors: [], diagnostics: [...fnDiags] });
+        errors.push(...freshResults.errors);
+        diagnostics.push(...freshResults.diagnostics);
+
+        for (const work of z3FallbackWork) {
+            const fnName = work.fn.name;
+            const fnErrors = freshResults.errors.filter(e => {
+                const rec = e as unknown as Record<string, unknown>;
+                if ("functionName" in rec && rec.functionName === fnName) return true;
+                if ("callerName" in rec && rec.callerName === fnName) return true;
+                return false;
+            });
+            const fnDiags = freshResults.diagnostics.filter(d =>
+                d.functionName === fnName,
+            );
+            if (fnErrors.length === 0) {
+                verificationCache.set(work.hash, { errors: [], diagnostics: [...fnDiags] });
+            }
         }
     }
 
@@ -238,102 +264,125 @@ async function verifyDirect(
     return { errors, diagnostics };
 }
 
+// ---------------------------------------------------------------------------
+// Persistent Warm Z3 Worker Pool (Tier 2 Fallback)
+// ---------------------------------------------------------------------------
+// Instead of spawning a fresh Node Worker and re-initializing Z3 WASM (~150-600ms)
+// on every cache miss, keep one lazy persistent Z3 worker alive (unref'd when idle
+// so Node exits cleanly). Recreated automatically if a request times out or crashes.
+
+interface PendingWorkerReq {
+    resolve: (result: VerifyFunctionResult) => void;
+    timer: ReturnType<typeof setTimeout>;
+}
+
+let persistentWorker: Worker | null = null;
+let nextWorkerReqId = 1;
+const pendingWorkerReqs = new Map<number, PendingWorkerReq>();
+
+function dropPersistentWorker(): void {
+    const w = persistentWorker;
+    persistentWorker = null;
+    if (w) {
+        w.terminate().catch(() => {});
+    }
+}
+
+function getPersistentWorker(): Worker {
+    if (persistentWorker) return persistentWorker;
+
+    const verifyModuleUrl = import.meta.url;
+    const isDevMode = verifyModuleUrl.endsWith(".ts");
+
+    const workerScript = `
+        import { workerData, parentPort } from "node:worker_threads";
+
+        const url = workerData.verifyModuleUrl;
+        if (url.endsWith(".ts")) {
+            const { register } = await import("tsx/esm/api");
+            register();
+        }
+        const mod = await import(url);
+
+        parentPort.on("message", async (req) => {
+            try {
+                const result = await mod.contractVerifyWorkerEntry(req.module, req.workItems);
+                parentPort.postMessage({ id: req.id, type: "result", data: result });
+            } catch (e) {
+                parentPort.postMessage({
+                    id: req.id,
+                    type: "error",
+                    message: e instanceof Error ? e.message : String(e),
+                });
+            }
+        });
+    `;
+
+    const worker = new Worker(workerScript, {
+        eval: true,
+        workerData: { verifyModuleUrl },
+        ...(isDevMode ? { execArgv: ["--import", "tsx"] } : {}),
+    });
+
+    worker.on("message", (msg: { id?: number; type: string; data?: VerifyFunctionResult; message?: string }) => {
+        if (msg.id === undefined) return;
+        const req = pendingWorkerReqs.get(msg.id);
+        if (!req) return;
+        pendingWorkerReqs.delete(msg.id);
+        clearTimeout(req.timer);
+        if (pendingWorkerReqs.size === 0) worker.unref();
+        if (msg.type === "result" && msg.data) {
+            req.resolve(msg.data);
+        } else {
+            req.resolve({ errors: [], diagnostics: [] });
+        }
+    });
+
+    const failAllPending = () => {
+        if (persistentWorker === worker) persistentWorker = null;
+        for (const [id, req] of pendingWorkerReqs) {
+            pendingWorkerReqs.delete(id);
+            clearTimeout(req.timer);
+            req.resolve({ errors: [], diagnostics: [] });
+        }
+    };
+
+    worker.on("error", failAllPending);
+    worker.on("exit", failAllPending);
+
+    persistentWorker = worker;
+    return worker;
+}
+
 /**
- * Run contract verification in a worker thread.
- * The worker initialises its own Z3 context and runs only the
- * uncached verifications. Returns serializable results.
+ * Run contract verification in the persistent warm Z3 worker thread.
+ * Initializes Z3 once per process and reuses it across calls.
  */
 async function verifyInWorker(
     module: EdictModule,
     uncachedWork: { fn: FunctionDef; hash: string; phase: "post" | "callsite" }[],
 ): Promise<VerifyFunctionResult> {
-    const verifyModuleUrl = import.meta.url;
-
-    // Serialize the uncached work items: fn names + phases
-    // (the full FunctionDef is already in the module)
     const workItems = uncachedWork.map(w => ({
         fnName: w.fn.name,
         phase: w.phase,
     }));
 
+    const worker = getPersistentWorker();
+    worker.ref();
+    const id = nextWorkerReqId++;
+
     return new Promise<VerifyFunctionResult>((resolve) => {
-        let timer: ReturnType<typeof setTimeout> | null = null;
-        let settled = false;
-
-        const workerScript = `
-            import { workerData, parentPort } from "node:worker_threads";
-
-            const url = workerData.verifyModuleUrl;
-
-            // In dev/vitest (.ts files), register tsx ESM loader
-            if (url.endsWith(".ts")) {
-                const { register } = await import("tsx/esm/api");
-                register();
-            }
-
-            try {
-                const mod = await import(url);
-                const result = await mod.contractVerifyWorkerEntry(
-                    workerData.module,
-                    workerData.workItems,
-                );
-                parentPort.postMessage({ type: "result", data: result });
-            } catch (e) {
-                parentPort.postMessage({
-                    type: "error",
-                    message: e instanceof Error ? e.message : String(e),
-                });
-            }
-        `;
-
-        // Only register tsx ESM loader when running from TypeScript source (dev/vitest).
-        // In production (.js), tsx is not needed and may not be installed.
-        const isDevMode = verifyModuleUrl.endsWith(".ts");
-
-        const worker = new Worker(workerScript, {
-            eval: true,
-            workerData: { module, verifyModuleUrl, workItems },
-            ...(isDevMode ? { execArgv: ["--import", "tsx"] } : {}),
-        });
-
-        function settle(result: VerifyFunctionResult): void {
-            if (settled) return;
-            settled = true;
-            if (timer) clearTimeout(timer);
-            resolve(result);
-        }
-
-        // Timeout — kill the worker
-        timer = setTimeout(() => {
-            worker.terminate().then(() => {
-                // Return timeout errors for all pending work
-                settle({
-                    errors: [verificationTimeout("worker", "worker", "<worker>", WORKER_TIMEOUT_MS)],
-                    diagnostics: [],
-                });
+        const timer = setTimeout(() => {
+            pendingWorkerReqs.delete(id);
+            dropPersistentWorker();
+            resolve({
+                errors: [verificationTimeout("worker", "worker", "<worker>", WORKER_TIMEOUT_MS)],
+                diagnostics: [],
             });
         }, WORKER_TIMEOUT_MS);
 
-        worker.on("message", (msg: { type: string; data?: VerifyFunctionResult; message?: string }) => {
-            if (msg.type === "result" && msg.data) {
-                settle(msg.data);
-            } else if (msg.type === "error") {
-                settle({
-                    errors: [],
-                    diagnostics: [],
-                });
-            }
-        });
-
-        worker.on("error", () => {
-            settle({ errors: [], diagnostics: [] });
-        });
-
-        worker.on("exit", (code) => {
-            if (code !== 0) {
-                settle({ errors: [], diagnostics: [] });
-            }
-        });
+        pendingWorkerReqs.set(id, { resolve, timer });
+        worker.postMessage({ id, module, workItems });
     });
 }
 
@@ -1164,4 +1213,29 @@ function flushTranslationErrors(
         errors.push(undecidablePredicate(nodeId, te.contractId, te.functionName, te.unsupportedNodeKind));
     }
     tctx.errors = [];
+}
+
+/** Check if a function's contracts or body contain forall/exists quantifiers (which require Z3). */
+function fnUsesQuantifiers(fn: FunctionDef, calleeLookup?: Map<string, FunctionDef>): boolean {
+    let found = false;
+    const checkExpr = (expr: Expression | undefined) => {
+        if (!expr || found) return;
+        walkExpression(expr, {
+            enter(node) {
+                if (node.kind === "forall" || node.kind === "exists") {
+                    found = true;
+                } else if (calleeLookup && node.kind === "call" && node.fn.kind === "ident") {
+                    const callee = calleeLookup.get(node.fn.name);
+                    if (callee) {
+                        for (const c of callee.contracts) {
+                            if (c.kind === "pre" && c.condition) checkExpr(c.condition);
+                        }
+                    }
+                }
+            },
+        });
+    };
+    for (const c of fn.contracts) checkExpr(c.condition);
+    for (const e of fn.body) checkExpr(e);
+    return found;
 }
