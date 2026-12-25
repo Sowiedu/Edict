@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.24.0](https://github.com/Sowiedu/Edict/compare/v1.23.3...v1.24.0) (2026-12-25)
+
+
+### Features
+
+* **bootstrap:** add self-hosted Edict compiler with fixed-point verification ([94a9db0](https://github.com/Sowiedu/Edict/commit/94a9db0c375d42a8d869d53fa0eeb0c1f062f7e9))
+* **builtins:** add structured json, map, bytes, bitwise, and char builtins ([a1a84c6](https://github.com/Sowiedu/Edict/commit/a1a84c6287a03be20608c41e98c0a32c473af232))
+* **codegen:** add dynamic memory growth, self-TCO, and string value equality ([2a0f20c](https://github.com/Sowiedu/Edict/commit/2a0f20c8759eebfc934222ec1f5d66d165f2872f))
+
 ## [1.23.3](https://github.com/Sowiedu/Edict/compare/v1.23.2...v1.23.3) (2026-12-16)
 
 
