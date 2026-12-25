@@ -30,6 +30,7 @@ import {
 } from "./types.js";
 import { compileIRExpr, irExprWasmType } from "./compile-ir-expr.js";
 import { ARRAY_MAGIC } from "./wasm-runtime-builtins.js";
+import { i64Load, i64Store, typeExprToScalarKind } from "./wasm-array64-builtins.js";
 
 
 // =============================================================================
@@ -68,6 +69,9 @@ export function compileIRRecord(
         const valueExpr = compileIRExpr(fieldInit.value, cc, ctx);
         if (fieldLayout.wasmType === binaryen.f64) {
             stores.push(mod.f64.store(fieldLayout.offset, 0,
+                mod.local.get(ptrIndex, binaryen.i32), valueExpr));
+        } else if (fieldLayout.wasmType === binaryen.i64) {
+            stores.push(i64Store(mod, fieldLayout.offset, 0,
                 mod.local.get(ptrIndex, binaryen.i32), valueExpr));
         } else {
             stores.push(mod.i32.store(fieldLayout.offset, 0,
@@ -111,6 +115,8 @@ export function compileIRTuple(
         const valType = irExprWasmType(el);
         if (valType === binaryen.f64) {
             stores.push(mod.f64.store(offset, 0, ptrExpr, valWasm));
+        } else if (valType === binaryen.i64) {
+            stores.push(i64Store(mod, offset, 0, ptrExpr, valWasm));
         } else {
             stores.push(mod.i32.store(offset, 0, ptrExpr, valWasm));
         }
@@ -168,6 +174,9 @@ export function compileIREnumConstructor(
         if (fieldLayout.wasmType === binaryen.f64) {
             stores.push(mod.f64.store(fieldLayout.offset, 0,
                 mod.local.get(ptrIndex, binaryen.i32), valueExpr));
+        } else if (fieldLayout.wasmType === binaryen.i64) {
+            stores.push(i64Store(mod, fieldLayout.offset, 0,
+                mod.local.get(ptrIndex, binaryen.i32), valueExpr));
         } else {
             stores.push(mod.i32.store(fieldLayout.offset, 0,
                 mod.local.get(ptrIndex, binaryen.i32), valueExpr));
@@ -213,6 +222,8 @@ export function compileIRAccess(
 
         if (wasmType === binaryen.f64) {
             return mod.f64.load(offset, 0, ptrExpr);
+        } else if (wasmType === binaryen.i64) {
+            return i64Load(mod, offset, 0, ptrExpr);
         } else {
             return mod.i32.load(offset, 0, ptrExpr);
         }
@@ -240,6 +251,8 @@ export function compileIRAccess(
 
     if (fieldLayout.wasmType === binaryen.f64) {
         return mod.f64.load(fieldLayout.offset, 0, ptrExpr);
+    } else if (fieldLayout.wasmType === binaryen.i64) {
+        return i64Load(mod, fieldLayout.offset, 0, ptrExpr);
     } else {
         return mod.i32.load(fieldLayout.offset, 0, ptrExpr);
     }
@@ -261,9 +274,15 @@ export function compileIRArray(
     //   base + 0 : ARRAY_MAGIC
     //   base + 4 : capacity (= elements.length)
     //   ptr  + 0 : length   (= base + 8)
-    //   ptr  + 4 : elem0, elem1, ...
+    //   ptr  + 4 : elem0, elem1, ... (4-byte slots for i32, 8-byte slots for f64/i64)
+    const elemType = expr.resolvedType.kind === "array" ? expr.resolvedType.element : undefined;
+    const elemKind = elemType
+        ? typeExprToScalarKind(elemType)
+        : (elements.length > 0 ? typeExprToScalarKind(elements[0]!.resolvedType) : "i32");
+    const isF64 = elemKind === "f64";
+    const isI64 = elemKind === "i64";
     const headerSize = 4;
-    const elemSize = 4;
+    const elemSize = (isF64 || isI64) ? 8 : 4;
     const totalSize = 12 + elements.length * elemSize;
 
     const baseIndex = ctx.addLocal(`__array_base_${expr.sourceId}`, binaryen.i32);
@@ -296,15 +315,41 @@ export function compileIRArray(
 
     const stores: binaryen.ExpressionRef[] = [];
     for (let i = 0; i < elements.length; i++) {
-        const valueExpr = compileIRExpr(elements[i]!, cc, ctx);
-        stores.push(
-            mod.i32.store(
-                headerSize + i * elemSize,
-                0,
-                mod.local.get(ptrIndex, binaryen.i32),
-                valueExpr,
-            ),
-        );
+        const el = elements[i]!;
+        let valueExpr = compileIRExpr(el, cc, ctx);
+        if (isF64 && irExprWasmType(el) === binaryen.i32) {
+            valueExpr = mod.f64.convert_s.i32(valueExpr);
+        }
+        const offset = headerSize + i * elemSize;
+        if (isF64) {
+            stores.push(
+                mod.f64.store(
+                    offset,
+                    0,
+                    mod.local.get(ptrIndex, binaryen.i32),
+                    valueExpr,
+                ),
+            );
+        } else if (isI64) {
+            stores.push(
+                i64Store(
+                    mod,
+                    offset,
+                    0,
+                    mod.local.get(ptrIndex, binaryen.i32),
+                    valueExpr,
+                ),
+            );
+        } else {
+            stores.push(
+                mod.i32.store(
+                    offset,
+                    0,
+                    mod.local.get(ptrIndex, binaryen.i32),
+                    valueExpr,
+                ),
+            );
+        }
     }
 
     return mod.block(null, [
