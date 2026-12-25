@@ -56,6 +56,9 @@ export type StructuredError =
     | UndecidablePredicateError
     | PreconditionNotMetError
     | InvalidSemanticAssertionError
+    | TerminationNotProvenError
+    | RecordInvariantViolationError
+    | ContractVerificationUnsupportedError
     // Patch errors
     | PatchNodeNotFoundError
     | PatchInvalidFieldError
@@ -600,6 +603,29 @@ export interface InvalidSemanticAssertionError {
     validAssertions: readonly string[];
 }
 
+export interface TerminationNotProvenError {
+    error: "termination_not_proven";
+    nodeId: string;
+    functionName: string;
+    reason: string;
+}
+
+export interface RecordInvariantViolationError {
+    error: "record_invariant_violation";
+    nodeId: string;
+    recordName: string;
+    invariantId: string;
+    counterexample: Record<string, unknown>;
+}
+
+export interface ContractVerificationUnsupportedError {
+    error: "contract_verification_unsupported";
+    nodeId: string;
+    contractId: string;
+    functionName: string;
+    reason: string;
+}
+
 // =============================================================================
 // Phase 4 error constructors
 // =============================================================================
@@ -653,6 +679,35 @@ export function invalidSemanticAssertion(
     validAssertions: readonly string[],
 ): InvalidSemanticAssertionError {
     return { error: "invalid_semantic_assertion", nodeId, contractId, received, validAssertions };
+}
+
+/** Emit when a function marked `total: true` cannot be statically proven to terminate. */
+export function terminationNotProven(
+    nodeId: string,
+    functionName: string,
+    reason: string,
+): TerminationNotProvenError {
+    return { error: "termination_not_proven", nodeId, functionName, reason };
+}
+
+/** Emit when a record construction expression violates a record-level type invariant. */
+export function recordInvariantViolation(
+    nodeId: string,
+    recordName: string,
+    invariantId: string,
+    counterexample: Record<string, unknown>,
+): RecordInvariantViolationError {
+    return { error: "record_invariant_violation", nodeId, recordName, invariantId, counterexample };
+}
+
+/** Emit when a contract cannot be verified because it uses an unsupported parameter or construct. */
+export function contractVerificationUnsupported(
+    nodeId: string,
+    contractId: string,
+    functionName: string,
+    reason: string,
+): ContractVerificationUnsupportedError {
+    return { error: "contract_verification_unsupported", nodeId, contractId, functionName, reason };
 }
 
 // =============================================================================

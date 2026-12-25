@@ -43,7 +43,17 @@
             ],
             "effects": ["io"],
             "returnType": { "kind": "basic", "name": "Int" },
-            "contracts": [],
+            "contracts": [
+                {
+                    "kind": "pre",
+                    "id": "pre-amt-positive",
+                    "condition": {
+                        "kind": "binop", "id": "cmp-amt-gt0", "op": ">",
+                        "left":  { "kind": "ident", "id": "id-amt-pre", "name": "amt" },
+                        "right": { "kind": "literal", "id": "lit-0-amt-pre", "value": 0 }
+                    }
+                }
+            ],
             "approval": {
                 "required": true,
                 "scope": "per_call",

@@ -23,12 +23,19 @@ import {
     toolCallNoRetry,
     toolCallNoTimeout,
     unsupportedContainer,
+    vacuousContract,
     type LintWarning,
     type SuggestedSplit,
 } from "./warnings.js";
 import { walkExpression } from "../ast/walk.js";
 import type { TypeExpr } from "../ast/types.js";
 import { BUILTIN_FUNCTIONS } from "../builtins/builtins.js";
+import { createSoundBuiltinSolver } from "../contracts/solver/sound-solver.js";
+import {
+    createParamVariables,
+    translateExpr,
+    type TranslationContext,
+} from "../contracts/translate.js";
 
 // Re-export for convenience
 export type { LintWarning } from "./warnings.js";
@@ -65,6 +72,7 @@ export function lint(module: EdictModule): LintWarning[] {
     checkApprovalOnIo(module, warnings);
     checkToolCallWarnings(module, warnings);
     checkMonomorphicContainers(module, warnings);
+    checkVacuousContracts(module, warnings);
 
     return warnings;
 }
@@ -994,6 +1002,71 @@ function checkMonomorphicContainers(module: EdictModule, warnings: LintWarning[]
                     }
                 }
                 break;
+        }
+    }
+}
+
+// =============================================================================
+// Vacuous contracts — contradictory / unsatisfiable preconditions
+// =============================================================================
+
+/**
+ * Check functions whose preconditions form an unsatisfiable conjunction
+ * (e.g., `pre: false`, or `pre: x > 10` combined with `pre: x < 5`).
+ *
+ * Uses the synchronous, 100% sound Tier 1 built-in solver so any warning
+ * is guaranteed to be a genuine contradiction (zero false positives) and
+ * runs in sub-millisecond time without loading Z3.
+ */
+function checkVacuousContracts(module: EdictModule, warnings: LintWarning[]): void {
+    const ctx = createSoundBuiltinSolver();
+
+    for (const def of module.definitions) {
+        if (def.kind !== "fn") continue;
+
+        const preContracts = def.contracts.filter(
+            c => c.kind === "pre" && c.condition !== undefined,
+        );
+        if (preContracts.length === 0) continue;
+
+        const tctx: TranslationContext = {
+            ctx,
+            variables: new Map(),
+            errors: [],
+            module,
+        };
+        createParamVariables(tctx, def.params);
+
+        const translatedPres: { id: string; expr: unknown }[] = [];
+        for (const pre of preContracts) {
+            const z3Pre = translateExpr(tctx, pre.condition!, pre.id, def.name);
+            tctx.errors = [];
+            if (z3Pre !== null) {
+                translatedPres.push({ id: pre.id, expr: z3Pre });
+            }
+        }
+        if (translatedPres.length === 0) continue;
+
+        const solver = new ctx.Solver();
+        if (tctx.paramConstraints) {
+            for (const pc of tctx.paramConstraints) {
+                solver.add(pc);
+            }
+        }
+
+        const addedIds: string[] = [];
+        for (const item of translatedPres) {
+            try {
+                solver.add(item.expr);
+                addedIds.push(item.id);
+            } catch {
+                // Non-boolean condition — ignore so we never emit false positives
+            }
+        }
+        if (addedIds.length === 0) continue;
+
+        if (solver.checkSync!() === "unsat") {
+            warnings.push(vacuousContract(def.id, def.name, addedIds));
         }
     }
 }

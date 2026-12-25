@@ -192,6 +192,8 @@ export interface FunctionDef {
     blame?: BlameAnnotation;
     /** Whether this function is exported from the compiled WASM module. */
     export?: boolean;
+    /** Whether this function is required to be statically proven total (terminating). */
+    total?: boolean;
     body: Expression[];
 }
 
@@ -246,6 +248,8 @@ export interface RecordDef {
     id: string;
     name: string;
     fields: RecordField[];
+    /** Optional record-level type invariants checked at every record construction site. */
+    invariants?: Contract[];
     blame?: BlameAnnotation;
 }
 
