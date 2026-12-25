@@ -11,7 +11,13 @@
 import {
     ERROR_REGISTRY,
     deriveFieldsFromSample,
+    type ErrorRegistryEntry,
 } from "./error-registry.js";
+import {
+    terminationNotProven,
+    recordInvariantViolation,
+    contractVerificationUnsupported,
+} from "./structured-errors.js";
 
 // =============================================================================
 // Types
@@ -240,6 +246,97 @@ const ERROR_EXAMPLES: Record<string, ExamplePair> = {
             { kind: "fn", id: "fn-002", name: "main", params: [{ kind: "param", id: "p-003", name: "x", type: { kind: "basic", name: "Int" } }], effects: ["pure"], returnType: { kind: "basic", name: "Int" }, contracts: [], body: [{ kind: "call", id: "call-001", fn: { kind: "ident", id: "id-div-002", name: "divide" }, args: [{ kind: "ident", id: "id-x", name: "x" }, { kind: "literal", id: "lit-001", value: 1 }] }] },
         ] },
     },
+    termination_not_proven: {
+        cause: {
+            ast: {
+                kind: "module", id: "mod-term-001", name: "test", imports: [],
+                definitions: [{
+                    kind: "fn", id: "fn-loop-001", name: "loop",
+                    params: [{ kind: "param", id: "p-n-001", name: "n", type: { kind: "basic", name: "Int" } }],
+                    effects: ["pure"], returnType: { kind: "basic", name: "Int" }, total: true, contracts: [],
+                    body: [{ kind: "call", id: "call-loop-001", fn: { kind: "ident", id: "id-loop-001", name: "loop" }, args: [{ kind: "ident", id: "id-n-001", name: "n" }] }],
+                }],
+            },
+        },
+        fix: {
+            ast: {
+                kind: "module", id: "mod-term-001", name: "test", imports: [],
+                definitions: [{
+                    kind: "fn", id: "fn-loop-001", name: "loop",
+                    params: [{ kind: "param", id: "p-n-001", name: "n", type: { kind: "basic", name: "Int" } }],
+                    effects: ["pure"], returnType: { kind: "basic", name: "Int" }, total: true, contracts: [],
+                    body: [{
+                        kind: "if", id: "if-001",
+                        condition: { kind: "binop", id: "cmp-001", op: "<=", left: { kind: "ident", id: "id-n-001", name: "n" }, right: { kind: "literal", id: "lit-0", value: 0 } },
+                        then: [{ kind: "literal", id: "lit-ret", value: 0 }],
+                        else: [{ kind: "call", id: "call-loop-001", fn: { kind: "ident", id: "id-loop-001", name: "loop" }, args: [{ kind: "binop", id: "sub-001", op: "-", left: { kind: "ident", id: "id-n-002", name: "n" }, right: { kind: "literal", id: "lit-1", value: 1 } }] }],
+                    }],
+                }],
+            },
+        },
+    },
+    record_invariant_violation: {
+        cause: {
+            ast: {
+                kind: "module", id: "mod-inv-001", name: "test", imports: [],
+                definitions: [
+                    {
+                        kind: "record", id: "rec-even-001", name: "Even",
+                        fields: [{ kind: "field", id: "fld-n-001", name: "n", type: { kind: "basic", name: "Int" } }],
+                        invariants: [{ kind: "post", id: "inv-even-001", condition: { kind: "binop", id: "eq-001", op: "==", left: { kind: "binop", id: "mod-001", op: "%", left: { kind: "ident", id: "id-n-inv", name: "n" }, right: { kind: "literal", id: "lit-2", value: 2 } }, right: { kind: "literal", id: "lit-0", value: 0 } } }],
+                    },
+                    {
+                        kind: "fn", id: "fn-main-001", name: "main", params: [], effects: ["pure"],
+                        returnType: { kind: "named", name: "Even" }, contracts: [],
+                        body: [{ kind: "record_expr", id: "re-001", name: "Even", fields: [{ kind: "field_init", name: "n", value: { kind: "literal", id: "lit-3", value: 3 } }] }],
+                    },
+                ],
+            },
+        },
+        fix: {
+            ast: {
+                kind: "module", id: "mod-inv-001", name: "test", imports: [],
+                definitions: [
+                    {
+                        kind: "record", id: "rec-even-001", name: "Even",
+                        fields: [{ kind: "field", id: "fld-n-001", name: "n", type: { kind: "basic", name: "Int" } }],
+                        invariants: [{ kind: "post", id: "inv-even-001", condition: { kind: "binop", id: "eq-001", op: "==", left: { kind: "binop", id: "mod-001", op: "%", left: { kind: "ident", id: "id-n-inv", name: "n" }, right: { kind: "literal", id: "lit-2", value: 2 } }, right: { kind: "literal", id: "lit-0", value: 0 } } }],
+                    },
+                    {
+                        kind: "fn", id: "fn-main-001", name: "main", params: [], effects: ["pure"],
+                        returnType: { kind: "named", name: "Even" }, contracts: [],
+                        body: [{ kind: "record_expr", id: "re-001", name: "Even", fields: [{ kind: "field_init", name: "n", value: { kind: "literal", id: "lit-4", value: 4 } }] }],
+                    },
+                ],
+            },
+        },
+    },
+    contract_verification_unsupported: {
+        cause: {
+            ast: {
+                kind: "module", id: "mod-unsup-001", name: "test", imports: [],
+                definitions: [{
+                    kind: "fn", id: "fn-f-001", name: "f",
+                    params: [{ kind: "param", id: "p-arr-001", name: "xs", type: { kind: "array", element: { kind: "basic", name: "Int" } } }],
+                    effects: ["pure"], returnType: { kind: "basic", name: "Int" },
+                    contracts: [{ kind: "post", id: "post-001", condition: { kind: "binop", id: "cmp-001", op: ">=", left: { kind: "ident", id: "id-r", name: "result" }, right: { kind: "literal", id: "lit-0", value: 0 } } }],
+                    body: [{ kind: "literal", id: "lit-ret", value: 1 }],
+                }],
+            },
+        },
+        fix: {
+            ast: {
+                kind: "module", id: "mod-unsup-001", name: "test", imports: [],
+                definitions: [{
+                    kind: "fn", id: "fn-f-001", name: "f",
+                    params: [{ kind: "param", id: "p-n-001", name: "n", type: { kind: "basic", name: "Int" } }],
+                    effects: ["pure"], returnType: { kind: "basic", name: "Int" },
+                    contracts: [{ kind: "post", id: "post-001", condition: { kind: "binop", id: "cmp-001", op: ">=", left: { kind: "ident", id: "id-r", name: "result" }, right: { kind: "literal", id: "lit-0", value: 0 } } }],
+                    body: [{ kind: "literal", id: "lit-ret", value: 1 }],
+                }],
+            },
+        },
+    },
 
     // =========================================================================
     // Phase 5 — Codegen
@@ -299,6 +396,10 @@ const ERROR_EXAMPLES: Record<string, ExamplePair> = {
     approval_missing_on_io: {
         cause: { kind: "module", id: "mod-001", name: "test", imports: [], definitions: [{ kind: "fn", id: "fn-001", name: "sender", params: [], effects: ["io"], returnType: { kind: "basic", name: "Int" }, contracts: [], body: [{ kind: "literal", id: "lit-001", value: 1 }] }] },
         fix: { kind: "module", id: "mod-001", name: "test", imports: [], definitions: [{ kind: "fn", id: "fn-001", name: "sender", params: [], effects: ["io"], returnType: { kind: "basic", name: "Int" }, contracts: [], approval: { required: true, scope: "per_call", reason: "send_data" }, body: [{ kind: "literal", id: "lit-001", value: 1 }] }] },
+    },
+    vacuous_contract: {
+        cause: { kind: "module", id: "mod-001", name: "test", imports: [], definitions: [{ kind: "fn", id: "fn-001", name: "f", params: [{ kind: "param", id: "p-001", name: "x", type: { kind: "basic", name: "Int" } }], effects: ["pure"], returnType: { kind: "basic", name: "Int" }, contracts: [{ kind: "pre", id: "pre-1", condition: { kind: "binop", id: "cmp-1", op: ">", left: { kind: "ident", id: "id-x1", name: "x" }, right: { kind: "literal", id: "lit-10", value: 10 } } }, { kind: "pre", id: "pre-2", condition: { kind: "binop", id: "cmp-2", op: "<", left: { kind: "ident", id: "id-x2", name: "x" }, right: { kind: "literal", id: "lit-5", value: 5 } } }], body: [{ kind: "ident", id: "id-x3", name: "x" }] }] },
+        fix: { kind: "module", id: "mod-001", name: "test", imports: [], definitions: [{ kind: "fn", id: "fn-001", name: "f", params: [{ kind: "param", id: "p-001", name: "x", type: { kind: "basic", name: "Int" } }], effects: ["pure"], returnType: { kind: "basic", name: "Int" }, contracts: [{ kind: "pre", id: "pre-1", condition: { kind: "binop", id: "cmp-1", op: ">", left: { kind: "ident", id: "id-x1", name: "x" }, right: { kind: "literal", id: "lit-5", value: 5 } } }], body: [{ kind: "ident", id: "id-x3", name: "x" }] }] },
     },
 
     // =========================================================================
@@ -457,6 +558,25 @@ const LINT_WARNINGS: LintMeta[] = [
     { type: "empty_body",         stage: "lint", fields: [{ name: "nodeId", type: "string" }, { name: "functionName", type: "string" }] },
     { type: "redundant_effect",   stage: "lint", fields: [{ name: "nodeId", type: "string" }, { name: "functionName", type: "string" }, { name: "redundantEffects", type: "Effect[]" }, { name: "requiredEffects", type: "Effect[]" }, { name: "suggestion", type: "FixSuggestion?" }] },
     { type: "approval_missing_on_io", stage: "lint", fields: [{ name: "nodeId", type: "string" }, { name: "functionName", type: "string" }, { name: "effects", type: "Effect[]" }] },
+    { type: "vacuous_contract", stage: "lint", fields: [{ name: "nodeId", type: "string" }, { name: "functionName", type: "string" }, { name: "contractIds", type: "string[]" }] },
+];
+
+const EXTRA_ERROR_ENTRIES: ErrorRegistryEntry[] = [
+    {
+        type: "termination_not_proven",
+        stage: "contract_verifier",
+        make: () => terminationNotProven("fn-001", "loop", "no_decreasing_measure"),
+    },
+    {
+        type: "record_invariant_violation",
+        stage: "contract_verifier",
+        make: () => recordInvariantViolation("rec-001", "Even", "inv-001", { n: "3" }),
+    },
+    {
+        type: "contract_verification_unsupported",
+        stage: "contract_verifier",
+        make: () => contractVerificationUnsupported("fn-001", "post-001", "f", "unsupported_param"),
+    },
 ];
 
 // =============================================================================
@@ -469,12 +589,15 @@ const LINT_WARNINGS: LintMeta[] = [
  */
 export function buildErrorCatalog(): ErrorCatalog {
     const errors: ErrorCatalogEntry[] = [];
+    const seenTypes = new Set<string>();
 
     // Registry-derived entries (StructuredError types)
-    for (const entry of ERROR_REGISTRY) {
+    for (const entry of [...ERROR_REGISTRY, ...EXTRA_ERROR_ENTRIES]) {
+        if (seenTypes.has(entry.type)) continue;
         const examples = ERROR_EXAMPLES[entry.type];
         if (!examples) continue; // skip entries without examples
 
+        seenTypes.add(entry.type);
         errors.push({
             type: entry.type,
             pipeline_stage: entry.stage,

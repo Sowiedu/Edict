@@ -42,6 +42,9 @@ const ALL_ERROR_TYPES = [
     "verification_timeout",
     "undecidable_predicate",
     "precondition_not_met",
+    "termination_not_proven",
+    "record_invariant_violation",
+    "contract_verification_unsupported",
     // Phase 5 — Codegen
     "wasm_validation_error",
     "missing_entry_point",
@@ -61,6 +64,7 @@ const ALL_ERROR_TYPES = [
     "empty_body",
     "redundant_effect",
     "approval_missing_on_io",
+    "vacuous_contract",
     // Multi-module errors
     "circular_import",
     "unresolved_module",

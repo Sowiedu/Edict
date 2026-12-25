@@ -215,6 +215,10 @@
           "description": "Whether this function is exported from the compiled WASM module.",
           "type": "boolean"
         },
+        "total": {
+          "description": "Whether this function is required to be statically proven total (terminating).",
+          "type": "boolean"
+        },
         "body": {
           "type": "array",
           "items": {
@@ -2022,6 +2026,13 @@
           "type": "array",
           "items": {
             "$ref": "#/definitions/RecordField"
+          }
+        },
+        "invariants": {
+          "description": "Optional record-level type invariants checked at every record construction site.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Contract"
           }
         },
         "blame": {

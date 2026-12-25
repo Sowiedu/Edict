@@ -28,7 +28,8 @@ export type LintWarning =
     | ApprovalMissingOnIoWarning
     | ToolCallNoRetryWarning
     | ToolCallNoTimeoutWarning
-    | UnsupportedContainerWarning;
+    | UnsupportedContainerWarning
+    | VacuousContractWarning;
 
 // =============================================================================
 // Individual warning types
@@ -173,6 +174,14 @@ export interface ToolCallNoTimeoutWarning {
     severity: "warning";
     nodeId: string;
     toolName: string;
+}
+
+export interface VacuousContractWarning {
+    warning: "vacuous_contract";
+    severity: "warning";
+    nodeId: string;
+    functionName: string;
+    contractIds: string[];
 }
 
 // =============================================================================
@@ -377,4 +386,19 @@ export function unsupportedContainer(
     };
     if (suggestion) w.suggestion = suggestion;
     return w;
+}
+
+/** Create a warning when a function's preconditions are contradictory (unsatisfiable), making postconditions vacuously true. */
+export function vacuousContract(
+    nodeId: string,
+    functionName: string,
+    contractIds: string[],
+): VacuousContractWarning {
+    return {
+        warning: "vacuous_contract",
+        severity: "warning",
+        nodeId,
+        functionName,
+        contractIds,
+    };
 }
