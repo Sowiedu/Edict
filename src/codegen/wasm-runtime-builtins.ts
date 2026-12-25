@@ -2485,6 +2485,2702 @@ export function generateMathRound(mod: binaryen.Module): void {
     generateF64ToI32Rounding(mod, "round");
 }
 
+// =============================================================================
+// Round 3 WASM-Native Builtins (Zero Host Imports)
+// =============================================================================
+
+/** Construct an i64.const expression from a signed JavaScript bigint. */
+function i64Const(mod: binaryen.Module, value: bigint): binaryen.ExpressionRef {
+    const low = Number(value & 0xFFFFFFFFn) | 0;
+    const high = Number((value >> 32n) & 0xFFFFFFFFn) | 0;
+    return mod.i64.const(low, high);
+}
+
+/** Allocate and populate a constant ASCII string `[len:i32][bytes...]` on the heap. */
+function emitAllocAsciiString(
+    mod: binaryen.Module,
+    ptrLocal: number,
+    text: string,
+): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    const stmts: binaryen.ExpressionRef[] = [
+        mod.local.set(ptrLocal, mod.call("__alloc", [mod.i32.const(4 + text.length)], i32)),
+        mod.i32.store(0, 0, mod.local.get(ptrLocal, i32), mod.i32.const(text.length)),
+    ];
+    for (let idx = 0; idx < text.length; idx++) {
+        stmts.push(
+            mod.i32.store8(4 + idx, 0, mod.local.get(ptrLocal, i32), mod.i32.const(text.charCodeAt(idx))),
+        );
+    }
+    return mod.block(null, stmts, binaryen.none);
+}
+
+/**
+ * Check if string `[len][bytes]` at `ptrLocal` (with length cached in `lenLocal`)
+ * equals a known ASCII literal string.
+ */
+function emitStrEqLiteral(
+    mod: binaryen.Module,
+    ptrLocal: number,
+    lenLocal: number,
+    literal: string,
+): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    let cond: binaryen.ExpressionRef = mod.i32.eq(mod.local.get(lenLocal, i32), mod.i32.const(literal.length));
+    for (let idx = 0; idx < literal.length; idx++) {
+        cond = mod.if(
+            cond,
+            mod.i32.eq(
+                mod.i32.load8_u(4 + idx, 0, mod.local.get(ptrLocal, i32)),
+                mod.i32.const(literal.charCodeAt(idx)),
+            ),
+            mod.i32.const(0),
+        );
+    }
+    return cond;
+}
+
+/** Write 3-byte ASCII short month ("Jan".."Dec") for 1-indexed `monthLocal` at `dstPtrExpr`. */
+function emitWriteShortMonth(
+    mod: binaryen.Module,
+    dstPtrLocal: number,
+    monthLocal: number,
+): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const write3 = (m: string): binaryen.ExpressionRef =>
+        mod.block(null, [
+            mod.i32.store8(0, 0, mod.local.get(dstPtrLocal, i32), mod.i32.const(m.charCodeAt(0))),
+            mod.i32.store8(1, 0, mod.local.get(dstPtrLocal, i32), mod.i32.const(m.charCodeAt(1))),
+            mod.i32.store8(2, 0, mod.local.get(dstPtrLocal, i32), mod.i32.const(m.charCodeAt(2))),
+        ], binaryen.none);
+
+    let chain: binaryen.ExpressionRef = write3(months[11]!);
+    for (let m = 11; m >= 1; m--) {
+        chain = mod.if(
+            mod.i32.eq(mod.local.get(monthLocal, i32), mod.i32.const(m)),
+            write3(months[m - 1]!),
+            chain,
+        );
+    }
+    return chain;
+}
+
+// =============================================================================
+// Round 3a: Numeric Casts (Zero Host Imports)
+// =============================================================================
+
+/**
+ * intToFloat(x: i32) -> f64
+ */
+export function generateIntToFloat(mod: binaryen.Module): void {
+    mod.addFunction(
+        "intToFloat",
+        binaryen.createType([binaryen.i32]),
+        binaryen.f64,
+        [],
+        mod.f64.convert_s.i32(mod.local.get(0, binaryen.i32)),
+    );
+}
+
+/**
+ * floatToInt(x: f64) -> i32
+ * Exact JS `(Math.trunc(x) | 0)` parity: NaN/±Infinity -> 0, truncates toward
+ * zero, wraps finite floats outside i32 range modulo 2^32 without trapping.
+ */
+export function generateFloatToInt(mod: binaryen.Module): void {
+    // Params: x=0 (f64); Locals: t=1 (f64), res=2 (i32)
+    const x = 0, t = 1, res = 2;
+    const i32 = binaryen.i32;
+    const f64 = binaryen.f64;
+
+    const body = mod.block(null, [
+        mod.local.set(res, mod.i32.const(0)),
+        mod.block("__fti_done", [
+            // NaN or ±Infinity: (x - x) != 0.0 -> return 0
+            mod.br(
+                "__fti_done",
+                mod.f64.ne(mod.f64.sub(mod.local.get(x, f64), mod.local.get(x, f64)), mod.f64.const(0.0)),
+            ),
+            mod.local.set(t, mod.f64.trunc(mod.local.get(x, f64))),
+            // Fast path: [-2^63, 2^63) fits in i64 without saturation distortion
+            mod.if(
+                mod.i32.and(
+                    mod.f64.ge(mod.local.get(t, f64), mod.f64.const(-9223372036854775808.0)),
+                    mod.f64.lt(mod.local.get(t, f64), mod.f64.const(9223372036854775808.0)),
+                ),
+                mod.block(null, [
+                    mod.local.set(res, mod.i32.wrap.i64(mod.i64.trunc_s_sat.f64(mod.local.get(t, f64)))),
+                    mod.br("__fti_done"),
+                ], binaryen.none),
+            ),
+            // Large finite floats |t| >= 2^63: reduce modulo 2^32
+            mod.local.set(
+                t,
+                mod.f64.sub(
+                    mod.local.get(t, f64),
+                    mod.f64.mul(
+                        mod.f64.trunc(mod.f64.div(mod.local.get(t, f64), mod.f64.const(4294967296.0))),
+                        mod.f64.const(4294967296.0),
+                    ),
+                ),
+            ),
+            mod.local.set(res, mod.i32.wrap.i64(mod.i64.trunc_s_sat.f64(mod.local.get(t, f64)))),
+        ], binaryen.none),
+        mod.local.get(res, i32),
+    ], i32);
+
+    mod.addFunction(
+        "floatToInt",
+        binaryen.createType([f64]),
+        i32,
+        [f64, i32],
+        body,
+    );
+}
+
+/**
+ * intToInt64(x: i32) -> i64
+ */
+export function generateIntToInt64(mod: binaryen.Module): void {
+    mod.addFunction(
+        "intToInt64",
+        binaryen.createType([binaryen.i32]),
+        binaryen.i64,
+        [],
+        mod.i64.extend_s.i32(mod.local.get(0, binaryen.i32)),
+    );
+}
+
+/**
+ * int64ToInt(x: i64) -> i32
+ */
+export function generateInt64ToInt(mod: binaryen.Module): void {
+    mod.addFunction(
+        "int64ToInt",
+        binaryen.createType([binaryen.i64]),
+        binaryen.i32,
+        [],
+        mod.i32.wrap.i64(mod.local.get(0, binaryen.i64)),
+    );
+}
+
+/**
+ * int64ToFloat(x: i64) -> f64
+ */
+export function generateInt64ToFloat(mod: binaryen.Module): void {
+    mod.addFunction(
+        "int64ToFloat",
+        binaryen.createType([binaryen.i64]),
+        binaryen.f64,
+        [],
+        mod.f64.convert_s.i64(mod.local.get(0, binaryen.i64)),
+    );
+}
+
+// =============================================================================
+// Round 3b: Math & Bitwise Builtins (Zero Host Imports)
+// =============================================================================
+
+/**
+ * sqrt(x: f64) -> f64
+ */
+export function generateMathSqrt(mod: binaryen.Module): void {
+    mod.addFunction(
+        "sqrt",
+        binaryen.createType([binaryen.f64]),
+        binaryen.f64,
+        [],
+        mod.f64.sqrt(mod.local.get(0, binaryen.f64)),
+    );
+}
+
+/**
+ * pow(base: i32, exp: i32) -> i32
+ * Binary integer exponentiation matching `(Math.pow(base, exp) | 0)` across
+ * positive, zero, and negative exponents.
+ */
+export function generateMathPow(mod: binaryen.Module): void {
+    // Params: base=0, exp=1; Locals: res=2, b=3, e=4
+    const base = 0, exp = 1, res = 2, b = 3, e = 4;
+    const i32 = binaryen.i32;
+
+    const body = mod.block(null, [
+        mod.local.set(res, mod.i32.const(1)),
+        mod.block("__pow_done", [
+            mod.br("__pow_done", mod.i32.eqz(mod.local.get(exp, i32))),
+            mod.if(
+                mod.i32.lt_s(mod.local.get(exp, i32), mod.i32.const(0)),
+                mod.block(null, [
+                    mod.if(
+                        mod.i32.eq(mod.local.get(base, i32), mod.i32.const(1)),
+                        mod.local.set(res, mod.i32.const(1)),
+                        mod.if(
+                            mod.i32.eq(mod.local.get(base, i32), mod.i32.const(-1)),
+                            mod.local.set(
+                                res,
+                                mod.if(
+                                    mod.i32.and(mod.local.get(exp, i32), mod.i32.const(1)),
+                                    mod.i32.const(-1),
+                                    mod.i32.const(1),
+                                ),
+                            ),
+                            mod.local.set(res, mod.i32.const(0)),
+                        ),
+                    ),
+                    mod.br("__pow_done"),
+                ], binaryen.none),
+            ),
+            mod.local.set(b, mod.local.get(base, i32)),
+            mod.local.set(e, mod.local.get(exp, i32)),
+            mod.loop("__pow_loop", mod.block(null, [
+                mod.if(
+                    mod.i32.and(mod.local.get(e, i32), mod.i32.const(1)),
+                    mod.local.set(res, mod.i32.mul(mod.local.get(res, i32), mod.local.get(b, i32))),
+                ),
+                mod.local.set(e, mod.i32.shr_u(mod.local.get(e, i32), mod.i32.const(1))),
+                mod.if(
+                    mod.i32.ne(mod.local.get(e, i32), mod.i32.const(0)),
+                    mod.block(null, [
+                        mod.local.set(b, mod.i32.mul(mod.local.get(b, i32), mod.local.get(b, i32))),
+                        mod.br("__pow_loop"),
+                    ], binaryen.none),
+                ),
+            ], binaryen.none)),
+        ], binaryen.none),
+        mod.local.get(res, i32),
+    ], i32);
+
+    mod.addFunction(
+        "pow",
+        binaryen.createType([i32, i32]),
+        i32,
+        [i32, i32, i32],
+        body,
+    );
+}
+
+/**
+ * bit_and(a: i32, b: i32) -> i32
+ */
+export function generateBitAnd(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    mod.addFunction(
+        "bit_and",
+        binaryen.createType([i32, i32]),
+        i32,
+        [],
+        mod.i32.and(mod.local.get(0, i32), mod.local.get(1, i32)),
+    );
+}
+
+/**
+ * bit_or(a: i32, b: i32) -> i32
+ */
+export function generateBitOr(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    mod.addFunction(
+        "bit_or",
+        binaryen.createType([i32, i32]),
+        i32,
+        [],
+        mod.i32.or(mod.local.get(0, i32), mod.local.get(1, i32)),
+    );
+}
+
+/**
+ * bit_xor(a: i32, b: i32) -> i32
+ */
+export function generateBitXor(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    mod.addFunction(
+        "bit_xor",
+        binaryen.createType([i32, i32]),
+        i32,
+        [],
+        mod.i32.xor(mod.local.get(0, i32), mod.local.get(1, i32)),
+    );
+}
+
+/**
+ * bit_not(a: i32) -> i32
+ */
+export function generateBitNot(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    mod.addFunction(
+        "bit_not",
+        binaryen.createType([i32]),
+        i32,
+        [],
+        mod.i32.xor(mod.local.get(0, i32), mod.i32.const(-1)),
+    );
+}
+
+/**
+ * bit_shl(a: i32, n: i32) -> i32
+ */
+export function generateBitShl(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    mod.addFunction(
+        "bit_shl",
+        binaryen.createType([i32, i32]),
+        i32,
+        [],
+        mod.i32.shl(mod.local.get(0, i32), mod.local.get(1, i32)),
+    );
+}
+
+/**
+ * bit_shr(a: i32, n: i32) -> i32
+ */
+export function generateBitShr(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    mod.addFunction(
+        "bit_shr",
+        binaryen.createType([i32, i32]),
+        i32,
+        [],
+        mod.i32.shr_s(mod.local.get(0, i32), mod.local.get(1, i32)),
+    );
+}
+
+/**
+ * bit_ushr(a: i32, n: i32) -> i32
+ */
+export function generateBitUshr(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    mod.addFunction(
+        "bit_ushr",
+        binaryen.createType([i32, i32]),
+        i32,
+        [],
+        mod.i32.shr_u(mod.local.get(0, i32), mod.local.get(1, i32)),
+    );
+}
+
+// =============================================================================
+// Round 3c: String & Formatting Builtins (Zero Host Imports)
+// =============================================================================
+
+/**
+ * int64ToString(x: i64) -> i32
+ * Signed 64-bit decimal formatting using negative-domain division/remainder
+ * so INT64_MIN (-9223372036854775808) never overflows.
+ */
+export function generateInt64ToString(mod: binaryen.Module): void {
+    // Params: x=0 (i64); Locals: isNeg=1 (i32), v=2 (i64), resPtr=3 (i32), pos=4 (i32), len=5 (i32)
+    const x = 0, isNeg = 1, v = 2, resPtr = 3, pos = 4, len = 5;
+    const i32 = binaryen.i32;
+    const i64 = binaryen.i64;
+
+    const body = mod.block(null, [
+        mod.local.set(isNeg, mod.i64.lt_s(mod.local.get(x, i64), i64Const(mod, 0n))),
+        mod.local.set(
+            v,
+            mod.if(
+                mod.i64.gt_s(mod.local.get(x, i64), i64Const(mod, 0n)),
+                mod.i64.sub(i64Const(mod, 0n), mod.local.get(x, i64)),
+                mod.local.get(x, i64),
+            ),
+        ),
+        // 4-byte length + max 20 bytes ("-9223372036854775808") = 24 bytes <= 28 bytes
+        mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(28)], i32)),
+        mod.local.set(pos, mod.i32.const(28)),
+        mod.loop("__i64s_loop", mod.block(null, [
+            mod.local.set(pos, mod.i32.sub(mod.local.get(pos, i32), mod.i32.const(1))),
+            mod.i32.store8(
+                0, 0,
+                mod.i32.add(mod.local.get(resPtr, i32), mod.local.get(pos, i32)),
+                mod.i32.sub(
+                    mod.i32.const(48),
+                    mod.i32.wrap.i64(mod.i64.rem_s(mod.local.get(v, i64), i64Const(mod, 10n))),
+                ),
+            ),
+            mod.local.set(v, mod.i64.div_s(mod.local.get(v, i64), i64Const(mod, 10n))),
+            mod.br("__i64s_loop", mod.i64.ne(mod.local.get(v, i64), i64Const(mod, 0n))),
+        ], binaryen.none)),
+        mod.if(
+            mod.local.get(isNeg, i32),
+            mod.block(null, [
+                mod.local.set(pos, mod.i32.sub(mod.local.get(pos, i32), mod.i32.const(1))),
+                mod.i32.store8(
+                    0, 0,
+                    mod.i32.add(mod.local.get(resPtr, i32), mod.local.get(pos, i32)),
+                    mod.i32.const(45), // '-'
+                ),
+            ], binaryen.none),
+        ),
+        mod.local.set(len, mod.i32.sub(mod.i32.const(28), mod.local.get(pos, i32))),
+        mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.local.get(len, i32)),
+        mod.mem.copy(
+            mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(4)),
+            mod.i32.add(mod.local.get(resPtr, i32), mod.local.get(pos, i32)),
+            mod.local.get(len, i32),
+        ),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction(
+        "int64ToString",
+        binaryen.createType([i64]),
+        i32,
+        [i32, i64, i32, i32, i32],
+        body,
+    );
+}
+
+/**
+ * boolToString(b: i32) -> i32
+ * Allocates `"true"` or `"false"` on the WASM heap via `__alloc`.
+ */
+export function generateBoolToString(mod: binaryen.Module): void {
+    // Params: b=0 (i32); Locals: resPtr=1 (i32)
+    const b = 0, resPtr = 1;
+    const i32 = binaryen.i32;
+
+    const body = mod.block(null, [
+        mod.if(
+            mod.local.get(b, i32),
+            emitAllocAsciiString(mod, resPtr, "true"),
+            emitAllocAsciiString(mod, resPtr, "false"),
+        ),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction(
+        "boolToString",
+        binaryen.createType([i32]),
+        i32,
+        [i32],
+        body,
+    );
+}
+
+/**
+ * floatToString(x: f64) -> i32
+ * Pure-WASM shortest-round-trip decimal formatting matching JS `String(x)`:
+ * handles NaN, ±Infinity, ±0, exact integers without `.0`, normal decimals
+ * with trimmed trailing zeros, and ECMAScript scientific notation for
+ * exponents `< -6` or `>= 21`.
+ */
+export function generateFloatToString(mod: binaryen.Module): void {
+    // Params: x=0 (f64)
+    // Locals:
+    //   resPtr=1 (i32), isNeg=2 (i32), ax=3 (f64), scaled=4 (f64), exp10=5 (i32),
+    //   d=6 (i32), shift=7 (i32), p10=8 (f64), pBase=9 (f64), pExp=10 (i32),
+    //   cand=11 (i64), found=12 (i32), numDigits=13 (i32), tmp64=14 (i64),
+    //   outPos=15 (i32), i=16 (i32), n=17 (i32), absExp=18 (i32), scratchPos=19 (i32)
+    const x = 0;
+    const resPtr = 1, isNeg = 2, ax = 3, scaled = 4, exp10 = 5;
+    const d = 6, shift = 7, p10 = 8, pBase = 9, pExp = 10;
+    const cand = 11, found = 12, numDigits = 13, tmp64 = 14;
+    const outPos = 15, i = 16, n = 17, absExp = 18, scratchPos = 19;
+    const i32 = binaryen.i32;
+    const i64 = binaryen.i64;
+    const f64 = binaryen.f64;
+
+    const emitPow10 = (expExpr: binaryen.ExpressionRef, loopLabel: string): binaryen.ExpressionRef =>
+        mod.block(null, [
+            mod.local.set(p10, mod.f64.const(1.0)),
+            mod.local.set(pBase, mod.f64.const(10.0)),
+            mod.local.set(pExp, expExpr),
+            mod.if(
+                mod.i32.gt_s(mod.local.get(pExp, i32), mod.i32.const(0)),
+                mod.loop(loopLabel, mod.block(null, [
+                    mod.if(
+                        mod.i32.and(mod.local.get(pExp, i32), mod.i32.const(1)),
+                        mod.local.set(p10, mod.f64.mul(mod.local.get(p10, f64), mod.local.get(pBase, f64))),
+                    ),
+                    mod.local.set(pExp, mod.i32.shr_u(mod.local.get(pExp, i32), mod.i32.const(1))),
+                    mod.if(
+                        mod.i32.ne(mod.local.get(pExp, i32), mod.i32.const(0)),
+                        mod.block(null, [
+                            mod.local.set(pBase, mod.f64.mul(mod.local.get(pBase, f64), mod.local.get(pBase, f64))),
+                            mod.br(loopLabel),
+                        ], binaryen.none),
+                    ),
+                ], binaryen.none)),
+            ),
+        ], binaryen.none);
+
+    const writeOutByte = (byteExpr: binaryen.ExpressionRef): binaryen.ExpressionRef =>
+        mod.block(null, [
+            mod.i32.store8(
+                4, 0,
+                mod.i32.add(mod.local.get(resPtr, i32), mod.local.get(outPos, i32)),
+                byteExpr,
+            ),
+            mod.local.set(outPos, mod.i32.add(mod.local.get(outPos, i32), mod.i32.const(1))),
+        ], binaryen.none);
+
+    // Scratch digits live at resPtr + 44 .. resPtr + 63 (right-aligned up to offset 64, then moved to 44)
+    const getDigit = (idxExpr: binaryen.ExpressionRef): binaryen.ExpressionRef =>
+        mod.i32.load8_u(44, 0, mod.i32.add(mod.local.get(resPtr, i32), idxExpr));
+
+    const body = mod.block(null, [
+        mod.block("__f2s_done", [
+            // NaN
+            mod.if(
+                mod.f64.ne(mod.local.get(x, f64), mod.local.get(x, f64)),
+                mod.block(null, [
+                    emitAllocAsciiString(mod, resPtr, "NaN"),
+                    mod.br("__f2s_done"),
+                ], binaryen.none),
+            ),
+            // +Infinity
+            mod.if(
+                mod.f64.gt(mod.local.get(x, f64), mod.f64.const(1.7976931348623157e+308)),
+                mod.block(null, [
+                    emitAllocAsciiString(mod, resPtr, "Infinity"),
+                    mod.br("__f2s_done"),
+                ], binaryen.none),
+            ),
+            // -Infinity
+            mod.if(
+                mod.f64.lt(mod.local.get(x, f64), mod.f64.const(-1.7976931348623157e+308)),
+                mod.block(null, [
+                    emitAllocAsciiString(mod, resPtr, "-Infinity"),
+                    mod.br("__f2s_done"),
+                ], binaryen.none),
+            ),
+            // +0.0 or -0.0 -> "0"
+            mod.if(
+                mod.f64.eq(mod.local.get(x, f64), mod.f64.const(0.0)),
+                mod.block(null, [
+                    emitAllocAsciiString(mod, resPtr, "0"),
+                    mod.br("__f2s_done"),
+                ], binaryen.none),
+            ),
+
+            mod.local.set(isNeg, mod.f64.lt(mod.local.get(x, f64), mod.f64.const(0.0))),
+            mod.local.set(ax, mod.f64.abs(mod.local.get(x, f64))),
+            mod.local.set(scaled, mod.local.get(ax, f64)),
+            mod.local.set(exp10, mod.i32.const(0)),
+
+            // Normalize scaled into [1.0, 10.0) to determine decimal exponent exp10
+            mod.if(
+                mod.f64.ge(mod.local.get(scaled, f64), mod.f64.const(1e16)),
+                mod.loop("__f2s_hi16", mod.block(null, [
+                    mod.local.set(scaled, mod.f64.div(mod.local.get(scaled, f64), mod.f64.const(1e16))),
+                    mod.local.set(exp10, mod.i32.add(mod.local.get(exp10, i32), mod.i32.const(16))),
+                    mod.br("__f2s_hi16", mod.f64.ge(mod.local.get(scaled, f64), mod.f64.const(1e16))),
+                ], binaryen.none)),
+            ),
+            mod.if(
+                mod.f64.ge(mod.local.get(scaled, f64), mod.f64.const(1e4)),
+                mod.loop("__f2s_hi4", mod.block(null, [
+                    mod.local.set(scaled, mod.f64.div(mod.local.get(scaled, f64), mod.f64.const(1e4))),
+                    mod.local.set(exp10, mod.i32.add(mod.local.get(exp10, i32), mod.i32.const(4))),
+                    mod.br("__f2s_hi4", mod.f64.ge(mod.local.get(scaled, f64), mod.f64.const(1e4))),
+                ], binaryen.none)),
+            ),
+            mod.if(
+                mod.f64.ge(mod.local.get(scaled, f64), mod.f64.const(10.0)),
+                mod.loop("__f2s_hi1", mod.block(null, [
+                    mod.local.set(scaled, mod.f64.div(mod.local.get(scaled, f64), mod.f64.const(10.0))),
+                    mod.local.set(exp10, mod.i32.add(mod.local.get(exp10, i32), mod.i32.const(1))),
+                    mod.br("__f2s_hi1", mod.f64.ge(mod.local.get(scaled, f64), mod.f64.const(10.0))),
+                ], binaryen.none)),
+            ),
+            mod.if(
+                mod.f64.lt(mod.local.get(scaled, f64), mod.f64.const(1e-16)),
+                mod.loop("__f2s_lo16", mod.block(null, [
+                    mod.local.set(scaled, mod.f64.mul(mod.local.get(scaled, f64), mod.f64.const(1e16))),
+                    mod.local.set(exp10, mod.i32.sub(mod.local.get(exp10, i32), mod.i32.const(16))),
+                    mod.br("__f2s_lo16", mod.f64.lt(mod.local.get(scaled, f64), mod.f64.const(1e-16))),
+                ], binaryen.none)),
+            ),
+            mod.if(
+                mod.f64.lt(mod.local.get(scaled, f64), mod.f64.const(1e-4)),
+                mod.loop("__f2s_lo4", mod.block(null, [
+                    mod.local.set(scaled, mod.f64.mul(mod.local.get(scaled, f64), mod.f64.const(1e4))),
+                    mod.local.set(exp10, mod.i32.sub(mod.local.get(exp10, i32), mod.i32.const(4))),
+                    mod.br("__f2s_lo4", mod.f64.lt(mod.local.get(scaled, f64), mod.f64.const(1e-4))),
+                ], binaryen.none)),
+            ),
+            mod.if(
+                mod.f64.lt(mod.local.get(scaled, f64), mod.f64.const(1.0)),
+                mod.loop("__f2s_lo1", mod.block(null, [
+                    mod.local.set(scaled, mod.f64.mul(mod.local.get(scaled, f64), mod.f64.const(10.0))),
+                    mod.local.set(exp10, mod.i32.sub(mod.local.get(exp10, i32), mod.i32.const(1))),
+                    mod.br("__f2s_lo1", mod.f64.lt(mod.local.get(scaled, f64), mod.f64.const(1.0))),
+                ], binaryen.none)),
+            ),
+
+            // Find shortest significant decimal integer `cand` (1..17 digits) that round-trips to `ax`
+            mod.local.set(found, mod.i32.const(0)),
+            mod.local.set(cand, i64Const(mod, 0n)),
+            mod.local.set(d, mod.i32.const(1)),
+            mod.block("__f2s_find_done", [
+                mod.loop("__f2s_find_loop", mod.block(null, [
+                    mod.local.set(shift, mod.i32.sub(mod.i32.sub(mod.local.get(d, i32), mod.i32.const(1)), mod.local.get(exp10, i32))),
+                    mod.if(
+                        mod.i32.and(
+                            mod.i32.ge_s(mod.local.get(shift, i32), mod.i32.const(0)),
+                            mod.i32.le_s(mod.local.get(shift, i32), mod.i32.const(22)),
+                        ),
+                        mod.block(null, [
+                            emitPow10(mod.local.get(shift, i32), "__f2s_p10a"),
+                            mod.local.set(cand, mod.i64.trunc_s_sat.f64(mod.f64.nearest(mod.f64.mul(mod.local.get(ax, f64), mod.local.get(p10, f64))))),
+                            mod.if(
+                                mod.f64.eq(mod.f64.div(mod.f64.convert_s.i64(mod.local.get(cand, i64)), mod.local.get(p10, f64)), mod.local.get(ax, f64)),
+                                mod.block(null, [
+                                    mod.local.set(found, mod.i32.const(1)),
+                                    mod.br("__f2s_find_done"),
+                                ], binaryen.none),
+                            ),
+                        ], binaryen.none),
+                        mod.if(
+                            mod.i32.and(
+                                mod.i32.lt_s(mod.local.get(shift, i32), mod.i32.const(0)),
+                                mod.i32.ge_s(mod.local.get(shift, i32), mod.i32.const(-22)),
+                            ),
+                            mod.block(null, [
+                                emitPow10(mod.i32.sub(mod.i32.const(0), mod.local.get(shift, i32)), "__f2s_p10b"),
+                                mod.local.set(cand, mod.i64.trunc_s_sat.f64(mod.f64.nearest(mod.f64.div(mod.local.get(ax, f64), mod.local.get(p10, f64))))),
+                                mod.if(
+                                    mod.f64.eq(mod.f64.mul(mod.f64.convert_s.i64(mod.local.get(cand, i64)), mod.local.get(p10, f64)), mod.local.get(ax, f64)),
+                                    mod.block(null, [
+                                        mod.local.set(found, mod.i32.const(1)),
+                                        mod.br("__f2s_find_done"),
+                                    ], binaryen.none),
+                                ),
+                            ], binaryen.none),
+                            // Extreme exponent (|shift| > 22): round-trip on normalized `scaled`
+                            mod.block(null, [
+                                emitPow10(mod.i32.sub(mod.local.get(d, i32), mod.i32.const(1)), "__f2s_p10c"),
+                                mod.local.set(cand, mod.i64.trunc_s_sat.f64(mod.f64.nearest(mod.f64.mul(mod.local.get(scaled, f64), mod.local.get(p10, f64))))),
+                                mod.if(
+                                    mod.i32.or(
+                                        mod.f64.eq(mod.f64.div(mod.f64.convert_s.i64(mod.local.get(cand, i64)), mod.local.get(p10, f64)), mod.local.get(scaled, f64)),
+                                        mod.i32.ge_s(mod.local.get(d, i32), mod.i32.const(15)),
+                                    ),
+                                    mod.block(null, [
+                                        mod.local.set(found, mod.i32.const(1)),
+                                        mod.br("__f2s_find_done"),
+                                    ], binaryen.none),
+                                ),
+                            ], binaryen.none),
+                        ),
+                    ),
+                    mod.local.set(d, mod.i32.add(mod.local.get(d, i32), mod.i32.const(1))),
+                    mod.br("__f2s_find_loop", mod.i32.le_s(mod.local.get(d, i32), mod.i32.const(17))),
+                ], binaryen.none)),
+            ], binaryen.none),
+
+            // Fallback if loop exhausted without exact match (e.g. extreme double rounding)
+            mod.if(
+                mod.i32.eqz(mod.local.get(found, i32)),
+                mod.block(null, [
+                    mod.local.set(d, mod.i32.const(15)),
+                    mod.local.set(cand, mod.i64.trunc_s_sat.f64(mod.f64.nearest(mod.f64.mul(mod.local.get(scaled, f64), mod.f64.const(1e14))))),
+                ], binaryen.none),
+            ),
+
+            // Allocate 64-byte buffer: [0..3] len, [4..43] output, [44..63] digit scratch
+            mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(64)], i32)),
+
+            // Extract decimal digits of `cand` into scratch [44..63]
+            mod.local.set(scratchPos, mod.i32.const(64)),
+            mod.local.set(tmp64, mod.local.get(cand, i64)),
+            mod.loop("__f2s_dig_loop", mod.block(null, [
+                mod.local.set(scratchPos, mod.i32.sub(mod.local.get(scratchPos, i32), mod.i32.const(1))),
+                mod.i32.store8(
+                    0, 0,
+                    mod.i32.add(mod.local.get(resPtr, i32), mod.local.get(scratchPos, i32)),
+                    mod.i32.add(
+                        mod.i32.const(48),
+                        mod.i32.wrap.i64(mod.i64.rem_s(mod.local.get(tmp64, i64), i64Const(mod, 10n))),
+                    ),
+                ),
+                mod.local.set(tmp64, mod.i64.div_s(mod.local.get(tmp64, i64), i64Const(mod, 10n))),
+                mod.br("__f2s_dig_loop", mod.i64.gt_s(mod.local.get(tmp64, i64), i64Const(mod, 0n))),
+            ], binaryen.none)),
+            mod.local.set(numDigits, mod.i32.sub(mod.i32.const(64), mod.local.get(scratchPos, i32))),
+            // Adjust exp10 if `cand` carried to d+1 digits or borrowed to d-1 digits
+            mod.if(
+                mod.i32.gt_s(mod.local.get(numDigits, i32), mod.local.get(d, i32)),
+                mod.local.set(exp10, mod.i32.add(mod.local.get(exp10, i32), mod.i32.sub(mod.local.get(numDigits, i32), mod.local.get(d, i32)))),
+            ),
+            mod.if(
+                mod.i32.lt_s(mod.local.get(numDigits, i32), mod.local.get(d, i32)),
+                mod.local.set(exp10, mod.i32.sub(mod.local.get(exp10, i32), mod.i32.sub(mod.local.get(d, i32), mod.local.get(numDigits, i32)))),
+            ),
+            // Move digits to resPtr + 44
+            mod.mem.copy(
+                mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(44)),
+                mod.i32.add(mod.local.get(resPtr, i32), mod.local.get(scratchPos, i32)),
+                mod.local.get(numDigits, i32),
+            ),
+            // Trim trailing '0' digits (keep at least 1 digit)
+            mod.block("__f2s_trim_done", [
+                mod.loop("__f2s_trim_loop", mod.block(null, [
+                    mod.br("__f2s_trim_done", mod.i32.le_s(mod.local.get(numDigits, i32), mod.i32.const(1))),
+                    mod.br(
+                        "__f2s_trim_done",
+                        mod.i32.ne(getDigit(mod.i32.sub(mod.local.get(numDigits, i32), mod.i32.const(1))), mod.i32.const(48)),
+                    ),
+                    mod.local.set(numDigits, mod.i32.sub(mod.local.get(numDigits, i32), mod.i32.const(1))),
+                    mod.br("__f2s_trim_loop"),
+                ], binaryen.none)),
+            ], binaryen.none),
+
+            // Emit formatted output according to ECMA-262 Number::toString rules
+            mod.local.set(outPos, mod.i32.const(0)),
+            mod.if(mod.local.get(isNeg, i32), writeOutByte(mod.i32.const(45))), // '-'
+            mod.local.set(n, mod.i32.add(mod.local.get(exp10, i32), mod.i32.const(1))),
+
+            mod.if(
+                mod.i32.and(
+                    mod.i32.ge_s(mod.local.get(exp10, i32), mod.i32.const(-6)),
+                    mod.i32.le_s(mod.local.get(exp10, i32), mod.i32.const(20)),
+                ),
+                // Fixed decimal notation
+                mod.if(
+                    mod.i32.le_s(mod.local.get(numDigits, i32), mod.local.get(n, i32)),
+                    // Integer: digits followed by (n - numDigits) zeros
+                    mod.block(null, [
+                        mod.mem.copy(
+                            mod.i32.add(mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(4)), mod.local.get(outPos, i32)),
+                            mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(44)),
+                            mod.local.get(numDigits, i32),
+                        ),
+                        mod.local.set(outPos, mod.i32.add(mod.local.get(outPos, i32), mod.local.get(numDigits, i32))),
+                        mod.local.set(i, mod.local.get(numDigits, i32)),
+                        mod.if(
+                            mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(n, i32)),
+                            mod.loop("__f2s_z1", mod.block(null, [
+                                writeOutByte(mod.i32.const(48)),
+                                mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
+                                mod.br("__f2s_z1", mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(n, i32))),
+                            ], binaryen.none)),
+                        ),
+                    ], binaryen.none),
+                    mod.if(
+                        mod.i32.gt_s(mod.local.get(n, i32), mod.i32.const(0)),
+                        // Mixed: first n digits, '.', remaining (numDigits - n) digits
+                        mod.block(null, [
+                            mod.mem.copy(
+                                mod.i32.add(mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(4)), mod.local.get(outPos, i32)),
+                                mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(44)),
+                                mod.local.get(n, i32),
+                            ),
+                            mod.local.set(outPos, mod.i32.add(mod.local.get(outPos, i32), mod.local.get(n, i32))),
+                            writeOutByte(mod.i32.const(46)), // '.'
+                            mod.mem.copy(
+                                mod.i32.add(mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(4)), mod.local.get(outPos, i32)),
+                                mod.i32.add(mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(44)), mod.local.get(n, i32)),
+                                mod.i32.sub(mod.local.get(numDigits, i32), mod.local.get(n, i32)),
+                            ),
+                            mod.local.set(outPos, mod.i32.add(mod.local.get(outPos, i32), mod.i32.sub(mod.local.get(numDigits, i32), mod.local.get(n, i32)))),
+                        ], binaryen.none),
+                        // Small fraction: "0." + (-n zeros) + all digits
+                        mod.block(null, [
+                            writeOutByte(mod.i32.const(48)), // '0'
+                            writeOutByte(mod.i32.const(46)), // '.'
+                            mod.local.set(i, mod.i32.const(0)),
+                            mod.if(
+                                mod.i32.lt_s(mod.local.get(n, i32), mod.i32.const(0)),
+                                mod.loop("__f2s_z2", mod.block(null, [
+                                    writeOutByte(mod.i32.const(48)),
+                                    mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
+                                    mod.br("__f2s_z2", mod.i32.lt_s(mod.local.get(i, i32), mod.i32.sub(mod.i32.const(0), mod.local.get(n, i32)))),
+                                ], binaryen.none)),
+                            ),
+                            mod.mem.copy(
+                                mod.i32.add(mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(4)), mod.local.get(outPos, i32)),
+                                mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(44)),
+                                mod.local.get(numDigits, i32),
+                            ),
+                            mod.local.set(outPos, mod.i32.add(mod.local.get(outPos, i32), mod.local.get(numDigits, i32))),
+                        ], binaryen.none),
+                    ),
+                ),
+                // Scientific notation: d0 [. d1..dk] e (+|-) exp10
+                mod.block(null, [
+                    writeOutByte(getDigit(mod.i32.const(0))),
+                    mod.if(
+                        mod.i32.gt_s(mod.local.get(numDigits, i32), mod.i32.const(1)),
+                        mod.block(null, [
+                            writeOutByte(mod.i32.const(46)), // '.'
+                            mod.mem.copy(
+                                mod.i32.add(mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(4)), mod.local.get(outPos, i32)),
+                                mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(45)),
+                                mod.i32.sub(mod.local.get(numDigits, i32), mod.i32.const(1)),
+                            ),
+                            mod.local.set(outPos, mod.i32.add(mod.local.get(outPos, i32), mod.i32.sub(mod.local.get(numDigits, i32), mod.i32.const(1)))),
+                        ], binaryen.none),
+                    ),
+                    writeOutByte(mod.i32.const(101)), // 'e'
+                    mod.if(
+                        mod.i32.ge_s(mod.local.get(exp10, i32), mod.i32.const(0)),
+                        mod.block(null, [
+                            writeOutByte(mod.i32.const(43)), // '+'
+                            mod.local.set(absExp, mod.local.get(exp10, i32)),
+                        ], binaryen.none),
+                        mod.block(null, [
+                            writeOutByte(mod.i32.const(45)), // '-'
+                            mod.local.set(absExp, mod.i32.sub(mod.i32.const(0), mod.local.get(exp10, i32))),
+                        ], binaryen.none),
+                    ),
+                    // Format absExp (1..3 digits) via scratch at 60..63
+                    mod.local.set(scratchPos, mod.i32.const(64)),
+                    mod.loop("__f2s_exp_loop", mod.block(null, [
+                        mod.local.set(scratchPos, mod.i32.sub(mod.local.get(scratchPos, i32), mod.i32.const(1))),
+                        mod.i32.store8(
+                            0, 0,
+                            mod.i32.add(mod.local.get(resPtr, i32), mod.local.get(scratchPos, i32)),
+                            mod.i32.add(mod.i32.const(48), mod.i32.rem_s(mod.local.get(absExp, i32), mod.i32.const(10))),
+                        ),
+                        mod.local.set(absExp, mod.i32.div_s(mod.local.get(absExp, i32), mod.i32.const(10))),
+                        mod.br("__f2s_exp_loop", mod.i32.gt_s(mod.local.get(absExp, i32), mod.i32.const(0))),
+                    ], binaryen.none)),
+                    mod.mem.copy(
+                        mod.i32.add(mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(4)), mod.local.get(outPos, i32)),
+                        mod.i32.add(mod.local.get(resPtr, i32), mod.local.get(scratchPos, i32)),
+                        mod.i32.sub(mod.i32.const(64), mod.local.get(scratchPos, i32)),
+                    ),
+                    mod.local.set(outPos, mod.i32.add(mod.local.get(outPos, i32), mod.i32.sub(mod.i32.const(64), mod.local.get(scratchPos, i32)))),
+                ], binaryen.none),
+            ),
+
+            mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.local.get(outPos, i32)),
+        ], binaryen.none),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction(
+        "floatToString",
+        binaryen.createType([f64]),
+        i32,
+        [i32, i32, f64, f64, i32, i32, i32, f64, f64, i32, i64, i32, i32, i64, i32, i32, i32, i32, i32],
+        body,
+    );
+}
+
+/**
+ * string_fromCharCode(code: i32) -> i32
+ * UTF-8 encodes `(code & 0xFFFF)` into a heap-allocated `[len:i32][bytes...]`.
+ * Lone surrogates (0xD800..0xDFFF) encode as U+FFFD to match JS TextEncoder.
+ */
+export function generateStringFromCharCode(mod: binaryen.Module): void {
+    // Params: code=0 (i32); Locals: c=1 (i32), resPtr=2 (i32)
+    const code = 0, c = 1, resPtr = 2;
+    const i32 = binaryen.i32;
+
+    const body = mod.block(null, [
+        mod.local.set(c, mod.i32.and(mod.local.get(code, i32), mod.i32.const(0xFFFF))),
+        mod.if(
+            mod.i32.lt_s(mod.local.get(c, i32), mod.i32.const(0x80)),
+            // 1-byte ASCII
+            mod.block(null, [
+                mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(5)], i32)),
+                mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(1)),
+                mod.i32.store8(4, 0, mod.local.get(resPtr, i32), mod.local.get(c, i32)),
+            ], binaryen.none),
+            mod.if(
+                mod.i32.lt_s(mod.local.get(c, i32), mod.i32.const(0x800)),
+                // 2-byte UTF-8
+                mod.block(null, [
+                    mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(6)], i32)),
+                    mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(2)),
+                    mod.i32.store8(4, 0, mod.local.get(resPtr, i32), mod.i32.or(mod.i32.const(0xC0), mod.i32.shr_u(mod.local.get(c, i32), mod.i32.const(6)))),
+                    mod.i32.store8(5, 0, mod.local.get(resPtr, i32), mod.i32.or(mod.i32.const(0x80), mod.i32.and(mod.local.get(c, i32), mod.i32.const(0x3F)))),
+                ], binaryen.none),
+                // 3-byte UTF-8 (replace lone surrogates with U+FFFD)
+                mod.block(null, [
+                    mod.if(
+                        mod.i32.and(
+                            mod.i32.ge_s(mod.local.get(c, i32), mod.i32.const(0xD800)),
+                            mod.i32.le_s(mod.local.get(c, i32), mod.i32.const(0xDFFF)),
+                        ),
+                        mod.local.set(c, mod.i32.const(0xFFFD)),
+                    ),
+                    mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(7)], i32)),
+                    mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(3)),
+                    mod.i32.store8(4, 0, mod.local.get(resPtr, i32), mod.i32.or(mod.i32.const(0xE0), mod.i32.shr_u(mod.local.get(c, i32), mod.i32.const(12)))),
+                    mod.i32.store8(5, 0, mod.local.get(resPtr, i32), mod.i32.or(mod.i32.const(0x80), mod.i32.and(mod.i32.shr_u(mod.local.get(c, i32), mod.i32.const(6)), mod.i32.const(0x3F)))),
+                    mod.i32.store8(6, 0, mod.local.get(resPtr, i32), mod.i32.or(mod.i32.const(0x80), mod.i32.and(mod.local.get(c, i32), mod.i32.const(0x3F)))),
+                ], binaryen.none),
+            ),
+        ),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction(
+        "string_fromCharCode",
+        binaryen.createType([i32]),
+        i32,
+        [i32, i32],
+        body,
+    );
+}
+
+/**
+ * string_replace(strPtr: i32, searchPtr: i32, replPtr: i32) -> i32
+ * Replaces all non-overlapping occurrences of `search` in `str` with `replacement`.
+ * If `search` is empty or absent, returns `strPtr` unchanged with zero allocation.
+ */
+export function generateStringReplace(mod: binaryen.Module): void {
+    // Params: strPtr=0, searchPtr=1, replPtr=2
+    // Locals: strLen=3, searchLen=4, replLen=5, limit=6, count=7, i=8, j=9, matched=10, outLen=11, resPtr=12, outPos=13
+    const strPtr = 0, searchPtr = 1, replPtr = 2;
+    const strLen = 3, searchLen = 4, replLen = 5, limit = 6, count = 7;
+    const i = 8, j = 9, matched = 10, outLen = 11, resPtr = 12, outPos = 13;
+    const i32 = binaryen.i32;
+
+    const emitCheckMatchAtI = (mismatchLabel: string, loopLabel: string): binaryen.ExpressionRef =>
+        mod.block(null, [
+            mod.local.set(matched, mod.i32.const(1)),
+            mod.block(mismatchLabel, [
+                mod.local.set(j, mod.i32.const(0)),
+                mod.loop(loopLabel, mod.block(null, [
+                    mod.if(
+                        mod.i32.ne(
+                            mod.i32.load8_u(
+                                4, 0,
+                                mod.i32.add(mod.i32.add(mod.local.get(strPtr, i32), mod.local.get(i, i32)), mod.local.get(j, i32)),
+                            ),
+                            mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(searchPtr, i32), mod.local.get(j, i32))),
+                        ),
+                        mod.block(null, [
+                            mod.local.set(matched, mod.i32.const(0)),
+                            mod.br(mismatchLabel),
+                        ], binaryen.none),
+                    ),
+                    mod.local.set(j, mod.i32.add(mod.local.get(j, i32), mod.i32.const(1))),
+                    mod.br(loopLabel, mod.i32.lt_s(mod.local.get(j, i32), mod.local.get(searchLen, i32))),
+                ], binaryen.none)),
+            ], binaryen.none),
+        ], binaryen.none);
+
+    const body = mod.block(null, [
+        mod.local.set(resPtr, mod.local.get(strPtr, i32)),
+        mod.block("__srep_done", [
+            mod.local.set(strLen, mod.i32.load(0, 0, mod.local.get(strPtr, i32))),
+            mod.local.set(searchLen, mod.i32.load(0, 0, mod.local.get(searchPtr, i32))),
+            mod.local.set(replLen, mod.i32.load(0, 0, mod.local.get(replPtr, i32))),
+            // Empty search or search longer than str -> return str unchanged
+            mod.br("__srep_done", mod.i32.le_s(mod.local.get(searchLen, i32), mod.i32.const(0))),
+            mod.br("__srep_done", mod.i32.gt_s(mod.local.get(searchLen, i32), mod.local.get(strLen, i32))),
+            mod.local.set(limit, mod.i32.sub(mod.local.get(strLen, i32), mod.local.get(searchLen, i32))),
+
+            // Pass 1: count non-overlapping occurrences
+            mod.local.set(count, mod.i32.const(0)),
+            mod.local.set(i, mod.i32.const(0)),
+            mod.loop("__srep_cnt_loop", mod.block(null, [
+                emitCheckMatchAtI("__srep_cnt_mis", "__srep_cnt_in"),
+                mod.if(
+                    mod.local.get(matched, i32),
+                    mod.block(null, [
+                        mod.local.set(count, mod.i32.add(mod.local.get(count, i32), mod.i32.const(1))),
+                        mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.local.get(searchLen, i32))),
+                    ], binaryen.none),
+                    mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
+                ),
+                mod.br("__srep_cnt_loop", mod.i32.le_s(mod.local.get(i, i32), mod.local.get(limit, i32))),
+            ], binaryen.none)),
+
+            mod.br("__srep_done", mod.i32.eqz(mod.local.get(count, i32))),
+
+            // Allocate exact output buffer
+            mod.local.set(
+                outLen,
+                mod.i32.add(
+                    mod.local.get(strLen, i32),
+                    mod.i32.mul(
+                        mod.local.get(count, i32),
+                        mod.i32.sub(mod.local.get(replLen, i32), mod.local.get(searchLen, i32)),
+                    ),
+                ),
+            ),
+            mod.local.set(resPtr, mod.call("__alloc", [mod.i32.add(mod.i32.const(4), mod.local.get(outLen, i32))], i32)),
+            mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.local.get(outLen, i32)),
+
+            // Pass 2: build output string
+            mod.local.set(i, mod.i32.const(0)),
+            mod.local.set(outPos, mod.i32.const(0)),
+            mod.if(
+                mod.i32.gt_s(mod.local.get(strLen, i32), mod.i32.const(0)),
+                mod.loop("__srep_out_loop", mod.block(null, [
+                    mod.local.set(matched, mod.i32.const(0)),
+                    mod.if(
+                        mod.i32.le_s(mod.local.get(i, i32), mod.local.get(limit, i32)),
+                        emitCheckMatchAtI("__srep_out_mis", "__srep_out_in"),
+                    ),
+                    mod.if(
+                        mod.local.get(matched, i32),
+                        mod.block(null, [
+                            mod.if(
+                                mod.i32.gt_s(mod.local.get(replLen, i32), mod.i32.const(0)),
+                                mod.mem.copy(
+                                    mod.i32.add(mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(4)), mod.local.get(outPos, i32)),
+                                    mod.i32.add(mod.local.get(replPtr, i32), mod.i32.const(4)),
+                                    mod.local.get(replLen, i32),
+                                ),
+                            ),
+                            mod.local.set(outPos, mod.i32.add(mod.local.get(outPos, i32), mod.local.get(replLen, i32))),
+                            mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.local.get(searchLen, i32))),
+                        ], binaryen.none),
+                        mod.block(null, [
+                            mod.i32.store8(
+                                4, 0,
+                                mod.i32.add(mod.local.get(resPtr, i32), mod.local.get(outPos, i32)),
+                                mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(strPtr, i32), mod.local.get(i, i32))),
+                            ),
+                            mod.local.set(outPos, mod.i32.add(mod.local.get(outPos, i32), mod.i32.const(1))),
+                            mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
+                        ], binaryen.none),
+                    ),
+                    mod.br("__srep_out_loop", mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(strLen, i32))),
+                ], binaryen.none)),
+            ),
+        ], binaryen.none),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction(
+        "string_replace",
+        binaryen.createType([i32, i32, i32]),
+        i32,
+        [i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32],
+        body,
+    );
+}
+
+/**
+ * string_compare_locale(aPtr: i32, bPtr: i32) -> i32 (-1, 0, or 1)
+ * Deterministic total-order comparison: primary ASCII case-insensitive
+ * lexicographical order with exact UTF-8 byte tie-breaker
+ * (e.g., 'apple' < 'Banana' < 'banana').
+ */
+export function generateStringCompareLocale(mod: binaryen.Module): void {
+    // Params: aPtr=0, bPtr=1
+    // Locals: lenA=2, lenB=3, minLen=4, i=5, ba=6, bb=7, la=8, lb=9, res=10
+    const aPtr = 0, bPtr = 1;
+    const lenA = 2, lenB = 3, minLen = 4, i = 5, ba = 6, bb = 7, la = 8, lb = 9, res = 10;
+    const i32 = binaryen.i32;
+
+    const body = mod.block(null, [
+        mod.local.set(res, mod.i32.const(0)),
+        mod.block("__scl_done", [
+            mod.local.set(lenA, mod.i32.load(0, 0, mod.local.get(aPtr, i32))),
+            mod.local.set(lenB, mod.i32.load(0, 0, mod.local.get(bPtr, i32))),
+            mod.local.set(
+                minLen,
+                mod.if(
+                    mod.i32.lt_s(mod.local.get(lenA, i32), mod.local.get(lenB, i32)),
+                    mod.local.get(lenA, i32),
+                    mod.local.get(lenB, i32),
+                ),
+            ),
+            // Pass 1: primary ASCII case-insensitive comparison
+            mod.local.set(i, mod.i32.const(0)),
+            mod.if(
+                mod.i32.gt_s(mod.local.get(minLen, i32), mod.i32.const(0)),
+                mod.loop("__scl_p1", mod.block(null, [
+                    mod.local.set(ba, mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(aPtr, i32), mod.local.get(i, i32)))),
+                    mod.local.set(bb, mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(bPtr, i32), mod.local.get(i, i32)))),
+                    mod.local.set(la, foldAsciiLowerLocal(mod, ba)),
+                    mod.local.set(lb, foldAsciiLowerLocal(mod, bb)),
+                    mod.if(
+                        mod.i32.lt_s(mod.local.get(la, i32), mod.local.get(lb, i32)),
+                        mod.block(null, [
+                            mod.local.set(res, mod.i32.const(-1)),
+                            mod.br("__scl_done"),
+                        ], binaryen.none),
+                    ),
+                    mod.if(
+                        mod.i32.gt_s(mod.local.get(la, i32), mod.local.get(lb, i32)),
+                        mod.block(null, [
+                            mod.local.set(res, mod.i32.const(1)),
+                            mod.br("__scl_done"),
+                        ], binaryen.none),
+                    ),
+                    mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
+                    mod.br("__scl_p1", mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(minLen, i32))),
+                ], binaryen.none)),
+            ),
+            // Shorter prefix sorts first
+            mod.if(
+                mod.i32.lt_s(mod.local.get(lenA, i32), mod.local.get(lenB, i32)),
+                mod.block(null, [
+                    mod.local.set(res, mod.i32.const(-1)),
+                    mod.br("__scl_done"),
+                ], binaryen.none),
+            ),
+            mod.if(
+                mod.i32.gt_s(mod.local.get(lenA, i32), mod.local.get(lenB, i32)),
+                mod.block(null, [
+                    mod.local.set(res, mod.i32.const(1)),
+                    mod.br("__scl_done"),
+                ], binaryen.none),
+            ),
+            // Pass 2: exact byte tie-breaker ('B' = 66 < 'b' = 98)
+            mod.local.set(i, mod.i32.const(0)),
+            mod.if(
+                mod.i32.gt_s(mod.local.get(lenA, i32), mod.i32.const(0)),
+                mod.loop("__scl_p2", mod.block(null, [
+                    mod.local.set(ba, mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(aPtr, i32), mod.local.get(i, i32)))),
+                    mod.local.set(bb, mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(bPtr, i32), mod.local.get(i, i32)))),
+                    mod.if(
+                        mod.i32.lt_s(mod.local.get(ba, i32), mod.local.get(bb, i32)),
+                        mod.block(null, [
+                            mod.local.set(res, mod.i32.const(-1)),
+                            mod.br("__scl_done"),
+                        ], binaryen.none),
+                    ),
+                    mod.if(
+                        mod.i32.gt_s(mod.local.get(ba, i32), mod.local.get(bb, i32)),
+                        mod.block(null, [
+                            mod.local.set(res, mod.i32.const(1)),
+                            mod.br("__scl_done"),
+                        ], binaryen.none),
+                    ),
+                    mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
+                    mod.br("__scl_p2", mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(lenA, i32))),
+                ], binaryen.none)),
+            ),
+        ], binaryen.none),
+        mod.local.get(res, i32),
+    ], i32);
+
+    mod.addFunction(
+        "string_compare_locale",
+        binaryen.createType([i32, i32]),
+        i32,
+        [i32, i32, i32, i32, i32, i32, i32, i32, i32],
+        body,
+    );
+}
+
+/**
+ * format_currency(cents: i64, symbolPtr: i32) -> i32
+ * Formats 64-bit integer cents with leading '-' before symbol, thousands ','
+ * separators, and 2-digit fractional cents '.XX'. Uses negative-domain i64
+ * arithmetic so INT64_MIN (-9223372036854775808) never overflows.
+ */
+export function generateFormatCurrency(mod: binaryen.Module): void {
+    // Params: cents=0 (i64), symbolPtr=1 (i32)
+    // Locals: isNeg=2 (i32), v=3 (i64), whole=4 (i64), frac=5 (i32),
+    //         symLen=6 (i32), bufSize=7 (i32), resPtr=8 (i32), pos=9 (i32),
+    //         digitCount=10 (i32), outLen=11 (i32)
+    const cents = 0, symbolPtr = 1;
+    const isNeg = 2, v = 3, whole = 4, frac = 5;
+    const symLen = 6, bufSize = 7, resPtr = 8, pos = 9, digitCount = 10, outLen = 11;
+    const i32 = binaryen.i32;
+    const i64 = binaryen.i64;
+
+    const pushBackByte = (byteExpr: binaryen.ExpressionRef): binaryen.ExpressionRef =>
+        mod.block(null, [
+            mod.local.set(pos, mod.i32.sub(mod.local.get(pos, i32), mod.i32.const(1))),
+            mod.i32.store8(0, 0, mod.i32.add(mod.local.get(resPtr, i32), mod.local.get(pos, i32)), byteExpr),
+        ], binaryen.none);
+
+    const body = mod.block(null, [
+        mod.local.set(isNeg, mod.i64.lt_s(mod.local.get(cents, i64), i64Const(mod, 0n))),
+        mod.local.set(
+            v,
+            mod.if(
+                mod.i64.gt_s(mod.local.get(cents, i64), i64Const(mod, 0n)),
+                mod.i64.sub(i64Const(mod, 0n), mod.local.get(cents, i64)),
+                mod.local.get(cents, i64),
+            ),
+        ),
+        mod.local.set(frac, mod.i32.sub(mod.i32.const(0), mod.i32.wrap.i64(mod.i64.rem_s(mod.local.get(v, i64), i64Const(mod, 100n))))),
+        mod.local.set(whole, mod.i64.div_s(mod.local.get(v, i64), i64Const(mod, 100n))),
+        mod.local.set(symLen, mod.i32.load(0, 0, mod.local.get(symbolPtr, i32))),
+        // 4-byte header + max 26 chars ("-92,233,720,368,547,758.08") + symLen <= 36 + symLen
+        mod.local.set(bufSize, mod.i32.add(mod.i32.const(36), mod.local.get(symLen, i32))),
+        mod.local.set(resPtr, mod.call("__alloc", [mod.local.get(bufSize, i32)], i32)),
+        mod.local.set(pos, mod.local.get(bufSize, i32)),
+
+        // Write ".XX" from right to left
+        pushBackByte(mod.i32.add(mod.i32.const(48), mod.i32.rem_s(mod.local.get(frac, i32), mod.i32.const(10)))),
+        pushBackByte(mod.i32.add(mod.i32.const(48), mod.i32.div_s(mod.local.get(frac, i32), mod.i32.const(10)))),
+        pushBackByte(mod.i32.const(46)), // '.'
+
+        // Write whole digits with thousands ',' commas
+        mod.local.set(digitCount, mod.i32.const(0)),
+        mod.loop("__fc_loop", mod.block(null, [
+            mod.if(
+                mod.i32.and(
+                    mod.i32.gt_s(mod.local.get(digitCount, i32), mod.i32.const(0)),
+                    mod.i32.eqz(mod.i32.rem_s(mod.local.get(digitCount, i32), mod.i32.const(3))),
+                ),
+                pushBackByte(mod.i32.const(44)), // ','
+            ),
+            pushBackByte(
+                mod.i32.sub(
+                    mod.i32.const(48),
+                    mod.i32.wrap.i64(mod.i64.rem_s(mod.local.get(whole, i64), i64Const(mod, 10n))),
+                ),
+            ),
+            mod.local.set(whole, mod.i64.div_s(mod.local.get(whole, i64), i64Const(mod, 10n))),
+            mod.local.set(digitCount, mod.i32.add(mod.local.get(digitCount, i32), mod.i32.const(1))),
+            mod.br("__fc_loop", mod.i64.ne(mod.local.get(whole, i64), i64Const(mod, 0n))),
+        ], binaryen.none)),
+
+        // Copy symbol bytes right before whole part
+        mod.if(
+            mod.i32.gt_s(mod.local.get(symLen, i32), mod.i32.const(0)),
+            mod.block(null, [
+                mod.local.set(pos, mod.i32.sub(mod.local.get(pos, i32), mod.local.get(symLen, i32))),
+                mod.mem.copy(
+                    mod.i32.add(mod.local.get(resPtr, i32), mod.local.get(pos, i32)),
+                    mod.i32.add(mod.local.get(symbolPtr, i32), mod.i32.const(4)),
+                    mod.local.get(symLen, i32),
+                ),
+            ], binaryen.none),
+        ),
+
+        // Leading '-' before symbol if negative
+        mod.if(mod.local.get(isNeg, i32), pushBackByte(mod.i32.const(45))),
+
+        mod.local.set(outLen, mod.i32.sub(mod.local.get(bufSize, i32), mod.local.get(pos, i32))),
+        mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.local.get(outLen, i32)),
+        mod.mem.copy(
+            mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(4)),
+            mod.i32.add(mod.local.get(resPtr, i32), mod.local.get(pos, i32)),
+            mod.local.get(outLen, i32),
+        ),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction(
+        "format_currency",
+        binaryen.createType([i64, i32]),
+        i32,
+        [i32, i64, i64, i32, i32, i32, i32, i32, i32, i32],
+        body,
+    );
+}
+
+// =============================================================================
+// Round 3d: Pure-WASM DateTime & Timezone Builtins (Zero Host Imports)
+// =============================================================================
+
+/**
+ * Emit inline Howard Hinnant civil-from-days algorithm converting floor days
+ * since 1970-01-01 (`daysLocal: i64`) into `(yearLocal: i32, monthLocal: i32, dayLocal: i32)`.
+ */
+function emitCivilFromDays(
+    mod: binaryen.Module,
+    daysLocal: number,
+    zLocal: number,
+    eraLocal: number,
+    doeLocal: number,
+    yoeLocal: number,
+    doyLocal: number,
+    mpLocal: number,
+    yearLocal: number,
+    monthLocal: number,
+    dayLocal: number,
+): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    const i64 = binaryen.i64;
+    return mod.block(null, [
+        mod.local.set(zLocal, mod.i64.add(mod.local.get(daysLocal, i64), i64Const(mod, 719468n))),
+        mod.local.set(
+            eraLocal,
+            mod.i64.div_s(
+                mod.if(
+                    mod.i64.ge_s(mod.local.get(zLocal, i64), i64Const(mod, 0n)),
+                    mod.local.get(zLocal, i64),
+                    mod.i64.sub(mod.local.get(zLocal, i64), i64Const(mod, 146096n)),
+                ),
+                i64Const(mod, 146097n),
+            ),
+        ),
+        mod.local.set(doeLocal, mod.i64.sub(mod.local.get(zLocal, i64), mod.i64.mul(mod.local.get(eraLocal, i64), i64Const(mod, 146097n)))),
+        mod.local.set(
+            yoeLocal,
+            mod.i64.div_s(
+                mod.i64.sub(
+                    mod.i64.add(
+                        mod.i64.sub(mod.local.get(doeLocal, i64), mod.i64.div_s(mod.local.get(doeLocal, i64), i64Const(mod, 1460n))),
+                        mod.i64.div_s(mod.local.get(doeLocal, i64), i64Const(mod, 36524n)),
+                    ),
+                    mod.i64.div_s(mod.local.get(doeLocal, i64), i64Const(mod, 146096n)),
+                ),
+                i64Const(mod, 365n),
+            ),
+        ),
+        mod.local.set(
+            doyLocal,
+            mod.i64.sub(
+                mod.local.get(doeLocal, i64),
+                mod.i64.sub(
+                    mod.i64.add(
+                        mod.i64.mul(i64Const(mod, 365n), mod.local.get(yoeLocal, i64)),
+                        mod.i64.div_s(mod.local.get(yoeLocal, i64), i64Const(mod, 4n)),
+                    ),
+                    mod.i64.div_s(mod.local.get(yoeLocal, i64), i64Const(mod, 100n)),
+                ),
+            ),
+        ),
+        mod.local.set(
+            mpLocal,
+            mod.i64.div_s(
+                mod.i64.add(mod.i64.mul(i64Const(mod, 5n), mod.local.get(doyLocal, i64)), i64Const(mod, 2n)),
+                i64Const(mod, 153n),
+            ),
+        ),
+        mod.local.set(
+            dayLocal,
+            mod.i32.wrap.i64(
+                mod.i64.add(
+                    mod.i64.sub(
+                        mod.local.get(doyLocal, i64),
+                        mod.i64.div_s(
+                            mod.i64.add(mod.i64.mul(i64Const(mod, 153n), mod.local.get(mpLocal, i64)), i64Const(mod, 2n)),
+                            i64Const(mod, 5n),
+                        ),
+                    ),
+                    i64Const(mod, 1n),
+                ),
+            ),
+        ),
+        mod.local.set(
+            monthLocal,
+            mod.i32.wrap.i64(
+                mod.i64.add(
+                    mod.local.get(mpLocal, i64),
+                    mod.if(
+                        mod.i64.lt_s(mod.local.get(mpLocal, i64), i64Const(mod, 10n)),
+                        i64Const(mod, 3n),
+                        i64Const(mod, -9n),
+                    ),
+                ),
+            ),
+        ),
+        mod.local.set(
+            yearLocal,
+            mod.i32.add(
+                mod.i32.wrap.i64(mod.i64.add(mod.local.get(yoeLocal, i64), mod.i64.mul(mod.local.get(eraLocal, i64), i64Const(mod, 400n)))),
+                mod.if(mod.i32.le_s(mod.local.get(monthLocal, i32), mod.i32.const(2)), mod.i32.const(1), mod.i32.const(0)),
+            ),
+        ),
+    ], binaryen.none);
+}
+
+/**
+ * Emit inline Howard Hinnant days-from-civil expression (for month >= 3 and constant month/day).
+ * Computes exact days since 1970-01-01 as `i64` for `(yearLocal: i32, month: 3..12, day: 1..31)`.
+ */
+function emitDaysFromCivilSpringAutumn(
+    mod: binaryen.Module,
+    yearLocal: number,
+    month: number,
+    day: number,
+    yrLocal: number,
+    eraLocal: number,
+    yoeLocal: number,
+    outDaysLocal: number,
+): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    const i64 = binaryen.i64;
+    // Since month >= 3, m <= 2 is false, so yr = year and doy = ((153*(month-3)+2)/5) + day - 1 (compile-time constant!)
+    const doyConst = Math.floor((153 * (month - 3) + 2) / 5) + day - 1;
+    return mod.block(null, [
+        mod.local.set(yrLocal, mod.i64.extend_s.i32(mod.local.get(yearLocal, i32))),
+        mod.local.set(
+            eraLocal,
+            mod.i64.div_s(
+                mod.if(
+                    mod.i64.ge_s(mod.local.get(yrLocal, i64), i64Const(mod, 0n)),
+                    mod.local.get(yrLocal, i64),
+                    mod.i64.sub(mod.local.get(yrLocal, i64), i64Const(mod, 399n)),
+                ),
+                i64Const(mod, 400n),
+            ),
+        ),
+        mod.local.set(yoeLocal, mod.i64.sub(mod.local.get(yrLocal, i64), mod.i64.mul(mod.local.get(eraLocal, i64), i64Const(mod, 400n)))),
+        mod.local.set(
+            outDaysLocal,
+            mod.i64.sub(
+                mod.i64.add(
+                    mod.i64.mul(mod.local.get(eraLocal, i64), i64Const(mod, 146097n)),
+                    mod.i64.add(
+                        mod.i64.sub(
+                            mod.i64.add(
+                                mod.i64.mul(mod.local.get(yoeLocal, i64), i64Const(mod, 365n)),
+                                mod.i64.div_s(mod.local.get(yoeLocal, i64), i64Const(mod, 4n)),
+                            ),
+                            mod.i64.div_s(mod.local.get(yoeLocal, i64), i64Const(mod, 100n)),
+                        ),
+                        i64Const(mod, BigInt(doyConst)),
+                    ),
+                ),
+                i64Const(mod, 719468n),
+            ),
+        ),
+    ], binaryen.none);
+}
+
+/**
+ * diffMs(a: i64, b: i64) -> i64
+ */
+export function generateDiffMs(mod: binaryen.Module): void {
+    const i64 = binaryen.i64;
+    mod.addFunction(
+        "diffMs",
+        binaryen.createType([i64, i64]),
+        i64,
+        [],
+        mod.i64.sub(mod.local.get(0, i64), mod.local.get(1, i64)),
+    );
+}
+
+/**
+ * datetime_week_start(epochMs: i64) -> i64
+ * Returns UTC Monday 00:00:00.000 of the ISO week containing `epochMs`.
+ */
+export function generateDatetimeWeekStart(mod: binaryen.Module): void {
+    // Params: epochMs=0 (i64); Locals: shifted=1 (i64), rem=2 (i64)
+    const epochMs = 0, shifted = 1, rem = 2;
+    const i64 = binaryen.i64;
+    const WEEK_MS = 604_800_000n;
+    const EPOCH_MONDAY_OFFSET_MS = 259_200_000n;
+
+    const body = mod.block(null, [
+        mod.local.set(shifted, mod.i64.add(mod.local.get(epochMs, i64), i64Const(mod, EPOCH_MONDAY_OFFSET_MS))),
+        mod.local.set(
+            rem,
+            mod.i64.rem_s(
+                mod.i64.add(
+                    mod.i64.rem_s(mod.local.get(shifted, i64), i64Const(mod, WEEK_MS)),
+                    i64Const(mod, WEEK_MS),
+                ),
+                i64Const(mod, WEEK_MS),
+            ),
+        ),
+        mod.i64.sub(mod.local.get(epochMs, i64), mod.local.get(rem, i64)),
+    ], i64);
+
+    mod.addFunction(
+        "datetime_week_start",
+        binaryen.createType([i64]),
+        i64,
+        [i64, i64],
+        body,
+    );
+}
+
+/**
+ * datetime_utc_date(epochMs: i64) -> i32
+ * Formats `epochMs` as UTC `"YYYY-MM-DD"` (or `"-YYYY-MM-DD"` for negative years)
+ * using Howard Hinnant's exact civil-from-days proleptic Gregorian algorithm.
+ */
+export function generateDatetimeUtcDate(mod: binaryen.Module): void {
+    // Params: epochMs=0 (i64)
+    // Locals: msOfDay=1 (i64), days=2 (i64), z=3 (i64), era=4 (i64), doe=5 (i64),
+    //         yoe=6 (i64), doy=7 (i64), mp=8 (i64), year=9 (i32), month=10 (i32),
+    //         day=11 (i32), isNegYear=12 (i32), absYear=13 (i32), resPtr=14 (i32),
+    //         outPos=15 (i32), scratchPos=16 (i32), yLen=17 (i32)
+    const epochMs = 0;
+    const msOfDay = 1, days = 2, z = 3, era = 4, doe = 5, yoe = 6, doy = 7, mp = 8;
+    const year = 9, month = 10, day = 11, isNegYear = 12, absYear = 13, resPtr = 14;
+    const outPos = 15, scratchPos = 16, yLen = 17;
+    const i32 = binaryen.i32;
+    const i64 = binaryen.i64;
+    const DAY_MS = 86_400_000n;
+    const MAX_DATE_MS = 8_640_000_000_000_000n;
+
+    const writeByte = (bExpr: binaryen.ExpressionRef): binaryen.ExpressionRef =>
+        mod.block(null, [
+            mod.i32.store8(4, 0, mod.i32.add(mod.local.get(resPtr, i32), mod.local.get(outPos, i32)), bExpr),
+            mod.local.set(outPos, mod.i32.add(mod.local.get(outPos, i32), mod.i32.const(1))),
+        ], binaryen.none);
+
+    const body = mod.block(null, [
+        mod.block("__dud_done", [
+            // Invalid JS Date range -> ""
+            mod.if(
+                mod.i32.or(
+                    mod.i64.gt_s(mod.local.get(epochMs, i64), i64Const(mod, MAX_DATE_MS)),
+                    mod.i64.lt_s(mod.local.get(epochMs, i64), i64Const(mod, -MAX_DATE_MS)),
+                ),
+                mod.block(null, [
+                    emitAllocAsciiString(mod, resPtr, ""),
+                    mod.br("__dud_done"),
+                ], binaryen.none),
+            ),
+            mod.local.set(
+                msOfDay,
+                mod.i64.rem_s(
+                    mod.i64.add(mod.i64.rem_s(mod.local.get(epochMs, i64), i64Const(mod, DAY_MS)), i64Const(mod, DAY_MS)),
+                    i64Const(mod, DAY_MS),
+                ),
+            ),
+            mod.local.set(days, mod.i64.div_s(mod.i64.sub(mod.local.get(epochMs, i64), mod.local.get(msOfDay, i64)), i64Const(mod, DAY_MS))),
+            emitCivilFromDays(mod, days, z, era, doe, yoe, doy, mp, year, month, day),
+
+            mod.local.set(isNegYear, mod.i32.lt_s(mod.local.get(year, i32), mod.i32.const(0))),
+            mod.local.set(
+                absYear,
+                mod.if(mod.local.get(isNegYear, i32), mod.i32.sub(mod.i32.const(0), mod.local.get(year, i32)), mod.local.get(year, i32)),
+            ),
+            // Allocate 40 bytes: [0..3] len, [4..27] output, [28..39] year digit scratch
+            mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(40)], i32)),
+            mod.local.set(outPos, mod.i32.const(0)),
+            mod.if(mod.local.get(isNegYear, i32), writeByte(mod.i32.const(45))), // '-'
+
+            // Format absYear into scratch [28..39], padded to at least 4 digits
+            mod.local.set(scratchPos, mod.i32.const(40)),
+            mod.loop("__dud_yloop", mod.block(null, [
+                mod.local.set(scratchPos, mod.i32.sub(mod.local.get(scratchPos, i32), mod.i32.const(1))),
+                mod.i32.store8(
+                    0, 0,
+                    mod.i32.add(mod.local.get(resPtr, i32), mod.local.get(scratchPos, i32)),
+                    mod.i32.add(mod.i32.const(48), mod.i32.rem_s(mod.local.get(absYear, i32), mod.i32.const(10))),
+                ),
+                mod.local.set(absYear, mod.i32.div_s(mod.local.get(absYear, i32), mod.i32.const(10))),
+                mod.br("__dud_yloop", mod.i32.gt_s(mod.local.get(absYear, i32), mod.i32.const(0))),
+            ], binaryen.none)),
+            mod.local.set(yLen, mod.i32.sub(mod.i32.const(40), mod.local.get(scratchPos, i32))),
+            mod.if(
+                mod.i32.lt_s(mod.local.get(yLen, i32), mod.i32.const(4)),
+                mod.loop("__dud_ypad", mod.block(null, [
+                    writeByte(mod.i32.const(48)),
+                    mod.local.set(yLen, mod.i32.add(mod.local.get(yLen, i32), mod.i32.const(1))),
+                    mod.br("__dud_ypad", mod.i32.lt_s(mod.local.get(yLen, i32), mod.i32.const(4))),
+                ], binaryen.none)),
+            ),
+            mod.mem.copy(
+                mod.i32.add(mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(4)), mod.local.get(outPos, i32)),
+                mod.i32.add(mod.local.get(resPtr, i32), mod.local.get(scratchPos, i32)),
+                mod.i32.sub(mod.i32.const(40), mod.local.get(scratchPos, i32)),
+            ),
+            mod.local.set(outPos, mod.i32.add(mod.local.get(outPos, i32), mod.i32.sub(mod.i32.const(40), mod.local.get(scratchPos, i32)))),
+
+            // "-MM-DD"
+            writeByte(mod.i32.const(45)),
+            writeByte(mod.i32.add(mod.i32.const(48), mod.i32.div_s(mod.local.get(month, i32), mod.i32.const(10)))),
+            writeByte(mod.i32.add(mod.i32.const(48), mod.i32.rem_s(mod.local.get(month, i32), mod.i32.const(10)))),
+            writeByte(mod.i32.const(45)),
+            writeByte(mod.i32.add(mod.i32.const(48), mod.i32.div_s(mod.local.get(day, i32), mod.i32.const(10)))),
+            writeByte(mod.i32.add(mod.i32.const(48), mod.i32.rem_s(mod.local.get(day, i32), mod.i32.const(10)))),
+            mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.local.get(outPos, i32)),
+        ], binaryen.none),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction(
+        "datetime_utc_date",
+        binaryen.createType([i64]),
+        i32,
+        [i64, i64, i64, i64, i64, i64, i64, i64, i32, i32, i32, i32, i32, i32, i32, i32, i32],
+        body,
+    );
+}
+
+/**
+ * datetime_format_short(epochMs: i64) -> i32
+ * Formats `epochMs` in UTC as `"Jan 1"`, `"Dec 25"`, etc. (unpadded day).
+ */
+export function generateDatetimeFormatShort(mod: binaryen.Module): void {
+    // Params: epochMs=0 (i64)
+    // Locals: msOfDay=1 (i64), days=2 (i64), z=3 (i64), era=4 (i64), doe=5 (i64),
+    //         yoe=6 (i64), doy=7 (i64), mp=8 (i64), year=9 (i32), month=10 (i32),
+    //         day=11 (i32), resPtr=12 (i32), dstPtr=13 (i32), outLen=14 (i32)
+    const epochMs = 0;
+    const msOfDay = 1, days = 2, z = 3, era = 4, doe = 5, yoe = 6, doy = 7, mp = 8;
+    const year = 9, month = 10, day = 11, resPtr = 12, dstPtr = 13, outLen = 14;
+    const i32 = binaryen.i32;
+    const i64 = binaryen.i64;
+    const DAY_MS = 86_400_000n;
+    const MAX_DATE_MS = 8_640_000_000_000_000n;
+
+    const body = mod.block(null, [
+        mod.block("__dfs_done", [
+            mod.if(
+                mod.i32.or(
+                    mod.i64.gt_s(mod.local.get(epochMs, i64), i64Const(mod, MAX_DATE_MS)),
+                    mod.i64.lt_s(mod.local.get(epochMs, i64), i64Const(mod, -MAX_DATE_MS)),
+                ),
+                mod.block(null, [
+                    emitAllocAsciiString(mod, resPtr, ""),
+                    mod.br("__dfs_done"),
+                ], binaryen.none),
+            ),
+            mod.local.set(
+                msOfDay,
+                mod.i64.rem_s(
+                    mod.i64.add(mod.i64.rem_s(mod.local.get(epochMs, i64), i64Const(mod, DAY_MS)), i64Const(mod, DAY_MS)),
+                    i64Const(mod, DAY_MS),
+                ),
+            ),
+            mod.local.set(days, mod.i64.div_s(mod.i64.sub(mod.local.get(epochMs, i64), mod.local.get(msOfDay, i64)), i64Const(mod, DAY_MS))),
+            emitCivilFromDays(mod, days, z, era, doe, yoe, doy, mp, year, month, day),
+
+            mod.local.set(outLen, mod.if(mod.i32.ge_s(mod.local.get(day, i32), mod.i32.const(10)), mod.i32.const(6), mod.i32.const(5))),
+            mod.local.set(resPtr, mod.call("__alloc", [mod.i32.add(mod.i32.const(4), mod.local.get(outLen, i32))], i32)),
+            mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.local.get(outLen, i32)),
+            mod.local.set(dstPtr, mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(4))),
+            emitWriteShortMonth(mod, dstPtr, month),
+            mod.i32.store8(3, 0, mod.local.get(dstPtr, i32), mod.i32.const(32)), // ' '
+            mod.if(
+                mod.i32.ge_s(mod.local.get(day, i32), mod.i32.const(10)),
+                mod.block(null, [
+                    mod.i32.store8(4, 0, mod.local.get(dstPtr, i32), mod.i32.add(mod.i32.const(48), mod.i32.div_s(mod.local.get(day, i32), mod.i32.const(10)))),
+                    mod.i32.store8(5, 0, mod.local.get(dstPtr, i32), mod.i32.add(mod.i32.const(48), mod.i32.rem_s(mod.local.get(day, i32), mod.i32.const(10)))),
+                ], binaryen.none),
+                mod.i32.store8(4, 0, mod.local.get(dstPtr, i32), mod.i32.add(mod.i32.const(48), mod.local.get(day, i32))),
+            ),
+        ], binaryen.none),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction(
+        "datetime_format_short",
+        binaryen.createType([i64]),
+        i32,
+        [i64, i64, i64, i64, i64, i64, i64, i64, i32, i32, i32, i32, i32, i32],
+        body,
+    );
+}
+
+/**
+ * datetime_format_tz(epochMs: i64, tzPtr: i32, fmtPtr: i32) -> i32
+ * 100% pure-WASM timezone-aware formatter supporting EU/UK/US/AU DST rules,
+ * fixed IANA zones (UTC/Etc/UTC/GMT, Asia/Tokyo, Asia/Singapore), numeric
+ * offsets (`+HH:MM`, `-HH:MM`), UTC fallback for unknown zones, and format
+ * tokens `YYYY`, `MMM`, `MM`, `DD`, `HH`, `mm`, `ss`.
+ */
+export function generateDatetimeFormatTz(mod: binaryen.Module): void {
+    // Params: epochMs=0 (i64), tzPtr=1 (i32), fmtPtr=2 (i32)
+    // Locals:
+    //   msOfDay=3 (i64), days=4 (i64), z=5 (i64), era=6 (i64), doe=7 (i64),
+    //   yoe=8 (i64), doy=9 (i64), mp=10 (i64), year=11 (i32), month=12 (i32),
+    //   day=13 (i32), tzLen=14 (i32), offsetMs=15 (i64), rule=16 (i32),
+    //   stdMin=17 (i32), startDays=18 (i64), endDays=19 (i64), dow=20 (i32),
+    //   startUtcMs=21 (i64), endUtcMs=22 (i64), localMs=23 (i64), totalSec=24 (i32),
+    //   hour=25 (i32), minute=26 (i32), second=27 (i32), fmtLen=28 (i32),
+    //   resPtr=29 (i32), i=30 (i32), outPos=31 (i32), b0=32 (i32), b1=33 (i32),
+    //   dstPtr=34 (i32), hh=35 (i32), mm=36 (i32)
+    const epochMs = 0, tzPtr = 1, fmtPtr = 2;
+    const msOfDay = 3, days = 4, z = 5, era = 6, doe = 7, yoe = 8, doy = 9, mp = 10;
+    const year = 11, month = 12, day = 13, tzLen = 14, offsetMs = 15, rule = 16;
+    const stdMin = 17, startDays = 18, endDays = 19, dow = 20;
+    const startUtcMs = 21, endUtcMs = 22, localMs = 23, totalSec = 24;
+    const hour = 25, minute = 26, second = 27, fmtLen = 28;
+    const resPtr = 29, i = 30, outPos = 31, b0 = 32, b1 = 33, dstPtr = 34, hh = 35, mm = 36;
+    const i32 = binaryen.i32;
+    const i64 = binaryen.i64;
+    const DAY_MS = 86_400_000n;
+    const HOUR_MS = 3_600_000n;
+    const MIN_MS = 60_000n;
+    const MAX_DATE_MS = 8_640_000_000_000_000n;
+
+    // DST rule IDs: 0=fixed, 1=EU (last Sun Mar 01:00Z -> last Sun Oct 01:00Z),
+    //               2=US (2nd Sun Mar 02:00 local std -> 1st Sun Nov 01:00 local std),
+    //               3=AU (Southern hemisphere: 1st Sun Oct 02:00 std -> 1st Sun Apr 02:00 std)
+    const setZone = (ruleId: number, stdMinutes: number): binaryen.ExpressionRef =>
+        mod.block(null, [
+            mod.local.set(rule, mod.i32.const(ruleId)),
+            mod.local.set(stdMin, mod.i32.const(stdMinutes)),
+            mod.br("__dtz_tz_done"),
+        ], binaryen.none);
+
+    const matchTz = (literal: string, ruleId: number, stdMinutes: number): binaryen.ExpressionRef =>
+        mod.if(emitStrEqLiteral(mod, tzPtr, tzLen, literal), setZone(ruleId, stdMinutes));
+
+    // Compute day-of-week (0=Sun..6=Sat) of `daysLocal` into `dow`
+    const computeDow = (dLocal: number): binaryen.ExpressionRef =>
+        mod.local.set(
+            dow,
+            mod.i32.wrap.i64(
+                mod.i64.rem_s(
+                    mod.i64.add(
+                        mod.i64.rem_s(mod.i64.add(mod.local.get(dLocal, i64), i64Const(mod, 4n)), i64Const(mod, 7n)),
+                        i64Const(mod, 7n),
+                    ),
+                    i64Const(mod, 7n),
+                ),
+            ),
+        );
+
+    // Last Sunday of month (31-day month M) in `year` -> `outDaysLocal`
+    const computeLastSunday = (monthNum: number, outDaysLocal: number): binaryen.ExpressionRef =>
+        mod.block(null, [
+            emitDaysFromCivilSpringAutumn(mod, year, monthNum, 31, z, era, yoe, outDaysLocal),
+            computeDow(outDaysLocal),
+            mod.local.set(outDaysLocal, mod.i64.sub(mod.local.get(outDaysLocal, i64), mod.i64.extend_s.i32(mod.local.get(dow, i32)))),
+        ], binaryen.none);
+
+    // Nth Sunday (1-indexed) of month M in `year` -> `outDaysLocal`
+    const computeNthSunday = (monthNum: number, nth: number, outDaysLocal: number): binaryen.ExpressionRef =>
+        mod.block(null, [
+            emitDaysFromCivilSpringAutumn(mod, year, monthNum, 1, z, era, yoe, outDaysLocal),
+            computeDow(outDaysLocal),
+            mod.local.set(
+                outDaysLocal,
+                mod.i64.add(
+                    mod.local.get(outDaysLocal, i64),
+                    mod.i64.extend_s.i32(
+                        mod.i32.add(
+                            mod.i32.rem_s(mod.i32.sub(mod.i32.const(7), mod.local.get(dow, i32)), mod.i32.const(7)),
+                            mod.i32.const((nth - 1) * 7),
+                        ),
+                    ),
+                ),
+            ),
+        ], binaryen.none);
+
+    const writeByte = (bExpr: binaryen.ExpressionRef): binaryen.ExpressionRef =>
+        mod.block(null, [
+            mod.i32.store8(4, 0, mod.i32.add(mod.local.get(resPtr, i32), mod.local.get(outPos, i32)), bExpr),
+            mod.local.set(outPos, mod.i32.add(mod.local.get(outPos, i32), mod.i32.const(1))),
+        ], binaryen.none);
+
+    const writeTwoDigits = (valLocal: number): binaryen.ExpressionRef =>
+        mod.block(null, [
+            writeByte(mod.i32.add(mod.i32.const(48), mod.i32.div_s(mod.local.get(valLocal, i32), mod.i32.const(10)))),
+            writeByte(mod.i32.add(mod.i32.const(48), mod.i32.rem_s(mod.local.get(valLocal, i32), mod.i32.const(10)))),
+        ], binaryen.none);
+
+    const isDigitByte = (byteExpr: binaryen.ExpressionRef): binaryen.ExpressionRef =>
+        mod.i32.and(
+            mod.i32.ge_s(byteExpr, mod.i32.const(48)),
+            mod.i32.le_s(byteExpr, mod.i32.const(57)),
+        );
+
+    const tzByte = (off: number): binaryen.ExpressionRef =>
+        mod.i32.load8_u(4 + off, 0, mod.local.get(tzPtr, i32));
+
+    const fmtByteAt = (offset: number): binaryen.ExpressionRef =>
+        mod.i32.load8_u(4 + offset, 0, mod.i32.add(mod.local.get(fmtPtr, i32), mod.local.get(i, i32)));
+
+    const body = mod.block(null, [
+        mod.block("__dtz_done", [
+            mod.if(
+                mod.i32.or(
+                    mod.i64.gt_s(mod.local.get(epochMs, i64), i64Const(mod, MAX_DATE_MS)),
+                    mod.i64.lt_s(mod.local.get(epochMs, i64), i64Const(mod, -MAX_DATE_MS)),
+                ),
+                mod.block(null, [
+                    emitAllocAsciiString(mod, resPtr, ""),
+                    mod.br("__dtz_done"),
+                ], binaryen.none),
+            ),
+
+            // Step 1: Compute UTC year for DST transition lookup
+            mod.local.set(
+                msOfDay,
+                mod.i64.rem_s(
+                    mod.i64.add(mod.i64.rem_s(mod.local.get(epochMs, i64), i64Const(mod, DAY_MS)), i64Const(mod, DAY_MS)),
+                    i64Const(mod, DAY_MS),
+                ),
+            ),
+            mod.local.set(days, mod.i64.div_s(mod.i64.sub(mod.local.get(epochMs, i64), mod.local.get(msOfDay, i64)), i64Const(mod, DAY_MS))),
+            emitCivilFromDays(mod, days, z, era, doe, yoe, doy, mp, year, month, day),
+
+            // Step 2: Resolve timezone string -> (rule, stdMin)
+            mod.local.set(tzLen, mod.i32.load(0, 0, mod.local.get(tzPtr, i32))),
+            mod.local.set(rule, mod.i32.const(0)),
+            mod.local.set(stdMin, mod.i32.const(0)),
+            mod.block("__dtz_tz_done", [
+                // UTC / Etc/UTC / GMT
+                matchTz("UTC", 0, 0),
+                matchTz("Etc/UTC", 0, 0),
+                matchTz("GMT", 0, 0),
+                // EU Central European Time (+1h winter / +2h summer)
+                matchTz("Europe/Berlin", 1, 60),
+                matchTz("Europe/Paris", 1, 60),
+                matchTz("Europe/Amsterdam", 1, 60),
+                matchTz("Europe/Zurich", 1, 60),
+                matchTz("Europe/Vienna", 1, 60),
+                matchTz("Europe/Madrid", 1, 60),
+                matchTz("Europe/Rome", 1, 60),
+                matchTz("CET", 1, 60),
+                // UK (+0h winter / +1h summer)
+                matchTz("Europe/London", 1, 0),
+                // US timezones
+                matchTz("America/New_York", 2, -300),
+                matchTz("America/Chicago", 2, -360),
+                matchTz("America/Denver", 2, -420),
+                matchTz("America/Los_Angeles", 2, -480),
+                // Fixed Asia zones
+                matchTz("Asia/Tokyo", 0, 540),
+                matchTz("Asia/Singapore", 0, 480),
+                // Australia/Sydney (+10h winter / +11h summer, Southern Hemisphere)
+                matchTz("Australia/Sydney", 3, 600),
+                // Fixed numeric offset: "+HH:MM" or "-HH:MM" (length 6)
+                mod.if(
+                    mod.i32.eq(mod.local.get(tzLen, i32), mod.i32.const(6)),
+                    mod.block(null, [
+                        mod.local.set(b0, tzByte(0)),
+                        mod.if(
+                            mod.i32.and(
+                                mod.i32.or(
+                                    mod.i32.eq(mod.local.get(b0, i32), mod.i32.const(43)), // '+'
+                                    mod.i32.eq(mod.local.get(b0, i32), mod.i32.const(45)), // '-'
+                                ),
+                                mod.i32.and(
+                                    mod.i32.eq(tzByte(3), mod.i32.const(58)), // ':'
+                                    mod.i32.and(
+                                        mod.i32.and(isDigitByte(tzByte(1)), isDigitByte(tzByte(2))),
+                                        mod.i32.and(isDigitByte(tzByte(4)), isDigitByte(tzByte(5))),
+                                    ),
+                                ),
+                            ),
+                            mod.block(null, [
+                                mod.local.set(
+                                    hh,
+                                    mod.i32.add(
+                                        mod.i32.mul(mod.i32.sub(tzByte(1), mod.i32.const(48)), mod.i32.const(10)),
+                                        mod.i32.sub(tzByte(2), mod.i32.const(48)),
+                                    ),
+                                ),
+                                mod.local.set(
+                                    mm,
+                                    mod.i32.add(
+                                        mod.i32.mul(mod.i32.sub(tzByte(4), mod.i32.const(48)), mod.i32.const(10)),
+                                        mod.i32.sub(tzByte(5), mod.i32.const(48)),
+                                    ),
+                                ),
+                                mod.if(
+                                    mod.i32.and(
+                                        mod.i32.le_s(mod.local.get(hh, i32), mod.i32.const(23)),
+                                        mod.i32.le_s(mod.local.get(mm, i32), mod.i32.const(59)),
+                                    ),
+                                    mod.block(null, [
+                                        mod.local.set(stdMin, mod.i32.add(mod.i32.mul(mod.local.get(hh, i32), mod.i32.const(60)), mod.local.get(mm, i32))),
+                                        mod.if(
+                                            mod.i32.eq(mod.local.get(b0, i32), mod.i32.const(45)),
+                                            mod.local.set(stdMin, mod.i32.sub(mod.i32.const(0), mod.local.get(stdMin, i32))),
+                                        ),
+                                    ], binaryen.none),
+                                ),
+                            ], binaryen.none),
+                        ),
+                    ], binaryen.none),
+                ),
+            ], binaryen.none),
+
+            // Step 3: Compute offsetMs including DST rule
+            mod.local.set(offsetMs, mod.i64.mul(mod.i64.extend_s.i32(mod.local.get(stdMin, i32)), i64Const(mod, MIN_MS))),
+            mod.if(
+                mod.i32.eq(mod.local.get(rule, i32), mod.i32.const(1)),
+                // EU rule: last Sunday of March 01:00 UTC -> last Sunday of October 01:00 UTC
+                mod.block(null, [
+                    computeLastSunday(3, startDays),
+                    computeLastSunday(10, endDays),
+                    mod.local.set(startUtcMs, mod.i64.add(mod.i64.mul(mod.local.get(startDays, i64), i64Const(mod, DAY_MS)), i64Const(mod, HOUR_MS))),
+                    mod.local.set(endUtcMs, mod.i64.add(mod.i64.mul(mod.local.get(endDays, i64), i64Const(mod, DAY_MS)), i64Const(mod, HOUR_MS))),
+                    mod.if(
+                        mod.i32.and(
+                            mod.i64.ge_s(mod.local.get(epochMs, i64), mod.local.get(startUtcMs, i64)),
+                            mod.i64.lt_s(mod.local.get(epochMs, i64), mod.local.get(endUtcMs, i64)),
+                        ),
+                        mod.local.set(offsetMs, mod.i64.add(mod.local.get(offsetMs, i64), i64Const(mod, HOUR_MS))),
+                    ),
+                ], binaryen.none),
+                mod.if(
+                    mod.i32.eq(mod.local.get(rule, i32), mod.i32.const(2)),
+                    // US rule: 2nd Sun Mar 02:00 std -> 1st Sun Nov 01:00 std (i.e. 02:00 DST)
+                    mod.block(null, [
+                        computeNthSunday(3, 2, startDays),
+                        computeNthSunday(11, 1, endDays),
+                        mod.local.set(
+                            startUtcMs,
+                            mod.i64.sub(
+                                mod.i64.add(mod.i64.mul(mod.local.get(startDays, i64), i64Const(mod, DAY_MS)), i64Const(mod, 2n * HOUR_MS)),
+                                mod.local.get(offsetMs, i64),
+                            ),
+                        ),
+                        mod.local.set(
+                            endUtcMs,
+                            mod.i64.sub(
+                                mod.i64.add(mod.i64.mul(mod.local.get(endDays, i64), i64Const(mod, DAY_MS)), i64Const(mod, HOUR_MS)),
+                                mod.local.get(offsetMs, i64),
+                            ),
+                        ),
+                        mod.if(
+                            mod.i32.and(
+                                mod.i64.ge_s(mod.local.get(epochMs, i64), mod.local.get(startUtcMs, i64)),
+                                mod.i64.lt_s(mod.local.get(epochMs, i64), mod.local.get(endUtcMs, i64)),
+                            ),
+                            mod.local.set(offsetMs, mod.i64.add(mod.local.get(offsetMs, i64), i64Const(mod, HOUR_MS))),
+                        ),
+                    ], binaryen.none),
+                    mod.if(
+                        mod.i32.eq(mod.local.get(rule, i32), mod.i32.const(3)),
+                        // AU rule (Australia/Sydney): DST in [Jan 1..1st Sun Apr 02:00 std) U [1st Sun Oct 02:00 std..Dec 31]
+                        mod.block(null, [
+                            computeNthSunday(4, 1, endDays),
+                            computeNthSunday(10, 1, startDays),
+                            mod.local.set(
+                                endUtcMs,
+                                mod.i64.sub(
+                                    mod.i64.add(mod.i64.mul(mod.local.get(endDays, i64), i64Const(mod, DAY_MS)), i64Const(mod, 2n * HOUR_MS)),
+                                    mod.local.get(offsetMs, i64),
+                                ),
+                            ),
+                            mod.local.set(
+                                startUtcMs,
+                                mod.i64.sub(
+                                    mod.i64.add(mod.i64.mul(mod.local.get(startDays, i64), i64Const(mod, DAY_MS)), i64Const(mod, 2n * HOUR_MS)),
+                                    mod.local.get(offsetMs, i64),
+                                ),
+                            ),
+                            mod.if(
+                                mod.i32.or(
+                                    mod.i64.lt_s(mod.local.get(epochMs, i64), mod.local.get(endUtcMs, i64)),
+                                    mod.i64.ge_s(mod.local.get(epochMs, i64), mod.local.get(startUtcMs, i64)),
+                                ),
+                                mod.local.set(offsetMs, mod.i64.add(mod.local.get(offsetMs, i64), i64Const(mod, HOUR_MS))),
+                            ),
+                        ], binaryen.none),
+                    ),
+                ),
+            ),
+
+            // Step 4: Convert localMs = epochMs + offsetMs to civil (year, month, day, hour, minute, second)
+            mod.local.set(localMs, mod.i64.add(mod.local.get(epochMs, i64), mod.local.get(offsetMs, i64))),
+            mod.local.set(
+                msOfDay,
+                mod.i64.rem_s(
+                    mod.i64.add(mod.i64.rem_s(mod.local.get(localMs, i64), i64Const(mod, DAY_MS)), i64Const(mod, DAY_MS)),
+                    i64Const(mod, DAY_MS),
+                ),
+            ),
+            mod.local.set(days, mod.i64.div_s(mod.i64.sub(mod.local.get(localMs, i64), mod.local.get(msOfDay, i64)), i64Const(mod, DAY_MS))),
+            emitCivilFromDays(mod, days, z, era, doe, yoe, doy, mp, year, month, day),
+            mod.local.set(totalSec, mod.i32.wrap.i64(mod.i64.div_s(mod.local.get(msOfDay, i64), i64Const(mod, 1000n)))),
+            mod.local.set(hour, mod.i32.div_s(mod.local.get(totalSec, i32), mod.i32.const(3600))),
+            mod.local.set(minute, mod.i32.div_s(mod.i32.rem_s(mod.local.get(totalSec, i32), mod.i32.const(3600)), mod.i32.const(60))),
+            mod.local.set(second, mod.i32.rem_s(mod.local.get(totalSec, i32), mod.i32.const(60))),
+            // Clamp negative year to 0..9999 display parity (positive abs for 4-digit YYYY)
+            mod.if(
+                mod.i32.lt_s(mod.local.get(year, i32), mod.i32.const(0)),
+                mod.local.set(year, mod.i32.sub(mod.i32.const(0), mod.local.get(year, i32))),
+            ),
+
+            // Step 5: Replace format tokens (YYYY, MMM, MM, DD, HH, mm, ss) in fmtPtr
+            mod.local.set(fmtLen, mod.i32.load(0, 0, mod.local.get(fmtPtr, i32))),
+            mod.local.set(resPtr, mod.call("__alloc", [mod.i32.add(mod.i32.const(4), mod.local.get(fmtLen, i32))], i32)),
+            mod.local.set(i, mod.i32.const(0)),
+            mod.local.set(outPos, mod.i32.const(0)),
+            mod.if(
+                mod.i32.gt_s(mod.local.get(fmtLen, i32), mod.i32.const(0)),
+                mod.loop("__dtz_fmt_loop", mod.block(null, [
+                    mod.local.set(b0, fmtByteAt(0)),
+                    // Check 4-byte token "YYYY"
+                    mod.if(
+                        mod.i32.and(
+                            mod.i32.le_s(mod.i32.add(mod.local.get(i, i32), mod.i32.const(4)), mod.local.get(fmtLen, i32)),
+                            mod.i32.and(
+                                mod.i32.and(mod.i32.eq(mod.local.get(b0, i32), mod.i32.const(89)), mod.i32.eq(fmtByteAt(1), mod.i32.const(89))),
+                                mod.i32.and(mod.i32.eq(fmtByteAt(2), mod.i32.const(89)), mod.i32.eq(fmtByteAt(3), mod.i32.const(89))),
+                            ),
+                        ),
+                        mod.block(null, [
+                            writeByte(mod.i32.add(mod.i32.const(48), mod.i32.rem_s(mod.i32.div_s(mod.local.get(year, i32), mod.i32.const(1000)), mod.i32.const(10)))),
+                            writeByte(mod.i32.add(mod.i32.const(48), mod.i32.rem_s(mod.i32.div_s(mod.local.get(year, i32), mod.i32.const(100)), mod.i32.const(10)))),
+                            writeByte(mod.i32.add(mod.i32.const(48), mod.i32.rem_s(mod.i32.div_s(mod.local.get(year, i32), mod.i32.const(10)), mod.i32.const(10)))),
+                            writeByte(mod.i32.add(mod.i32.const(48), mod.i32.rem_s(mod.local.get(year, i32), mod.i32.const(10)))),
+                            mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(4))),
+                        ], binaryen.none),
+                        // Check 3-byte token "MMM"
+                        mod.if(
+                            mod.i32.and(
+                                mod.i32.le_s(mod.i32.add(mod.local.get(i, i32), mod.i32.const(3)), mod.local.get(fmtLen, i32)),
+                                mod.i32.and(
+                                    mod.i32.eq(mod.local.get(b0, i32), mod.i32.const(77)),
+                                    mod.i32.and(mod.i32.eq(fmtByteAt(1), mod.i32.const(77)), mod.i32.eq(fmtByteAt(2), mod.i32.const(77))),
+                                ),
+                            ),
+                            mod.block(null, [
+                                mod.local.set(dstPtr, mod.i32.add(mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(4)), mod.local.get(outPos, i32))),
+                                emitWriteShortMonth(mod, dstPtr, month),
+                                mod.local.set(outPos, mod.i32.add(mod.local.get(outPos, i32), mod.i32.const(3))),
+                                mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(3))),
+                            ], binaryen.none),
+                            // Check 2-byte tokens: MM, DD, HH, mm, ss
+                            mod.if(
+                                mod.i32.le_s(mod.i32.add(mod.local.get(i, i32), mod.i32.const(2)), mod.local.get(fmtLen, i32)),
+                                mod.block(null, [
+                                    mod.local.set(b1, fmtByteAt(1)),
+                                    mod.if(
+                                        mod.i32.eq(mod.local.get(b0, i32), mod.local.get(b1, i32)),
+                                        mod.if(
+                                            mod.i32.eq(mod.local.get(b0, i32), mod.i32.const(77)), // "MM"
+                                            mod.block(null, [
+                                                writeTwoDigits(month),
+                                                mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(2))),
+                                            ], binaryen.none),
+                                            mod.if(
+                                                mod.i32.eq(mod.local.get(b0, i32), mod.i32.const(68)), // "DD"
+                                                mod.block(null, [
+                                                    writeTwoDigits(day),
+                                                    mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(2))),
+                                                ], binaryen.none),
+                                                mod.if(
+                                                    mod.i32.eq(mod.local.get(b0, i32), mod.i32.const(72)), // "HH"
+                                                    mod.block(null, [
+                                                        writeTwoDigits(hour),
+                                                        mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(2))),
+                                                    ], binaryen.none),
+                                                    mod.if(
+                                                        mod.i32.eq(mod.local.get(b0, i32), mod.i32.const(109)), // "mm"
+                                                        mod.block(null, [
+                                                            writeTwoDigits(minute),
+                                                            mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(2))),
+                                                        ], binaryen.none),
+                                                        mod.if(
+                                                            mod.i32.eq(mod.local.get(b0, i32), mod.i32.const(115)), // "ss"
+                                                            mod.block(null, [
+                                                                writeTwoDigits(second),
+                                                                mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(2))),
+                                                            ], binaryen.none),
+                                                            mod.block(null, [
+                                                                writeByte(mod.local.get(b0, i32)),
+                                                                mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
+                                                            ], binaryen.none),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                        mod.block(null, [
+                                            writeByte(mod.local.get(b0, i32)),
+                                            mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
+                                        ], binaryen.none),
+                                    ),
+                                ], binaryen.none),
+                                mod.block(null, [
+                                    writeByte(mod.local.get(b0, i32)),
+                                    mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
+                                ], binaryen.none),
+                            ),
+                        ),
+                    ),
+                    mod.br("__dtz_fmt_loop", mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(fmtLen, i32))),
+                ], binaryen.none)),
+            ),
+            mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.local.get(outPos, i32)),
+        ], binaryen.none),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction(
+        "datetime_format_tz",
+        binaryen.createType([i64, i32, i32]),
+        i32,
+        [
+            i64, i64, i64, i64, i64, i64, i64, i64, // 3..10
+            i32, i32, i32, i32, i64, i32, i32,      // 11..17
+            i64, i64, i32, i64, i64, i64, i32,      // 18..24
+            i32, i32, i32, i32, i32, i32, i32, i32, // 25..32
+            i32, i32, i32, i32,                     // 33..36
+        ],
+        body,
+    );
+}
+
+// =============================================================================
+// Round 3e: Pure-WASM Persistent Map<String, T> (Zero Host Imports)
+// =============================================================================
+// Memory layout:
+//   Map header (264 bytes):
+//     [0]        : size (i32)
+//     [4]        : nextSeq (i32, monotonically increasing insertion counter)
+//     [8 .. 263] : 64 bucket head pointers (64 * i32, 0 = empty chain)
+//   Node (20 bytes):
+//     [0]  : next (i32, next node pointer or 0)
+//     [4]  : hash (i32, FNV-1a 32-bit hash of key bytes)
+//     [8]  : keyPtr (i32, pointer to [len:i32][utf8 bytes])
+//     [12] : val (i32, stored value / pointer)
+//     [16] : seq (i32, insertion order counter for deterministic keys/values)
+
+const MAP_HEADER_BYTES = 264;
+const MAP_BUCKETS_OFFSET = 8;
+const MAP_BUCKET_COUNT = 64;
+const MAP_NODE_BYTES = 20;
+
+/** Emit FNV-1a 32-bit hash of string `[len][bytes]` at `keyPtrLocal` into `hashLocal`. */
+function emitMapFnv1aHash(
+    mod: binaryen.Module,
+    keyPtrLocal: number,
+    hashLocal: number,
+    lenLocal: number,
+    idxLocal: number,
+    loopLabel: string,
+): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    return mod.block(null, [
+        mod.local.set(lenLocal, mod.i32.load(0, 0, mod.local.get(keyPtrLocal, i32))),
+        mod.local.set(hashLocal, mod.i32.const(-2128831035)), // 0x811c9dc5
+        mod.local.set(idxLocal, mod.i32.const(0)),
+        mod.if(
+            mod.i32.gt_s(mod.local.get(lenLocal, i32), mod.i32.const(0)),
+            mod.loop(loopLabel, mod.block(null, [
+                mod.local.set(
+                    hashLocal,
+                    mod.i32.mul(
+                        mod.i32.xor(
+                            mod.local.get(hashLocal, i32),
+                            mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(keyPtrLocal, i32), mod.local.get(idxLocal, i32))),
+                        ),
+                        mod.i32.const(16777619), // 0x01000193
+                    ),
+                ),
+                mod.local.set(idxLocal, mod.i32.add(mod.local.get(idxLocal, i32), mod.i32.const(1))),
+                mod.br(loopLabel, mod.i32.lt_s(mod.local.get(idxLocal, i32), mod.local.get(lenLocal, i32))),
+            ], binaryen.none)),
+        ),
+    ], binaryen.none);
+}
+
+/**
+ * Emit inline lookup in bucket chain `headLocal` for `(hashLocal, keyPtrLocal, keyLenLocal)`,
+ * storing matching node pointer in `foundNodeLocal` (or `0` if not found).
+ */
+function emitMapBucketFind(
+    mod: binaryen.Module,
+    headLocal: number,
+    hashLocal: number,
+    keyPtrLocal: number,
+    keyLenLocal: number,
+    curLocal: number,
+    candKeyLocal: number,
+    idxLocal: number,
+    eqLocal: number,
+    foundNodeLocal: number,
+    prefix: string,
+): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    return mod.block(null, [
+        mod.local.set(foundNodeLocal, mod.i32.const(0)),
+        mod.local.set(curLocal, mod.local.get(headLocal, i32)),
+        mod.block(`${prefix}_find_done`, [
+            mod.br(`${prefix}_find_done`, mod.i32.eqz(mod.local.get(curLocal, i32))),
+            mod.loop(`${prefix}_find_loop`, mod.block(null, [
+                mod.if(
+                    mod.i32.eq(mod.i32.load(4, 0, mod.local.get(curLocal, i32)), mod.local.get(hashLocal, i32)),
+                    mod.block(null, [
+                        mod.local.set(candKeyLocal, mod.i32.load(8, 0, mod.local.get(curLocal, i32))),
+                        mod.if(
+                            mod.i32.eq(mod.i32.load(0, 0, mod.local.get(candKeyLocal, i32)), mod.local.get(keyLenLocal, i32)),
+                            mod.block(null, [
+                                mod.local.set(eqLocal, mod.i32.const(1)),
+                                mod.if(
+                                    mod.i32.gt_s(mod.local.get(keyLenLocal, i32), mod.i32.const(0)),
+                                    mod.block(`${prefix}_eq_done`, [
+                                        mod.local.set(idxLocal, mod.i32.const(0)),
+                                        mod.loop(`${prefix}_eq_loop`, mod.block(null, [
+                                            mod.if(
+                                                mod.i32.ne(
+                                                    mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(candKeyLocal, i32), mod.local.get(idxLocal, i32))),
+                                                    mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(keyPtrLocal, i32), mod.local.get(idxLocal, i32))),
+                                                ),
+                                                mod.block(null, [
+                                                    mod.local.set(eqLocal, mod.i32.const(0)),
+                                                    mod.br(`${prefix}_eq_done`),
+                                                ], binaryen.none),
+                                            ),
+                                            mod.local.set(idxLocal, mod.i32.add(mod.local.get(idxLocal, i32), mod.i32.const(1))),
+                                            mod.br(`${prefix}_eq_loop`, mod.i32.lt_s(mod.local.get(idxLocal, i32), mod.local.get(keyLenLocal, i32))),
+                                        ], binaryen.none)),
+                                    ], binaryen.none),
+                                ),
+                                mod.if(
+                                    mod.local.get(eqLocal, i32),
+                                    mod.block(null, [
+                                        mod.local.set(foundNodeLocal, mod.local.get(curLocal, i32)),
+                                        mod.br(`${prefix}_find_done`),
+                                    ], binaryen.none),
+                                ),
+                            ], binaryen.none),
+                        ),
+                    ], binaryen.none),
+                ),
+                mod.local.set(curLocal, mod.i32.load(0, 0, mod.local.get(curLocal, i32))),
+                mod.br(`${prefix}_find_loop`, mod.i32.ne(mod.local.get(curLocal, i32), mod.i32.const(0))),
+            ], binaryen.none)),
+        ], binaryen.none),
+    ], binaryen.none);
+}
+
+/** Emit zero-initialized 264-byte map header allocation into `mapPtrLocal`. */
+function emitAllocEmptyMap(
+    mod: binaryen.Module,
+    mapPtrLocal: number,
+    offLocal: number,
+    loopLabel: string,
+): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    return mod.block(null, [
+        mod.local.set(mapPtrLocal, mod.call("__alloc", [mod.i32.const(MAP_HEADER_BYTES)], i32)),
+        mod.local.set(offLocal, mod.i32.const(0)),
+        mod.loop(loopLabel, mod.block(null, [
+            mod.i32.store(0, 0, mod.i32.add(mod.local.get(mapPtrLocal, i32), mod.local.get(offLocal, i32)), mod.i32.const(0)),
+            mod.local.set(offLocal, mod.i32.add(mod.local.get(offLocal, i32), mod.i32.const(4))),
+            mod.br(loopLabel, mod.i32.lt_s(mod.local.get(offLocal, i32), mod.i32.const(MAP_HEADER_BYTES))),
+        ], binaryen.none)),
+    ], binaryen.none);
+}
+
+/**
+ * map_new() -> i32
+ * Allocates an empty 64-bucket persistent hash map in linear memory.
+ */
+export function generateMapNew(mod: binaryen.Module): void {
+    // Locals: mapPtr=0, off=1
+    const mapPtr = 0, off = 1;
+    const i32 = binaryen.i32;
+
+    const body = mod.block(null, [
+        emitAllocEmptyMap(mod, mapPtr, off, "__mn_zero"),
+        mod.local.get(mapPtr, i32),
+    ], i32);
+
+    mod.addFunction("map_new", binaryen.none, i32, [i32, i32], body);
+}
+
+/**
+ * map_size(mapPtr: i32) -> i32
+ */
+export function generateMapSize(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    mod.addFunction(
+        "map_size",
+        binaryen.createType([i32]),
+        i32,
+        [],
+        mod.if(
+            mod.i32.le_s(mod.local.get(0, i32), mod.i32.const(0)),
+            mod.i32.const(0),
+            mod.i32.load(0, 0, mod.local.get(0, i32)),
+        ),
+    );
+}
+
+/**
+ * map_get(mapPtr: i32, keyPtr: i32, defaultVal: i32) -> i32
+ */
+export function generateMapGet(mod: binaryen.Module): void {
+    // Params: mapPtr=0, keyPtr=1, defaultVal=2
+    // Locals: hash=3, keyLen=4, idx=5, head=6, cur=7, candKey=8, eq=9, found=10, res=11
+    const mapPtr = 0, keyPtr = 1, defaultVal = 2;
+    const hash = 3, keyLen = 4, idx = 5, head = 6, cur = 7, candKey = 8, eq = 9, found = 10, res = 11;
+    const i32 = binaryen.i32;
+
+    const body = mod.block(null, [
+        mod.local.set(res, mod.local.get(defaultVal, i32)),
+        mod.block("__mg_done", [
+            mod.br("__mg_done", mod.i32.le_s(mod.local.get(mapPtr, i32), mod.i32.const(0))),
+            mod.br("__mg_done", mod.i32.eqz(mod.i32.load(0, 0, mod.local.get(mapPtr, i32)))),
+            emitMapFnv1aHash(mod, keyPtr, hash, keyLen, idx, "__mg_hash"),
+            mod.local.set(
+                head,
+                mod.i32.load(
+                    MAP_BUCKETS_OFFSET, 0,
+                    mod.i32.add(
+                        mod.local.get(mapPtr, i32),
+                        mod.i32.shl(mod.i32.and(mod.local.get(hash, i32), mod.i32.const(MAP_BUCKET_COUNT - 1)), mod.i32.const(2)),
+                    ),
+                ),
+            ),
+            emitMapBucketFind(mod, head, hash, keyPtr, keyLen, cur, candKey, idx, eq, found, "__mg"),
+            mod.if(
+                mod.i32.ne(mod.local.get(found, i32), mod.i32.const(0)),
+                mod.local.set(res, mod.i32.load(12, 0, mod.local.get(found, i32))),
+            ),
+        ], binaryen.none),
+        mod.local.get(res, i32),
+    ], i32);
+
+    mod.addFunction(
+        "map_get",
+        binaryen.createType([i32, i32, i32]),
+        i32,
+        [i32, i32, i32, i32, i32, i32, i32, i32, i32],
+        body,
+    );
+}
+
+/**
+ * map_has(mapPtr: i32, keyPtr: i32) -> i32 (Bool)
+ */
+export function generateMapHas(mod: binaryen.Module): void {
+    // Params: mapPtr=0, keyPtr=1
+    // Locals: hash=2, keyLen=3, idx=4, head=5, cur=6, candKey=7, eq=8, found=9, res=10
+    const mapPtr = 0, keyPtr = 1;
+    const hash = 2, keyLen = 3, idx = 4, head = 5, cur = 6, candKey = 7, eq = 8, found = 9, res = 10;
+    const i32 = binaryen.i32;
+
+    const body = mod.block(null, [
+        mod.local.set(res, mod.i32.const(0)),
+        mod.block("__mh_done", [
+            mod.br("__mh_done", mod.i32.le_s(mod.local.get(mapPtr, i32), mod.i32.const(0))),
+            mod.br("__mh_done", mod.i32.eqz(mod.i32.load(0, 0, mod.local.get(mapPtr, i32)))),
+            emitMapFnv1aHash(mod, keyPtr, hash, keyLen, idx, "__mh_hash"),
+            mod.local.set(
+                head,
+                mod.i32.load(
+                    MAP_BUCKETS_OFFSET, 0,
+                    mod.i32.add(
+                        mod.local.get(mapPtr, i32),
+                        mod.i32.shl(mod.i32.and(mod.local.get(hash, i32), mod.i32.const(MAP_BUCKET_COUNT - 1)), mod.i32.const(2)),
+                    ),
+                ),
+            ),
+            emitMapBucketFind(mod, head, hash, keyPtr, keyLen, cur, candKey, idx, eq, found, "__mh"),
+            mod.local.set(res, mod.i32.ne(mod.local.get(found, i32), mod.i32.const(0))),
+        ], binaryen.none),
+        mod.local.get(res, i32),
+    ], i32);
+
+    mod.addFunction(
+        "map_has",
+        binaryen.createType([i32, i32]),
+        i32,
+        [i32, i32, i32, i32, i32, i32, i32, i32, i32],
+        body,
+    );
+}
+
+/**
+ * map_set(mapPtr: i32, keyPtr: i32, val: i32) -> i32
+ * Pure immutable persistent update: copies the 264-byte header and updates
+ * ONLY the single affected bucket chain, leaving `mapPtr` untouched.
+ */
+export function generateMapSet(mod: binaryen.Module): void {
+    // Params: mapPtr=0, keyPtr=1, val=2
+    // Locals: hash=3, keyLen=4, idx=5, bucketOff=6, head=7, cur=8, candKey=9,
+    //         eq=10, found=11, newMap=12, newHead=13, node=14, oldSize=15, oldSeq=16
+    const mapPtr = 0, keyPtr = 1, val = 2;
+    const hash = 3, keyLen = 4, idx = 5, bucketOff = 6, head = 7, cur = 8, candKey = 9;
+    const eq = 10, found = 11, newMap = 12, newHead = 13, node = 14, oldSize = 15, oldSeq = 16;
+    const i32 = binaryen.i32;
+
+    const body = mod.block(null, [
+        mod.local.set(newMap, mod.local.get(mapPtr, i32)),
+        mod.block("__ms_done", [
+            emitMapFnv1aHash(mod, keyPtr, hash, keyLen, idx, "__ms_hash"),
+            mod.local.set(
+                bucketOff,
+                mod.i32.add(
+                    mod.i32.const(MAP_BUCKETS_OFFSET),
+                    mod.i32.shl(mod.i32.and(mod.local.get(hash, i32), mod.i32.const(MAP_BUCKET_COUNT - 1)), mod.i32.const(2)),
+                ),
+            ),
+
+            // Invalid/null map handle -> create fresh map with 1 entry
+            mod.if(
+                mod.i32.le_s(mod.local.get(mapPtr, i32), mod.i32.const(0)),
+                mod.block(null, [
+                    emitAllocEmptyMap(mod, newMap, idx, "__ms_z0"),
+                    mod.local.set(node, mod.call("__alloc", [mod.i32.const(MAP_NODE_BYTES)], i32)),
+                    mod.i32.store(0, 0, mod.local.get(node, i32), mod.i32.const(0)),
+                    mod.i32.store(4, 0, mod.local.get(node, i32), mod.local.get(hash, i32)),
+                    mod.i32.store(8, 0, mod.local.get(node, i32), mod.local.get(keyPtr, i32)),
+                    mod.i32.store(12, 0, mod.local.get(node, i32), mod.local.get(val, i32)),
+                    mod.i32.store(16, 0, mod.local.get(node, i32), mod.i32.const(0)),
+                    mod.i32.store(0, 0, mod.local.get(newMap, i32), mod.i32.const(1)),
+                    mod.i32.store(4, 0, mod.local.get(newMap, i32), mod.i32.const(1)),
+                    mod.i32.store(0, 0, mod.i32.add(mod.local.get(newMap, i32), mod.local.get(bucketOff, i32)), mod.local.get(node, i32)),
+                    mod.br("__ms_done"),
+                ], binaryen.none),
+            ),
+
+            mod.local.set(head, mod.i32.load(0, 0, mod.i32.add(mod.local.get(mapPtr, i32), mod.local.get(bucketOff, i32)))),
+            emitMapBucketFind(mod, head, hash, keyPtr, keyLen, cur, candKey, idx, eq, found, "__ms"),
+
+            // No-op fast path: key already present with identical value
+            mod.if(
+                mod.i32.ne(mod.local.get(found, i32), mod.i32.const(0)),
+                mod.br("__ms_done", mod.i32.eq(mod.i32.load(12, 0, mod.local.get(found, i32)), mod.local.get(val, i32))),
+            ),
+
+            // Copy 264-byte header immutably
+            mod.local.set(oldSize, mod.i32.load(0, 0, mod.local.get(mapPtr, i32))),
+            mod.local.set(oldSeq, mod.i32.load(4, 0, mod.local.get(mapPtr, i32))),
+            mod.local.set(newMap, mod.call("__alloc", [mod.i32.const(MAP_HEADER_BYTES)], i32)),
+            mod.mem.copy(mod.local.get(newMap, i32), mod.local.get(mapPtr, i32), mod.i32.const(MAP_HEADER_BYTES)),
+
+            mod.if(
+                mod.i32.eqz(mod.local.get(found, i32)),
+                // Insert new key: prepend 1 node sharing the existing bucket tail
+                mod.block(null, [
+                    mod.local.set(node, mod.call("__alloc", [mod.i32.const(MAP_NODE_BYTES)], i32)),
+                    mod.i32.store(0, 0, mod.local.get(node, i32), mod.local.get(head, i32)),
+                    mod.i32.store(4, 0, mod.local.get(node, i32), mod.local.get(hash, i32)),
+                    mod.i32.store(8, 0, mod.local.get(node, i32), mod.local.get(keyPtr, i32)),
+                    mod.i32.store(12, 0, mod.local.get(node, i32), mod.local.get(val, i32)),
+                    mod.i32.store(16, 0, mod.local.get(node, i32), mod.local.get(oldSeq, i32)),
+                    mod.i32.store(0, 0, mod.local.get(newMap, i32), mod.i32.add(mod.local.get(oldSize, i32), mod.i32.const(1))),
+                    mod.i32.store(4, 0, mod.local.get(newMap, i32), mod.i32.add(mod.local.get(oldSeq, i32), mod.i32.const(1))),
+                    mod.i32.store(0, 0, mod.i32.add(mod.local.get(newMap, i32), mod.local.get(bucketOff, i32)), mod.local.get(node, i32)),
+                ], binaryen.none),
+                // Overwrite existing key: rebuild only this single bucket chain immutably (preserving seq)
+                mod.block(null, [
+                    mod.local.set(newHead, mod.i32.const(0)),
+                    mod.local.set(cur, mod.local.get(head, i32)),
+                    mod.loop("__ms_reb_loop", mod.block(null, [
+                        mod.local.set(node, mod.call("__alloc", [mod.i32.const(MAP_NODE_BYTES)], i32)),
+                        mod.i32.store(0, 0, mod.local.get(node, i32), mod.local.get(newHead, i32)),
+                        mod.i32.store(4, 0, mod.local.get(node, i32), mod.i32.load(4, 0, mod.local.get(cur, i32))),
+                        mod.i32.store(8, 0, mod.local.get(node, i32), mod.i32.load(8, 0, mod.local.get(cur, i32))),
+                        mod.i32.store(
+                            12, 0,
+                            mod.local.get(node, i32),
+                            mod.if(
+                                mod.i32.eq(mod.local.get(cur, i32), mod.local.get(found, i32)),
+                                mod.local.get(val, i32),
+                                mod.i32.load(12, 0, mod.local.get(cur, i32)),
+                            ),
+                        ),
+                        mod.i32.store(16, 0, mod.local.get(node, i32), mod.i32.load(16, 0, mod.local.get(cur, i32))),
+                        mod.local.set(newHead, mod.local.get(node, i32)),
+                        mod.local.set(cur, mod.i32.load(0, 0, mod.local.get(cur, i32))),
+                        mod.br("__ms_reb_loop", mod.i32.ne(mod.local.get(cur, i32), mod.i32.const(0))),
+                    ], binaryen.none)),
+                    mod.i32.store(0, 0, mod.i32.add(mod.local.get(newMap, i32), mod.local.get(bucketOff, i32)), mod.local.get(newHead, i32)),
+                ], binaryen.none),
+            ),
+        ], binaryen.none),
+        mod.local.get(newMap, i32),
+    ], i32);
+
+    mod.addFunction(
+        "map_set",
+        binaryen.createType([i32, i32, i32]),
+        i32,
+        [i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32],
+        body,
+    );
+}
+
+/**
+ * map_delete(mapPtr: i32, keyPtr: i32) -> i32
+ * Pure immutable persistent delete: returns `mapPtr` unchanged if key is absent;
+ * otherwise copies header and filters ONLY the single affected bucket chain.
+ */
+export function generateMapDelete(mod: binaryen.Module): void {
+    // Params: mapPtr=0, keyPtr=1
+    // Locals: hash=2, keyLen=3, idx=4, bucketOff=5, head=6, cur=7, candKey=8,
+    //         eq=9, found=10, newMap=11, newHead=12, node=13, oldSize=14
+    const mapPtr = 0, keyPtr = 1;
+    const hash = 2, keyLen = 3, idx = 4, bucketOff = 5, head = 6, cur = 7, candKey = 8;
+    const eq = 9, found = 10, newMap = 11, newHead = 12, node = 13, oldSize = 14;
+    const i32 = binaryen.i32;
+
+    const body = mod.block(null, [
+        mod.local.set(newMap, mod.local.get(mapPtr, i32)),
+        mod.block("__md_done", [
+            mod.if(
+                mod.i32.le_s(mod.local.get(mapPtr, i32), mod.i32.const(0)),
+                mod.block(null, [
+                    emitAllocEmptyMap(mod, newMap, idx, "__md_z0"),
+                    mod.br("__md_done"),
+                ], binaryen.none),
+            ),
+            mod.local.set(oldSize, mod.i32.load(0, 0, mod.local.get(mapPtr, i32))),
+            mod.br("__md_done", mod.i32.eqz(mod.local.get(oldSize, i32))),
+
+            emitMapFnv1aHash(mod, keyPtr, hash, keyLen, idx, "__md_hash"),
+            mod.local.set(
+                bucketOff,
+                mod.i32.add(
+                    mod.i32.const(MAP_BUCKETS_OFFSET),
+                    mod.i32.shl(mod.i32.and(mod.local.get(hash, i32), mod.i32.const(MAP_BUCKET_COUNT - 1)), mod.i32.const(2)),
+                ),
+            ),
+            mod.local.set(head, mod.i32.load(0, 0, mod.i32.add(mod.local.get(mapPtr, i32), mod.local.get(bucketOff, i32)))),
+            emitMapBucketFind(mod, head, hash, keyPtr, keyLen, cur, candKey, idx, eq, found, "__md"),
+            // Key absent -> return original handle unchanged
+            mod.br("__md_done", mod.i32.eqz(mod.local.get(found, i32))),
+
+            // Copy header and filter out `found` from this bucket chain
+            mod.local.set(newMap, mod.call("__alloc", [mod.i32.const(MAP_HEADER_BYTES)], i32)),
+            mod.mem.copy(mod.local.get(newMap, i32), mod.local.get(mapPtr, i32), mod.i32.const(MAP_HEADER_BYTES)),
+            mod.i32.store(0, 0, mod.local.get(newMap, i32), mod.i32.sub(mod.local.get(oldSize, i32), mod.i32.const(1))),
+
+            mod.local.set(newHead, mod.i32.const(0)),
+            mod.local.set(cur, mod.local.get(head, i32)),
+            mod.loop("__md_reb_loop", mod.block(null, [
+                mod.if(
+                    mod.i32.ne(mod.local.get(cur, i32), mod.local.get(found, i32)),
+                    mod.block(null, [
+                        mod.local.set(node, mod.call("__alloc", [mod.i32.const(MAP_NODE_BYTES)], i32)),
+                        mod.i32.store(0, 0, mod.local.get(node, i32), mod.local.get(newHead, i32)),
+                        mod.i32.store(4, 0, mod.local.get(node, i32), mod.i32.load(4, 0, mod.local.get(cur, i32))),
+                        mod.i32.store(8, 0, mod.local.get(node, i32), mod.i32.load(8, 0, mod.local.get(cur, i32))),
+                        mod.i32.store(12, 0, mod.local.get(node, i32), mod.i32.load(12, 0, mod.local.get(cur, i32))),
+                        mod.i32.store(16, 0, mod.local.get(node, i32), mod.i32.load(16, 0, mod.local.get(cur, i32))),
+                        mod.local.set(newHead, mod.local.get(node, i32)),
+                    ], binaryen.none),
+                ),
+                mod.local.set(cur, mod.i32.load(0, 0, mod.local.get(cur, i32))),
+                mod.br("__md_reb_loop", mod.i32.ne(mod.local.get(cur, i32), mod.i32.const(0))),
+            ], binaryen.none)),
+            mod.i32.store(0, 0, mod.i32.add(mod.local.get(newMap, i32), mod.local.get(bucketOff, i32)), mod.local.get(newHead, i32)),
+        ], binaryen.none),
+        mod.local.get(newMap, i32),
+    ], i32);
+
+    mod.addFunction(
+        "map_delete",
+        binaryen.createType([i32, i32]),
+        i32,
+        [i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32],
+        body,
+    );
+}
+
+/**
+ * Shared generator for `map_keys` (fieldOffset = 8) and `map_values` (fieldOffset = 12).
+ * Allocates a standard growable array (`[ARRAY_MAGIC][cap][len][elems...]`),
+ * gathers all bucket nodes, Shell-sorts them in-place by insertion sequence `seq`,
+ * and projects each node to its key pointer or value.
+ */
+function generateMapCollect(
+    mod: binaryen.Module,
+    name: "map_keys" | "map_values",
+    fieldOffset: 8 | 12,
+): void {
+    // Params: mapPtr=0
+    // Locals: sz=1, base=2, arrPtr=3, b=4, cur=5, count=6, gap=7, i=8, j=9, tmpNode=10, tmpSeq=11, prevNode=12
+    const mapPtr = 0;
+    const sz = 1, base = 2, arrPtr = 3, b = 4, cur = 5, count = 6;
+    const gap = 7, i = 8, j = 9, tmpNode = 10, tmpSeq = 11, prevNode = 12;
+    const i32 = binaryen.i32;
+
+    const elemAddr = (idxExpr: binaryen.ExpressionRef): binaryen.ExpressionRef =>
+        mod.i32.add(mod.local.get(arrPtr, i32), mod.i32.shl(idxExpr, mod.i32.const(2)));
+
+    const body = mod.block(null, [
+        mod.local.set(
+            sz,
+            mod.if(
+                mod.i32.le_s(mod.local.get(mapPtr, i32), mod.i32.const(0)),
+                mod.i32.const(0),
+                mod.i32.load(0, 0, mod.local.get(mapPtr, i32)),
+            ),
+        ),
+        // Allocate standard growable array: [ARRAY_MAGIC][cap][len][elems...]
+        mod.local.set(base, mod.call("__alloc", [
+            mod.i32.add(mod.i32.const(12), mod.i32.shl(mod.local.get(sz, i32), mod.i32.const(2))),
+        ], i32)),
+        mod.i32.store(0, 0, mod.local.get(base, i32), mod.i32.const(ARRAY_MAGIC)),
+        mod.i32.store(4, 0, mod.local.get(base, i32), mod.local.get(sz, i32)),
+        mod.local.set(arrPtr, mod.i32.add(mod.local.get(base, i32), mod.i32.const(8))),
+        mod.i32.store(0, 0, mod.local.get(arrPtr, i32), mod.local.get(sz, i32)),
+
+        mod.if(
+            mod.i32.gt_s(mod.local.get(sz, i32), mod.i32.const(0)),
+            mod.block(null, [
+                // Gather all node pointers across 64 buckets
+                mod.local.set(count, mod.i32.const(0)),
+                mod.local.set(b, mod.i32.const(0)),
+                mod.loop(`__${name}_bloop`, mod.block(null, [
+                    mod.local.set(
+                        cur,
+                        mod.i32.load(
+                            MAP_BUCKETS_OFFSET, 0,
+                            mod.i32.add(mod.local.get(mapPtr, i32), mod.i32.shl(mod.local.get(b, i32), mod.i32.const(2))),
+                        ),
+                    ),
+                    mod.if(
+                        mod.i32.ne(mod.local.get(cur, i32), mod.i32.const(0)),
+                        mod.loop(`__${name}_cloop`, mod.block(null, [
+                            mod.i32.store(4, 0, elemAddr(mod.local.get(count, i32)), mod.local.get(cur, i32)),
+                            mod.local.set(count, mod.i32.add(mod.local.get(count, i32), mod.i32.const(1))),
+                            mod.local.set(cur, mod.i32.load(0, 0, mod.local.get(cur, i32))),
+                            mod.br(`__${name}_cloop`, mod.i32.ne(mod.local.get(cur, i32), mod.i32.const(0))),
+                        ], binaryen.none)),
+                    ),
+                    mod.local.set(b, mod.i32.add(mod.local.get(b, i32), mod.i32.const(1))),
+                    mod.br(`__${name}_bloop`, mod.i32.lt_s(mod.local.get(b, i32), mod.i32.const(MAP_BUCKET_COUNT))),
+                ], binaryen.none)),
+
+                // Shell-sort node pointers in place by insertion order `seq` (offset 16)
+                mod.if(
+                    mod.i32.gt_s(mod.local.get(count, i32), mod.i32.const(1)),
+                    mod.block(null, [
+                        mod.local.set(gap, mod.i32.const(1)),
+                        mod.if(
+                            mod.i32.lt_s(mod.local.get(gap, i32), mod.i32.div_s(mod.local.get(count, i32), mod.i32.const(3))),
+                            mod.loop(`__${name}_ginit`, mod.block(null, [
+                                mod.local.set(gap, mod.i32.add(mod.i32.mul(mod.local.get(gap, i32), mod.i32.const(3)), mod.i32.const(1))),
+                                mod.br(`__${name}_ginit`, mod.i32.lt_s(mod.local.get(gap, i32), mod.i32.div_s(mod.local.get(count, i32), mod.i32.const(3)))),
+                            ], binaryen.none)),
+                        ),
+                        mod.loop(`__${name}_gloop`, mod.block(null, [
+                            mod.local.set(i, mod.local.get(gap, i32)),
+                            mod.if(
+                                mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(count, i32)),
+                                mod.loop(`__${name}_iloop`, mod.block(null, [
+                                    mod.local.set(tmpNode, mod.i32.load(4, 0, elemAddr(mod.local.get(i, i32)))),
+                                    mod.local.set(tmpSeq, mod.i32.load(16, 0, mod.local.get(tmpNode, i32))),
+                                    mod.local.set(j, mod.local.get(i, i32)),
+                                    mod.block(`__${name}_jdone`, [
+                                        mod.loop(`__${name}_jloop`, mod.block(null, [
+                                            mod.br(`__${name}_jdone`, mod.i32.lt_s(mod.local.get(j, i32), mod.local.get(gap, i32))),
+                                            mod.local.set(prevNode, mod.i32.load(4, 0, elemAddr(mod.i32.sub(mod.local.get(j, i32), mod.local.get(gap, i32))))),
+                                            mod.br(
+                                                `__${name}_jdone`,
+                                                mod.i32.le_s(mod.i32.load(16, 0, mod.local.get(prevNode, i32)), mod.local.get(tmpSeq, i32)),
+                                            ),
+                                            mod.i32.store(4, 0, elemAddr(mod.local.get(j, i32)), mod.local.get(prevNode, i32)),
+                                            mod.local.set(j, mod.i32.sub(mod.local.get(j, i32), mod.local.get(gap, i32))),
+                                            mod.br(`__${name}_jloop`),
+                                        ], binaryen.none)),
+                                    ], binaryen.none),
+                                    mod.i32.store(4, 0, elemAddr(mod.local.get(j, i32)), mod.local.get(tmpNode, i32)),
+                                    mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
+                                    mod.br(`__${name}_iloop`, mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(count, i32))),
+                                ], binaryen.none)),
+                            ),
+                            mod.local.set(gap, mod.i32.div_s(mod.local.get(gap, i32), mod.i32.const(3))),
+                            mod.br(`__${name}_gloop`, mod.i32.ge_s(mod.local.get(gap, i32), mod.i32.const(1))),
+                        ], binaryen.none)),
+                    ], binaryen.none),
+                ),
+
+                // Project sorted node pointers to keyPtr (offset 8) or val (offset 12)
+                mod.local.set(i, mod.i32.const(0)),
+                mod.loop(`__${name}_ploop`, mod.block(null, [
+                    mod.i32.store(
+                        4, 0,
+                        elemAddr(mod.local.get(i, i32)),
+                        mod.i32.load(fieldOffset, 0, mod.i32.load(4, 0, elemAddr(mod.local.get(i, i32)))),
+                    ),
+                    mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
+                    mod.br(`__${name}_ploop`, mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(count, i32))),
+                ], binaryen.none)),
+            ], binaryen.none),
+        ),
+        mod.local.get(arrPtr, i32),
+    ], i32);
+
+    mod.addFunction(
+        name,
+        binaryen.createType([i32]),
+        i32,
+        [i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32],
+        body,
+    );
+}
+
+/**
+ * map_keys(mapPtr: i32) -> i32 (Array<String>)
+ */
+export function generateMapKeys(mod: binaryen.Module): void {
+    generateMapCollect(mod, "map_keys", 8);
+}
+
+/**
+ * map_values(mapPtr: i32) -> i32 (Array<T>)
+ */
+export function generateMapValues(mod: binaryen.Module): void {
+    generateMapCollect(mod, "map_values", 12);
+}
+
 /**
  * Registry of all WASM-native string runtime builtin generators exported by this module.
  * Useful for wiring into src/builtins/domains/* and Stage 2 extraction.
@@ -2494,7 +5190,11 @@ export const WASM_NATIVE_STRING_GENERATORS: Readonly<Record<string, (mod: binary
     string_concat: generateStringConcat,
     substring: generateSubstring,
     intToString: generateIntToString,
+    int64ToString: generateInt64ToString,
+    boolToString: generateBoolToString,
+    floatToString: generateFloatToString,
     string_charCodeAt: generateStringCharCodeAt,
+    string_fromCharCode: generateStringFromCharCode,
     string_trim: generateStringTrim,
     toUpperCase: generateToUpperCase,
     toLowerCase: generateToLowerCase,
@@ -2504,6 +5204,9 @@ export const WASM_NATIVE_STRING_GENERATORS: Readonly<Record<string, (mod: binary
     string_indexOf: generateStringIndexOf,
     string_contains_ci: generateStringContainsCi,
     string_glob_match: generateStringGlobMatch,
+    string_replace: generateStringReplace,
+    string_compare_locale: generateStringCompareLocale,
+    format_currency: generateFormatCurrency,
 };
 
 /**
@@ -2513,6 +5216,8 @@ export const WASM_NATIVE_MATH_GENERATORS: Readonly<Record<string, (mod: binaryen
     abs: generateMathAbs,
     min: generateMathMin,
     max: generateMathMax,
+    pow: generateMathPow,
+    sqrt: generateMathSqrt,
     floor: generateMathFloor,
     ceil: generateMathCeil,
     round: generateMathRound,
@@ -2539,4 +5244,51 @@ export const WASM_NATIVE_ROUND2_GENERATORS: Readonly<Record<string, (mod: binary
     floor: generateMathFloor,
     ceil: generateMathCeil,
     round: generateMathRound,
+};
+
+/**
+ * Combined registry of all Round 3 WASM-native builtin generators (p3-5 & p3-8 b/c/d):
+ * numeric casts, math/bitwise, string/formatting, pure-WASM datetime+timezone,
+ * and persistent immutable Map<String, T> for Stage 2 integration.
+ */
+export const WASM_NATIVE_ROUND3_GENERATORS: Readonly<Record<string, (mod: binaryen.Module) => void>> = {
+    // Numeric casts
+    intToFloat: generateIntToFloat,
+    floatToInt: generateFloatToInt,
+    intToInt64: generateIntToInt64,
+    int64ToInt: generateInt64ToInt,
+    int64ToFloat: generateInt64ToFloat,
+    // Math & Bitwise
+    sqrt: generateMathSqrt,
+    pow: generateMathPow,
+    bit_and: generateBitAnd,
+    bit_or: generateBitOr,
+    bit_xor: generateBitXor,
+    bit_not: generateBitNot,
+    bit_shl: generateBitShl,
+    bit_shr: generateBitShr,
+    bit_ushr: generateBitUshr,
+    // String & Formatting
+    int64ToString: generateInt64ToString,
+    boolToString: generateBoolToString,
+    floatToString: generateFloatToString,
+    string_fromCharCode: generateStringFromCharCode,
+    string_replace: generateStringReplace,
+    string_compare_locale: generateStringCompareLocale,
+    format_currency: generateFormatCurrency,
+    // DateTime & Timezone
+    diffMs: generateDiffMs,
+    datetime_week_start: generateDatetimeWeekStart,
+    datetime_utc_date: generateDatetimeUtcDate,
+    datetime_format_short: generateDatetimeFormatShort,
+    datetime_format_tz: generateDatetimeFormatTz,
+    // Persistent Map
+    map_new: generateMapNew,
+    map_set: generateMapSet,
+    map_get: generateMapGet,
+    map_has: generateMapHas,
+    map_size: generateMapSize,
+    map_keys: generateMapKeys,
+    map_delete: generateMapDelete,
+    map_values: generateMapValues,
 };

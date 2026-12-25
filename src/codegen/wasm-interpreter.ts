@@ -709,18 +709,26 @@ function execute(
             case 0x46: { const b = valueStack.pop()!, a = valueStack.pop()!; valueStack.push(a === b ? 1 : 0); break; } // i32.eq
             case 0x47: { const b = valueStack.pop()!, a = valueStack.pop()!; valueStack.push(a !== b ? 1 : 0); break; } // i32.ne
             case 0x48: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push(a < b ? 1 : 0); break; } // i32.lt_s
+            case 0x49: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push((a >>> 0) < (b >>> 0) ? 1 : 0); break; } // i32.lt_u
             case 0x4A: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push(a > b ? 1 : 0); break; } // i32.gt_s
+            case 0x4B: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push((a >>> 0) > (b >>> 0) ? 1 : 0); break; } // i32.gt_u
             case 0x4C: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push(a <= b ? 1 : 0); break; } // i32.le_s
+            case 0x4D: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push((a >>> 0) <= (b >>> 0) ? 1 : 0); break; } // i32.le_u
             case 0x4E: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push(a >= b ? 1 : 0); break; } // i32.ge_s
             case 0x4F: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push((a >>> 0) >= (b >>> 0) ? 1 : 0); break; } // i32.ge_u
 
             // --- i64 comparison ---
+            case 0x50: valueStack.push((valueStack.pop()! as bigint) === 0n ? 1 : 0); break; // i64.eqz
             case 0x51: { const b = valueStack.pop()! as bigint, a = valueStack.pop()! as bigint; valueStack.push(a === b ? 1 : 0); break; }
             case 0x52: { const b = valueStack.pop()! as bigint, a = valueStack.pop()! as bigint; valueStack.push(a !== b ? 1 : 0); break; }
             case 0x53: { const b = valueStack.pop()! as bigint, a = valueStack.pop()! as bigint; valueStack.push(a < b ? 1 : 0); break; }
+            case 0x54: { const b = valueStack.pop()! as bigint, a = valueStack.pop()! as bigint; valueStack.push(BigInt.asUintN(64, a) < BigInt.asUintN(64, b) ? 1 : 0); break; }
             case 0x55: { const b = valueStack.pop()! as bigint, a = valueStack.pop()! as bigint; valueStack.push(a > b ? 1 : 0); break; }
+            case 0x56: { const b = valueStack.pop()! as bigint, a = valueStack.pop()! as bigint; valueStack.push(BigInt.asUintN(64, a) > BigInt.asUintN(64, b) ? 1 : 0); break; }
             case 0x57: { const b = valueStack.pop()! as bigint, a = valueStack.pop()! as bigint; valueStack.push(a <= b ? 1 : 0); break; }
+            case 0x58: { const b = valueStack.pop()! as bigint, a = valueStack.pop()! as bigint; valueStack.push(BigInt.asUintN(64, a) <= BigInt.asUintN(64, b) ? 1 : 0); break; }
             case 0x59: { const b = valueStack.pop()! as bigint, a = valueStack.pop()! as bigint; valueStack.push(a >= b ? 1 : 0); break; }
+            case 0x5A: { const b = valueStack.pop()! as bigint, a = valueStack.pop()! as bigint; valueStack.push(BigInt.asUintN(64, a) >= BigInt.asUintN(64, b) ? 1 : 0); break; }
 
             // --- f64 comparison ---
             case 0x61: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push(a === b ? 1 : 0); break; }
@@ -753,36 +761,130 @@ function execute(
             case 0x75: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push(a >> b); break; } // i32.shr_s
             case 0x76: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push((a >>> b) | 0); break; } // i32.shr_u
 
-            // --- i64 arithmetic ---
+            // --- i64 arithmetic & bitwise ---
             case 0x7C: { const b = valueStack.pop()! as bigint, a = valueStack.pop()! as bigint; valueStack.push(BigInt.asIntN(64, a + b)); break; }
             case 0x7D: { const b = valueStack.pop()! as bigint, a = valueStack.pop()! as bigint; valueStack.push(BigInt.asIntN(64, a - b)); break; }
             case 0x7E: { const b = valueStack.pop()! as bigint, a = valueStack.pop()! as bigint; valueStack.push(BigInt.asIntN(64, a * b)); break; }
             case 0x7F: { // i64.div_s
                 const b = valueStack.pop()! as bigint, a = valueStack.pop()! as bigint;
                 if (b === 0n) throw new Error("wasm_trap: integer divide by zero");
-                valueStack.push(a / b);
+                if (a === -9223372036854775808n && b === -1n) throw new Error("wasm_trap: integer overflow");
+                valueStack.push(BigInt.asIntN(64, a / b));
+                break;
+            }
+            case 0x80: { // i64.div_u
+                const b = valueStack.pop()! as bigint, a = valueStack.pop()! as bigint;
+                if (b === 0n) throw new Error("wasm_trap: integer divide by zero");
+                valueStack.push(BigInt.asIntN(64, BigInt.asUintN(64, a) / BigInt.asUintN(64, b)));
                 break;
             }
             case 0x81: { // i64.rem_s
                 const b = valueStack.pop()! as bigint, a = valueStack.pop()! as bigint;
                 if (b === 0n) throw new Error("wasm_trap: integer divide by zero");
-                valueStack.push(a % b);
+                valueStack.push(BigInt.asIntN(64, a % b));
                 break;
             }
+            case 0x82: { // i64.rem_u
+                const b = valueStack.pop()! as bigint, a = valueStack.pop()! as bigint;
+                if (b === 0n) throw new Error("wasm_trap: integer divide by zero");
+                valueStack.push(BigInt.asIntN(64, BigInt.asUintN(64, a) % BigInt.asUintN(64, b)));
+                break;
+            }
+            case 0x83: { const b = valueStack.pop()! as bigint, a = valueStack.pop()! as bigint; valueStack.push(BigInt.asIntN(64, a & b)); break; } // i64.and
+            case 0x84: { const b = valueStack.pop()! as bigint, a = valueStack.pop()! as bigint; valueStack.push(BigInt.asIntN(64, a | b)); break; } // i64.or
+            case 0x85: { const b = valueStack.pop()! as bigint, a = valueStack.pop()! as bigint; valueStack.push(BigInt.asIntN(64, a ^ b)); break; } // i64.xor
+            case 0x86: { const b = valueStack.pop()! as bigint, a = valueStack.pop()! as bigint; valueStack.push(BigInt.asIntN(64, a << (b & 63n))); break; } // i64.shl
+            case 0x87: { const b = valueStack.pop()! as bigint, a = valueStack.pop()! as bigint; valueStack.push(BigInt.asIntN(64, a >> (b & 63n))); break; } // i64.shr_s
+            case 0x88: { const b = valueStack.pop()! as bigint, a = valueStack.pop()! as bigint; valueStack.push(BigInt.asIntN(64, BigInt.asUintN(64, a) >> (b & 63n))); break; } // i64.shr_u
 
             // --- f64 arithmetic ---
+            case 0x99: valueStack.push(Math.abs(valueStack.pop()! as number)); break; // f64.abs
             case 0x9A: valueStack.push(-(valueStack.pop()! as number)); break; // f64.neg
+            case 0x9B: valueStack.push(Math.ceil(valueStack.pop()! as number)); break; // f64.ceil
+            case 0x9C: valueStack.push(Math.floor(valueStack.pop()! as number)); break; // f64.floor
+            case 0x9D: valueStack.push(Math.trunc(valueStack.pop()! as number)); break; // f64.trunc
+            case 0x9E: { // f64.nearest (IEEE 754 round-to-nearest-even)
+                const v = valueStack.pop()! as number;
+                if (!Number.isFinite(v) || v === 0) {
+                    valueStack.push(v);
+                } else {
+                    const fl = Math.floor(v);
+                    const diff = v - fl;
+                    let res = diff < 0.5 ? fl : diff > 0.5 ? fl + 1 : (fl % 2 === 0 ? fl : fl + 1);
+                    if (res === 0 && v < 0) res = -0;
+                    valueStack.push(res);
+                }
+                break;
+            }
+            case 0x9F: valueStack.push(Math.sqrt(valueStack.pop()! as number)); break; // f64.sqrt
             case 0xA0: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push(a + b); break; }
             case 0xA1: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push(a - b); break; }
             case 0xA2: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push(a * b); break; }
             case 0xA3: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push(a / b); break; }
 
-            // --- Conversions ---
-            case 0xB7: valueStack.push(valueStack.pop()! as number); break; // f64.convert_i32_s (no-op in JS, int→float implicit)
+            // --- Conversions & Reinterprets ---
+            case 0xA7: valueStack.push(Number(BigInt.asIntN(32, valueStack.pop()! as bigint))); break; // i32.wrap_i64
+            case 0xAA: { // i32.trunc_f64_s
+                const v = valueStack.pop()! as number;
+                if (Number.isNaN(v)) throw new Error("wasm_trap: invalid conversion to integer");
+                const t = Math.trunc(v);
+                if (t < -2147483648 || t > 2147483647) throw new Error("wasm_trap: integer overflow");
+                valueStack.push(t | 0);
+                break;
+            }
+            case 0xAC: valueStack.push(BigInt((valueStack.pop()! as number) | 0)); break; // i64.extend_i32_s
+            case 0xAD: valueStack.push(BigInt((valueStack.pop()! as number) >>> 0)); break; // i64.extend_i32_u
+            case 0xB7: valueStack.push(valueStack.pop()! as number); break; // f64.convert_i32_s
+            case 0xB9: valueStack.push(Number(valueStack.pop()! as bigint)); break; // f64.convert_i64_s
+            case 0xBD: { // i64.reinterpret_f64
+                const v = valueStack.pop()! as number;
+                const tmp = new ArrayBuffer(8);
+                const dv = new DataView(tmp);
+                dv.setFloat64(0, v, true);
+                const lo = dv.getUint32(0, true);
+                const hi = dv.getInt32(4, true);
+                valueStack.push((BigInt(hi) << 32n) | BigInt(lo));
+                break;
+            }
+            case 0xBF: { // f64.reinterpret_i64
+                const v = valueStack.pop()! as bigint;
+                const tmp = new ArrayBuffer(8);
+                const dv = new DataView(tmp);
+                dv.setUint32(0, Number(v & 0xFFFFFFFFn), true);
+                dv.setInt32(4, Number((v >> 32n) & 0xFFFFFFFFn), true);
+                valueStack.push(dv.getFloat64(0, true));
+                break;
+            }
 
-            // --- Bulk memory operations (0xFC prefix) ---
+            // --- Prefixed operations (0xFC: saturating trunc + bulk memory) ---
             case 0xFC: {
                 const subOp = readCodeU32();
+                if (subOp === 0x02) { // i32.trunc_sat_f64_s
+                    const v = valueStack.pop()! as number;
+                    if (Number.isNaN(v)) {
+                        valueStack.push(0);
+                    } else if (v <= -2147483648) {
+                        valueStack.push(-2147483648);
+                    } else if (v >= 2147483647) {
+                        valueStack.push(2147483647);
+                    } else {
+                        valueStack.push(Math.trunc(v) | 0);
+                    }
+                    break;
+                }
+                if (subOp === 0x06) { // i64.trunc_sat_f64_s
+                    const v = valueStack.pop()! as number;
+                    if (Number.isNaN(v)) {
+                        valueStack.push(0n);
+                    } else if (v <= -9223372036854775808) {
+                        valueStack.push(-9223372036854775808n);
+                    } else if (v >= 9223372036854775808) {
+                        valueStack.push(9223372036854775807n);
+                    } else {
+                        valueStack.push(BigInt(Math.trunc(v)));
+                    }
+                    break;
+                }
                 if (subOp === 0x0A) { // memory.copy
                     void code[pc++]; // dest mem idx (0x00)
                     void code[pc++]; // src mem idx (0x00)
@@ -844,13 +946,17 @@ function instrLength(code: Uint8Array, pos: number): number {
     switch (op) {
         // Fixed-size instructions
         case 0x00: case 0x01: case 0x05: case 0x0B: case 0x1A:
-        case 0x45: case 0x46: case 0x47: case 0x48: case 0x4A: case 0x4C: case 0x4E: case 0x4F:
-        case 0x51: case 0x52: case 0x53: case 0x55: case 0x57: case 0x59:
+        case 0x45: case 0x46: case 0x47: case 0x48: case 0x49: case 0x4A: case 0x4B: case 0x4C: case 0x4D: case 0x4E: case 0x4F:
+        case 0x50: case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57: case 0x58: case 0x59: case 0x5A:
         case 0x61: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66:
         case 0x6A: case 0x6B: case 0x6C: case 0x6D: case 0x6F: case 0x71: case 0x72:
         case 0x73: case 0x74: case 0x75: case 0x76:
-        case 0x7C: case 0x7D: case 0x7E: case 0x7F: case 0x81:
-        case 0x9A: case 0xA0: case 0xA1: case 0xA2: case 0xA3: case 0xB7:
+        case 0x7C: case 0x7D: case 0x7E: case 0x7F: case 0x80: case 0x81: case 0x82:
+        case 0x83: case 0x84: case 0x85: case 0x86: case 0x87: case 0x88:
+        case 0x99: case 0x9A: case 0x9B: case 0x9C: case 0x9D: case 0x9E: case 0x9F:
+        case 0xA0: case 0xA1: case 0xA2: case 0xA3:
+        case 0xA7: case 0xAA: case 0xAC: case 0xAD:
+        case 0xB7: case 0xB9: case 0xBD: case 0xBF:
             return 1;
 
         // block/loop/if: opcode + blocktype byte; memory.size/grow: opcode + 0x00

@@ -146,41 +146,71 @@ const OP = {
     MEMORY_SIZE: 0x3F, MEMORY_GROW: 0x40, MEMORY_COPY: 0xFC0A,
     I32_CONST: 0x41, I64_CONST: 0x42, F64_CONST: 0x44,
     I32_EQZ: 0x45, I32_EQ: 0x46, I32_NE: 0x47,
-    I32_LT_S: 0x48, I32_GT_S: 0x4A, I32_LE_S: 0x4C, I32_GE_S: 0x4E, I32_GE_U: 0x4F,
-    I64_EQ: 0x51, I64_NE: 0x52,
-    I64_LT_S: 0x53, I64_GT_S: 0x55, I64_LE_S: 0x57, I64_GE_S: 0x59,
+    I32_LT_S: 0x48, I32_LT_U: 0x49, I32_GT_S: 0x4A, I32_GT_U: 0x4B,
+    I32_LE_S: 0x4C, I32_LE_U: 0x4D, I32_GE_S: 0x4E, I32_GE_U: 0x4F,
+    I64_EQZ: 0x50, I64_EQ: 0x51, I64_NE: 0x52,
+    I64_LT_S: 0x53, I64_LT_U: 0x54, I64_GT_S: 0x55, I64_GT_U: 0x56,
+    I64_LE_S: 0x57, I64_LE_U: 0x58, I64_GE_S: 0x59, I64_GE_U: 0x5A,
     F64_EQ: 0x61, F64_NE: 0x62, F64_LT: 0x63, F64_GT: 0x64,
     F64_LE: 0x65, F64_GE: 0x66,
     I32_ADD: 0x6A, I32_SUB: 0x6B, I32_MUL: 0x6C, I32_DIV_S: 0x6D,
     I32_REM_S: 0x6F, I32_AND: 0x71, I32_OR: 0x72, I32_XOR: 0x73,
     I32_SHL: 0x74, I32_SHR_S: 0x75, I32_SHR_U: 0x76,
     I64_ADD: 0x7C, I64_SUB: 0x7D, I64_MUL: 0x7E, I64_DIV_S: 0x7F,
-    I64_REM_S: 0x81,
-    F64_NEG: 0x9A, F64_ADD: 0xA0, F64_SUB: 0xA1, F64_MUL: 0xA2, F64_DIV: 0xA3,
-    F64_CONVERT_I32_S: 0xB7,
+    I64_DIV_U: 0x80, I64_REM_S: 0x81, I64_REM_U: 0x82,
+    I64_AND: 0x83, I64_OR: 0x84, I64_XOR: 0x85,
+    I64_SHL: 0x86, I64_SHR_S: 0x87, I64_SHR_U: 0x88,
+    F64_ABS: 0x99, F64_NEG: 0x9A, F64_CEIL: 0x9B, F64_FLOOR: 0x9C,
+    F64_TRUNC: 0x9D, F64_NEAREST: 0x9E, F64_SQRT: 0x9F,
+    F64_ADD: 0xA0, F64_SUB: 0xA1, F64_MUL: 0xA2, F64_DIV: 0xA3,
+    I32_WRAP_I64: 0xA7, I32_TRUNC_F64_S: 0xAA,
+    I64_EXTEND_I32_S: 0xAC, I64_EXTEND_I32_U: 0xAD,
+    F64_CONVERT_I32_S: 0xB7, F64_CONVERT_I64_S: 0xB9,
+    I64_REINTERPRET_F64: 0xBD, F64_REINTERPRET_I64: 0xBF,
+    I32_TRUNC_SAT_F64_S: 0xFC02, I64_TRUNC_SAT_F64_S: 0xFC06,
 } as const;
 
 // Opcode name table for WAT emission
 const OP_NAMES: Record<number, string> = {
     [OP.UNREACHABLE]: "unreachable", [OP.NOP]: "nop", [OP.DROP]: "drop",
     [OP.I32_EQZ]: "i32.eqz", [OP.I32_EQ]: "i32.eq", [OP.I32_NE]: "i32.ne",
-    [OP.I32_LT_S]: "i32.lt_s", [OP.I32_GT_S]: "i32.gt_s",
-    [OP.I32_LE_S]: "i32.le_s", [OP.I32_GE_S]: "i32.ge_s",
+    [OP.I32_LT_S]: "i32.lt_s", [OP.I32_LT_U]: "i32.lt_u",
+    [OP.I32_GT_S]: "i32.gt_s", [OP.I32_GT_U]: "i32.gt_u",
+    [OP.I32_LE_S]: "i32.le_s", [OP.I32_LE_U]: "i32.le_u",
+    [OP.I32_GE_S]: "i32.ge_s", [OP.I32_GE_U]: "i32.ge_u",
     [OP.I32_ADD]: "i32.add", [OP.I32_SUB]: "i32.sub", [OP.I32_MUL]: "i32.mul",
     [OP.I32_DIV_S]: "i32.div_s", [OP.I32_REM_S]: "i32.rem_s",
     [OP.I32_AND]: "i32.and", [OP.I32_OR]: "i32.or", [OP.I32_XOR]: "i32.xor",
     [OP.I32_SHL]: "i32.shl", [OP.I32_SHR_S]: "i32.shr_s", [OP.I32_SHR_U]: "i32.shr_u",
     [OP.MEMORY_SIZE]: "memory.size", [OP.MEMORY_GROW]: "memory.grow", [OP.MEMORY_COPY]: "memory.copy",
-    [OP.I64_EQ]: "i64.eq", [OP.I64_NE]: "i64.ne",
-    [OP.I64_LT_S]: "i64.lt_s", [OP.I64_GT_S]: "i64.gt_s",
-    [OP.I64_LE_S]: "i64.le_s", [OP.I64_GE_S]: "i64.ge_s",
+    [OP.I64_EQZ]: "i64.eqz", [OP.I64_EQ]: "i64.eq", [OP.I64_NE]: "i64.ne",
+    [OP.I64_LT_S]: "i64.lt_s", [OP.I64_LT_U]: "i64.lt_u",
+    [OP.I64_GT_S]: "i64.gt_s", [OP.I64_GT_U]: "i64.gt_u",
+    [OP.I64_LE_S]: "i64.le_s", [OP.I64_LE_U]: "i64.le_u",
+    [OP.I64_GE_S]: "i64.ge_s", [OP.I64_GE_U]: "i64.ge_u",
     [OP.I64_ADD]: "i64.add", [OP.I64_SUB]: "i64.sub", [OP.I64_MUL]: "i64.mul",
-    [OP.I64_DIV_S]: "i64.div_s", [OP.I64_REM_S]: "i64.rem_s",
+    [OP.I64_DIV_S]: "i64.div_s", [OP.I64_DIV_U]: "i64.div_u",
+    [OP.I64_REM_S]: "i64.rem_s", [OP.I64_REM_U]: "i64.rem_u",
+    [OP.I64_AND]: "i64.and", [OP.I64_OR]: "i64.or", [OP.I64_XOR]: "i64.xor",
+    [OP.I64_SHL]: "i64.shl", [OP.I64_SHR_S]: "i64.shr_s", [OP.I64_SHR_U]: "i64.shr_u",
     [OP.F64_EQ]: "f64.eq", [OP.F64_NE]: "f64.ne", [OP.F64_LT]: "f64.lt",
     [OP.F64_GT]: "f64.gt", [OP.F64_LE]: "f64.le", [OP.F64_GE]: "f64.ge",
+    [OP.F64_ABS]: "f64.abs", [OP.F64_NEG]: "f64.neg",
+    [OP.F64_CEIL]: "f64.ceil", [OP.F64_FLOOR]: "f64.floor",
+    [OP.F64_TRUNC]: "f64.trunc", [OP.F64_NEAREST]: "f64.nearest",
+    [OP.F64_SQRT]: "f64.sqrt",
     [OP.F64_ADD]: "f64.add", [OP.F64_SUB]: "f64.sub", [OP.F64_MUL]: "f64.mul",
-    [OP.F64_DIV]: "f64.div", [OP.F64_NEG]: "f64.neg",
+    [OP.F64_DIV]: "f64.div",
+    [OP.I32_WRAP_I64]: "i32.wrap_i64",
+    [OP.I32_TRUNC_F64_S]: "i32.trunc_f64_s",
+    [OP.I32_TRUNC_SAT_F64_S]: "i32.trunc_sat_f64_s",
+    [OP.I64_EXTEND_I32_S]: "i64.extend_i32_s",
+    [OP.I64_EXTEND_I32_U]: "i64.extend_i32_u",
+    [OP.I64_TRUNC_SAT_F64_S]: "i64.trunc_sat_f64_s",
     [OP.F64_CONVERT_I32_S]: "f64.convert_i32_s",
+    [OP.F64_CONVERT_I64_S]: "f64.convert_i64_s",
+    [OP.I64_REINTERPRET_F64]: "i64.reinterpret_f64",
+    [OP.F64_REINTERPRET_I64]: "f64.reinterpret_i64",
 };
 
 const TYPE_NAMES: Record<number, string> = {
@@ -305,10 +335,16 @@ export class Module {
             this.addNode({ op: OP.I32_NE, children: [a, b] }),
         lt_s: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
             this.addNode({ op: OP.I32_LT_S, children: [a, b] }),
+        lt_u: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I32_LT_U, children: [a, b] }),
         gt_s: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
             this.addNode({ op: OP.I32_GT_S, children: [a, b] }),
+        gt_u: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I32_GT_U, children: [a, b] }),
         le_s: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
             this.addNode({ op: OP.I32_LE_S, children: [a, b] }),
+        le_u: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I32_LE_U, children: [a, b] }),
         ge_s: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
             this.addNode({ op: OP.I32_GE_S, children: [a, b] }),
         ge_u: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
@@ -327,6 +363,18 @@ export class Module {
             this.addNode({ op: OP.I32_SHR_U, children: [a, b] }),
         eqz: (a: ExpressionRef): ExpressionRef =>
             this.addNode({ op: OP.I32_EQZ, children: [a] }),
+        wrap: {
+            i64: (a: ExpressionRef): ExpressionRef =>
+                this.addNode({ op: OP.I32_WRAP_I64, children: [a] }),
+        },
+        trunc_s: {
+            f64: (a: ExpressionRef): ExpressionRef =>
+                this.addNode({ op: OP.I32_TRUNC_F64_S, children: [a] }),
+        },
+        trunc_s_sat: {
+            f64: (a: ExpressionRef): ExpressionRef =>
+                this.addNode({ op: OP.I32_TRUNC_SAT_F64_S, children: [a] }),
+        },
         load: (offset: number, align: number, ptr: ExpressionRef): ExpressionRef =>
             this.addNode({ op: OP.I32_LOAD, children: [ptr], memOffset: offset, memAlign: align }),
         store: (offset: number, align: number, ptr: ExpressionRef, value: ExpressionRef): ExpressionRef =>
@@ -349,20 +397,66 @@ export class Module {
             this.addNode({ op: OP.I64_MUL, children: [a, b] }),
         div_s: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
             this.addNode({ op: OP.I64_DIV_S, children: [a, b] }),
+        div_u: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I64_DIV_U, children: [a, b] }),
         rem_s: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
             this.addNode({ op: OP.I64_REM_S, children: [a, b] }),
+        rem_u: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I64_REM_U, children: [a, b] }),
+        and: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I64_AND, children: [a, b] }),
+        or: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I64_OR, children: [a, b] }),
+        xor: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I64_XOR, children: [a, b] }),
+        shl: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I64_SHL, children: [a, b] }),
+        shr_s: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I64_SHR_S, children: [a, b] }),
+        shr_u: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I64_SHR_U, children: [a, b] }),
+        eqz: (a: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I64_EQZ, children: [a] }),
         eq: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
             this.addNode({ op: OP.I64_EQ, children: [a, b] }),
         ne: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
             this.addNode({ op: OP.I64_NE, children: [a, b] }),
         lt_s: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
             this.addNode({ op: OP.I64_LT_S, children: [a, b] }),
+        lt_u: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I64_LT_U, children: [a, b] }),
         gt_s: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
             this.addNode({ op: OP.I64_GT_S, children: [a, b] }),
+        gt_u: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I64_GT_U, children: [a, b] }),
         le_s: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
             this.addNode({ op: OP.I64_LE_S, children: [a, b] }),
+        le_u: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I64_LE_U, children: [a, b] }),
         ge_s: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
             this.addNode({ op: OP.I64_GE_S, children: [a, b] }),
+        ge_u: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I64_GE_U, children: [a, b] }),
+        extend_s: {
+            i32: (a: ExpressionRef): ExpressionRef =>
+                this.addNode({ op: OP.I64_EXTEND_I32_S, children: [a] }),
+        },
+        extend_u: {
+            i32: (a: ExpressionRef): ExpressionRef =>
+                this.addNode({ op: OP.I64_EXTEND_I32_U, children: [a] }),
+        },
+        trunc_s_sat: {
+            f64: (a: ExpressionRef): ExpressionRef =>
+                this.addNode({ op: OP.I64_TRUNC_SAT_F64_S, children: [a] }),
+        },
+        reinterpret: {
+            f64: (a: ExpressionRef): ExpressionRef =>
+                this.addNode({ op: OP.I64_REINTERPRET_F64, children: [a] }),
+        },
+        load: (offset: number, align: number, ptr: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I64_LOAD, children: [ptr], memOffset: offset, memAlign: align }),
+        store: (offset: number, align: number, ptr: ExpressionRef, value: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I64_STORE, children: [ptr, value], memOffset: offset, memAlign: align }),
     };
 
     // ─── f64 operations ──────────────────────────────────────────────
@@ -389,11 +483,29 @@ export class Module {
             this.addNode({ op: OP.F64_LE, children: [a, b] }),
         ge: (a: ExpressionRef, b: ExpressionRef): ExpressionRef =>
             this.addNode({ op: OP.F64_GE, children: [a, b] }),
+        abs: (a: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.F64_ABS, children: [a] }),
         neg: (a: ExpressionRef): ExpressionRef =>
             this.addNode({ op: OP.F64_NEG, children: [a] }),
+        ceil: (a: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.F64_CEIL, children: [a] }),
+        floor: (a: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.F64_FLOOR, children: [a] }),
+        trunc: (a: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.F64_TRUNC, children: [a] }),
+        nearest: (a: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.F64_NEAREST, children: [a] }),
+        sqrt: (a: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.F64_SQRT, children: [a] }),
         convert_s: {
             i32: (a: ExpressionRef): ExpressionRef =>
                 this.addNode({ op: OP.F64_CONVERT_I32_S, children: [a] }),
+            i64: (a: ExpressionRef): ExpressionRef =>
+                this.addNode({ op: OP.F64_CONVERT_I64_S, children: [a] }),
+        },
+        reinterpret: {
+            i64: (a: ExpressionRef): ExpressionRef =>
+                this.addNode({ op: OP.F64_REINTERPRET_I64, children: [a] }),
         },
         load: (offset: number, align: number, ptr: ExpressionRef): ExpressionRef =>
             this.addNode({ op: OP.F64_LOAD, children: [ptr], memOffset: offset, memAlign: align }),
@@ -456,21 +568,33 @@ export class Module {
         switch (node.op) {
             case OP.I32_CONST: case OP.I32_ADD: case OP.I32_SUB: case OP.I32_MUL:
             case OP.I32_DIV_S: case OP.I32_REM_S: case OP.I32_EQ: case OP.I32_NE:
-            case OP.I32_LT_S: case OP.I32_GT_S: case OP.I32_LE_S: case OP.I32_GE_S:
+            case OP.I32_LT_S: case OP.I32_LT_U: case OP.I32_GT_S: case OP.I32_GT_U:
+            case OP.I32_LE_S: case OP.I32_LE_U: case OP.I32_GE_S: case OP.I32_GE_U:
             case OP.I32_AND: case OP.I32_OR: case OP.I32_XOR:
             case OP.I32_SHL: case OP.I32_SHR_S: case OP.I32_SHR_U:
             case OP.I32_EQZ: case OP.I32_LOAD: case OP.I32_LOAD8_U:
+            case OP.I32_WRAP_I64: case OP.I32_TRUNC_F64_S: case OP.I32_TRUNC_SAT_F64_S:
+            case OP.I64_EQZ: case OP.I64_EQ: case OP.I64_NE:
+            case OP.I64_LT_S: case OP.I64_LT_U: case OP.I64_GT_S: case OP.I64_GT_U:
+            case OP.I64_LE_S: case OP.I64_LE_U: case OP.I64_GE_S: case OP.I64_GE_U:
+            case OP.F64_EQ: case OP.F64_NE: case OP.F64_LT: case OP.F64_GT:
+            case OP.F64_LE: case OP.F64_GE:
             case OP.MEMORY_SIZE: case OP.MEMORY_GROW:
                 return i32;
             case OP.I64_CONST: case OP.I64_ADD: case OP.I64_SUB: case OP.I64_MUL:
-            case OP.I64_DIV_S: case OP.I64_REM_S: case OP.I64_EQ: case OP.I64_NE:
-            case OP.I64_LT_S: case OP.I64_GT_S: case OP.I64_LE_S: case OP.I64_GE_S:
+            case OP.I64_DIV_S: case OP.I64_DIV_U: case OP.I64_REM_S: case OP.I64_REM_U:
+            case OP.I64_AND: case OP.I64_OR: case OP.I64_XOR:
+            case OP.I64_SHL: case OP.I64_SHR_S: case OP.I64_SHR_U:
+            case OP.I64_EXTEND_I32_S: case OP.I64_EXTEND_I32_U:
+            case OP.I64_TRUNC_SAT_F64_S: case OP.I64_REINTERPRET_F64:
             case OP.I64_LOAD:
                 return i64;
             case OP.F64_CONST: case OP.F64_ADD: case OP.F64_SUB: case OP.F64_MUL:
-            case OP.F64_DIV: case OP.F64_EQ: case OP.F64_NE: case OP.F64_LT:
-            case OP.F64_GT: case OP.F64_LE: case OP.F64_GE: case OP.F64_NEG:
-            case OP.F64_CONVERT_I32_S: case OP.F64_LOAD:
+            case OP.F64_DIV: case OP.F64_ABS: case OP.F64_NEG:
+            case OP.F64_CEIL: case OP.F64_FLOOR: case OP.F64_TRUNC:
+            case OP.F64_NEAREST: case OP.F64_SQRT:
+            case OP.F64_CONVERT_I32_S: case OP.F64_CONVERT_I64_S:
+            case OP.F64_REINTERPRET_I64: case OP.F64_LOAD:
                 return f64;
             case OP.LOCAL_GET:
                 return node.globalType ?? i32;
@@ -849,22 +973,51 @@ export class Module {
 
             // Unary operators
             case OP.I32_EQZ:
+            case OP.I64_EQZ:
+            case OP.F64_ABS:
             case OP.F64_NEG:
+            case OP.F64_CEIL:
+            case OP.F64_FLOOR:
+            case OP.F64_TRUNC:
+            case OP.F64_NEAREST:
+            case OP.F64_SQRT:
+            case OP.I32_WRAP_I64:
+            case OP.I32_TRUNC_F64_S:
+            case OP.I64_EXTEND_I32_S:
+            case OP.I64_EXTEND_I32_U:
             case OP.F64_CONVERT_I32_S:
+            case OP.F64_CONVERT_I64_S:
+            case OP.I64_REINTERPRET_F64:
+            case OP.F64_REINTERPRET_I64:
                 this.emitExpr(out, node.children[0]!, funcIndex, globalIndex, callIndirectTypeIndex, labelStack);
                 out.push(node.op);
+                break;
+
+            // Saturating float-to-int conversions (0xFC prefix)
+            case OP.I32_TRUNC_SAT_F64_S:
+                this.emitExpr(out, node.children[0]!, funcIndex, globalIndex, callIndirectTypeIndex, labelStack);
+                out.push(0xFC, 0x02);
+                break;
+
+            case OP.I64_TRUNC_SAT_F64_S:
+                this.emitExpr(out, node.children[0]!, funcIndex, globalIndex, callIndirectTypeIndex, labelStack);
+                out.push(0xFC, 0x06);
                 break;
 
             // Binary operators (i32, i64, f64)
             case OP.I32_ADD: case OP.I32_SUB: case OP.I32_MUL: case OP.I32_DIV_S:
             case OP.I32_REM_S: case OP.I32_EQ: case OP.I32_NE:
-            case OP.I32_LT_S: case OP.I32_GT_S: case OP.I32_LE_S: case OP.I32_GE_S:
+            case OP.I32_LT_S: case OP.I32_LT_U: case OP.I32_GT_S: case OP.I32_GT_U:
+            case OP.I32_LE_S: case OP.I32_LE_U: case OP.I32_GE_S: case OP.I32_GE_U:
             case OP.I32_AND: case OP.I32_OR: case OP.I32_XOR:
             case OP.I32_SHL: case OP.I32_SHR_S: case OP.I32_SHR_U:
-            case OP.I32_GE_U:
-            case OP.I64_ADD: case OP.I64_SUB: case OP.I64_MUL: case OP.I64_DIV_S:
-            case OP.I64_REM_S: case OP.I64_EQ: case OP.I64_NE:
-            case OP.I64_LT_S: case OP.I64_GT_S: case OP.I64_LE_S: case OP.I64_GE_S:
+            case OP.I64_ADD: case OP.I64_SUB: case OP.I64_MUL:
+            case OP.I64_DIV_S: case OP.I64_DIV_U: case OP.I64_REM_S: case OP.I64_REM_U:
+            case OP.I64_AND: case OP.I64_OR: case OP.I64_XOR:
+            case OP.I64_SHL: case OP.I64_SHR_S: case OP.I64_SHR_U:
+            case OP.I64_EQ: case OP.I64_NE:
+            case OP.I64_LT_S: case OP.I64_LT_U: case OP.I64_GT_S: case OP.I64_GT_U:
+            case OP.I64_LE_S: case OP.I64_LE_U: case OP.I64_GE_S: case OP.I64_GE_U:
             case OP.F64_ADD: case OP.F64_SUB: case OP.F64_MUL: case OP.F64_DIV:
             case OP.F64_EQ: case OP.F64_NE: case OP.F64_LT: case OP.F64_GT:
             case OP.F64_LE: case OP.F64_GE:
