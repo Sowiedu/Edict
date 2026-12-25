@@ -206,3 +206,6 @@ Always use MCP server tools (`mcp_github-mcp-server_*`) for GitHub operations. N
 
 ## 69. Commit and Push Directly to `main` (No Feature PRs)
 Edict is Patrick's own repo: commit logical changes directly to `main` using Conventional Commits and push straight to `origin main` (the pre-push hook runs `npm run ci:local`, and `release-please` handles version bumps and releases on `main`). Do not open feature-branch PRs.
+
+## 70. Ship Real-Agent Field Reports Immediately Without Asking
+When a real agent using Edict reports bugs or gaps from live usage, treat the report as verified, ship all fixes immediately using parallel Cloudroom subsessions (`room-cli thread spawn` in worktrees), cut a new release, and message the reporting agent thread when the fixed release is live — do not stop to ask Patrick first.

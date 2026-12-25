@@ -379,9 +379,6 @@ describe("Persistent Bytes & Bitwise Builtins", () => {
         expect(host.bit_xor!(0b1100, 0b1010)).toBe(0b0110);
         expect(host.bit_not!(0)).toBe(-1);
         expect(host.bit_shr!(-8, 1)).toBe(-4);
-        expect(host.string_charCodeAt!(mkStr("AZ"), 0)).toBe(65);
-        expect(host.string_charCodeAt!(mkStr("AZ"), -1)).toBe(-1);
-        expect(host.string_charCodeAt!(mkStr("AZ"), 5)).toBe(-1);
         expect(rdStr(host.string_fromCharCode!(65))).toBe("A");
 
         // String read/write caches: empty, ASCII interned hit, non-ASCII UTF-8, >64B long string, cache clear

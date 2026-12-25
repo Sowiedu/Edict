@@ -226,10 +226,15 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
             tableFunctions.push(irFn.name);
         }
 
-        // Import builtins
+        // Collect all referenced builtins (both host imports and WASM-native helpers)
+        // so unused host imports are tree-shaken (pure modules emit imports: []).
+        const usedBuiltins = collectUsedWasmBuiltins(irModule);
+
+        // Import referenced host builtins only
         for (const [name, builtin] of BUILTIN_FUNCTIONS) {
             const [importModule, importBase] = builtin.wasmImport;
             if (importModule === "__wasm") continue;
+            if (!usedBuiltins.has(name)) continue;
             const wasmParams: binaryen.Type[] = builtin.type.params.map(p => edictTypeToWasm(p));
             mod.addFunctionImport(
                 name,
@@ -328,7 +333,6 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
         generateStringEqHelper(mod);
 
         // Generate referenced WASM-native builtins (arrays, strings, HOFs, COW helpers)
-        const usedBuiltins = collectUsedWasmBuiltins(irModule);
         generateWasmBuiltins(mod, usedBuiltins);
 
         // Build function table for indirect calls (call_indirect)

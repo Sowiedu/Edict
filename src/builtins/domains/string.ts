@@ -5,7 +5,12 @@
 import type { BuiltinDef } from "../builtin-types.js";
 import { INT_TYPE, STRING_TYPE, BOOL_TYPE } from "../../ast/type-constants.js";
 import { readString, writeStringResult, type HostContext } from "../host-helpers.js";
-import { generateStringConcat, generateStringLength } from "../../codegen/wasm-runtime-builtins.js";
+import {
+    generateStringConcat,
+    generateStringLength,
+    generateSubstring,
+    generateStringCharCodeAt,
+} from "../../codegen/wasm-runtime-builtins.js";
 
 export const STRING_BUILTINS: BuiltinDef[] = [
     {
@@ -16,13 +21,7 @@ export const STRING_BUILTINS: BuiltinDef[] = [
     {
         name: "substring",
         type: { kind: "fn_type", params: [STRING_TYPE, INT_TYPE, INT_TYPE], effects: ["pure"], returnType: STRING_TYPE },
-        impl: {
-            kind: "host",
-            factory: (ctx: HostContext) => (ptr: number, start: number, end: number): number => {
-                const str = readString(ctx.state, ptr, ctx.decoder);
-                return writeStringResult(ctx.state, str.substring(start, end), ctx.encoder);
-            },
-        },
+        impl: { kind: "wasm", generator: generateSubstring },
     },
     {
         name: "string_concat",
@@ -124,14 +123,7 @@ export const STRING_BUILTINS: BuiltinDef[] = [
     {
         name: "string_charCodeAt",
         type: { kind: "fn_type", params: [STRING_TYPE, INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
-        impl: {
-            kind: "host",
-            factory: (ctx: HostContext) => (ptr: number, idx: number): number => {
-                const str = readString(ctx.state, ptr, ctx.decoder);
-                if (idx < 0 || idx >= str.length) return -1;
-                return str.charCodeAt(idx);
-            },
-        },
+        impl: { kind: "wasm", generator: generateStringCharCodeAt },
     },
     {
         name: "string_fromCharCode",
