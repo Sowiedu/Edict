@@ -140,7 +140,7 @@ const OP = {
     LOCAL_GET: 0x20, LOCAL_SET: 0x21, GLOBAL_GET: 0x23, GLOBAL_SET: 0x24,
     I32_LOAD: 0x28, I64_LOAD: 0x29, F64_LOAD: 0x2B, I32_LOAD8_U: 0x2D,
     I32_STORE: 0x36, I64_STORE: 0x37, F64_STORE: 0x39, I32_STORE8: 0x3A,
-    MEMORY_SIZE: 0x3F, MEMORY_GROW: 0x40,
+    MEMORY_SIZE: 0x3F, MEMORY_GROW: 0x40, MEMORY_COPY: 0xFC0A,
     I32_CONST: 0x41, I64_CONST: 0x42, F64_CONST: 0x44,
     I32_EQZ: 0x45, I32_EQ: 0x46, I32_NE: 0x47,
     I32_LT_S: 0x48, I32_GT_S: 0x4A, I32_LE_S: 0x4C, I32_GE_S: 0x4E, I32_GE_U: 0x4F,
@@ -167,7 +167,7 @@ const OP_NAMES: Record<number, string> = {
     [OP.I32_DIV_S]: "i32.div_s", [OP.I32_REM_S]: "i32.rem_s",
     [OP.I32_AND]: "i32.and", [OP.I32_OR]: "i32.or", [OP.I32_XOR]: "i32.xor",
     [OP.I32_SHL]: "i32.shl", [OP.I32_SHR_S]: "i32.shr_s", [OP.I32_SHR_U]: "i32.shr_u",
-    [OP.MEMORY_SIZE]: "memory.size", [OP.MEMORY_GROW]: "memory.grow",
+    [OP.MEMORY_SIZE]: "memory.size", [OP.MEMORY_GROW]: "memory.grow", [OP.MEMORY_COPY]: "memory.copy",
     [OP.I64_EQ]: "i64.eq", [OP.I64_NE]: "i64.ne",
     [OP.I64_LT_S]: "i64.lt_s", [OP.I64_GT_S]: "i64.gt_s",
     [OP.I64_LE_S]: "i64.le_s", [OP.I64_GE_S]: "i64.ge_s",
@@ -404,6 +404,8 @@ export class Module {
             this.addNode({ op: OP.MEMORY_SIZE, children: [] }),
         grow: (delta: ExpressionRef): ExpressionRef =>
             this.addNode({ op: OP.MEMORY_GROW, children: [delta] }),
+        copy: (dest: ExpressionRef, src: ExpressionRef, len: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.MEMORY_COPY, children: [dest, src, len] }),
     };
 
     // ─── Local variable operations ───────────────────────────────────
@@ -946,6 +948,13 @@ export class Module {
             case OP.MEMORY_GROW:
                 this.emitExpr(out, node.children[0]!, funcIndex, globalIndex, callIndirectTypeIndex, labelStack);
                 out.push(OP.MEMORY_GROW, 0x00);
+                break;
+
+            case OP.MEMORY_COPY:
+                this.emitExpr(out, node.children[0]!, funcIndex, globalIndex, callIndirectTypeIndex, labelStack);
+                this.emitExpr(out, node.children[1]!, funcIndex, globalIndex, callIndirectTypeIndex, labelStack);
+                this.emitExpr(out, node.children[2]!, funcIndex, globalIndex, callIndirectTypeIndex, labelStack);
+                out.push(0xFC, 0x0A, 0x00, 0x00);
                 break;
 
             // Drop

@@ -29,6 +29,7 @@ import {
     edictTypeToWasm,
 } from "./types.js";
 import { compileIRExpr, irExprWasmType } from "./compile-ir-expr.js";
+import { ARRAY_MAGIC } from "./wasm-runtime-builtins.js";
 
 
 // =============================================================================
@@ -256,16 +257,35 @@ export function compileIRArray(
 ): binaryen.ExpressionRef {
     const { mod } = cc;
     const elements = expr.elements;
-    // Layout: [length: i32] [elem0: i32] [elem1: i32] ...
+    // Growable array layout:
+    //   base + 0 : ARRAY_MAGIC
+    //   base + 4 : capacity (= elements.length)
+    //   ptr  + 0 : length   (= base + 8)
+    //   ptr  + 4 : elem0, elem1, ...
     const headerSize = 4;
     const elemSize = 4;
-    const totalSize = headerSize + elements.length * elemSize;
+    const totalSize = 12 + elements.length * elemSize;
 
+    const baseIndex = ctx.addLocal(`__array_base_${expr.sourceId}`, binaryen.i32);
     const ptrIndex = ctx.addLocal(`__array_ptr_${expr.sourceId}`, binaryen.i32);
 
+    const setBase = mod.local.set(
+        baseIndex,
+        mod.call("__alloc", [mod.i32.const(totalSize)], binaryen.i32),
+    );
+    const storeMagic = mod.i32.store(
+        0, 0,
+        mod.local.get(baseIndex, binaryen.i32),
+        mod.i32.const(ARRAY_MAGIC),
+    );
+    const storeCap = mod.i32.store(
+        4, 0,
+        mod.local.get(baseIndex, binaryen.i32),
+        mod.i32.const(elements.length),
+    );
     const setPtr = mod.local.set(
         ptrIndex,
-        mod.call("__alloc", [mod.i32.const(totalSize)], binaryen.i32),
+        mod.i32.add(mod.local.get(baseIndex, binaryen.i32), mod.i32.const(8)),
     );
 
     const storeLength = mod.i32.store(
@@ -288,6 +308,9 @@ export function compileIRArray(
     }
 
     return mod.block(null, [
+        setBase,
+        storeMagic,
+        storeCap,
         setPtr,
         storeLength,
         ...stores,
@@ -332,7 +355,8 @@ export function compileIRStringInterp(
         return compilePart(parts[0]!);
     }
 
-    // Left-fold: concat(concat(parts[0], parts[1]), parts[2]), ...)
+    // Left-fold using COW string concatenation:
+    // Step 1 allocates a fresh growable buffer (owned=0); steps 2..N append in place (owned=1).
     const stmts: binaryen.ExpressionRef[] = [];
     const accPtrIdx = ctx.addLocal(`__interp_ptr_${expr.sourceId}`, binaryen.i32);
     stmts.push(mod.local.set(accPtrIdx, compilePart(parts[0]!)));
@@ -342,9 +366,10 @@ export function compileIRStringInterp(
         const tmpPartPtrIdx = ctx.addLocal(`__interp_p${i}_ptr_${expr.sourceId}`, binaryen.i32);
         stmts.push(mod.local.set(tmpPartPtrIdx, partExpr));
 
-        const concatResult = mod.call("string_concat", [
+        const concatResult = mod.call("__string_concat_cow", [
             mod.local.get(accPtrIdx, binaryen.i32),
             mod.local.get(tmpPartPtrIdx, binaryen.i32),
+            mod.i32.const(i === 1 ? 0 : 1),
         ], binaryen.i32);
 
         stmts.push(mod.local.set(accPtrIdx, concatResult));

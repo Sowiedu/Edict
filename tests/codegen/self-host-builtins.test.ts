@@ -210,6 +210,7 @@ describe("Persistent Bytes & Bitwise Builtins", () => {
         const dec = new TextDecoder();
         const mkStr = (s: string) => writeStringResult(state, s, enc);
         const rdStr = (p: number) => readString(state, p, dec);
+        const rdArrLen = (p: number) => new DataView((instance.exports.memory as WebAssembly.Memory).buffer).getInt32(p, true);
 
         // JSON edge cases: all kinds, invalid handles, invalid JSON, non-object/non-array/OOB
         const badRes = host.json_parse!(mkStr("{bad"));
@@ -262,27 +263,27 @@ describe("Persistent Bytes & Bitwise Builtins", () => {
         expect(host.json_field!(root, mkStr("missing"))).toBe(-1);
         expect(host.json_field!(hArr, mkStr("0"))).toBe(-1);
         expect(host.json_field!(-1, mkStr("x"))).toBe(-1);
-        expect(host.array_length!(host.json_keys!(root))).toBe(8);
-        expect(host.array_length!(host.json_keys!(hArr))).toBe(0);
-        expect(host.array_length!(host.json_keys!(-1))).toBe(0);
+        expect(rdArrLen(host.json_keys!(root))).toBe(8);
+        expect(rdArrLen(host.json_keys!(hArr))).toBe(0);
+        expect(rdArrLen(host.json_keys!(-1))).toBe(0);
 
         // Map edge cases: invalid handles, missing keys, 32-way HAMT deep branching, & FNV-1a hash collisions
         expect(host.map_get!(-1, mkStr("k"), 42)).toBe(42);
         expect(host.map_has!(-1, mkStr("k"))).toBe(0);
         expect(host.map_size!(-1)).toBe(0);
-        expect(host.array_length!(host.map_keys!(-1))).toBe(0);
+        expect(rdArrLen(host.map_keys!(-1))).toBe(0);
 
         const emptyMap = host.map_new!();
         expect(host.map_get!(emptyMap, mkStr("missing"), -9)).toBe(-9);
         expect(host.map_has!(emptyMap, mkStr("missing"))).toBe(0);
-        expect(host.array_length!(host.map_keys!(emptyMap))).toBe(0);
+        expect(rdArrLen(host.map_keys!(emptyMap))).toBe(0);
 
         let m = host.map_set!(-1, mkStr("k0"), 100);
         expect(host.map_has!(m, mkStr("k0"))).toBe(1);
         expect(host.map_has!(m, mkStr("nope"))).toBe(0);
         expect(host.map_get!(m, mkStr("nope"), -7)).toBe(-7);
         expect(host.map_size!(m)).toBe(1);
-        expect(host.array_length!(host.map_keys!(m))).toBe(1);
+        expect(rdArrLen(host.map_keys!(m))).toBe(1);
 
         // Same-value and updated-value leaf writes preserve persistence & size
         const mSame = host.map_set!(m, mkStr("k0"), 100);
@@ -300,7 +301,7 @@ describe("Persistent Bytes & Bitwise Builtins", () => {
         expect(host.map_get!(m, mkStr("k0"), -1)).toBe(100);
         expect(host.map_get!(m, mkStr("k16"), -1)).toBe(160);
         expect(host.map_get!(m, mkStr("k40"), -1)).toBe(400);
-        expect(host.array_length!(host.map_keys!(m))).toBe(41);
+        expect(rdArrLen(host.map_keys!(m))).toBe(41);
 
         // Exact 32-bit FNV-1a hash collision pair ("costarring" and "liquid" both hash to 0x5e4daa9d)
         // plus "x_186" which shares the lowest 10 hash bits (0x29d) to exercise collision-branch split
@@ -318,14 +319,14 @@ describe("Persistent Bytes & Bitwise Builtins", () => {
         expect(host.map_get!(mcUpd, mkStr("liquid"), -1)).toBe(33);
         expect(host.map_size!(mcUpd)).toBe(2);
         // Collect keys from collision bucket
-        expect(host.array_length!(host.map_keys!(mcUpd))).toBe(2);
+        expect(rdArrLen(host.map_keys!(mcUpd))).toBe(2);
         // Insert key sharing lowest 10 hash bits into collision bucket -> splits into branch
         const mcSplit = host.map_set!(mcUpd, mkStr("x_186"), 44);
         expect(host.map_size!(mcSplit)).toBe(3);
         expect(host.map_get!(mcSplit, mkStr("costarring"), -1)).toBe(11);
         expect(host.map_get!(mcSplit, mkStr("liquid"), -1)).toBe(33);
         expect(host.map_get!(mcSplit, mkStr("x_186"), -1)).toBe(44);
-        expect(host.array_length!(host.map_keys!(mcSplit))).toBe(3);
+        expect(rdArrLen(host.map_keys!(mcSplit))).toBe(3);
 
         // Bytes edge cases: empty concat, get in/out of bounds, f64, base64 0/1/2/3 byte padding roundtrips
         const empty = host.bytes_new!();

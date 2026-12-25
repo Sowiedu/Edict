@@ -1107,7 +1107,7 @@ describe("compileIRStringInterp", () => {
         expect(cc.errors).toHaveLength(0);
         const wat = mod.emitText();
         expect(wat).toContain("call $intToString");
-        expect(wat).toContain("call $string_concat");
+        expect(wat).toContain("call $__string_concat_cow");
     });
 
     it("should compile single-part string interp without concat", () => {

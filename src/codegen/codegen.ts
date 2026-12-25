@@ -34,6 +34,7 @@ import {
 } from "./types.js";
 import { inferImportSignatures } from "./imports.js";
 import { compileIRExpr } from "./compile-ir-expr.js";
+import { findUniqueTcoParams } from "./ownership.js";
 import { lowerModule } from "../ir/lower.js";
 import { optimize } from "../ir/optimize.js";
 import type { IRFunction, IRModule as IRModuleType, IRExpr } from "../ir/types.js";
@@ -309,8 +310,9 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
         generateAllocHelper(mod);
         generateStringEqHelper(mod);
 
-        // Generate WASM-native HOF builtins from the unified registry
-        generateWasmBuiltins(mod);
+        // Generate referenced WASM-native builtins (arrays, strings, HOFs, COW helpers)
+        const usedBuiltins = collectUsedWasmBuiltins(irModule);
+        generateWasmBuiltins(mod, usedBuiltins);
 
         // Build function table for indirect calls (call_indirect)
         mod.addTable("__fn_table", tableFunctions.length, tableFunctions.length);
@@ -453,6 +455,7 @@ function compileFunctionFromIR(
         && hasSelfTailCall(irFn.body, irFn.name);
 
     let tco: TcoContext | undefined;
+    const tcoInitExprs: binaryen.ExpressionRef[] = [];
     if (canTco) {
         const paramLocalIndices: number[] = [];
         const tempLocalIndices: number[] = [];
@@ -464,6 +467,14 @@ function compileFunctionFromIR(
             tempLocalIndices.push(ctx.addLocal(`__tco_arg_${i}`, wt));
             paramWasmTypes.push(wt);
         }
+        const uniqueSlots = findUniqueTcoParams(irFn);
+        const ownedParams = new Map<number, { paramName: string; ownedLocalIdx: number }>();
+        for (const slot of uniqueSlots) {
+            const p = irFn.params[slot]!;
+            const ownedLocalIdx = ctx.addLocal(`__tco_owned_${slot}`, binaryen.i32);
+            ownedParams.set(slot, { paramName: p.name, ownedLocalIdx });
+            tcoInitExprs.push(mod.local.set(ownedLocalIdx, mod.i32.const(0)));
+        }
         tco = {
             fnName: irFn.name,
             loopLabel: "__tco_loop",
@@ -471,6 +482,7 @@ function compileFunctionFromIR(
             tempLocalIndices,
             paramWasmTypes,
             returnType,
+            ...(ownedParams.size > 0 ? { ownedParams } : {}),
         };
     }
 
@@ -529,7 +541,10 @@ function compileFunctionFromIR(
     }
 
     if (tco) {
-        body = mod.loop(tco.loopLabel, body, returnType);
+        const looped = mod.loop(tco.loopLabel, body, returnType);
+        body = tcoInitExprs.length > 0
+            ? mod.block(null, [...tcoInitExprs, looped], returnType)
+            : looped;
     }
 
     mod.addFunction(irFn.name, paramType, returnType, ctx.varTypes, body);
@@ -749,4 +764,91 @@ function collectIRStringExpr(expr: IRExpr, strings: StringTable): void {
             for (const p of expr.parts) collectIRStringExpr(p.expr, strings);
             break;
     }
+}
+
+/**
+ * Collect all WASM-native builtin names referenced by an IRModule so unused
+ * WASM runtime functions are not emitted into small binaries.
+ */
+function collectUsedWasmBuiltins(irModule: IRModuleType): Set<string> {
+    const used = new Set<string>();
+    const visit = (expr: IRExpr): void => {
+        switch (expr.kind) {
+            case "ir_literal":
+            case "ir_ident":
+            case "ir_lambda_ref":
+                break;
+            case "ir_binop":
+                if (
+                    expr.op === "+"
+                    && expr.resolvedOperandType.kind === "basic"
+                    && expr.resolvedOperandType.name === "String"
+                ) {
+                    used.add("string_concat");
+                    used.add("__string_concat_cow");
+                }
+                visit(expr.left);
+                visit(expr.right);
+                break;
+            case "ir_unop":
+                visit(expr.operand);
+                break;
+            case "ir_call":
+                if (expr.callKind === "builtin" && expr.fn.kind === "ir_ident") {
+                    used.add(expr.fn.name);
+                    if (expr.fn.name === "array_push") used.add("__array_push_cow");
+                    if (expr.fn.name === "array_set") used.add("__array_set_cow");
+                    if (expr.fn.name === "array_pop") used.add("__array_pop_cow");
+                    if (expr.fn.name === "string_concat") used.add("__string_concat_cow");
+                }
+                for (const c of Object.values(expr.argCoercions)) {
+                    if (c) used.add(c);
+                }
+                visit(expr.fn);
+                for (const a of expr.args) visit(a);
+                break;
+            case "ir_if":
+                visit(expr.condition);
+                for (const e of expr.then) visit(e);
+                for (const e of expr.else) visit(e);
+                break;
+            case "ir_let":
+                visit(expr.value);
+                break;
+            case "ir_block":
+                for (const e of expr.body) visit(e);
+                break;
+            case "ir_match":
+                visit(expr.target);
+                for (const arm of expr.arms) {
+                    for (const e of arm.body) visit(e);
+                }
+                break;
+            case "ir_record":
+            case "ir_enum_constructor":
+                for (const f of expr.fields) visit(f.value);
+                break;
+            case "ir_array":
+            case "ir_tuple":
+                for (const e of expr.elements) visit(e);
+                break;
+            case "ir_access":
+                visit(expr.target);
+                break;
+            case "ir_string_interp":
+                if (expr.parts.length > 1) {
+                    used.add("__string_concat_cow");
+                }
+                for (const p of expr.parts) {
+                    if (p.coercionBuiltin) used.add(p.coercionBuiltin);
+                    visit(p.expr);
+                }
+                break;
+        }
+    };
+    for (const fn of irModule.functions) {
+        for (const e of fn.body) visit(e);
+    }
+    for (const c of irModule.constants) visit(c.value);
+    return used;
 }

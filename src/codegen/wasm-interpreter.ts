@@ -780,6 +780,27 @@ function execute(
             // --- Conversions ---
             case 0xB7: valueStack.push(valueStack.pop()! as number); break; // f64.convert_i32_s (no-op in JS, int→float implicit)
 
+            // --- Bulk memory operations (0xFC prefix) ---
+            case 0xFC: {
+                const subOp = readCodeU32();
+                if (subOp === 0x0A) { // memory.copy
+                    void code[pc++]; // dest mem idx (0x00)
+                    void code[pc++]; // src mem idx (0x00)
+                    const len = (valueStack.pop()! as number) >>> 0;
+                    const src = (valueStack.pop()! as number) >>> 0;
+                    const dest = (valueStack.pop()! as number) >>> 0;
+                    const buf = memoryObj?.buffer;
+                    if (!buf || src + len > buf.byteLength || dest + len > buf.byteLength) {
+                        throw new Error("wasm_trap: out of bounds memory access");
+                    }
+                    if (len > 0) {
+                        new Uint8Array(buf).copyWithin(dest, src, src + len);
+                    }
+                    break;
+                }
+                throw new Error("wasm_trap: unimplemented 0xfc sub-opcode 0x" + subOp.toString(16));
+            }
+
             default:
                 throw new Error("wasm_trap: unimplemented opcode 0x" + op.toString(16).padStart(2, "0"));
         }
@@ -869,6 +890,14 @@ function instrLength(code: Uint8Array, pos: number): number {
             p += lebLength(code, p); // typeIdx
             p += lebLength(code, p); // tableIdx
             return p - pos;
+        }
+
+        // Bulk memory ops (0xFC prefix + subOp u32 + immediates)
+        case 0xFC: {
+            const subLen = lebLength(code, pos + 1);
+            const subOp = code[pos + 1]!;
+            if (subOp === 0x0A) return 1 + subLen + 2; // memory.copy: 2 memory indices
+            return 1 + subLen;
         }
 
         default:

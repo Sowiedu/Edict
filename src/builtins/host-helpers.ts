@@ -6,6 +6,7 @@
 // Result values, allocate heap space).
 
 import type { EdictHostAdapter } from "../codegen/host-adapter.js";
+import { ARRAY_MAGIC, STRING_MAGIC } from "../codegen/wasm-runtime-builtins.js";
 
 // =============================================================================
 // Shared runtime state — passed between host functions via closure
@@ -193,15 +194,20 @@ const MAX_INTERN_STR_LEN = 48;
  * Returns the decoded JS string (cached per execution since Edict strings are immutable).
  */
 export function readString(state: RuntimeState, ptr: number, decoder: TextDecoder): string {
-    let cache = state.strReadCache;
-    if (cache) {
-        const cached = cache.get(ptr);
-        if (cached !== undefined) return cached;
-    } else {
-        cache = new Map();
-        state.strReadCache = cache;
-    }
     const { buf, u8, dv } = getMemoryViews(state);
+    // Growable COW heap strings (tagged with STRING_MAGIC at ptr - 8) may be extended in place
+    // when uniquely owned — never return a stale cached decode for them.
+    const getHeapStart = state.instance?.exports.__get_heap_start as (() => number) | undefined;
+    const heapStart = getHeapStart ? getHeapStart() : 0;
+    const isGrowable = ptr >= heapStart + 8 && dv.getInt32(ptr - 8, true) === STRING_MAGIC;
+
+    if (!isGrowable) {
+        const cache = state.strReadCache;
+        if (cache) {
+            const cached = cache.get(ptr);
+            if (cached !== undefined) return cached;
+        }
+    }
     const len = dv.getInt32(ptr, true); // little-endian
     const start = ptr + 4;
     let str: string;
@@ -223,7 +229,10 @@ export function readString(state: RuntimeState, ptr: number, decoder: TextDecode
     } else {
         str = decoder.decode(new Uint8Array(buf, start, len));
     }
-    cache.set(ptr, str);
+    if (!isGrowable) {
+        if (!state.strReadCache) state.strReadCache = new Map();
+        state.strReadCache.set(ptr, str);
+    }
     return str;
 }
 
@@ -285,13 +294,17 @@ export function writeStringResult(state: RuntimeState, str: string, encoder: Tex
 }
 
 /**
- * Allocate a new array on the WASM heap: [length: i32][elem0: i32]...
- * Advances __heap_ptr (8-byte aligned) and returns the new array pointer.
+ * Allocate a new growable array on the WASM heap:
+ * [ARRAY_MAGIC: i32][cap: i32][length: i32][elem0: i32]...
+ * Advances __heap_ptr (8-byte aligned) and returns the array pointer (at length).
  */
 export function writeArrayResult(state: RuntimeState, elements: number[]): number {
-    const totalSize = 4 + elements.length * 4; // header + elements
-    const resultPtr = allocateHeap(state, totalSize);
+    const totalSize = 12 + elements.length * 4; // 8B header + 4B len + elements
+    const basePtr = allocateHeap(state, totalSize);
     const { dv } = getMemoryViews(state);
+    dv.setInt32(basePtr, ARRAY_MAGIC, true);
+    dv.setInt32(basePtr + 4, elements.length, true);
+    const resultPtr = basePtr + 8;
     dv.setInt32(resultPtr, elements.length, true); // write length
     for (let i = 0; i < elements.length; i++) {
         dv.setInt32(resultPtr + 4 + i * 4, elements[i]!, true);

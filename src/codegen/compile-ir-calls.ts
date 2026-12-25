@@ -22,6 +22,7 @@ import {
 import { wasmValidationError } from "../errors/structured-errors.js";
 import { allocClosurePair } from "./closures.js";
 import { compileIRExpr, irExprWasmType } from "./compile-ir-expr.js";
+import { isCowConsumingUpdate } from "./ownership.js";
 
 
 // =============================================================================
@@ -61,8 +62,7 @@ export function compileIRCall(
             const sig = fnSigs.get(fnName);
             const returnType = sig ? sig.returnType : edictTypeToWasm(expr.resolvedType);
 
-            // Compile arguments with coercions from IR (pre-resolved)
-            const args = expr.args.map((a, i) => {
+            const compileArg = (a: typeof expr.args[number], i: number): binaryen.ExpressionRef => {
                 let compiled = compileIRExpr(a, cc, ctx);
 
                 // Apply pre-resolved arg coercion (e.g., intToString for print)
@@ -80,21 +80,84 @@ export function compileIRCall(
                     }
                 }
                 return compiled;
-            });
+            };
 
             // Self-tail-call optimization: evaluate args into temp locals,
             // assign back to parameter locals, and branch to loop start.
+            // For linearly-owned Array/String TCO params, lower consuming ops
+            // (array_push, array_set, array_pop, string_concat / +) to COW
+            // helpers that mutate in place once ownedLocalIdx == 1.
             if (
                 tco
                 && isUserFn
                 && fnName === tco.fnName
-                && args.length === tco.paramLocalIndices.length
+                && expr.args.length === tco.paramLocalIndices.length
             ) {
                 const stmts: binaryen.ExpressionRef[] = [];
-                for (let i = 0; i < args.length; i++) {
-                    stmts.push(mod.local.set(tco.tempLocalIndices[i]!, args[i]!));
+                const ownedUpdates: binaryen.ExpressionRef[] = [];
+
+                for (let i = 0; i < expr.args.length; i++) {
+                    const argExpr = expr.args[i]!;
+                    const ownedInfo = tco.ownedParams?.get(i);
+                    let compiledArg: binaryen.ExpressionRef;
+
+                    if (ownedInfo && isCowConsumingUpdate(argExpr, ownedInfo.paramName)) {
+                        const ownedFlag = mod.local.get(ownedInfo.ownedLocalIdx, binaryen.i32);
+                        if (argExpr.kind === "ir_call" && argExpr.fn.kind === "ir_ident") {
+                            const target = compileIRExpr(argExpr.args[0]!, cc, ctx);
+                            if (argExpr.fn.name === "array_push") {
+                                compiledArg = mod.call("__array_push_cow", [
+                                    target,
+                                    compileIRExpr(argExpr.args[1]!, cc, ctx),
+                                    ownedFlag,
+                                ], binaryen.i32);
+                            } else if (argExpr.fn.name === "array_set") {
+                                compiledArg = mod.call("__array_set_cow", [
+                                    target,
+                                    compileIRExpr(argExpr.args[1]!, cc, ctx),
+                                    compileIRExpr(argExpr.args[2]!, cc, ctx),
+                                    ownedFlag,
+                                ], binaryen.i32);
+                            } else if (argExpr.fn.name === "array_pop") {
+                                compiledArg = mod.call("__array_pop_cow", [
+                                    target,
+                                    ownedFlag,
+                                ], binaryen.i32);
+                            } else {
+                                // string_concat
+                                compiledArg = mod.call("__string_concat_cow", [
+                                    target,
+                                    compileIRExpr(argExpr.args[1]!, cc, ctx),
+                                    ownedFlag,
+                                ], binaryen.i32);
+                            }
+                        } else if (argExpr.kind === "ir_binop") {
+                            // String +
+                            compiledArg = mod.call("__string_concat_cow", [
+                                compileIRExpr(argExpr.left, cc, ctx),
+                                compileIRExpr(argExpr.right, cc, ctx),
+                                ownedFlag,
+                            ], binaryen.i32);
+                        } else {
+                            compiledArg = compileArg(argExpr, i);
+                        }
+                        ownedUpdates.push(mod.local.set(ownedInfo.ownedLocalIdx, mod.i32.const(1)));
+                    } else {
+                        compiledArg = compileArg(argExpr, i);
+                        if (ownedInfo) {
+                            if (argExpr.kind === "ir_ident" && argExpr.name === ownedInfo.paramName) {
+                                // Unchanged param keeps current ownership flag
+                            } else if (argExpr.kind === "ir_array") {
+                                ownedUpdates.push(mod.local.set(ownedInfo.ownedLocalIdx, mod.i32.const(1)));
+                            } else {
+                                ownedUpdates.push(mod.local.set(ownedInfo.ownedLocalIdx, mod.i32.const(0)));
+                            }
+                        }
+                    }
+
+                    stmts.push(mod.local.set(tco.tempLocalIndices[i]!, compiledArg));
                 }
-                for (let i = 0; i < args.length; i++) {
+                for (let i = 0; i < expr.args.length; i++) {
                     stmts.push(
                         mod.local.set(
                             tco.paramLocalIndices[i]!,
@@ -102,9 +165,12 @@ export function compileIRCall(
                         ),
                     );
                 }
+                stmts.push(...ownedUpdates);
                 stmts.push(mod.br(tco.loopLabel));
                 return mod.block(null, stmts, tco.returnType);
             }
+
+            const args = expr.args.map(compileArg);
 
             // Prepend dummy __env = 0 for user-defined functions (not builtins)
             const callArgs = isUserFn ? [mod.i32.const(0), ...args] : args;

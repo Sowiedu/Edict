@@ -410,11 +410,20 @@ describe.skipIf(!fullBundleExists)("EdictQuickJS — compileAndRun() (full self-
         expect(result.returnValue).toBe(85);
     }, 30_000);
 
-    it("closures: compileAndRun reports missing array builtins", () => {
-        // closures.edict.json uses arrays, which require array builtins (array_get, etc.)
-        // not included in the minimal runInterpreted() host set.
-        // This test verifies the error is clear and actionable.
+    it("closures: compileAndRun returns 11 using WASM-native array builtins", () => {
+        // Array builtins (array_map, array_get, etc.) are compiled directly into WASM,
+        // so closures.edict.json executes end-to-end inside QuickJS without host array imports.
         const ast = loadExample("closures.edict.json");
+        const result = edict.compileAndRun(ast);
+        expect(result.ok).toBe(true);
+        expect(result.exitCode).toBe(0);
+        expect(result.returnValue).toBe(11);
+    }, 30_000);
+
+    it("crypto: compileAndRun reports missing host-only builtins", () => {
+        // crypto.edict.json uses host crypto builtins not included in the minimal
+        // runInterpreted() host set. Verify the error is clear and actionable.
+        const ast = loadExample("crypto.edict.json");
         const result = edict.compileAndRun(ast);
         expect(result.ok).toBe(false);
         expect(result.output).toContain("unimplemented host builtin");

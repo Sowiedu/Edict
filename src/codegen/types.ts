@@ -127,6 +127,8 @@ export interface TcoContext {
     readonly tempLocalIndices: number[];
     readonly paramWasmTypes: binaryen.Type[];
     readonly returnType: binaryen.Type;
+    /** Map from param slot index (0-based) to { paramName, ownedLocalIdx } for COW reuse. */
+    readonly ownedParams?: ReadonlyMap<number, { paramName: string; ownedLocalIdx: number }>;
 }
 
 // =============================================================================

@@ -17,7 +17,7 @@ import type { EdictHostAdapter } from "./host-adapter.js";
 const HTTP_MAX_RESPONSE_BYTES = 1_048_576;
 
 /** Max file size (1 MB) — prevents WASM memory overflow. */
-const IO_MAX_FILE_BYTES = 1_048_576;
+const IO_MAX_FILE_BYTES = 8_388_608; // 8 MB
 
 /**
  * Validate that a resolved path is inside the sandbox directory.

@@ -14,6 +14,12 @@ import type { RuntimeState, HostContext } from "./host-helpers.js";
 import type * as binaryen from "../codegen/wasm-encoder.js";
 
 import type { ReplayEntry } from "../codegen/replay-types.js";
+import {
+    generateArrayPushCowHelper,
+    generateArraySetCowHelper,
+    generateArrayPopCowHelper,
+    generateStringConcatCowHelper,
+} from "../codegen/wasm-runtime-builtins.js";
 
 // Re-export types so consumers can import from registry or builtin-types
 export type { BuiltinDef, BuiltinImpl } from "./builtin-types.js";
@@ -111,12 +117,20 @@ export function createHostImports(
 // =============================================================================
 
 /**
- * Generate all WASM-native builtin functions (HOFs) from the registry.
- * Called by codegen.ts after compiling user functions.
+ * Generate WASM-native builtin functions (arrays, strings, HOFs) from the registry.
+ * When `usedBuiltins` is provided, only referenced builtins and their COW helpers
+ * are emitted to keep compiled WASM modules compact.
  */
-export function generateWasmBuiltins(mod: binaryen.Module): void {
+export function generateWasmBuiltins(mod: binaryen.Module, usedBuiltins?: ReadonlySet<string>): void {
+    const need = (name: string): boolean => !usedBuiltins || usedBuiltins.has(name);
+
+    if (need("array_push") || need("__array_push_cow")) generateArrayPushCowHelper(mod);
+    if (need("array_set") || need("__array_set_cow")) generateArraySetCowHelper(mod);
+    if (need("array_pop") || need("__array_pop_cow")) generateArrayPopCowHelper(mod);
+    if (need("string_concat") || need("__string_concat_cow")) generateStringConcatCowHelper(mod);
+
     for (const def of ALL_BUILTINS) {
-        if (def.impl.kind === "wasm") {
+        if (def.impl.kind === "wasm" && need(def.name)) {
             def.impl.generator(mod);
         }
     }
