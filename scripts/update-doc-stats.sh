@@ -3,17 +3,25 @@
 # Called by .githooks/pre-commit. Uses content-based sed patterns (not line
 # numbers) so it's resilient to doc restructuring.
 #
-# Speed: skips the expensive vitest run (~40s) when no test or example files
-# are staged. Pass --force to always recount.
+# Speed: uses `vitest list --json` (~0.6s, no test execution) when test files
+# are staged, and skips entirely when no test or example files are staged.
+# Pass --force to always recount, and --exact to run vitest for expanded
+# runtime counts (including dynamic it.each loops).
 #
-# Dependencies: node/npx (vitest), python3 (or python on Windows)
+# Dependencies: node/npx (vitest)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
 FORCE=false
-[ "${1:-}" = "--force" ] && FORCE=true
+EXACT=false
+for arg in "$@"; do
+  case "$arg" in
+    --force) FORCE=true ;;
+    --exact) EXACT=true ;;
+  esac
+done
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -27,16 +35,6 @@ sedi() {
     sed -i '' "$@"
   fi
 }
-
-# Auto-detect python (Windows has 'python', unix has 'python3')
-if command -v python3 &>/dev/null; then
-  PYTHON=python3
-elif command -v python &>/dev/null; then
-  PYTHON=python
-else
-  echo "WARNING: python not found — skipping test count update" >&2
-  PYTHON=""
-fi
 
 # ---------------------------------------------------------------------------
 # 1. Detect what changed (skip expensive steps when possible)
@@ -52,7 +50,7 @@ elif git rev-parse --is-inside-work-tree &>/dev/null; then
   # Check staged files for relevant changes
   STAGED=$(git diff --cached --name-only 2>/dev/null || true)
   echo "$STAGED" | grep -qE '\.test\.ts$' && TESTS_CHANGED=true
-  echo "$STAGED" | grep -qE '\.edict\.json$' && EXAMPLES_CHANGED=true
+  echo "$STAGED" | grep -qE '^examples/[^/]+\.edict\.json$' && EXAMPLES_CHANGED=true
 else
   # Not in a git repo (manual run) — recount everything
   TESTS_CHANGED=true
@@ -71,25 +69,45 @@ if [ "$EXAMPLES_CHANGED" = true ]; then
   EXAMPLE_COUNT=$(find examples -maxdepth 1 -name '*.edict.json' -type f | wc -l | tr -d ' ')
 fi
 
-if [ "$TESTS_CHANGED" = true ] && [ -n "$PYTHON" ]; then
+if [ "$TESTS_CHANGED" = true ]; then
   TMPFILE=$(mktemp)
   trap 'rm -f "$TMPFILE"' EXIT
 
-  # vitest.config.ts sets outputFile, so the JSON goes to a file, not stdout.
-  if ! npx vitest run --reporter=json --outputFile="$TMPFILE" >/dev/null 2>&1; then
-    echo "WARNING: vitest run failed — skipping test count update" >&2
+  if [ "$EXACT" = true ]; then
+    # Full run (expands dynamic it.each loops) - only when --exact is requested
+    if ! npx vitest run --reporter=json --outputFile="$TMPFILE" >/dev/null 2>&1; then
+      echo "WARNING: vitest run failed - skipping test count update" >&2
+    else
+      COUNTS=$(node -e '
+const fs = require("node:fs");
+const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const tests = d.numTotalTests || 0;
+const files = Array.isArray(d.testResults) ? d.testResults.length : 0;
+if (tests < 1 || files < 1) process.exit(1);
+console.log(tests + " " + files);
+' "$TMPFILE" 2>/dev/null) || { echo "WARNING: could not parse test count from vitest JSON" >&2; COUNTS=""; }
+      if [ -n "$COUNTS" ]; then
+        TEST_COUNT="${COUNTS%% *}"
+        FILE_COUNT="${COUNTS##* }"
+      fi
+    fi
   else
-    TEST_COUNT=$($PYTHON -c "import json,sys
-d = json.load(open('$TMPFILE'))
-n = d.get('numTotalTests', 0)
-if n < 1: sys.exit(1)
-print(n)" 2>/dev/null) || { echo "WARNING: could not parse test count from vitest JSON" >&2; TEST_COUNT=""; }
-
-    FILE_COUNT=$($PYTHON -c "import json,sys
-d = json.load(open('$TMPFILE'))
-n = len(d.get('testResults', []))
-if n < 1: sys.exit(1)
-print(n)" 2>/dev/null) || { echo "WARNING: could not parse file count from vitest JSON" >&2; FILE_COUNT=""; }
+    # Fast static collection (~0.6s) - never executes the test suite on pre-commit
+    if ! npx vitest list --json="$TMPFILE" >/dev/null 2>&1; then
+      echo "WARNING: vitest list failed - skipping test count update" >&2
+    else
+      COUNTS=$(node -e '
+const fs = require("node:fs");
+const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+if (!Array.isArray(d) || d.length < 1) process.exit(1);
+const files = new Set(d.map(x => x.file));
+console.log(d.length + " " + files.size);
+' "$TMPFILE" 2>/dev/null) || { echo "WARNING: could not parse test count from vitest list JSON" >&2; COUNTS=""; }
+      if [ -n "$COUNTS" ]; then
+        TEST_COUNT="${COUNTS%% *}"
+        FILE_COUNT="${COUNTS##* }"
+      fi
+    fi
   fi
 fi
 

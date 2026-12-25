@@ -2,12 +2,14 @@
 # Auto-generate schema and stage it if changed
 npm run generate-schema
 
-# If the schema file changed, stage it
-git diff --quiet -- schema/edict.schema.json || git add schema/edict.schema.json
+# If schema files changed, stage them
+for f in schema/edict.schema.json schema/edict-fragment.schema.json; do
+  git diff --quiet -- "$f" 2>/dev/null || git add "$f"
+done
 
 # Update doc stats (test count, example count) and stage if changed
 bash scripts/update-doc-stats.sh
-for f in README.md CONTRIBUTING.md AGENTS.md ROADMAP.md FEATURE_SPEC.md; do
+for f in README.md CONTRIBUTING.md AGENTS.md ROADMAP.md FEATURE_SPEC.md llms.txt; do
   git diff --quiet -- "$f" 2>/dev/null || git add "$f"
 done
 
