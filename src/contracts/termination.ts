@@ -22,17 +22,21 @@ import type {
     Expression,
     FunctionDef,
     Pattern,
+    RecordDef,
+    TypeExpr,
 } from "../ast/nodes.js";
 import type { StructuredError } from "../errors/structured-errors.js";
 import { terminationNotProven } from "../errors/structured-errors.js";
 import { BUILTIN_FUNCTIONS } from "../builtins/builtins.js";
 import { createSoundBuiltinSolver } from "./solver/sound-solver.js";
 import {
+    applyLetBinding,
     createParamVariables,
-    findEnumDef,
     findUniqueEnumForVariant,
+    isBoolSort,
     resolveParamType,
     translateExpr,
+    type LetBindingInput,
     type TranslationContext,
 } from "./translate.js";
 import type { SolverContext } from "./solver-context.js";
@@ -73,7 +77,7 @@ interface PathCondition {
 interface RecursiveCallSite {
     args: Expression[];
     pathConditions: PathCondition[];
-    letBindings: { name: string; value: Expression }[];
+    letBindings: LetBindingInput[];
 }
 
 // =============================================================================
@@ -334,7 +338,7 @@ function collectRecursiveCallSites(fn: FunctionDef, module: EdictModule): Recurs
     function walkList(
         list: Expression[],
         conditions: PathCondition[],
-        letBindings: { name: string; value: Expression }[],
+        letBindings: LetBindingInput[],
         locals: Set<string>,
     ): void {
         const currentLets = [...letBindings];
@@ -342,7 +346,7 @@ function collectRecursiveCallSites(fn: FunctionDef, module: EdictModule): Recurs
         for (const expr of list) {
             walk(expr, conditions, currentLets, currentLocals);
             if (expr.kind === "let") {
-                currentLets.push({ name: expr.name, value: expr.value });
+                currentLets.push({ name: expr.name, type: expr.type, value: expr.value });
                 currentLocals.add(expr.name);
             }
         }
@@ -351,7 +355,7 @@ function collectRecursiveCallSites(fn: FunctionDef, module: EdictModule): Recurs
     function walk(
         expr: Expression,
         conditions: PathCondition[],
-        letBindings: { name: string; value: Expression }[],
+        letBindings: LetBindingInput[],
         locals: Set<string>,
     ): void {
         switch (expr.kind) {
@@ -512,49 +516,6 @@ function collectRecursiveCallSites(fn: FunctionDef, module: EdictModule): Recurs
 }
 
 /**
- * Apply a single `let` binding into `tctx` (matching verify.ts scoping rules).
- */
-function applyLetBinding(
-    tctx: TranslationContext,
-    lb: { name: string; value: Expression },
-    fnName: string,
-    module: EdictModule,
-): void {
-    const { ctx } = tctx;
-    if (lb.value.kind === "literal" && typeof lb.value.value === "string") {
-        tctx.variables.set(`__str_len_${lb.name}`, ctx.Int.val(lb.value.value.length));
-        tctx.variables.delete(lb.name);
-        return;
-    }
-    if (
-        lb.value.kind === "ident" &&
-        !tctx.variables.has(lb.value.name) &&
-        tctx.variables.has(`__str_len_${lb.value.name}`)
-    ) {
-        tctx.variables.set(`__str_len_${lb.name}`, tctx.variables.get(`__str_len_${lb.value.name}`));
-        tctx.variables.delete(lb.name);
-        return;
-    }
-    const val = translateExpr(tctx, lb.value, "termination", fnName);
-    tctx.errors = [];
-    if (val !== null) {
-        tctx.variables.set(lb.name, val);
-        if (lb.value.kind === "enum_constructor") {
-            const enumDef = findEnumDef(module, lb.value.enumName);
-            if (enumDef) {
-                if (!tctx.enumVarTypes) tctx.enumVarTypes = new Map();
-                tctx.enumVarTypes.set(lb.name, enumDef);
-            }
-        } else if (lb.value.kind === "ident" && tctx.enumVarTypes?.has(lb.value.name)) {
-            tctx.enumVarTypes.set(lb.name, tctx.enumVarTypes.get(lb.value.name)!);
-        }
-    } else {
-        tctx.variables.delete(lb.name);
-        tctx.enumVarTypes?.delete(lb.name);
-    }
-}
-
-/**
  * Prove a single SMT obligation `assumptions => obligation` synchronously using Tier 1 solver.
  * Returns true iff `assumptions ∧ ¬obligation` is proven UNSAT.
  */
@@ -563,8 +524,10 @@ function proveObligationSync(
     assumptions: any[],
     obligation: any,
 ): boolean {
+    if (!isBoolSort(obligation)) return false;
     const solver = new ctx.Solver();
     for (const a of assumptions) {
+        if (!isBoolSort(a)) continue;
         try {
             solver.add(a);
         } catch {
@@ -616,16 +579,25 @@ function proveDirectSelfRecursionTermination(fn: FunctionDef, module: EdictModul
 
     // Translate function preconditions (weakening by skipping untranslatable pres is sound)
     const preAssumptions: any[] = [...(tctx.paramConstraints ?? [])];
+    let syncedPreConstraints = tctx.paramConstraints?.length ?? 0;
+    tctx.inContractPredicate = true;
     for (const c of fn.contracts) {
         if (c.kind === "pre" && c.condition) {
             const z3Pre = translateExpr(tctx, c.condition, c.id, fn.name);
             tctx.errors = [];
-            if (z3Pre !== null) preAssumptions.push(z3Pre);
+            while (syncedPreConstraints < (tctx.paramConstraints?.length ?? 0)) {
+                preAssumptions.push(tctx.paramConstraints![syncedPreConstraints]!);
+                syncedPreConstraints++;
+            }
+            if (z3Pre !== null && isBoolSort(z3Pre)) preAssumptions.push(z3Pre);
         }
     }
 
     const baseVars = new Map(tctx.variables);
     const baseEnumTypes = tctx.enumVarTypes ? new Map(tctx.enumVarTypes) : new Map<string, EnumDef>();
+    const baseRecordTypes = tctx.recordVarTypes ? new Map(tctx.recordVarTypes) : new Map<string, RecordDef>();
+    const baseArrayElemTypes = tctx.arrayElementTypes ? new Map(tctx.arrayElementTypes) : new Map<string, TypeExpr>();
+    const baseParamConstraintCount = tctx.paramConstraints?.length ?? 0;
 
     // Pre-translate each recursive call site's assumptions and arguments once
     const preparedSites: { assumptions: any[]; translatedArgs: (any | null)[] }[] = [];
@@ -633,31 +605,52 @@ function proveDirectSelfRecursionTermination(fn: FunctionDef, module: EdictModul
     for (const site of sites) {
         tctx.variables = new Map(baseVars);
         tctx.enumVarTypes = new Map(baseEnumTypes);
+        tctx.recordVarTypes = new Map(baseRecordTypes);
+        tctx.arrayElementTypes = new Map(baseArrayElemTypes);
+        if (tctx.paramConstraints) tctx.paramConstraints.length = baseParamConstraintCount;
 
         const siteAssumptions: any[] = [...preAssumptions];
+        const flushSiteConstraints = () => {
+            if (tctx.paramConstraints && tctx.paramConstraints.length > baseParamConstraintCount) {
+                for (let i = baseParamConstraintCount; i < tctx.paramConstraints.length; i++) {
+                    siteAssumptions.push(tctx.paramConstraints[i]!);
+                }
+                tctx.paramConstraints.length = baseParamConstraintCount;
+            }
+        };
         let appliedLets = 0;
 
         for (const pc of site.pathConditions) {
             while (appliedLets < pc.letCount) {
-                applyLetBinding(tctx, site.letBindings[appliedLets]!, fn.name, module);
+                tctx.inContractPredicate = false;
+                applyLetBinding(tctx, site.letBindings[appliedLets]!, "termination", fn.name, siteAssumptions);
+                tctx.errors = [];
+                flushSiteConstraints();
                 appliedLets++;
             }
+            tctx.inContractPredicate = true;
             const z3Cond = translateExpr(tctx, pc.expr, "termination", fn.name);
             tctx.errors = [];
-            if (z3Cond !== null) {
+            flushSiteConstraints();
+            if (z3Cond !== null && isBoolSort(z3Cond)) {
                 siteAssumptions.push(z3Cond);
             }
         }
 
         while (appliedLets < site.letBindings.length) {
-            applyLetBinding(tctx, site.letBindings[appliedLets]!, fn.name, module);
+            tctx.inContractPredicate = false;
+            applyLetBinding(tctx, site.letBindings[appliedLets]!, "termination", fn.name, siteAssumptions);
+            tctx.errors = [];
+            flushSiteConstraints();
             appliedLets++;
         }
 
+        tctx.inContractPredicate = false;
         const translatedArgs: (any | null)[] = [];
         for (const arg of site.args) {
             const z3Arg = translateExpr(tctx, arg, "termination", fn.name);
             tctx.errors = [];
+            flushSiteConstraints();
             translatedArgs.push(z3Arg);
         }
 

@@ -12,7 +12,7 @@
 // dispatched to a worker thread so the MCP server stays responsive.
 
 
-import type { EdictModule, FunctionDef, Contract, Expression, EnumDef, Param } from "../ast/nodes.js";
+import type { EdictModule, FunctionDef, Contract, Expression, EnumDef, RecordDef, Param, TypeExpr } from "../ast/nodes.js";
 import type { StructuredError } from "../errors/structured-errors.js";
 import {
     contractFailure,
@@ -30,7 +30,9 @@ import {
     applyLetBinding,
     createParamVariables,
     findEnumDef,
+    findRecordDef,
     findUniqueEnumForVariant,
+    isBoolSort,
     resolveParamType,
     translateExpr,
     translateExprList,
@@ -525,6 +527,7 @@ interface PreparedFunctionVerification {
     resultBinding: any | null;
     cachedBodyExpr: any | null;
     bodyBlockedByUnsupported: boolean;
+    bodyUnsupportedParams: string[];
     done: boolean;
 }
 
@@ -672,13 +675,25 @@ function pushSkippedUnsupportedOnce(
     diagnostics: AnalysisDiagnostic[],
     fn: FunctionDef,
     paramNames: string[],
+    tctx?: TranslationContext,
 ): void {
     if (diagnostics.some(d => d.diagnostic === "contract_skipped_unsupported_params" && d.functionName === fn.name)) {
         return;
     }
-    const detail = paramNames.length > 0
-        ? paramNames.join(", ")
-        : fn.params.map(p => p.name).join(", ");
+    let effectiveParams = paramNames;
+    if (effectiveParams.length === 0 && tctx) {
+        effectiveParams = fn.params
+            .map(p => p.name)
+            .filter(
+                name =>
+                    tctx.unsupportedParams?.has(name) ||
+                    tctx.stringParams?.has(name) ||
+                    tctx.arrayParams?.has(name),
+            );
+    }
+    const detail = effectiveParams.length > 0
+        ? effectiveParams.join(", ")
+        : "result";
     diagnostics.push(analysisDiagnostic(
         "contract_skipped_unsupported_params",
         fn.name,
@@ -763,20 +778,23 @@ function prepareFunctionVerification(
             resultBinding: null,
             cachedBodyExpr: null,
             bodyBlockedByUnsupported: false,
+            bodyUnsupportedParams: [],
             done: true,
         };
     }
 
     // Translate body to bind `result` (supports multi-expression bodies)
     const firstContract = fn.contracts[0]!;
+    tctx.inContractPredicate = false;
     const cachedBodyExpr = translateExprList(tctx, fn.body, firstContract.id, fn.name);
     const bodyUnsupportedErrors = tctx.errors
         .map(e => e.unsupportedParam)
         .filter((p): p is string => p !== undefined);
     const bodyRefsUnsupported = fn.body.flatMap(e => findReferencedUnsupportedParams(e, tctx));
+    const bodyUnsupportedParams = [...new Set([...bodyUnsupportedErrors, ...bodyRefsUnsupported])];
     const bodyBlockedByUnsupported =
         cachedBodyExpr === null &&
-        (bodyUnsupportedErrors.length > 0 || bodyRefsUnsupported.length > 0 || isUnsupportedReturnType(fn, module));
+        (bodyUnsupportedParams.length > 0 || isUnsupportedReturnType(fn, module));
 
     if (cachedBodyExpr !== null) {
         const sortName = cachedBodyExpr.sort.name();
@@ -803,6 +821,7 @@ function prepareFunctionVerification(
     }
     // Clear translation errors from body translation (they're not contract errors)
     tctx.errors = [];
+    tctx.inContractPredicate = true;
 
     // Translate all preconditions
     const translatedPres: any[] = [];
@@ -819,7 +838,7 @@ function prepareFunctionVerification(
             if (preUnsupported.length > 0) {
                 // Precondition references an unsupported param — skip verification cleanly
                 tctx.errors = [];
-                pushSkippedUnsupportedOnce(diagnostics, fn, [...new Set(preUnsupported)]);
+                pushSkippedUnsupportedOnce(diagnostics, fn, [...new Set(preUnsupported)], tctx);
                 return {
                     tctx,
                     postconds,
@@ -827,6 +846,7 @@ function prepareFunctionVerification(
                     resultBinding: null,
                     cachedBodyExpr,
                     bodyBlockedByUnsupported,
+                    bodyUnsupportedParams,
                     done: true,
                 };
             }
@@ -842,6 +862,7 @@ function prepareFunctionVerification(
                 resultBinding: null,
                 cachedBodyExpr,
                 bodyBlockedByUnsupported,
+                bodyUnsupportedParams,
                 done: true,
             };
         }
@@ -861,6 +882,7 @@ function prepareFunctionVerification(
         resultBinding,
         cachedBodyExpr,
         bodyBlockedByUnsupported,
+        bodyUnsupportedParams,
         done: false,
     };
 }
@@ -872,7 +894,7 @@ function handleNullPostTranslation(
     errors: StructuredError[],
     diagnostics: AnalysisDiagnostic[],
 ): void {
-    const { tctx, cachedBodyExpr, bodyBlockedByUnsupported } = prep;
+    const { tctx, cachedBodyExpr, bodyBlockedByUnsupported, bodyUnsupportedParams } = prep;
     const relevantErrors = tctx.errors.filter(e => e.contractId === post.id);
     tctx.errors = tctx.errors.filter(e => e.contractId !== post.id);
 
@@ -893,8 +915,14 @@ function handleNullPostTranslation(
         exprReferencesResult(post.condition) &&
         relevantErrors.some(e => e.unsupportedNodeKind === "ident:result");
 
+    if (blockedOnUnsupportedResult && unsupportedParams.size === 0) {
+        for (const p of bodyUnsupportedParams) {
+            unsupportedParams.add(p);
+        }
+    }
+
     if (unsupportedParams.size > 0 || blockedOnUnsupportedResult) {
-        pushSkippedUnsupportedOnce(diagnostics, fn, [...unsupportedParams]);
+        pushSkippedUnsupportedOnce(diagnostics, fn, [...unsupportedParams], tctx);
         return;
     }
 
@@ -1189,16 +1217,19 @@ function prepareCallSiteChecks(
 
     // Translate caller's own preconditions (assumptions)
     const callerPres: any[] = [];
+    tctx.inContractPredicate = true;
     for (const c of callerFn.contracts) {
         if (c.kind === "pre" && c.condition) {
             const z3Pre = translateExpr(tctx, c.condition, c.id, callerFn.name);
-            if (z3Pre !== null) callerPres.push(z3Pre);
+            if (z3Pre !== null && isBoolSort(z3Pre)) callerPres.push(z3Pre);
         }
     }
     tctx.errors = [];
 
     const baseVars = new Map(tctx.variables);
     const baseEnumTypes = tctx.enumVarTypes ? new Map(tctx.enumVarTypes) : new Map<string, EnumDef>();
+    const baseRecordTypes = tctx.recordVarTypes ? new Map(tctx.recordVarTypes) : new Map<string, RecordDef>();
+    const baseArrayElemTypes = tctx.arrayElementTypes ? new Map(tctx.arrayElementTypes) : new Map<string, TypeExpr>();
     const baseParamConstraintCount = tctx.paramConstraints?.length ?? 0;
     const checks: PreparedCallSitePreCheck[] = [];
 
@@ -1209,6 +1240,9 @@ function prepareCallSiteChecks(
         // Apply enclosing let bindings in a scoped copy of caller variables
         tctx.variables = new Map(baseVars);
         tctx.enumVarTypes = new Map(baseEnumTypes);
+        tctx.recordVarTypes = new Map(baseRecordTypes);
+        tctx.arrayElementTypes = new Map(baseArrayElemTypes);
+        tctx.inContractPredicate = false;
         const z3PathConds: any[] = [];
         for (const lb of site.letBindings) {
             const beforeLen = tctx.paramConstraints?.length ?? 0;
@@ -1221,6 +1255,7 @@ function prepareCallSiteChecks(
         }
 
         // Translate call-site path conditions in caller's scoped context
+        tctx.inContractPredicate = true;
         for (const pathCond of site.pathConditions) {
             const beforeLen = tctx.paramConstraints?.length ?? 0;
             const z3PathCond = translateExpr(tctx, pathCond, "callsite", callerFn.name);
@@ -1229,14 +1264,17 @@ function prepareCallSiteChecks(
                 z3PathConds.push(...tctx.paramConstraints.slice(beforeLen));
                 tctx.paramConstraints.length = beforeLen;
             }
-            if (z3PathCond !== null) {
+            if (z3PathCond !== null && isBoolSort(z3PathCond)) {
                 z3PathConds.push(z3PathCond);
             }
         }
+        tctx.inContractPredicate = false;
 
         // Build substituted callee parameter environment (partial args allowed!)
         const calleeVars = new Map<string, any>();
         const calleeEnumTypes = new Map<string, EnumDef>();
+        const calleeRecordTypes = new Map<string, RecordDef>();
+        const calleeArrayElemTypes = new Map<string, TypeExpr>();
         const calleeStringParams = new Set<string>();
         const calleeArrayParams = new Set<string>();
         const calleeUnsupportedParams = new Set<string>();
@@ -1262,6 +1300,7 @@ function prepareCallSiteChecks(
 
             if (resolvedType?.kind === "array") {
                 calleeArrayParams.add(calleeParam.name);
+                calleeArrayElemTypes.set(calleeParam.name, resolvedType.element);
                 if (arg.kind === "array") {
                     calleeVars.set(`__arr_len_${calleeParam.name}`, ctx.Int.val(arg.elements.length));
                 } else if (arg.kind === "ident" && tctx.variables.has(`__arr_len_${arg.name}`)) {
@@ -1289,6 +1328,30 @@ function prepareCallSiteChecks(
                     if (enumDef) calleeEnumTypes.set(calleeParam.name, enumDef);
                 }
             } else {
+                if (resolvedType?.kind === "named") {
+                    const recDef = findRecordDef(module, resolvedType.name);
+                    if (recDef) {
+                        calleeRecordTypes.set(calleeParam.name, recDef);
+                        if (arg.kind === "ident" && tctx.recordVarTypes?.get(arg.name) === recDef) {
+                            for (const f of recDef.fields) {
+                                const srcKey = `${arg.name}.${f.name}`;
+                                const dstKey = `${calleeParam.name}.${f.name}`;
+                                if (tctx.variables.has(srcKey)) {
+                                    calleeVars.set(dstKey, tctx.variables.get(srcKey));
+                                    if (tctx.enumVarTypes?.has(srcKey)) {
+                                        calleeEnumTypes.set(dstKey, tctx.enumVarTypes.get(srcKey)!);
+                                    }
+                                }
+                                if (tctx.variables.has(`__str_len_${srcKey}`)) {
+                                    calleeVars.set(`__str_len_${dstKey}`, tctx.variables.get(`__str_len_${srcKey}`));
+                                }
+                                if (tctx.variables.has(`__arr_len_${srcKey}`)) {
+                                    calleeVars.set(`__arr_len_${dstKey}`, tctx.variables.get(`__arr_len_${srcKey}`));
+                                }
+                            }
+                        }
+                    }
+                }
                 calleeUnsupportedParams.add(calleeParam.name);
                 const refs = [
                     ...argErrors
@@ -1304,6 +1367,8 @@ function prepareCallSiteChecks(
         const calleePres = callee.contracts.filter(c => c.kind === "pre");
         const savedVars = tctx.variables;
         const savedEnumTypes = tctx.enumVarTypes;
+        const savedRecordTypes = tctx.recordVarTypes;
+        const savedArrayElemTypes = tctx.arrayElementTypes;
         const savedStringParams = tctx.stringParams;
         const savedArrayParams = tctx.arrayParams;
         const savedUnsupportedParams = tctx.unsupportedParams;
@@ -1313,9 +1378,12 @@ function prepareCallSiteChecks(
 
             tctx.variables = new Map(calleeVars);
             tctx.enumVarTypes = new Map(calleeEnumTypes);
+            tctx.recordVarTypes = new Map(calleeRecordTypes);
+            tctx.arrayElementTypes = new Map(calleeArrayElemTypes);
             tctx.stringParams = new Set(calleeStringParams);
             tctx.arrayParams = new Set(calleeArrayParams);
             tctx.unsupportedParams = new Set(calleeUnsupportedParams);
+            tctx.inContractPredicate = true;
             tctx.errors = [];
 
             const z3Pre = translateExpr(tctx, pre.condition, pre.id, callerFn.name);
@@ -1326,6 +1394,8 @@ function prepareCallSiteChecks(
 
             tctx.variables = savedVars;
             tctx.enumVarTypes = savedEnumTypes;
+            tctx.recordVarTypes = savedRecordTypes;
+            tctx.arrayElementTypes = savedArrayElemTypes;
             tctx.stringParams = savedStringParams;
             tctx.arrayParams = savedArrayParams;
             tctx.unsupportedParams = savedUnsupportedParams;
@@ -1354,7 +1424,7 @@ function prepareCallSiteChecks(
                     }
                 }
                 if (blamedParams.size > 0) {
-                    pushSkippedUnsupportedOnce(diagnostics, callerFn, [...blamedParams]);
+                    pushSkippedUnsupportedOnce(diagnostics, callerFn, [...blamedParams], tctx);
                 }
                 continue;
             }
@@ -1366,6 +1436,8 @@ function prepareCallSiteChecks(
     // Restore base caller variables for counterexample extraction
     tctx.variables = baseVars;
     tctx.enumVarTypes = baseEnumTypes;
+    tctx.recordVarTypes = baseRecordTypes;
+    tctx.arrayElementTypes = baseArrayElemTypes;
     if (tctx.paramConstraints) tctx.paramConstraints.length = baseParamConstraintCount;
 
     return { tctx, callerPres, checks };

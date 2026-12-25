@@ -26,6 +26,7 @@ import type {
     Param,
     RecordDef,
     RecordExpr,
+    TypeExpr,
 } from "../ast/nodes.js";
 import { walkExpression } from "../ast/walk.js";
 import type { StructuredError } from "../errors/structured-errors.js";
@@ -42,7 +43,9 @@ import {
     applyLetBinding,
     createParamVariables,
     findEnumDef,
+    findRecordDef,
     findUniqueEnumForVariant,
+    isBoolSort,
     resolveParamType,
     translateExpr,
     type LetBindingInput,
@@ -404,12 +407,13 @@ async function checkSingleInvariant(
     };
 
     if (site.enclosingFn) {
+        enclosingTctx.inContractPredicate = true;
         for (const c of site.enclosingFn.contracts) {
             if (c.kind === "pre" && c.condition) {
                 const z3Pre = translateExpr(enclosingTctx, c.condition, c.id, site.enclosingName);
                 enclosingTctx.errors = [];
                 syncNewParamConstraints();
-                if (z3Pre !== null) {
+                if (z3Pre !== null && isBoolSort(z3Pre)) {
                     enclosingFacts.push(z3Pre);
                 }
             }
@@ -424,6 +428,7 @@ async function checkSingleInvariant(
     let appliedLets = 0;
     for (const pc of site.pathConditions) {
         while (appliedLets < pc.letCount) {
+            enclosingTctx.inContractPredicate = false;
             applyLetBinding(
                 enclosingTctx,
                 site.letBindings[appliedLets]!,
@@ -435,14 +440,16 @@ async function checkSingleInvariant(
             syncNewParamConstraints();
             appliedLets++;
         }
+        enclosingTctx.inContractPredicate = true;
         const z3Cond = translateExpr(enclosingTctx, pc.expr, inv.id, site.enclosingName);
         enclosingTctx.errors = [];
         syncNewParamConstraints();
-        if (z3Cond !== null) {
+        if (z3Cond !== null && isBoolSort(z3Cond)) {
             enclosingFacts.push(z3Cond);
         }
     }
     while (appliedLets < site.letBindings.length) {
+        enclosingTctx.inContractPredicate = false;
         applyLetBinding(
             enclosingTctx,
             site.letBindings[appliedLets]!,
@@ -456,8 +463,11 @@ async function checkSingleInvariant(
     }
 
     // Bind each record field name to its init expression translated in the enclosing context
+    enclosingTctx.inContractPredicate = false;
     const invVars = new Map<string, any>();
     const invEnumTypes = new Map<string, EnumDef>();
+    const invRecordTypes = new Map<string, RecordDef>();
+    const invArrayElemTypes = new Map<string, TypeExpr>();
     const invStringParams = new Set<string>();
     const invArrayParams = new Set<string>();
     const invUnsupportedParams = new Set<string>();
@@ -489,6 +499,7 @@ async function checkSingleInvariant(
 
         if (resolvedFieldType?.kind === "array") {
             invArrayParams.add(fieldDef.name);
+            invArrayElemTypes.set(fieldDef.name, resolvedFieldType.element);
             if (init.kind === "array") {
                 const lenVal = ctx.Int.val(init.elements.length);
                 invVars.set(`__arr_len_${fieldDef.name}`, lenVal);
@@ -512,6 +523,10 @@ async function checkSingleInvariant(
                 if (enumDef) invEnumTypes.set(fieldDef.name, enumDef);
             }
         } else {
+            if (resolvedFieldType?.kind === "named") {
+                const nestedRec = findRecordDef(module, resolvedFieldType.name);
+                if (nestedRec) invRecordTypes.set(fieldDef.name, nestedRec);
+            }
             invUnsupportedParams.add(fieldDef.name);
         }
     }
@@ -523,14 +538,20 @@ async function checkSingleInvariant(
         errors: [],
         module,
         enumVarTypes: invEnumTypes,
+        recordVarTypes: invRecordTypes,
+        arrayElementTypes: invArrayElemTypes,
         stringParams: invStringParams,
         arrayParams: invArrayParams,
         unsupportedParams: invUnsupportedParams,
+        inContractPredicate: true,
     };
 
     const z3Inv = translateExpr(invTctx, inv.condition!, inv.id, site.enclosingName);
     if (z3Inv === null) {
         return { status: "untranslated", errors: invTctx.errors };
+    }
+    if (!isBoolSort(z3Inv)) {
+        return { status: "non_bool" };
     }
 
     const solver = new ctx.Solver();

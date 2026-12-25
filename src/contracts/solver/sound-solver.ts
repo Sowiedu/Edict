@@ -61,11 +61,18 @@ function mkRat(n: bigint, d: bigint = 1n): Rat {
 function numToRat(v: number): Rat | null {
     if (!Number.isFinite(v)) return null;
     if (Number.isInteger(v)) return mkRat(BigInt(v), 1n);
-    // Exact decimal representation for finite JS numbers
+    // Exact decimal representation for finite JS numbers (including scientific notation)
     const s = v.toString();
-    if (s.includes("e") || s.includes("E")) {
-        // Fallback: binary exact conversion via IEEE-754 mantissa/exponent or bail to Z3
-        return null;
+    const sciMatch = /^(-?)(\d+)(?:\.(\d+))?[eE]([+-]?\d+)$/.exec(s);
+    if (sciMatch) {
+        const sign = sciMatch[1] === "-" ? -1n : 1n;
+        const intPart = sciMatch[2]!;
+        const fracPart = sciMatch[3] ?? "";
+        const exp = Number(sciMatch[4]!) - fracPart.length;
+        if (Math.abs(exp) > 350) return null;
+        const digits = BigInt(intPart + fracPart) * sign;
+        if (exp >= 0) return mkRat(digits * (10n ** BigInt(exp)), 1n);
+        return mkRat(digits, 10n ** BigInt(-exp));
     }
     const dot = s.indexOf(".");
     if (dot === -1) return mkRat(BigInt(s), 1n);
@@ -196,14 +203,6 @@ function toLinear(e: Expr): LinExpr | null {
     }
 }
 
-function isPureIntLinExpr(lin: LinExpr, sorts: Map<string, Sort>): boolean {
-    if (lin.constant.d !== 1n) return false;
-    for (const [v, c] of lin.coeffs) {
-        if (sorts.get(v) !== "Int" || c.d !== 1n) return false;
-    }
-    return true;
-}
-
 /** Check if a single 0-variable inequality is a contradiction (unsat). */
 function isContradiction(ineq: LinIneq): boolean {
     if (ineq.coeffs.size > 0) return false;
@@ -241,6 +240,96 @@ function checkSingleIntIneqUnsat(ineqs: LinIneq[], sorts: Map<string, Sort>): bo
     return false;
 }
 
+interface NormalizedLinIneq {
+    readonly ineq: LinIneq;
+    readonly key: string;
+    readonly negKey: string;
+}
+
+/**
+ * Normalize a non-empty linear inequality by multiplying by positive LCM/GCD so
+ * every coefficient is a coprime integer (`d === 1n`). When all variables are
+ * Int-sorted, tightens the RHS to an exact integer upper bound (`strict = false`).
+ * Returns canonical keys for deduplication and opposite-vector contradiction checks.
+ */
+function normalizeLinIneq(iq: LinIneq, sorts: Map<string, Sort>): NormalizedLinIneq {
+    const keys = [...iq.coeffs.keys()].sort();
+    let lcmDen = 1n;
+    for (const k of keys) {
+        const d = iq.coeffs.get(k)!.d;
+        lcmDen = (lcmDen / gcdBig(lcmDen, d)) * d;
+    }
+
+    const intNums: bigint[] = [];
+    let gcdNum = 0n;
+    for (const k of keys) {
+        const c = iq.coeffs.get(k)!;
+        const num = (c.n * lcmDen) / c.d;
+        intNums.push(num);
+        const absNum = num < 0n ? -num : num;
+        gcdNum = gcdNum === 0n ? absNum : gcdBig(gcdNum, absNum);
+    }
+    if (gcdNum === 0n) gcdNum = 1n;
+
+    const scale = mkRat(lcmDen, gcdNum); // strictly > 0
+    const coeffs = new Map<string, Rat>();
+    const keyParts: string[] = [];
+    const negKeyParts: string[] = [];
+    let allInt = true;
+
+    for (let i = 0; i < keys.length; i++) {
+        const k = keys[i]!;
+        const scaledNum = intNums[i]! / gcdNum;
+        coeffs.set(k, mkRat(scaledNum, 1n));
+        keyParts.push(`${k}:${scaledNum}`);
+        negKeyParts.push(`${k}:${-scaledNum}`);
+        if (sorts.get(k) !== "Int") allInt = false;
+    }
+
+    let bound = ratMul(iq.bound, scale);
+    let strict = iq.strict;
+    if (allInt) {
+        if (strict) {
+            bound = mkRat(bound.d === 1n ? bound.n - 1n : ratFloor(bound), 1n);
+            strict = false;
+        } else if (bound.d !== 1n) {
+            bound = mkRat(ratFloor(bound), 1n);
+        }
+    }
+
+    return {
+        ineq: { coeffs, bound, strict },
+        key: keyParts.join(","),
+        negKey: negKeyParts.join(","),
+    };
+}
+
+/**
+ * Insert a normalized inequality into a canonical bound map.
+ * Returns "unsat" on immediate contradiction with the opposite vector,
+ * "added" if strictly tighter or new, or "redundant" if already subsumed.
+ */
+function insertNormalizedIneq(
+    map: Map<string, { ineq: LinIneq; negKey: string }>,
+    norm: NormalizedLinIneq,
+): "unsat" | "added" | "redundant" {
+    const opp = map.get(norm.negKey);
+    if (opp) {
+        const sum = ratAdd(norm.ineq.bound, opp.ineq.bound);
+        if ((norm.ineq.strict || opp.ineq.strict) ? sum.n <= 0n : sum.n < 0n) {
+            return "unsat";
+        }
+    }
+    const existing = map.get(norm.key);
+    if (existing) {
+        const cmp = ratCmp(norm.ineq.bound, existing.ineq.bound);
+        const isTighter = cmp < 0 || (cmp === 0 && norm.ineq.strict && !existing.ineq.strict);
+        if (!isTighter) return "redundant";
+    }
+    map.set(norm.key, { ineq: norm.ineq, negKey: norm.negKey });
+    return "added";
+}
+
 interface FMResult {
     status: "unsat" | "feasible" | "aborted";
     /** Elimination trace (in reverse order) for back-substitution if feasible. */
@@ -249,27 +338,33 @@ interface FMResult {
     singleVarIneqs: LinIneq[];
 }
 
-const MAX_FM_INEQS = 128;
+const MAX_FM_INEQS = 512;
 
 /**
- * Exact Fourier-Motzkin elimination over BigInt rationals.
+ * Exact Fourier-Motzkin elimination over BigInt rationals with canonical
+ * GCD/LCM normalization and per-step deduplication.
  * Sound for UNSAT on both Real and Int systems.
  */
 function runFourierMotzkin(initial: LinIneq[], sorts: Map<string, Sort>): FMResult {
-    let current: LinIneq[] = [];
+    const initMap = new Map<string, { ineq: LinIneq; negKey: string }>();
     const singleVarIneqs: LinIneq[] = [];
 
     for (const iq of initial) {
         if (isContradiction(iq)) return { status: "unsat", singleVarIneqs };
         if (iq.coeffs.size === 0) continue; // tautology 0 <= positive
-        if (iq.coeffs.size === 1) singleVarIneqs.push(iq);
-        current.push(iq);
+        const norm = normalizeLinIneq(iq, sorts);
+        const status = insertNormalizedIneq(initMap, norm);
+        if (status === "unsat") return { status: "unsat", singleVarIneqs };
+        if (status === "added" && norm.ineq.coeffs.size === 1) {
+            singleVarIneqs.push(norm.ineq);
+        }
     }
 
     if (checkSingleIntIneqUnsat(singleVarIneqs, sorts)) {
         return { status: "unsat", singleVarIneqs };
     }
 
+    let current: LinIneq[] = [...initMap.values()].map(e => e.ineq);
     const trace: { variable: string; ineqs: LinIneq[] }[] = [];
 
     while (true) {
@@ -302,20 +397,22 @@ function runFourierMotzkin(initial: LinIneq[], sorts: Map<string, Sort>): FMResu
 
         const pos: LinIneq[] = [];
         const neg: LinIneq[] = [];
-        const rest: LinIneq[] = [];
+        const nextMap = new Map<string, { ineq: LinIneq; negKey: string }>();
 
         for (const iq of current) {
             const c = iq.coeffs.get(bestVar);
-            if (!c) rest.push(iq);
-            else if (c.n > 0n) pos.push(iq);
-            else neg.push(iq);
+            if (!c) {
+                const norm = normalizeLinIneq(iq, sorts);
+                if (insertNormalizedIneq(nextMap, norm) === "unsat") {
+                    return { status: "unsat", singleVarIneqs };
+                }
+            } else if (c.n > 0n) {
+                pos.push(iq);
+            } else {
+                neg.push(iq);
+            }
         }
 
-        if (rest.length + pos.length * neg.length > MAX_FM_INEQS) {
-            return { status: "aborted", singleVarIneqs };
-        }
-
-        const next: LinIneq[] = [...rest];
         for (const p of pos) {
             const cp = p.coeffs.get(bestVar)!; // > 0
             for (const n of neg) {
@@ -333,28 +430,26 @@ function runFourierMotzkin(initial: LinIneq[], sorts: Map<string, Sort>): FMResu
                     if (sum.n === 0n) coeffs.delete(v);
                     else coeffs.set(v, sum);
                 }
-                let bound = ratAdd(ratMul(p.bound, cn), ratMul(n.bound, cp));
-                let strict = p.strict || n.strict;
-
-                // Tighten strict Int inequality when all remaining coeffs & bound are integer
-                if (strict && coeffs.size > 0 && bound.d === 1n) {
-                    let allInt = true;
-                    for (const [v, c] of coeffs) {
-                        if (sorts.get(v) !== "Int" || c.d !== 1n) { allInt = false; break; }
-                    }
-                    if (allInt) {
-                        bound = ratSub(bound, RAT_ONE);
-                        strict = false;
-                    }
-                }
+                const bound = ratAdd(ratMul(p.bound, cn), ratMul(n.bound, cp));
+                const strict = p.strict || n.strict;
 
                 const combined: LinIneq = { coeffs, bound, strict };
                 if (isContradiction(combined)) {
                     return { status: "unsat", singleVarIneqs };
                 }
                 if (coeffs.size === 0) continue; // tautology
-                if (coeffs.size === 1) singleVarIneqs.push(combined);
-                next.push(combined);
+
+                const norm = normalizeLinIneq(combined, sorts);
+                const status = insertNormalizedIneq(nextMap, norm);
+                if (status === "unsat") {
+                    return { status: "unsat", singleVarIneqs };
+                }
+                if (status === "added" && norm.ineq.coeffs.size === 1) {
+                    singleVarIneqs.push(norm.ineq);
+                }
+                if (nextMap.size > MAX_FM_INEQS) {
+                    return { status: "aborted", singleVarIneqs };
+                }
             }
         }
 
@@ -362,7 +457,7 @@ function runFourierMotzkin(initial: LinIneq[], sorts: Map<string, Sort>): FMResu
             return { status: "unsat", singleVarIneqs };
         }
 
-        current = next;
+        current = [...nextMap.values()].map(e => e.ineq);
     }
 }
 
@@ -733,7 +828,60 @@ function substituteExpr(expr: Expr, varName: string, replacement: Expr): Expr {
     }
 }
 
-/** Push negations inward (NNF) and desugar implies. */
+function isBoolExpr(e: Expr): boolean {
+    switch (e.tag) {
+        case "bool_const":
+        case "bool_var":
+        case "bool_not":
+        case "bool_binop":
+        case "cmp":
+        case "eq":
+        case "neq":
+            return true;
+        case "ite":
+            return isBoolExpr(e.thenExpr);
+        default:
+            return false;
+    }
+}
+
+function mkBoolAnd(args: Expr[]): Expr {
+    const flat: Expr[] = [];
+    for (const a of args) {
+        if (a.tag === "bool_const") {
+            if (!a.value) return { tag: "bool_const", value: false };
+            continue;
+        }
+        if (a.tag === "bool_binop" && a.op === "and") {
+            for (const sub of a.args) flat.push(sub);
+        } else {
+            flat.push(a);
+        }
+    }
+    if (flat.length === 0) return { tag: "bool_const", value: true };
+    if (flat.length === 1) return flat[0]!;
+    return { tag: "bool_binop", op: "and", args: flat };
+}
+
+function mkBoolOr(args: Expr[]): Expr {
+    const flat: Expr[] = [];
+    for (const a of args) {
+        if (a.tag === "bool_const") {
+            if (a.value) return { tag: "bool_const", value: true };
+            continue;
+        }
+        if (a.tag === "bool_binop" && a.op === "or") {
+            for (const sub of a.args) flat.push(sub);
+        } else {
+            flat.push(a);
+        }
+    }
+    if (flat.length === 0) return { tag: "bool_const", value: false };
+    if (flat.length === 1) return flat[0]!;
+    return { tag: "bool_binop", op: "or", args: flat };
+}
+
+/** Push negations inward (NNF), desugar implies & Bool eq/neq, and fold Bool constants. */
 function toNNF(expr: Expr, negated: boolean = false): Expr {
     switch (expr.tag) {
         case "bool_const":
@@ -748,23 +896,17 @@ function toNNF(expr: Expr, negated: boolean = false): Expr {
                 const b = expr.args[1]!;
                 if (negated) {
                     // !(a => b)  ===  a && !b
-                    return { tag: "bool_binop", op: "and", args: [toNNF(a, false), toNNF(b, true)] };
+                    return mkBoolAnd([toNNF(a, false), toNNF(b, true)]);
                 }
-                return { tag: "bool_binop", op: "or", args: [toNNF(a, true), toNNF(b, false)] };
+                return mkBoolOr([toNNF(a, true), toNNF(b, false)]);
             }
             if (expr.op === "and") {
-                return {
-                    tag: "bool_binop",
-                    op: negated ? "or" : "and",
-                    args: expr.args.map(a => toNNF(a, negated)),
-                };
+                const mapped = expr.args.map(a => toNNF(a, negated));
+                return negated ? mkBoolOr(mapped) : mkBoolAnd(mapped);
             }
             // or
-            return {
-                tag: "bool_binop",
-                op: negated ? "and" : "or",
-                args: expr.args.map(a => toNNF(a, negated)),
-            };
+            const mapped = expr.args.map(a => toNNF(a, negated));
+            return negated ? mkBoolAnd(mapped) : mkBoolOr(mapped);
         }
         case "cmp": {
             if (!negated) return expr;
@@ -774,22 +916,37 @@ function toNNF(expr: Expr, negated: boolean = false): Expr {
             return { tag: "cmp", op: flipped[expr.op]!, left: expr.left, right: expr.right };
         }
         case "eq":
-            return negated ? { tag: "neq", left: expr.left, right: expr.right } : expr;
-        case "neq":
-            return negated ? { tag: "eq", left: expr.left, right: expr.right } : expr;
+        case "neq": {
+            const isEq = (expr.tag === "eq") !== negated;
+            if (isBoolExpr(expr.left) || isBoolExpr(expr.right)) {
+                // Desugar Boolean equality/inequality cleanly into NNF
+                if (expr.left.tag === "bool_const") {
+                    return toNNF(expr.right, expr.left.value ? !isEq : isEq);
+                }
+                if (expr.right.tag === "bool_const") {
+                    return toNNF(expr.left, expr.right.value ? !isEq : isEq);
+                }
+                if (isEq) {
+                    return mkBoolOr([
+                        mkBoolAnd([toNNF(expr.left, false), toNNF(expr.right, false)]),
+                        mkBoolAnd([toNNF(expr.left, true), toNNF(expr.right, true)]),
+                    ]);
+                }
+                return mkBoolOr([
+                    mkBoolAnd([toNNF(expr.left, false), toNNF(expr.right, true)]),
+                    mkBoolAnd([toNNF(expr.left, true), toNNF(expr.right, false)]),
+                ]);
+            }
+            return isEq
+                ? { tag: "eq", left: expr.left, right: expr.right }
+                : { tag: "neq", left: expr.left, right: expr.right };
+        }
         case "ite":
             // Bool-valued ITE: (cond && then) || (!cond && else)
-            return toNNF(
-                {
-                    tag: "bool_binop",
-                    op: "or",
-                    args: [
-                        { tag: "bool_binop", op: "and", args: [expr.cond, expr.thenExpr] },
-                        { tag: "bool_binop", op: "and", args: [{ tag: "bool_not", operand: expr.cond }, expr.elseExpr] },
-                    ],
-                },
-                negated,
-            );
+            return mkBoolOr([
+                mkBoolAnd([toNNF(expr.cond, false), toNNF(expr.thenExpr, negated)]),
+                mkBoolAnd([toNNF(expr.cond, true), toNNF(expr.elseExpr, negated)]),
+            ]);
         default:
             return negated ? { tag: "bool_not", operand: expr } : expr;
     }
@@ -838,77 +995,154 @@ function replaceFirstIte(expr: Expr, target: Expr, replacement: Expr): Expr {
     }
 }
 
-const MAX_DNF_BRANCHES = 64;
+const MAX_DNF_BRANCHES = 512;
+const MAX_EXPLORE_STEPS = 8192;
+const MAX_BOOL_SPLITS = 8;
 
-/** Split a conjunction of NNF constraints into DNF branches (list of atom lists). */
-function splitToDNF(constraints: Expr[]): Expr[][] | null {
-    let branches: Expr[][] = [[]];
+interface BranchState {
+    boolAssign: Map<string, boolean>;
+    linBounds: Map<string, { ineq: LinIneq; negKey: string }>;
+    atoms: Expr[];
+    hasNonLinear: boolean;
+}
 
-    const pushAtom = (atom: Expr): boolean => {
-        if (atom.tag === "bool_const") {
-            if (!atom.value) {
-                branches = [];
-            }
-            return true;
-        }
-        if (atom.tag === "bool_binop" && atom.op === "and") {
-            for (const sub of atom.args) {
-                if (!pushAtom(sub)) return false;
-            }
-            return true;
-        }
-        if (atom.tag === "bool_binop" && atom.op === "or") {
-            const nextBranches: Expr[][] = [];
-            for (const br of branches) {
-                for (const disj of atom.args) {
-                    const subDnf = splitToDNF([disj]);
-                    if (!subDnf) return false;
-                    for (const sb of subDnf) {
-                        nextBranches.push([...br, ...sb]);
-                        if (nextBranches.length > MAX_DNF_BRANCHES) return false;
-                    }
-                }
-            }
-            branches = nextBranches;
-            return true;
-        }
-        // Lift ITE inside comparison/eq/neq atom
-        if (atom.tag === "cmp" || atom.tag === "eq" || atom.tag === "neq") {
-            const ite = findFirstIte(atom);
-            if (ite) {
-                const thenAtom = replaceFirstIte(atom, ite, ite.thenExpr);
-                const elseAtom = replaceFirstIte(atom, ite, ite.elseExpr);
-                const desugared = toNNF({
-                    tag: "bool_binop",
-                    op: "or",
-                    args: [
-                        { tag: "bool_binop", op: "and", args: [ite.cond, thenAtom] },
-                        { tag: "bool_binop", op: "and", args: [{ tag: "bool_not", operand: ite.cond }, elseAtom] },
-                    ],
-                });
-                return pushAtom(desugared);
-            }
-        }
-        // Split numeric `a != b` into `(a < b) || (a > b)`
-        if (atom.tag === "neq" && isNumericExpr(atom.left) && isNumericExpr(atom.right)) {
-            const nextBranches: Expr[][] = [];
-            for (const br of branches) {
-                nextBranches.push([...br, { tag: "cmp", op: "lt", left: atom.left, right: atom.right }]);
-                nextBranches.push([...br, { tag: "cmp", op: "gt", left: atom.left, right: atom.right }]);
-                if (nextBranches.length > MAX_DNF_BRANCHES) return false;
-            }
-            branches = nextBranches;
-            return true;
-        }
-        for (const br of branches) br.push(atom);
-        return true;
+function createEmptyBranchState(): BranchState {
+    return {
+        boolAssign: new Map(),
+        linBounds: new Map(),
+        atoms: [],
+        hasNonLinear: false,
     };
+}
 
-    for (const c of constraints) {
-        if (!pushAtom(c)) return null;
-        if (branches.length === 0) return [];
+function cloneBranchState(s: BranchState): BranchState {
+    return {
+        boolAssign: new Map(s.boolAssign),
+        linBounds: new Map(s.linBounds),
+        atoms: [...s.atoms],
+        hasNonLinear: s.hasNonLinear,
+    };
+}
+
+/**
+ * Add an ITE-free atomic constraint to a branch state, pruning immediately
+ * on boolean conflicts, constant numeric contradictions, or opposite linear bounds.
+ */
+function addAtomToBranch(
+    state: BranchState,
+    atom: Expr,
+    sorts: Map<string, Sort>,
+): "ok" | "unsat" {
+    if (atom.tag === "bool_const") {
+        return atom.value ? "ok" : "unsat";
     }
-    return branches;
+    if (atom.tag === "bool_var") {
+        if (state.boolAssign.get(atom.name) === false) return "unsat";
+        state.boolAssign.set(atom.name, true);
+        return "ok";
+    }
+    if (atom.tag === "bool_not" && atom.operand.tag === "bool_var") {
+        if (state.boolAssign.get(atom.operand.name) === true) return "unsat";
+        state.boolAssign.set(atom.operand.name, false);
+        return "ok";
+    }
+
+    if (atom.tag === "cmp") {
+        const l = toLinear(atom.left);
+        const r = toLinear(atom.right);
+        if (!l || !r) {
+            state.hasNonLinear = true;
+            state.atoms.push(atom);
+            return "ok";
+        }
+        let diff: LinExpr;
+        let strict: boolean;
+        if (atom.op === "lt" || atom.op === "le") {
+            diff = linAdd(l, r, -1);
+            strict = atom.op === "lt";
+        } else {
+            diff = linAdd(r, l, -1);
+            strict = atom.op === "gt";
+        }
+        const iq: LinIneq = { coeffs: diff.coeffs, bound: ratNeg(diff.constant), strict };
+        if (isContradiction(iq)) return "unsat";
+        if (iq.coeffs.size === 0) return "ok"; // tautology
+        const norm = normalizeLinIneq(iq, sorts);
+        const res = insertNormalizedIneq(state.linBounds, norm);
+        if (res === "unsat") return "unsat";
+        if (res === "added") state.atoms.push(atom);
+        return "ok";
+    }
+
+    if (atom.tag === "eq") {
+        const l = toLinear(atom.left);
+        const r = toLinear(atom.right);
+        if (!l || !r) {
+            state.hasNonLinear = true;
+            state.atoms.push(atom);
+            return "ok";
+        }
+        const diff1 = linAdd(l, r, -1);
+        const diff2 = linAdd(r, l, -1);
+        const iq1: LinIneq = { coeffs: diff1.coeffs, bound: ratNeg(diff1.constant), strict: false };
+        const iq2: LinIneq = { coeffs: diff2.coeffs, bound: ratNeg(diff2.constant), strict: false };
+        if (isContradiction(iq1) || isContradiction(iq2)) return "unsat";
+        if (iq1.coeffs.size === 0) return "ok"; // tautology (0 == 0)
+        const r1 = insertNormalizedIneq(state.linBounds, normalizeLinIneq(iq1, sorts));
+        if (r1 === "unsat") return "unsat";
+        const r2 = insertNormalizedIneq(state.linBounds, normalizeLinIneq(iq2, sorts));
+        if (r2 === "unsat") return "unsat";
+        if (r1 === "added" || r2 === "added") state.atoms.push(atom);
+        return "ok";
+    }
+
+    state.hasNonLinear = true;
+    state.atoms.push(atom);
+    return "ok";
+}
+
+/**
+ * Quick check for a numeric `neq` against current linear bounds:
+ * returns "unsat" if forced equal, "tautology" if forced unequal, or "split".
+ */
+function checkNumericNeq(
+    state: BranchState,
+    atom: Extract<Expr, { tag: "neq" }>,
+    sorts: Map<string, Sort>,
+): "unsat" | "tautology" | "split" {
+    const l = toLinear(atom.left);
+    const r = toLinear(atom.right);
+    if (!l || !r) return "split";
+    const diff = linAdd(l, r, -1);
+    if (diff.coeffs.size === 0) {
+        return diff.constant.n === 0n ? "unsat" : "tautology";
+    }
+    // Check if linBounds already forces diff == 0 (unsat) or diff != 0 (tautology)
+    const upper = normalizeLinIneq({ coeffs: diff.coeffs, bound: ratNeg(diff.constant), strict: false }, sorts);
+    const lower = normalizeLinIneq({ coeffs: linScale(diff, RAT_NEG_ONE).coeffs, bound: diff.constant, strict: false }, sorts);
+    const bUp = state.linBounds.get(upper.key)?.ineq;
+    const bLo = state.linBounds.get(lower.key)?.ineq;
+    // bUp says L <(=) bUp.bound; upper says L <= upper.bound (which corresponds to diff <= 0)
+    if (bUp) {
+        const cmpUp = ratCmp(bUp.bound, upper.ineq.bound);
+        if (cmpUp < 0 || (cmpUp === 0 && bUp.strict)) {
+            return "tautology"; // already strictly < 0
+        }
+    }
+    if (bLo) {
+        const cmpLo = ratCmp(bLo.bound, lower.ineq.bound);
+        if (cmpLo < 0 || (cmpLo === 0 && bLo.strict)) {
+            return "tautology"; // already strictly > 0
+        }
+    }
+    if (bUp && bLo) {
+        const eqUp = ratCmp(bUp.bound, upper.ineq.bound) === 0 && !bUp.strict;
+        const eqLo = ratCmp(bLo.bound, lower.ineq.bound) === 0 && !bLo.strict;
+        if (eqUp && eqLo) {
+            return "unsat"; // forced diff == 0, contradicting diff != 0
+        }
+    }
+    return "split";
 }
 
 function isNumericExpr(e: Expr): boolean {
@@ -1091,8 +1325,8 @@ function collectConstants(exprs: Expr[]): Rat[] {
             case "ite": walk(e.cond); walk(e.thenExpr); walk(e.elseExpr); break;
         }
     };
-    for (const r of [RAT_ZERO, RAT_ONE, RAT_NEG_ONE, mkRat(2n), mkRat(-2n), mkRat(10n), mkRat(-10n)]) add(r);
     for (const e of exprs) walk(e);
+    for (const r of [RAT_ZERO, RAT_ONE, RAT_NEG_ONE, mkRat(2n), mkRat(-2n), mkRat(10n), mkRat(-10n)]) add(r);
     return out;
 }
 
@@ -1149,15 +1383,32 @@ export class SoundBuiltinSolver implements SmtSolver {
             for (const [k, s] of collectVariables(c)) sorts.set(k, s);
         }
 
-        // Step 1: Eliminate top-level defining equalities (e.g. `result == body`)
+        // Step 1: Flatten top-level `and`s and eliminate top-level defining equalities
+        // (e.g. `result == body` for Int, Real, AND Bool) BEFORE `toNNF` expands Bool `eq`.
+        const flattenTopAnd = (list: Expr[]): Expr[] => {
+            const out: Expr[] = [];
+            const stack = [...list].reverse();
+            while (stack.length > 0) {
+                const item = stack.pop()!;
+                if (item.tag === "bool_binop" && item.op === "and") {
+                    for (let i = item.args.length - 1; i >= 0; i--) {
+                        stack.push(item.args[i]!);
+                    }
+                } else {
+                    out.push(item);
+                }
+            }
+            return out;
+        };
+
         const substitutions: [string, Expr][] = [];
-        let working = this.constraints.map(c => toNNF(c, false));
+        let rawWorking = flattenTopAnd(this.constraints);
 
         let changed = true;
         while (changed) {
             changed = false;
-            for (let i = 0; i < working.length; i++) {
-                const c = working[i]!;
+            for (let i = 0; i < rawWorking.length; i++) {
+                const c = rawWorking[i]!;
                 if (c.tag !== "eq") continue;
                 let varName: string | null = null;
                 let defExpr: Expr | null = null;
@@ -1176,162 +1427,233 @@ export class SoundBuiltinSolver implements SmtSolver {
                 }
                 if (varName !== null && defExpr !== null) {
                     substitutions.push([varName, defExpr]);
-                    working.splice(i, 1);
-                    working = working.map(w => toNNF(substituteExpr(w, varName!, defExpr!), false));
+                    rawWorking.splice(i, 1);
+                    rawWorking = flattenTopAnd(
+                        rawWorking.map(w => substituteExpr(w, varName!, defExpr!)),
+                    );
                     changed = true;
                     break;
                 }
             }
         }
 
-        // Step 2: Split into DNF branches (handles Or, Implies, !=, ITE)
-        const dnf = splitToDNF(working);
-        if (dnf === null) {
-            // Too many branches — hand off to Z3 (or try quick concrete witness first)
+        // Convert remaining constraints to NNF (desugaring implies, Bool eq/neq, Bool ITEs)
+        const working = rawWorking.map(c => toNNF(c, false));
+
+        // Step 2: Priority-staged DFS branch exploration with incremental pruning
+        let leafCount = 0;
+        let stepCount = 0;
+        let hasUnknownBranch = false;
+
+        const explore = (
+            queue: Expr[],
+            state: BranchState,
+        ): { status: "sat"; model: Map<string, ExactVal> } | null => {
+            stepCount++;
+            if (stepCount > MAX_EXPLORE_STEPS) {
+                hasUnknownBranch = true;
+                return null;
+            }
+
+            // Phase 1: Drain all zero-branching constraints and prune contradictions immediately
+            const pending: Expr[] = [];
+            const work = [...queue];
+            for (let wi = 0; wi < work.length; wi++) {
+                const c = work[wi]!;
+                if (c.tag === "bool_const") {
+                    if (!c.value) return null;
+                    continue;
+                }
+                if (c.tag === "bool_binop" && c.op === "and") {
+                    for (const sub of c.args) work.push(sub);
+                    continue;
+                }
+                if (c.tag === "bool_var" || (c.tag === "bool_not" && c.operand.tag === "bool_var")) {
+                    if (addAtomToBranch(state, c, sorts) === "unsat") return null;
+                    continue;
+                }
+                if (c.tag === "cmp" || c.tag === "eq") {
+                    if (!findFirstIte(c)) {
+                        if (addAtomToBranch(state, c, sorts) === "unsat") return null;
+                        continue;
+                    }
+                    pending.push(c);
+                    continue;
+                }
+                if (c.tag === "neq") {
+                    if (!findFirstIte(c) && isNumericExpr(c.left) && isNumericExpr(c.right)) {
+                        const neqStatus = checkNumericNeq(state, c, sorts);
+                        if (neqStatus === "unsat") return null;
+                        if (neqStatus === "tautology") continue;
+                        pending.push(c);
+                        continue;
+                    }
+                    if (!findFirstIte(c)) {
+                        if (addAtomToBranch(state, c, sorts) === "unsat") return null;
+                        continue;
+                    }
+                    pending.push(c);
+                    continue;
+                }
+                if (c.tag === "bool_binop" && c.op === "or") {
+                    pending.push(c);
+                    continue;
+                }
+                if (addAtomToBranch(state, c, sorts) === "unsat") return null;
+            }
+
+            // Base case: no remaining branching constraints -> solve leaf
+            if (pending.length === 0) {
+                leafCount++;
+                if (leafCount > MAX_DNF_BRANCHES) {
+                    hasUnknownBranch = true;
+                    return null;
+                }
+                const leafRes = this.solveLeaf(state, sorts, substitutions);
+                if (leafRes.status === "sat" && leafRes.model) {
+                    return { status: "sat", model: leafRes.model };
+                }
+                if (leafRes.status === "unknown") {
+                    hasUnknownBranch = true;
+                }
+                return null;
+            }
+
+            // Phase 2: Select next branching constraint in priority order:
+            //   1. ITE-containing cmp/eq/neq (exposes constant branch outcomes & cheap guards)
+            //   2. Smallest `or` disjunction
+            //   3. Numeric `neq` split (`<` / `>`)
+            let pickIdx = -1;
+            let pickKind: "ite" | "or" | "neq" = "neq";
+            let bestOrSize = Infinity;
+
+            for (let i = 0; i < pending.length; i++) {
+                const p = pending[i]!;
+                if ((p.tag === "cmp" || p.tag === "eq" || p.tag === "neq") && findFirstIte(p)) {
+                    pickIdx = i;
+                    pickKind = "ite";
+                    break;
+                }
+                if (p.tag === "bool_binop" && p.op === "or" && p.args.length < bestOrSize) {
+                    bestOrSize = p.args.length;
+                    pickIdx = i;
+                    pickKind = "or";
+                } else if (pickIdx === -1) {
+                    pickIdx = i;
+                    pickKind = "neq";
+                }
+            }
+
+            const chosen = pending[pickIdx]!;
+            const rest = pending.slice(0, pickIdx).concat(pending.slice(pickIdx + 1));
+
+            if (pickKind === "ite") {
+                const ite = findFirstIte(chosen)!;
+                const thenAtom = replaceFirstIte(chosen, ite, ite.thenExpr);
+                const elseAtom = replaceFirstIte(chosen, ite, ite.elseExpr);
+                const hitThen = explore(
+                    [toNNF(ite.cond, false), toNNF(thenAtom, false), ...rest],
+                    cloneBranchState(state),
+                );
+                if (hitThen) return hitThen;
+                return explore(
+                    [toNNF(ite.cond, true), toNNF(elseAtom, false), ...rest],
+                    state,
+                );
+            }
+
+            if (pickKind === "or") {
+                const orExpr = chosen as Extract<Expr, { tag: "bool_binop" }>;
+                for (let i = 0; i < orExpr.args.length; i++) {
+                    const nextState = i === orExpr.args.length - 1 ? state : cloneBranchState(state);
+                    const hit = explore([orExpr.args[i]!, ...rest], nextState);
+                    if (hit) return hit;
+                }
+                return null;
+            }
+
+            // Numeric `neq`: re-check against updated linBounds, then split into `<` || `>`
+            const neqExpr = chosen as Extract<Expr, { tag: "neq" }>;
+            const recheck = checkNumericNeq(state, neqExpr, sorts);
+            if (recheck === "unsat") return null;
+            if (recheck === "tautology") return explore(rest, state);
+
+            const hitLt = explore(
+                [{ tag: "cmp", op: "lt", left: neqExpr.left, right: neqExpr.right }, ...rest],
+                cloneBranchState(state),
+            );
+            if (hitLt) return hitLt;
+            return explore(
+                [{ tag: "cmp", op: "gt", left: neqExpr.left, right: neqExpr.right }, ...rest],
+                state,
+            );
+        };
+
+        const satHit = explore(working, createEmptyBranchState());
+        if (satHit) return satHit;
+
+        if (hasUnknownBranch) {
             const quick = this.tryConcreteSearch(sorts, substitutions, working);
             return quick ?? { status: "unknown" };
         }
-        if (dnf.length === 0) {
-            return { status: "unsat" };
-        }
-
-        // Step 3: Solve each DNF branch independently
-        let hasUnknownBranch = false;
-
-        for (const rawBranch of dnf) {
-            const brRes = this.solveBranch(rawBranch, sorts, substitutions);
-            if (brRes.status === "sat") {
-                return brRes;
-            }
-            if (brRes.status === "unknown") {
-                hasUnknownBranch = true;
-            }
-        }
-
-        return hasUnknownBranch ? { status: "unknown" } : { status: "unsat" };
+        return { status: "unsat" };
     }
 
-    private solveBranch(
-        rawAtoms: Expr[],
+    private solveLeaf(
+        state: BranchState,
         sorts: Map<string, Sort>,
         substitutions: [string, Expr][],
     ): { status: "sat" | "unsat" | "unknown"; model?: Map<string, ExactVal> } {
-        // Resolve boolean variables in this branch first
-        const boolAssign = new Map<string, boolean>();
-        const remainingBoolVars = new Set<string>();
-        const atoms: Expr[] = [];
+        const { boolAssign, atoms } = state;
 
-        for (const a of rawAtoms) {
-            if (a.tag === "bool_const") {
-                if (!a.value) return { status: "unsat" };
-                continue;
-            }
-            if (a.tag === "bool_var") {
-                if (boolAssign.get(a.name) === false) return { status: "unsat" };
-                boolAssign.set(a.name, true);
-                continue;
-            }
-            if (a.tag === "bool_not" && a.operand.tag === "bool_var") {
-                if (boolAssign.get(a.operand.name) === true) return { status: "unsat" };
-                boolAssign.set(a.operand.name, false);
-                continue;
-            }
-            atoms.push(a);
-        }
-
-        // Substitute known bool vars
+        // Substitute any known bool vars that still appear inside complex atoms
         let substAtoms = atoms;
-        for (const [bname, bval] of boolAssign) {
-            substAtoms = substAtoms.map(a => toNNF(substituteExpr(a, bname, { tag: "bool_const", value: bval }), false));
-        }
-
-        for (const a of substAtoms) {
-            for (const [k, s] of collectVariables(a)) {
-                if (s === "Bool" && !boolAssign.has(k)) remainingBoolVars.add(k);
+        if (boolAssign.size > 0 && state.hasNonLinear) {
+            for (const [bname, bval] of boolAssign) {
+                substAtoms = substAtoms.map(a =>
+                    occursIn(bname, a)
+                        ? toNNF(substituteExpr(a, bname, { tag: "bool_const", value: bval }), false)
+                        : a,
+                );
             }
         }
 
-        // Case-split up to 4 remaining boolean variables
+        // Check for any remaining unassigned Bool variables (defensive fallback)
+        const remainingBoolVars = new Set<string>();
+        if (state.hasNonLinear) {
+            for (const a of substAtoms) {
+                for (const [k, s] of collectVariables(a)) {
+                    if (s === "Bool" && !boolAssign.has(k)) remainingBoolVars.add(k);
+                }
+            }
+        }
+
         if (remainingBoolVars.size > 0) {
-            if (remainingBoolVars.size > 4) return { status: "unknown" };
+            if (remainingBoolVars.size > MAX_BOOL_SPLITS) return { status: "unknown" };
             const [firstBool] = remainingBoolVars;
-            const bTrue = this.solveBranch(
-                [{ tag: "bool_var", name: firstBool! }, ...substAtoms],
-                sorts,
-                substitutions,
-            );
+            const trueState = cloneBranchState(state);
+            trueState.boolAssign.set(firstBool!, true);
+            const bTrue = this.solveLeaf(trueState, sorts, substitutions);
             if (bTrue.status === "sat") return bTrue;
-            const bFalse = this.solveBranch(
-                [{ tag: "bool_not", operand: { tag: "bool_var", name: firstBool! } }, ...substAtoms],
-                sorts,
-                substitutions,
-            );
+
+            const falseState = cloneBranchState(state);
+            falseState.boolAssign.set(firstBool!, false);
+            const bFalse = this.solveLeaf(falseState, sorts, substitutions);
             if (bFalse.status === "sat") return bFalse;
+
             if (bTrue.status === "unsat" && bFalse.status === "unsat") return { status: "unsat" };
             return { status: "unknown" };
         }
 
-        // Handle any nested Or/And introduced by bool substitution
-        const hasCompound = substAtoms.some(a => a.tag === "bool_binop" || a.tag === "bool_const" || a.tag === "bool_var" || a.tag === "bool_not");
-        if (hasCompound) {
-            const subDnf = splitToDNF(substAtoms);
-            if (!subDnf) return { status: "unknown" };
-            let anyUnk = false;
-            for (const sb of subDnf) {
-                const r = this.solveBranch(sb, sorts, substitutions);
-                if (r.status === "sat") return r;
-                if (r.status === "unknown") anyUnk = true;
-            }
-            return anyUnk ? { status: "unknown" } : { status: "unsat" };
-        }
-
-        // Convert linear atoms to LinIneqs
-        const linIneqs: LinIneq[] = [];
-        let allLinear = true;
-
-        for (const atom of substAtoms) {
-            if (atom.tag === "cmp") {
-                const l = toLinear(atom.left);
-                const r = toLinear(atom.right);
-                if (!l || !r) { allLinear = false; continue; }
-                // Convert `l op r` into `Σ c_i x_i <(=) bound`
-                let diff: LinExpr;
-                let strict: boolean;
-                if (atom.op === "lt" || atom.op === "le") {
-                    diff = linAdd(l, r, -1); // l - r <(=) 0  =>  coeffs <= -constant
-                    strict = atom.op === "lt";
-                } else {
-                    diff = linAdd(r, l, -1); // r - l <(=) 0
-                    strict = atom.op === "gt";
-                }
-                let bound = ratNeg(diff.constant);
-                // Tighten strict pure-Int inequalities: a < b  <=>  a <= b - 1
-                if (strict && isPureIntLinExpr(diff, sorts)) {
-                    bound = ratSub(bound, RAT_ONE);
-                    strict = false;
-                }
-                linIneqs.push({ coeffs: diff.coeffs, bound, strict });
-            } else if (atom.tag === "eq") {
-                const l = toLinear(atom.left);
-                const r = toLinear(atom.right);
-                if (!l || !r) { allLinear = false; continue; }
-                const diff1 = linAdd(l, r, -1);
-                const diff2 = linAdd(r, l, -1);
-                linIneqs.push({ coeffs: diff1.coeffs, bound: ratNeg(diff1.constant), strict: false });
-                linIneqs.push({ coeffs: diff2.coeffs, bound: ratNeg(diff2.constant), strict: false });
-            } else {
-                allLinear = false;
-            }
-        }
-
-        // Run exact Fourier-Motzkin on all linear atoms
+        // Run exact Fourier-Motzkin on all accumulated normalized linear inequalities
+        const linIneqs: LinIneq[] = [...state.linBounds.values()].map(e => e.ineq);
         const fm = runFourierMotzkin(linIneqs, sorts);
         if (fm.status === "unsat") {
             return { status: "unsat" };
         }
 
         // If ALL atoms were linear and FM succeeded, back-substitute an exact witness!
-        if (allLinear && fm.status === "feasible" && fm.trace) {
+        if (!state.hasNonLinear && fm.status === "feasible" && fm.trace) {
             const numModel = backSubstituteFM(fm.trace, sorts);
             if (numModel) {
                 const combined = new Map<string, ExactVal>(boolAssign);
@@ -1373,7 +1695,7 @@ export class SoundBuiltinSolver implements SmtSolver {
         }
         if (freeVars.length > 4) return null;
 
-        const candidates = collectConstants(branchAtoms).slice(0, 12);
+        const candidates = collectConstants(branchAtoms).slice(0, 24);
         const env = new Map<string, ExactVal>(fixedBools ?? []);
         let budget = 2000;
 
