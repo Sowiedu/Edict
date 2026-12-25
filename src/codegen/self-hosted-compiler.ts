@@ -11,12 +11,19 @@
 import { readFileSync } from "node:fs";
 import type { EdictModule } from "../ast/nodes.js";
 import type { CompileResult } from "./types.js";
-import type { StructuredError } from "../errors/structured-errors.js";
+import type {
+    ContractVerificationUnsupportedError,
+    StructuredError,
+} from "../errors/structured-errors.js";
 import type { EdictHostAdapter } from "./host-adapter.js";
 import type { RuntimeState } from "../builtins/host-helpers.js";
 import { createHostImports } from "../builtins/registry.js";
+import { isBuiltin } from "../builtins/builtin-meta.js";
 import { PRELOADED_AST_SENTINEL } from "../builtins/domains/json.js";
 import { expandCompact } from "../compact/expand.js";
+import { contractVerifySync } from "../contracts/verify.js";
+import { createSoundBuiltinSolver } from "../contracts/solver/sound-solver.js";
+import { verifyTermination } from "../contracts/termination.js";
 
 /* eslint-disable @typescript-eslint/no-namespace */
 declare namespace WebAssembly {
@@ -89,19 +96,19 @@ export function isSelfHostedCompilerAvailable(): boolean {
     return loadCompilerModule() !== null;
 }
 
-function runSelfHostedExport(
-    ast: EdictModule | EdictModule[],
-    exportName: "compile_checked" | "main",
-): CompileResult | null {
-    const mod = loadCompilerModule();
-    if (!mod) return null;
-
+function normalizeAst(ast: EdictModule | EdictModule[]): unknown {
     // Expand compact ASTs and assign missing node IDs so Stage 2 natively supports
     // compact and auto-ID ASTs identically to check().
-    const normalizedAst = Array.isArray(ast)
+    return Array.isArray(ast)
         ? ast.map(m => expandCompact(m))
         : expandCompact(ast);
+}
 
+function runSelfHostedExportNormalized(
+    mod: WebAssembly.Module,
+    normalizedAst: unknown,
+    exportName: "compile_checked" | "main",
+): CompileResult {
     const state: RuntimeState = {
         outputParts: [],
         instance: null,
@@ -143,21 +150,121 @@ function runSelfHostedExport(
  * Stage 2 WASM compiler synchronously in-process with zero disk I/O (Phase 5 codegen).
  *
  * Returns `null` if the self-hosted compiler binary is not available in the
- * current environment (e.g., browser or QuickJS sandbox).
+ * current environment (e.g., browser or QuickJS sandbox), or if the prebuilt
+ * Stage 2 binary predates a newly registered builtin so `compile()` can fall
+ * back cleanly to the TypeScript encoder.
  */
 export function compileWithSelfHosted(
     ast: EdictModule | EdictModule[],
 ): CompileResult | null {
-    return runSelfHostedExport(ast, "compile_checked");
+    const mod = loadCompilerModule();
+    if (!mod) return null;
+
+    const normalizedAst = normalizeAst(ast);
+    const res = runSelfHostedExportNormalized(mod, normalizedAst, "compile_checked");
+    if (
+        !res.ok &&
+        res.errors.some(e => e.error === "undefined_reference" && isBuiltin(e.name))
+    ) {
+        return null;
+    }
+    return res;
 }
 
 /**
- * Run the full self-hosted compiler pipeline (Phases 1–5: full validation,
+ * Run the full self-hosted compiler pipeline (Phases 1-5: full validation,
  * name resolution, type checking, effect checking, contract checking, and WASM
  * codegen) synchronously in-process using `dist/compiler.wasm`.
+ *
+ * When Stage 2 Passes 0-3 + concrete sampling pass on a single contracted module
+ * and fail closed with `contract_verification_unsupported`, runs the 100% sound
+ * synchronous Tier 1 SMT verifier (`contractVerifySync` + `verifyTermination`):
+ * - 0 errors -> compiles via Stage 2 `compile_checked` and returns `{ ok: true, wasm }`.
+ * - Definite violations (`contract_failure` / `precondition_not_met` / `termination_not_proven`) -> returns `{ ok: false, errors }`.
+ * - Unknown / timeout / undecidable in Tier 1 (needs full Z3) -> fails closed with `contract_verification_unsupported`.
  */
 export function checkAndCompileWithSelfHosted(
     ast: EdictModule | EdictModule[],
 ): CompileResult | null {
-    return runSelfHostedExport(ast, "main");
+    const mod = loadCompilerModule();
+    if (!mod) return null;
+
+    const normalizedAst = normalizeAst(ast);
+    const stage2Res = runSelfHostedExportNormalized(mod, normalizedAst, "main");
+
+    if (stage2Res.ok) {
+        if (!Array.isArray(normalizedAst)) {
+            const singleMod = normalizedAst as EdictModule;
+            const hasTotalFn = singleMod.definitions.some(d => d.kind === "fn" && d.total === true);
+            if (hasTotalFn) {
+                const termRes = verifyTermination(singleMod);
+                if (termRes.errors.length > 0) {
+                    return { ok: false, errors: termRes.errors };
+                }
+            }
+        }
+        return stage2Res;
+    }
+
+    if (
+        !Array.isArray(normalizedAst) &&
+        stage2Res.errors[0]?.error === "contract_verification_unsupported"
+    ) {
+        const singleMod = normalizedAst as EdictModule;
+        const contractRes = contractVerifySync(singleMod, createSoundBuiltinSolver());
+        const termRes = verifyTermination(singleMod);
+        const allErrors: StructuredError[] = [...contractRes.errors, ...termRes.errors];
+
+        if (allErrors.length === 0) {
+            return runSelfHostedExportNormalized(mod, singleMod, "compile_checked");
+        }
+
+        const definiteErrors = allErrors.filter(
+            e =>
+                e.error !== "verification_timeout" &&
+                e.error !== "undecidable_predicate" &&
+                e.error !== "contract_verification_unsupported",
+        );
+        if (definiteErrors.length > 0) {
+            return { ok: false, errors: definiteErrors };
+        }
+
+        const first = allErrors[0]!;
+        const fallback = stage2Res.errors[0] as unknown as Record<string, unknown>;
+        const nodeId =
+            "nodeId" in first && typeof first.nodeId === "string"
+                ? first.nodeId
+                : typeof fallback.nodeId === "string"
+                    ? fallback.nodeId
+                    : singleMod.id;
+        const contractId =
+            "contractId" in first && typeof first.contractId === "string"
+                ? first.contractId
+                : "";
+        const functionName =
+            "functionName" in first && typeof first.functionName === "string"
+                ? first.functionName
+                : typeof fallback.functionName === "string"
+                    ? fallback.functionName
+                    : "";
+        const reason =
+            first.error === "undecidable_predicate"
+                ? first.unsupportedNodeKind
+                : first.error === "contract_verification_unsupported"
+                    ? first.reason
+                    : "tier1_smt_unknown";
+
+        const unsupportedErr: ContractVerificationUnsupportedError & { message: string } = {
+            error: "contract_verification_unsupported",
+            nodeId,
+            contractId,
+            functionName,
+            reason,
+            message:
+                "Tier 1 SMT could not prove symbolic contracts; run check() + compile() or check() + compileWithSelfHosted() for full Z3 verification",
+        };
+        return { ok: false, errors: [unsupportedErr] };
+    }
+
+    return stage2Res;
 }
