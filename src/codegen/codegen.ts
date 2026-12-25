@@ -8,7 +8,8 @@
 // heuristic type inference (inferExprWasmType, isStringExpr, edictTypeName).
 
 import * as binaryen from "./wasm-encoder.js";
-import type { EdictModule } from "../ast/nodes.js";
+import type { EdictModule, Expression } from "../ast/nodes.js";
+import type { TypeExpr } from "../ast/types.js";
 
 import { StringTable } from "./string-table.js";
 import { BUILTIN_FUNCTIONS } from "../builtins/builtins.js";
@@ -27,6 +28,7 @@ import {
     type RecordLayout,
     FunctionContext,
     edictTypeToWasm,
+    isVoidWasmExpr,
 } from "./types.js";
 import { inferImportSignatures } from "./imports.js";
 import { compileIRExpr } from "./compile-ir-expr.js";
@@ -76,7 +78,8 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
         && !options?.emitWat
         && !options?.debugMode
         && options?.maxMemoryPages === undefined
-        && !options?.provenSafeNodes?.size;
+        && !options?.provenSafeNodes?.size
+        && !moduleUsesStage0OnlyBasicTypes(module);
 
     const abiManifest = buildAbiManifest(module);
 
@@ -548,8 +551,8 @@ function compileFunctionFromIR(
         ...irFn.body.map((irExpr, i) => {
             const isLast = i === irFn.body.length - 1;
             const compiled = compileIRExpr(irExpr, cc, ctx, isLast ? tco : undefined);
-            // Non-final expressions that produce values must be dropped
-            if (!isLast && irExpr.kind !== "ir_let") {
+            // Non-final expressions that produce values must be dropped (never drop void/none)
+            if (!isLast && !isVoidWasmExpr(irExpr, cc)) {
                 return mod.drop(compiled);
             }
             return compiled;
@@ -606,6 +609,124 @@ function compileFunctionFromIR(
     mod.addFunction(irFn.name, paramType, returnType, ctx.varTypes, body);
 }
 
+
+// =============================================================================
+// Void/Bytes Stage-0 fallback & Void-expression helpers
+// =============================================================================
+
+function typeExprUsesVoidOrBytes(type: TypeExpr): boolean {
+    switch (type.kind) {
+        case "basic":
+            return type.name === "Void" || type.name === "Bytes";
+        case "array":
+            return typeExprUsesVoidOrBytes(type.element);
+        case "option":
+            return typeExprUsesVoidOrBytes(type.inner);
+        case "result":
+            return typeExprUsesVoidOrBytes(type.ok) || typeExprUsesVoidOrBytes(type.err);
+        case "fn_type":
+            return type.params.some(typeExprUsesVoidOrBytes) || typeExprUsesVoidOrBytes(type.returnType);
+        case "tuple":
+            return type.elements.some(typeExprUsesVoidOrBytes);
+        case "refined":
+        case "confidence":
+        case "provenance":
+        case "fresh":
+            return typeExprUsesVoidOrBytes(type.base);
+        default:
+            return false;
+    }
+}
+
+function exprUsesVoidOrBytes(expr: Expression): boolean {
+    switch (expr.kind) {
+        case "literal":
+            return expr.type ? typeExprUsesVoidOrBytes(expr.type) : false;
+        case "ident":
+            return false;
+        case "binop":
+            return exprUsesVoidOrBytes(expr.left) || exprUsesVoidOrBytes(expr.right);
+        case "unop":
+            return exprUsesVoidOrBytes(expr.operand);
+        case "call":
+            return exprUsesVoidOrBytes(expr.fn) || expr.args.some(exprUsesVoidOrBytes);
+        case "if":
+            return exprUsesVoidOrBytes(expr.condition)
+                || expr.then.some(exprUsesVoidOrBytes)
+                || (expr.else?.some(exprUsesVoidOrBytes) ?? false);
+        case "let":
+            return (expr.type ? typeExprUsesVoidOrBytes(expr.type) : false)
+                || exprUsesVoidOrBytes(expr.value);
+        case "match":
+            return exprUsesVoidOrBytes(expr.target)
+                || expr.arms.some((a) => a.body.some(exprUsesVoidOrBytes));
+        case "array":
+        case "tuple_expr":
+            return expr.elements.some(exprUsesVoidOrBytes);
+        case "record_expr":
+        case "enum_constructor":
+            return expr.fields.some((f) => exprUsesVoidOrBytes(f.value));
+        case "access":
+            return exprUsesVoidOrBytes(expr.target);
+        case "lambda":
+            return expr.params.some((p) => p.type ? typeExprUsesVoidOrBytes(p.type) : false)
+                || expr.body.some(exprUsesVoidOrBytes);
+        case "block":
+            return expr.body.some(exprUsesVoidOrBytes);
+        case "string_interp":
+            return expr.parts.some(exprUsesVoidOrBytes);
+        case "forall":
+        case "exists":
+            return exprUsesVoidOrBytes(expr.range.from)
+                || exprUsesVoidOrBytes(expr.range.to)
+                || exprUsesVoidOrBytes(expr.body);
+        case "tool_call":
+            return expr.args.some((a) => exprUsesVoidOrBytes(a.value))
+                || (expr.fallback ? exprUsesVoidOrBytes(expr.fallback) : false);
+    }
+}
+
+/**
+ * Returns true if the module references `Void` or `Bytes` basic types, which
+ * require the TypeScript encoder until the prebuilt Stage 2 WASM compiler is
+ * rebuilt with support for them.
+ */
+function moduleUsesStage0OnlyBasicTypes(module: EdictModule): boolean {
+    for (const imp of module.imports) {
+        if (imp.types) {
+            for (const t of Object.values(imp.types)) {
+                if (typeExprUsesVoidOrBytes(t)) return true;
+            }
+        }
+    }
+    for (const def of module.definitions) {
+        switch (def.kind) {
+            case "fn":
+                if (def.returnType && typeExprUsesVoidOrBytes(def.returnType)) return true;
+                if (def.params.some((p) => p.type && typeExprUsesVoidOrBytes(p.type))) return true;
+                if (def.body.some(exprUsesVoidOrBytes)) return true;
+                break;
+            case "const":
+                if (typeExprUsesVoidOrBytes(def.type)) return true;
+                if (exprUsesVoidOrBytes(def.value)) return true;
+                break;
+            case "type":
+                if (typeExprUsesVoidOrBytes(def.definition)) return true;
+                break;
+            case "record":
+                if (def.fields.some((f) => typeExprUsesVoidOrBytes(f.type))) return true;
+                break;
+            case "enum":
+                if (def.variants.some((v) => v.fields.some((f) => typeExprUsesVoidOrBytes(f.type)))) return true;
+                break;
+            case "tool":
+                if (typeExprUsesVoidOrBytes(def.returnType)) return true;
+                if (def.params.some((p) => p.type && typeExprUsesVoidOrBytes(p.type))) return true;
+                break;
+        }
+    }
+    return false;
+}
 
 // =============================================================================
 // Self-Tail-Call Detection & Internal Runtime Helpers

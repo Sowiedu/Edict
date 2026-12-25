@@ -17,6 +17,7 @@ import {
     type TcoContext,
     FunctionContext,
     edictTypeToWasm,
+    isVoidWasmExpr,
 } from "./types.js";
 import { compileIRExpr, irExprWasmType } from "./compile-ir-expr.js";
 
@@ -74,16 +75,17 @@ export function compileIRMatch(
         const compiled = body.map((e, i) => {
             const isLast = i === body.length - 1;
             const c = compileIRExpr(e, cc, ctx, isLast ? tco : undefined);
-            if (!isLast && e.kind !== "ir_let") {
+            if (!isLast && !isVoidWasmExpr(e, cc)) {
                 return mod.drop(c);
             }
             return c;
         });
         if (compiled.length === 0) return mod.nop();
         if (compiled.length === 1) return compiled[0]!;
-        const bodyType = body.length > 0
-            ? irExprWasmType(body[body.length - 1]!)
-            : binaryen.i32;
+        const lastExpr = body[body.length - 1]!;
+        const bodyType = lastExpr.kind !== "ir_let" && isVoidWasmExpr(lastExpr, cc)
+            ? binaryen.none
+            : irExprWasmType(lastExpr);
         return mod.block(null, compiled, bodyType);
     }
 

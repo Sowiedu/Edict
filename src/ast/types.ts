@@ -28,7 +28,7 @@ export type TypeExpr =
  */
 export interface BasicType {
     kind: "basic";
-    name: "Int" | "Int64" | "Float" | "String" | "Bool";
+    name: "Int" | "Int64" | "Float" | "String" | "Bool" | "Void" | "Bytes";
 }
 
 /**
@@ -84,6 +84,8 @@ export interface RefinedType {
 export interface FunctionType {
     kind: "fn_type";
     params: TypeExpr[];
+    /** Optional parameter names matching `params` by index (e.g. for typed external host imports). */
+    paramNames?: string[];
     effects: Effect[];
     returnType: TypeExpr;
 }

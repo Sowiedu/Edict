@@ -32,14 +32,22 @@ import {
     circularImport,
     unresolvedModule,
     duplicateModuleName,
+    duplicateDefinition,
 } from "./errors/structured-errors.js";
 
 import { expandCompact } from "./compact/expand.js";
 import { migrateToLatest, CURRENT_SCHEMA_VERSION } from "./migration/migrate.js";
 
 // =============================================================================
-// Result types
+// Options & Result types
 // =============================================================================
+
+export interface MultiModuleOptions {
+    /** Optional list of external module names whose imports are preserved even when untyped. */
+    externalModules?: string[];
+}
+
+export interface MultiModuleCompileOptions extends CompileOptions, MultiModuleOptions {}
 
 export interface MultiModuleCheckResult {
     ok: boolean;
@@ -91,10 +99,12 @@ export interface MultiModuleCompileResult {
  * Multi-module pipeline: validate each → detect cycles → merge → check merged.
  *
  * @param modules Array of EdictModule ASTs to compile together (can be compact or older schema)
+ * @param options Optional multi-module linking settings (e.g. whitelisted untyped external modules)
  * @returns The merged module and check results, or structured errors
  */
 export async function checkMultiModule(
     modules: unknown[],
+    options?: MultiModuleOptions,
 ): Promise<MultiModuleCheckResult> {
     const errors: StructuredError[] = [];
     const expandedModules: EdictModule[] = [];
@@ -152,13 +162,20 @@ export async function checkMultiModule(
 
     // --- Step 3: Build import graph and detect circular imports ---
     const moduleNames = new Set(registry.keys());
+    const externalModuleSet = new Set(options?.externalModules ?? []);
 
     // Validate all cross-module imports resolve to known modules
     for (const mod of expandedModules) {
         for (const imp of mod.imports) {
-            // Only check imports that refer to modules in this compilation set
-            // External imports (e.g., "std") are preserved as-is
-            if (!moduleNames.has(imp.module) && !isExternalModule(imp.module)) {
+            // Preserve well-known external modules (e.g. "std"), explicitly
+            // whitelisted external modules, and fully-typed external host imports
+            // where every imported name has a declared `fn_type` signature.
+            if (
+                !moduleNames.has(imp.module)
+                && !isExternalModule(imp.module)
+                && !isTypedExternalHostImport(imp)
+                && !externalModuleSet.has(imp.module)
+            ) {
                 errors.push(
                     unresolvedModule(imp.module, imp.id, [...moduleNames]),
                 );
@@ -180,7 +197,11 @@ export async function checkMultiModule(
     const moduleOrder = sortResult.order!;
 
     // --- Step 4: Merge modules into a single virtual module ---
-    const mergedModule = mergeModules(expandedModules, moduleNames, moduleOrder);
+    const mergeResult = mergeModules(expandedModules, moduleNames, moduleOrder);
+    if (mergeResult.errors.length > 0) {
+        return { ok: false, errors: mergeResult.errors, moduleOrder };
+    }
+    const mergedModule = mergeResult.mergedModule;
 
     // --- Step 5: Run full pipeline on the merged module ---
     const checkResult = await check(mergedModule);
@@ -202,23 +223,26 @@ export async function checkMultiModule(
 }
 
 /**
- * Multi-module pure linking pipeline: validate → resolve & merge → verify (Z3 + verdict) → compile to ONE WASM binary.
+ * Multi-module linking pipeline: validate → resolve & merge → verify (Z3 + verdict) → compile to ONE WASM binary.
  *
  * Links all provided modules into a single virtual module (stripping resolved internal
- * imports and deduplicating shared type/record/enum definitions), verifies contracts and
- * computes a SHA-256 verification verdict on the merged module, and compiles it to a
- * single WASM binary (zero host imports for pure modules) with `__abi_hash` and full
- * `generateTsBridge(mergedModule)` compatibility.
+ * imports, preserving deduplicated external host imports, and deduplicating shared
+ * type/record/enum definitions), verifies contracts and computes a SHA-256 verification
+ * verdict on the merged module, and compiles it to a single WASM binary with `__abi_hash`
+ * and full `generateTsBridge(mergedModule)` compatibility.
  *
  * @param modules Array of EdictModule ASTs to link and compile together
- * @param options Optional compiler settings (defaults to Stage 2 self-hosted backend)
+ * @param options Optional compiler & multi-module linking settings (defaults to Stage 2 self-hosted backend)
  * @returns Linked WASM binary, merged module, verdict, coverage, diagnostics, and module order, or structured errors
  */
 export async function compileMultiModule(
     modules: unknown[],
-    options?: CompileOptions,
+    options?: MultiModuleCompileOptions,
 ): Promise<MultiModuleCompileResult> {
-    const checkResult = await checkMultiModule(modules);
+    const checkResult = await checkMultiModule(
+        modules,
+        options?.externalModules ? { externalModules: options.externalModules } : undefined,
+    );
     if (!checkResult.ok || !checkResult.mergedModule) {
         return {
             ok: false,
@@ -1031,11 +1055,22 @@ function classifyPublicSymbols(
             }
         }
 
-        // Types referenced in signatures of public value defs (transitively) are also public
+        // Types referenced in signatures of public value defs and external host imports
+        // (transitively) are also public so external ABI types stay unmangled.
         const publicTypeQueue: string[] = [];
         const enqueueTypes = (names: Set<string>) => {
             for (const n of names) publicTypeQueue.push(n);
         };
+
+        for (const imp of mod.imports) {
+            if (!internalModules.has(imp.module) && imp.types) {
+                const refs = new Set<string>();
+                for (const t of Object.values(imp.types)) {
+                    collectTypeNamesInTypeExpr(t, refs);
+                }
+                enqueueTypes(refs);
+            }
+        }
 
         for (const def of mod.definitions) {
             if (!pub.has(def.name)) continue;
@@ -1128,7 +1163,7 @@ function mergeModules(
     modules: EdictModule[],
     internalModules: Set<string>,
     order: string[],
-): EdictModule {
+): { mergedModule: EdictModule; errors: StructuredError[] } {
     const moduleByName = new Map<string, EdictModule>();
     for (const mod of modules) {
         moduleByName.set(mod.name, mod);
@@ -1153,18 +1188,26 @@ function mergeModules(
             if (!internalModules.has(imp.module)) {
                 for (const impName of imp.names) {
                     allExistingNames.add(impName);
+                    let occ = symbolModuleOccurrences.get(impName);
+                    if (!occ) {
+                        occ = new Set();
+                        symbolModuleOccurrences.set(impName, occ);
+                    }
+                    occ.add(mod.name);
                 }
             }
         }
     }
 
+    const mergeErrors: StructuredError[] = [];
     const allDefinitions: Definition[] = [];
     const seenTypeDefs = new Map<string, string>(); // "kind:name" -> canonical structural key
     const seenIds = new Set<string>(["mod-merged-001"]);
     const externalImportKey = (mod: string, name: string) => `${mod}::${name}`;
-    const seenExternalImports = new Set<string>();
+    const seenExternalImports = new Map<string, { typeKey: string | null; nodeId: string }>();
     const mergedExternalImports = new Map<string, Import>();
     const mergedCapabilities = new Set<string>();
+    const emptyShadowed: ReadonlySet<string> = new Set();
 
     // Process modules in topological order
     for (const name of order) {
@@ -1216,38 +1259,56 @@ function mergeModules(
             allDefinitions.push(disambiguateCrossModuleIds(def, name, seenIds, modAddedIds));
         }
 
-        // Collect external imports (not referencing modules in this set)
+        // Collect external imports (not referencing modules in this set),
+        // deduplicating identical signatures and flagging signature conflicts.
         for (const imp of mod.imports) {
             if (!internalModules.has(imp.module)) {
                 for (const importName of imp.names) {
                     const key = externalImportKey(imp.module, importName);
-                    if (!seenExternalImports.has(key)) {
-                        seenExternalImports.add(key);
-                        const existing = mergedExternalImports.get(imp.module);
-                        if (existing) {
-                            existing.names.push(importName);
-                            // Merge types if present
-                            if (imp.types?.[importName]) {
-                                existing.types = existing.types ?? {};
-                                existing.types[importName] = imp.types[importName];
-                            }
-                        } else {
-                            let impId = imp.id;
-                            if (seenIds.has(impId) || modAddedIds.has(impId)) {
-                                impId = `${name}__${imp.id}`;
-                            }
-                            modAddedIds.add(impId);
-                            const newImp: Import = {
-                                kind: "import",
-                                id: impId,
-                                module: imp.module,
-                                names: [importName],
-                            };
-                            if (imp.types?.[importName]) {
-                                newImp.types = { [importName]: imp.types[importName] };
-                            }
-                            mergedExternalImports.set(imp.module, newImp);
+                    const rawType = imp.types?.[importName];
+                    const rewrittenType = rawType
+                        ? rewriteTypeExpr(rawType, valueRenames, typeRenames, emptyShadowed)
+                        : undefined;
+                    const typeKey = rewrittenType ? canonicalDefKey(rewrittenType) : null;
+
+                    const prev = seenExternalImports.get(key);
+                    if (prev) {
+                        if (prev.typeKey !== typeKey) {
+                            mergeErrors.push(duplicateDefinition(imp.id, importName, prev.nodeId));
                         }
+                        continue;
+                    }
+
+                    seenExternalImports.set(key, { typeKey, nodeId: imp.id });
+                    const disambiguatedType = rewrittenType
+                        ? disambiguateCrossModuleIds(rewrittenType, name, seenIds, modAddedIds)
+                        : undefined;
+
+                    const existing = mergedExternalImports.get(imp.module);
+                    if (existing) {
+                        existing.names.push(importName);
+                        if (disambiguatedType) {
+                            existing.types = existing.types ?? {};
+                            existing.types[importName] = disambiguatedType;
+                        }
+                    } else {
+                        let impId = imp.id;
+                        let suffix = 1;
+                        while (seenIds.has(impId) || modAddedIds.has(impId)) {
+                            impId = suffix === 1 ? `${name}__${imp.id}` : `${name}__${imp.id}_${suffix}`;
+                            suffix++;
+                        }
+                        modAddedIds.add(impId);
+                        const newImp: Import = {
+                            kind: "import",
+                            id: impId,
+                            module: imp.module,
+                            names: [importName],
+                        };
+                        if (disambiguatedType) {
+                            newImp.types = { [importName]: disambiguatedType };
+                        }
+                        mergedExternalImports.set(imp.module, newImp);
                     }
                 }
             }
@@ -1271,12 +1332,22 @@ function mergeModules(
         merged.capabilities = [...mergedCapabilities];
     }
 
-    return merged;
+    return { mergedModule: merged, errors: mergeErrors };
 }
 
 // =============================================================================
 // Helpers
 // =============================================================================
+
+/**
+ * True iff `imp` declares a `types` map with at least one imported name and
+ * every name in `imp.names` has a `fn_type` signature, marking it as an
+ * explicit external host import rather than an unresolved sibling module.
+ */
+function isTypedExternalHostImport(imp: Import): boolean {
+    if (!imp.types || imp.names.length === 0) return false;
+    return imp.names.every((name) => imp.types?.[name]?.kind === "fn_type");
+}
 
 /**
  * Check if a module name refers to an external module (not in the compilation set).
