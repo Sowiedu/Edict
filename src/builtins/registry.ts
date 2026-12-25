@@ -10,8 +10,9 @@
 
 import type { EdictHostAdapter } from "../codegen/host-adapter.js";
 import { NodeHostAdapter } from "../codegen/node-host-adapter.js";
-import type { RuntimeState, HostContext } from "./host-helpers.js";
+import { readString, writeStringResult, type RuntimeState, type HostContext } from "./host-helpers.js";
 import type * as binaryen from "../codegen/wasm-encoder.js";
+import type { BuiltinDef } from "./builtin-types.js";
 
 import type { ReplayEntry } from "../codegen/replay-types.js";
 import {
@@ -43,24 +44,69 @@ export type ReplayLogReplay = { mode: "replay"; entries: ReplayEntry[]; cursor: 
 export type ReplayLog = ReplayLogRecord | ReplayLogReplay;
 
 /**
- * Wrap a host function for record or replay mode.
- * - Record: calls the real function and logs the result.
- * - Replay: skips the real function and returns the recorded result.
+ * Host method kinds recorded/replayed at the EdictHostAdapter boundary.
+ * Builtins delegating to these adapter methods (e.g., env, args) must NOT
+ * also be wrapped in `wrapForReplay`, otherwise they get double-recorded
+ * and fail replay with `replay_token_exhausted`.
  */
-function wrapForReplay(name: string, fn: Function, log: ReplayLog): Function {
+export const ADAPTER_RECORDED_KINDS: ReadonlySet<string> = new Set([
+    "fetch",
+    "readFile",
+    "writeFile",
+    "env",
+    "args",
+    "sha256",
+    "md5",
+    "hmac",
+    "exit",
+]);
+
+/**
+ * Wrap a non-adapter nondeterministic host function for record or replay mode.
+ * - String-returning builtins (e.g., `randomUuid`) record/replay the decoded JS
+ *   string and allocate fresh WASM heap memory on replay via `writeStringResult`.
+ * - Int64/BigInt-returning builtins (e.g., `now`) serialize BigInt as a decimal
+ *   string so `JSON.stringify(replayToken)` never throws, and restore `BigInt`
+ *   on replay.
+ */
+function wrapForReplay(
+    def: BuiltinDef,
+    fn: Function,
+    log: ReplayLog,
+    ctx: HostContext,
+): Function {
+    const retType = def.type.returnType;
+    const returnsString = retType.kind === "basic" && retType.name === "String";
+    const returnsInt64 = retType.kind === "basic" && retType.name === "Int64";
+
     if (log.mode === "record") {
         return (...args: unknown[]) => {
-            const result = fn(...args);
-            log.entries.push({ kind: name, args, result });
-            return result;
+            const rawResult = fn(...args);
+            const serializedArgs = args.map(a => (typeof a === "bigint" ? a.toString() : a));
+            let recordedResult: unknown;
+            if (returnsString) {
+                recordedResult = readString(ctx.state, rawResult as number, ctx.decoder);
+            } else if (returnsInt64 || typeof rawResult === "bigint") {
+                recordedResult = (rawResult as bigint).toString();
+            } else {
+                recordedResult = rawResult;
+            }
+            log.entries.push({ kind: def.name, args: serializedArgs, result: recordedResult });
+            return rawResult;
         };
     } else {
         return (..._args: unknown[]) => {
             if (log.cursor.i >= log.entries.length) {
-                throw new Error(`replay_token_exhausted: expected "${name}" at position ${log.cursor.i}`);
+                throw new Error(`replay_token_exhausted: expected "${def.name}" at position ${log.cursor.i}`);
             }
             const entry = log.entries[log.cursor.i]!;
             log.cursor.i++;
+            if (returnsString) {
+                return writeStringResult(ctx.state, String(entry.result), ctx.encoder);
+            }
+            if (returnsInt64) {
+                return BigInt(entry.result as string | number | bigint);
+            }
             return entry.result;
         };
     }
@@ -101,9 +147,10 @@ export function createHostImports(
     for (const def of ALL_BUILTINS) {
         if (def.impl.kind === "host") {
             let fn = def.impl.factory(ctx);
-            // Auto-wrap nondeterministic builtins for record/replay
-            if (def.nondeterministic && replayLog) {
-                fn = wrapForReplay(def.name, fn, replayLog);
+            // Auto-wrap nondeterministic builtins for record/replay, skipping
+            // adapter-delegated builtins (env, args) already handled by the adapter.
+            if (def.nondeterministic && replayLog && !ADAPTER_RECORDED_KINDS.has(def.name)) {
+                fn = wrapForReplay(def, fn, replayLog, ctx);
             }
             hostFunctions[def.name] = fn;
         }

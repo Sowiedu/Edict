@@ -28,14 +28,14 @@ export * from "./browser.js";
 // ---------------------------------------------------------------------------
 export { contractVerify, contractVerifySync, clearVerificationCache } from "./contracts/verify.js";
 export type { ContractVerifyResult, ContractVerifyOptions } from "./contracts/verify.js";
-export { getZ3, getSolver, resetZ3 } from "./contracts/z3-context.js";
+export { getZ3, getSolver, resetZ3, isZ3Ready } from "./contracts/z3-context.js";
 
 // ---------------------------------------------------------------------------
-// Phase 4 (browser) — Contract Verification: built-in QF-LIA solver (no Z3)
+// Phase 4 (browser) — Contract Verification: built-in solver (no Z3)
 // ---------------------------------------------------------------------------
 export { checkBrowserFull } from "./check-browser-full.js";
 export type { CheckBrowserFullResult, CheckBrowserFullSuccess, CheckBrowserFullFailure } from "./check-browser-full.js";
-export { createBuiltinSolver } from "./contracts/solver/index.js";
+export { createBuiltinSolver, createSoundBuiltinSolver } from "./contracts/solver/index.js";
 export type { SolverContext } from "./contracts/solver-context.js";
 
 // ---------------------------------------------------------------------------
@@ -75,6 +75,7 @@ export { EdictOomError } from "./builtins/host-helpers.js";
 // ---------------------------------------------------------------------------
 import { checkBrowser, type CheckBrowserResult } from "./check-browser.js";
 import { check, type CheckResult } from "./check.js";
+import { getZ3, isZ3Ready } from "./contracts/z3-context.js";
 import { compile } from "./codegen/codegen.js";
 import type { StructuredError, AnalysisDiagnostic, VerificationCoverage } from "./errors/structured-errors.js";
 import type { EdictModule } from "./ast/nodes.js";
@@ -84,8 +85,6 @@ import type { CompileResult } from "./codegen/codegen.js";
 // ---------------------------------------------------------------------------
 // Z3 Initialization
 // ---------------------------------------------------------------------------
-
-let z3Initialized = false;
 
 /**
  * Initialize the Edict browser compiler.
@@ -103,11 +102,9 @@ let z3Initialized = false;
  * @returns `{ ok: true }` on success, `{ ok: false, error }` on failure
  */
 export async function initEdictBrowser(): Promise<{ ok: boolean; error?: string }> {
-    if (z3Initialized) return { ok: true };
+    if (isZ3Ready()) return { ok: true };
     try {
-        const { getZ3 } = await import("./contracts/z3-context.js");
         await getZ3();
-        z3Initialized = true;
         return { ok: true };
     } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
@@ -119,7 +116,7 @@ export async function initEdictBrowser(): Promise<{ ok: boolean; error?: string 
  * Check if Z3 has been initialized for contract verification.
  */
 export function isZ3Initialized(): boolean {
-    return z3Initialized;
+    return isZ3Ready();
 }
 
 // ---------------------------------------------------------------------------
@@ -156,7 +153,7 @@ export interface CompileBrowserFullResult extends CompileBrowserResult {
  * @returns `{ ok, wasm?, errors, module?, typeInfo?, diagnostics?, coverage? }`
  */
 export async function compileBrowserFull(ast: unknown): Promise<CompileBrowserFullResult> {
-    if (!z3Initialized) {
+    if (!isZ3Ready()) {
         // Fall back to compileBrowser (no Z3)
         return compileBrowser(ast);
     }
@@ -289,12 +286,20 @@ export function runInterpreted(
         return resultPtr;
     }
 
-    // Minimal host imports — matches browser worker set
+    // Host imports registered under canonical ALL_BUILTINS names
     const hostFunctions: Record<string, Function> = {
         print: (ptr: number) => { outputParts.push(readString(ptr)); return ptr; },
         println: (ptr: number) => { outputParts.push(readString(ptr) + "\n"); return ptr; },
-        int_to_string: (n: number) => writeString(String(n)),
-        float_to_string: (n: number) => writeString(String(n)),
+        toString: (ptr: number) => ptr,
+        intToString: (n: number) => writeString(String(n)),
+        floatToString: (n: number) => writeString(String(n)),
+        boolToString: (b: number) => writeString(b ? "true" : "false"),
+        floatToInt: (n: number) => Math.trunc(n) | 0,
+        intToFloat: (n: number) => n,
+        intToInt64: (x: number) => BigInt(x),
+        int64ToInt: (x: bigint) => Number(BigInt.asIntN(32, x)),
+        int64ToFloat: (x: bigint) => Number(x),
+        int64ToString: (x: bigint) => writeString(x.toString()),
         string_length: (ptr: number) => {
             const mem = wasmExports.memory as { buffer: ArrayBuffer };
             return new DataView(mem.buffer).getInt32(ptr, true);
@@ -308,34 +313,52 @@ export function runInterpreted(
         string_contains: (sPtr: number, subPtr: number) => {
             return readString(sPtr).includes(readString(subPtr)) ? 1 : 0;
         },
-        string_slice: (sPtr: number, start: number, end: number) => {
-            return writeString(readString(sPtr).slice(start, end));
-        },
         substring: (sPtr: number, start: number, end: number) => {
             return writeString(readString(sPtr).substring(start, end));
         },
-        char_at: (sPtr: number, idx: number) => {
-            const s = readString(sPtr);
-            return idx >= 0 && idx < s.length ? writeString(s[idx]!) : writeString("");
-        },
-        string_index_of: (sPtr: number, subPtr: number) => {
+        string_indexOf: (sPtr: number, subPtr: number) => {
             return readString(sPtr).indexOf(readString(subPtr));
         },
-        string_upper: (sPtr: number) => writeString(readString(sPtr).toUpperCase()),
-        string_lower: (sPtr: number) => writeString(readString(sPtr).toLowerCase()),
+        toUpperCase: (sPtr: number) => writeString(readString(sPtr).toUpperCase()),
+        toLowerCase: (sPtr: number) => writeString(readString(sPtr).toLowerCase()),
         string_trim: (sPtr: number) => writeString(readString(sPtr).trim()),
-        string_starts_with: (sPtr: number, prefPtr: number) => {
+        string_startsWith: (sPtr: number, prefPtr: number) => {
             return readString(sPtr).startsWith(readString(prefPtr)) ? 1 : 0;
         },
-        string_ends_with: (sPtr: number, sufPtr: number) => {
+        string_endsWith: (sPtr: number, sufPtr: number) => {
             return readString(sPtr).endsWith(readString(sufPtr)) ? 1 : 0;
         },
         string_repeat: (sPtr: number, n: number) => writeString(readString(sPtr).repeat(n)),
-        string_reverse: (sPtr: number) => writeString([...readString(sPtr)].reverse().join("")),
+        string_fromCharCode: (code: number) => writeString(String.fromCharCode(code)),
+        abs: (x: number) => Math.abs(x),
+        min: (a: number, b: number) => Math.min(a, b),
+        max: (a: number, b: number) => Math.max(a, b),
+        pow: (base: number, exp: number) => Math.pow(base, exp) | 0,
+        sqrt: (x: number) => Math.sqrt(x),
+        floor: (x: number) => Math.floor(x) | 0,
+        ceil: (x: number) => Math.ceil(x) | 0,
+        round: (x: number) => Math.round(x) | 0,
+        bit_and: (a: number, b: number) => (a & b) | 0,
+        bit_or: (a: number, b: number) => (a | b) | 0,
+        bit_xor: (a: number, b: number) => (a ^ b) | 0,
+        bit_not: (a: number) => (~a) | 0,
+        bit_shl: (a: number, n: number) => (a << n) | 0,
+        bit_shr: (a: number, n: number) => (a >> n) | 0,
+        bit_ushr: (a: number, n: number) => (a >>> n) | 0,
         panic: (ptr: number) => { throw new Error("edict_panic: " + readString(ptr)); },
         exit: (code: number) => { throw new Error("edict_exit:" + code); },
-        random_int: (min: number, max: number) => Math.floor(Math.random() * (max - min + 1)) + min,
-        time_now: () => Date.now(),
+        randomInt: (min: number, max: number) => Math.floor(Math.random() * (max - min + 1)) + min,
+        randomFloat: () => Math.random(),
+        randomUuid: () => writeString(
+            typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+                ? crypto.randomUUID()
+                : "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+                    const r = (Math.random() * 16) | 0;
+                    return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
+                }),
+        ),
+        now: () => BigInt(Date.now()),
+        diffMs: (a: bigint, b: bigint) => a - b,
     };
 
     // Wrap with Proxy so unknown host builtins produce a clear error at call time

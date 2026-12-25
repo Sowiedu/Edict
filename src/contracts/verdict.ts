@@ -12,6 +12,7 @@ import type {
 } from "../ast/nodes.js";
 import { walkExpression } from "../ast/walk.js";
 import { ALL_BUILTINS, BUILTIN_FUNCTIONS } from "../builtins/builtin-meta.js";
+import { sha256Bytes, toHex } from "../codegen/pure-crypto.js";
 import type { AnalysisDiagnostic, StructuredError } from "../errors/structured-errors.js";
 
 // =============================================================================
@@ -140,43 +141,9 @@ const CONTRACT_ERROR_KINDS: ReadonlySet<string> = new Set([
 ]);
 
 // =============================================================================
-// Pure-JS SHA-256 (FIPS 180-4, zero Node dependencies)
+// UTF-8 Encoding (zero Node dependencies, QuickJS-safe)
 // =============================================================================
 
-/**
- * Derive FIPS 180-4 initial hash values (fractional parts of square roots of
- * the first 8 primes) and round constants (fractional parts of cube roots of
- * the first 64 primes) deterministically at module initialization.
- */
-function buildSha256Tables(): { hInit: Uint32Array; kRound: Uint32Array } {
-    const primes: number[] = [];
-    let candidate = 2;
-    while (primes.length < 64) {
-        let isPrime = true;
-        for (let d = 2; d * d <= candidate; d++) {
-            if (candidate % d === 0) {
-                isPrime = false;
-                break;
-            }
-        }
-        if (isPrime) primes.push(candidate);
-        candidate++;
-    }
-
-    const hInit = new Uint32Array(8);
-    for (let i = 0; i < 8; i++) {
-        hInit[i] = Math.floor((Math.sqrt(primes[i]!) % 1) * 0x100000000) >>> 0;
-    }
-
-    const kRound = new Uint32Array(64);
-    for (let i = 0; i < 64; i++) {
-        kRound[i] = Math.floor((Math.cbrt(primes[i]!) % 1) * 0x100000000) >>> 0;
-    }
-
-    return { hInit, kRound };
-}
-
-const { hInit: SHA256_H_INIT, kRound: SHA256_K } = buildSha256Tables();
 const sharedTextEncoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
 
 function encodeUtf8(input: string): Uint8Array {
@@ -209,89 +176,6 @@ function encodeUtf8(input: string): Uint8Array {
         }
     }
     return new Uint8Array(bytes);
-}
-
-function rotr32(x: number, n: number): number {
-    return (x >>> n) | (x << (32 - n));
-}
-
-function sha256Hex(message: string): string {
-    const data = encodeUtf8(message);
-    const bitLen = data.length * 8;
-
-    // Pad with 0x80, zero bytes, and 64-bit big-endian bit length to a multiple of 64 bytes
-    const paddedLen = Math.ceil((data.length + 9) / 64) * 64;
-    const padded = new Uint8Array(paddedLen);
-    padded.set(data);
-    padded[data.length] = 0x80;
-
-    const view = new DataView(padded.buffer);
-    view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
-    view.setUint32(paddedLen - 4, bitLen >>> 0, false);
-
-    let h0 = SHA256_H_INIT[0]!;
-    let h1 = SHA256_H_INIT[1]!;
-    let h2 = SHA256_H_INIT[2]!;
-    let h3 = SHA256_H_INIT[3]!;
-    let h4 = SHA256_H_INIT[4]!;
-    let h5 = SHA256_H_INIT[5]!;
-    let h6 = SHA256_H_INIT[6]!;
-    let h7 = SHA256_H_INIT[7]!;
-
-    const w = new Uint32Array(64);
-
-    for (let offset = 0; offset < paddedLen; offset += 64) {
-        for (let i = 0; i < 16; i++) {
-            w[i] = view.getUint32(offset + i * 4, false);
-        }
-        for (let i = 16; i < 64; i++) {
-            const w15 = w[i - 15]!;
-            const w2 = w[i - 2]!;
-            const s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >>> 3);
-            const s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >>> 10);
-            w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0;
-        }
-
-        let a = h0;
-        let b = h1;
-        let c = h2;
-        let d = h3;
-        let e = h4;
-        let f = h5;
-        let g = h6;
-        let h = h7;
-
-        for (let i = 0; i < 64; i++) {
-            const s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
-            const ch = (e & f) ^ (~e & g);
-            const temp1 = (h + s1 + ch + SHA256_K[i]! + w[i]!) >>> 0;
-            const s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
-            const maj = (a & b) ^ (a & c) ^ (b & c);
-            const temp2 = (s0 + maj) >>> 0;
-
-            h = g;
-            g = f;
-            f = e;
-            e = (d + temp1) >>> 0;
-            d = c;
-            c = b;
-            b = a;
-            a = (temp1 + temp2) >>> 0;
-        }
-
-        h0 = (h0 + a) >>> 0;
-        h1 = (h1 + b) >>> 0;
-        h2 = (h2 + c) >>> 0;
-        h3 = (h3 + d) >>> 0;
-        h4 = (h4 + e) >>> 0;
-        h5 = (h5 + f) >>> 0;
-        h6 = (h6 + g) >>> 0;
-        h7 = (h7 + h) >>> 0;
-    }
-
-    return [h0, h1, h2, h3, h4, h5, h6, h7]
-        .map(v => v.toString(16).padStart(8, "0"))
-        .join("");
 }
 
 // =============================================================================
@@ -337,7 +221,7 @@ function canonicalizeAst(value: unknown): string {
  * @returns 64-character lowercase hexadecimal SHA-256 digest.
  */
 export function computeModuleContentHash(module: EdictModule): string {
-    return sha256Hex(canonicalizeAst(module));
+    return toHex(sha256Bytes(encodeUtf8(canonicalizeAst(module))));
 }
 
 // =============================================================================

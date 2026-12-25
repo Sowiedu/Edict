@@ -6,9 +6,9 @@
 // Designed for QuickJS-WASM and other environments without async/WebAssembly.
 
 import type { StructuredError, AnalysisDiagnostic, VerificationCoverage } from "./errors/structured-errors.js";
-import { checkBrowser, type CheckBrowserResult } from "./check-browser.js";
+import { checkBrowser, computeVerificationCoverage, type CheckBrowserResult } from "./check-browser.js";
 import { contractVerifySync } from "./contracts/verify.js";
-import { createBuiltinSolver } from "./contracts/solver/index.js";
+import { createSoundBuiltinSolver } from "./contracts/solver/sound-solver.js";
 import type { EdictModule } from "./ast/nodes.js";
 import type { TypedModuleInfo } from "./checker/check.js";
 
@@ -60,8 +60,8 @@ export function checkBrowserFull(ast: unknown): CheckBrowserFullResult {
         };
     }
 
-    // Phase 4 — Contract verification with built-in solver
-    const solver = createBuiltinSolver();
+    // Phase 4 — Contract verification with sound built-in solver
+    const solver = createSoundBuiltinSolver();
     const contractResult = contractVerifySync(checkResult.module, solver);
 
     if (contractResult.errors.length > 0) {
@@ -74,33 +74,12 @@ export function checkBrowserFull(ast: unknown): CheckBrowserFullResult {
         };
     }
 
-    // Compute verification coverage
-    const module = checkResult.module;
-    const fnCount = module.definitions.filter(d => d.kind === "fn").length;
-    const fnsWithContractsSet = new Set(
-        module.definitions
-            .filter(d => d.kind === "fn" && d.contracts.length > 0)
-            .map(d => d.name),
+    // Compute verification coverage (includes skipped effect checks accurately)
+    const coverage = computeVerificationCoverage(
+        checkResult.module,
+        checkResult.diagnostics,
+        contractResult.diagnostics,
     );
-    const fnsWithContracts = fnsWithContractsSet.size;
-    const contractSkipped = new Set(
-        contractResult.diagnostics
-            .filter(
-                d =>
-                    d.diagnostic === "contract_skipped_unsupported_params" &&
-                    fnsWithContractsSet.has(d.functionName),
-            )
-            .map(d => d.functionName),
-    ).size;
-
-    const coverage: VerificationCoverage = {
-        effects: { checked: fnCount, skipped: 0, total: fnCount },
-        contracts: {
-            proven: fnsWithContracts - contractSkipped,
-            skipped: contractSkipped,
-            total: fnsWithContracts,
-        },
-    };
 
     return {
         ok: true,

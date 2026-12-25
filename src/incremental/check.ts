@@ -20,6 +20,7 @@ import type { TypedModuleInfo } from "../checker/check.js";
 import { complexityCheck } from "../checker/complexity.js";
 import { effectCheck } from "../effects/effect-check.js";
 import { contractVerify } from "../contracts/verify.js";
+import { computeVerificationCoverage } from "../check-browser.js";
 import type { EdictModule, FunctionDef, Definition } from "../ast/nodes.js";
 import { buildDepGraph, updateDepGraph, transitiveDependents, type DepGraph } from "./dep-graph.js";
 import { diffDefinitions, structurallyEqualIgnoreId } from "./diff.js";
@@ -183,11 +184,7 @@ async function tryFastIncrementalCheck(
         // Still verify node IDs didn't change into duplicates if IDs differed?
         // Only if definitions aren't identical references; fast ID check is only needed if IDs changed.
         const allFnNames = after.definitions.filter(d => d.kind === "fn").map(d => d.name);
-        const fnCount = allFnNames.length;
-        const coverage: VerificationCoverage = {
-            effects: { checked: fnCount, skipped: 0, total: fnCount },
-            contracts: { proven: 0, skipped: 0, total: 0 },
-        };
+        const coverage = computeVerificationCoverage(after, beforeCache.effectDiagnostics, []);
         cacheCheckedModule(after, {
             module: after,
             typeInfo: beforeCache.typeInfo,
@@ -329,11 +326,7 @@ async function finishPhase4(
     const skipped = allFnNames.filter(name => !affectedNames.has(name));
 
     if (affectedNames.size === 0) {
-        const fnCount = allFnNames.length;
-        const coverage: VerificationCoverage = {
-            effects: { checked: fnCount, skipped: 0, total: fnCount },
-            contracts: { proven: 0, skipped: 0, total: 0 },
-        };
+        const coverage = computeVerificationCoverage(module, effectDiagnostics, []);
         cacheCheckedModule(module, {
             module,
             typeInfo,
@@ -380,36 +373,11 @@ async function finishPhase4(
         };
     }
 
-    const fnCount = allFnNames.length;
-    const effectSkipped = new Set(effectDiagnostics.map(d => d.functionName)).size;
-    const fnsWithContractsSet = new Set(
-        module.definitions
-            .filter(d => d.kind === "fn" && d.contracts.length > 0)
-            .map(d => d.name),
+    const coverage = computeVerificationCoverage(
+        module,
+        effectDiagnostics,
+        contractResult.diagnostics,
     );
-    const fnsWithContracts = fnsWithContractsSet.size;
-    const contractSkipped = new Set(
-        contractResult.diagnostics
-            .filter(
-                d =>
-                    d.diagnostic === "contract_skipped_unsupported_params" &&
-                    fnsWithContractsSet.has(d.functionName),
-            )
-            .map(d => d.functionName),
-    ).size;
-
-    const coverage: VerificationCoverage = {
-        effects: {
-            checked: fnCount - effectSkipped,
-            skipped: effectSkipped,
-            total: fnCount,
-        },
-        contracts: {
-            proven: fnsWithContracts - contractSkipped,
-            skipped: contractSkipped,
-            total: fnsWithContracts,
-        },
-    };
 
     cacheCheckedModule(module, {
         module,

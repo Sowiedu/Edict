@@ -6,6 +6,7 @@
 
 import type { StructuredError, AnalysisDiagnostic, VerificationCoverage } from "./errors/structured-errors.js";
 import { validateNormalized } from "./validator/validate.js";
+import { computeVerificationCoverage } from "./check-browser.js";
 import { resolve } from "./resolver/resolve.js";
 import { typeCheck, type TypedModuleInfo } from "./checker/check.js";
 import { complexityCheck } from "./checker/complexity.js";
@@ -115,38 +116,11 @@ export async function check(ast: unknown): Promise<CheckResult> {
     const diagnostics = [...effectResult.diagnostics, ...contractResult.diagnostics];
 
     // Compute verification coverage
-    const fnCount = module.definitions.filter(d => d.kind === "fn").length;
-    const effectSkipped = new Set(
-        effectResult.diagnostics.map(d => d.functionName),
-    ).size;
-    const fnsWithContractsSet = new Set(
-        module.definitions
-            .filter(d => d.kind === "fn" && d.contracts.length > 0)
-            .map(d => d.name),
+    const coverage = computeVerificationCoverage(
+        module,
+        effectResult.diagnostics,
+        contractResult.diagnostics,
     );
-    const fnsWithContracts = fnsWithContractsSet.size;
-    const contractSkipped = new Set(
-        contractResult.diagnostics
-            .filter(
-                d =>
-                    d.diagnostic === "contract_skipped_unsupported_params" &&
-                    fnsWithContractsSet.has(d.functionName),
-            )
-            .map(d => d.functionName),
-    ).size;
-
-    const coverage: VerificationCoverage = {
-        effects: {
-            checked: fnCount - effectSkipped,
-            skipped: effectSkipped,
-            total: fnCount,
-        },
-        contracts: {
-            proven: fnsWithContracts - contractSkipped,
-            skipped: contractSkipped,
-            total: fnsWithContracts,
-        },
-    };
 
     // Build tamper-evident Verification Verdict & Trust Certificate
     const verdict = buildVerificationVerdict({

@@ -30,6 +30,7 @@ import { createSoundBuiltinSolver } from "./solver/sound-solver.js";
 import {
     createParamVariables,
     findEnumDef,
+    findUniqueEnumForVariant,
     resolveParamType,
     translateExpr,
     type TranslationContext,
@@ -320,18 +321,6 @@ function computeSCCs(nodes: string[], edges: Map<string, Set<string>>): string[]
     }
 
     return sccs;
-}
-
-/**
- * Find the unique EnumDef containing a unit variant name, if unambiguous.
- */
-function findUniqueEnumForVariant(module: EdictModule, variantName: string): EnumDef | undefined {
-    const matches = module.definitions.filter(
-        (d): d is EnumDef =>
-            d.kind === "enum" &&
-            d.variants.some(v => v.name === variantName && v.fields.length === 0),
-    );
-    return matches.length === 1 ? matches[0] : undefined;
 }
 
 /**

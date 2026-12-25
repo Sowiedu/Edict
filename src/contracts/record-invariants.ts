@@ -37,17 +37,16 @@ import {
 } from "../errors/structured-errors.js";
 import { createSoundBuiltinSolver } from "./solver/sound-solver.js";
 import { getZ3 } from "./z3-context.js";
-import type { SmtModel, SolverContext } from "./solver-context.js";
+import { CONTRACT_SOLVER_TIMEOUT_MS, type SmtModel, type SolverContext } from "./solver-context.js";
 import {
     createParamVariables,
     findEnumDef,
+    findUniqueEnumForVariant,
     resolveParamType,
     translateExpr,
     type TranslationContext,
     type TranslationError,
 } from "./translate.js";
-
-const TIMEOUT_MS = 5000;
 
 // =============================================================================
 // Internal Types
@@ -79,15 +78,6 @@ type InvariantCheckOutcome =
 // =============================================================================
 // Helpers
 // =============================================================================
-
-function findUniqueEnumForVariant(module: EdictModule, variantName: string): EnumDef | undefined {
-    const matches = module.definitions.filter(
-        (d): d is EnumDef =>
-            d.kind === "enum" &&
-            d.variants.some(v => v.name === variantName && v.fields.length === 0),
-    );
-    return matches.length === 1 ? matches[0] : undefined;
-}
 
 function exprUsesQuantifiers(expr: Expression): boolean {
     let found = false;
@@ -517,7 +507,7 @@ async function checkSingleInvariant(
     }
 
     const solver = new ctx.Solver();
-    solver.set("timeout", TIMEOUT_MS);
+    solver.set("timeout", CONTRACT_SOLVER_TIMEOUT_MS);
 
     for (const fact of enclosingFacts) {
         try {
@@ -606,12 +596,12 @@ export async function verifyRecordInvariants(module: EdictModule): Promise<Struc
             let outcome: InvariantCheckOutcome;
 
             if (needsZ3Direct) {
-                if (!z3Ctx) z3Ctx = (await getZ3()) as unknown as SolverContext;
+                if (!z3Ctx) z3Ctx = await getZ3();
                 outcome = await checkSingleInvariant(z3Ctx, false, site, inv, module);
             } else {
                 outcome = await checkSingleInvariant(soundCtx, true, site, inv, module);
                 if (outcome.status === "unknown") {
-                    if (!z3Ctx) z3Ctx = (await getZ3()) as unknown as SolverContext;
+                    if (!z3Ctx) z3Ctx = await getZ3();
                     outcome = await checkSingleInvariant(z3Ctx, false, site, inv, module);
                 }
             }
@@ -636,7 +626,7 @@ export async function verifyRecordInvariants(module: EdictModule): Promise<Struc
                             site.recExpr.id,
                             inv.id,
                             site.enclosingName,
-                            TIMEOUT_MS,
+                            CONTRACT_SOLVER_TIMEOUT_MS,
                         ),
                     );
                     break;

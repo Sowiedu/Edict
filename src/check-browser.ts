@@ -5,8 +5,8 @@
 // Same as check() but without contract verification (phase 4), which requires
 // Node.js worker threads and Z3.
 
-import type { StructuredError, AnalysisDiagnostic } from "./errors/structured-errors.js";
-import { validate } from "./validator/validate.js";
+import type { StructuredError, AnalysisDiagnostic, VerificationCoverage } from "./errors/structured-errors.js";
+import { validateNormalized } from "./validator/validate.js";
 import { resolve } from "./resolver/resolve.js";
 import { typeCheck, type TypedModuleInfo } from "./checker/check.js";
 import { complexityCheck } from "./checker/complexity.js";
@@ -58,8 +58,8 @@ export function checkBrowser(ast: unknown): CheckBrowserResult {
         return { ok: false, errors: migrated.errors, module: null, typeInfo: null, diagnostics: [] };
     }
 
-    // Phase 1 — Structural validation
-    const validation = validate(migrated.ast);
+    // Phase 1 — Structural validation (already expanded & migrated above)
+    const validation = validateNormalized(migrated.ast);
     if (!validation.ok) {
         return { ok: false, errors: validation.errors, module: null, typeInfo: null, diagnostics: [] };
     }
@@ -91,4 +91,49 @@ export function checkBrowser(ast: unknown): CheckBrowserResult {
     }
 
     return { ok: true, errors: [], module, typeInfo, diagnostics: effectResult.diagnostics };
+}
+
+/**
+ * Compute verification coverage summary from a checked module and its
+ * effect/contract diagnostics.
+ *
+ * Shared across `check()`, `checkBrowserFull()`, and `incrementalCheck()`.
+ */
+export function computeVerificationCoverage(
+    module: EdictModule,
+    effectDiagnostics: readonly AnalysisDiagnostic[],
+    contractDiagnostics: readonly AnalysisDiagnostic[],
+): VerificationCoverage {
+    const fnCount = module.definitions.filter(d => d.kind === "fn").length;
+    const effectSkipped = new Set(
+        effectDiagnostics.map(d => d.functionName),
+    ).size;
+    const fnsWithContractsSet = new Set(
+        module.definitions
+            .filter(d => d.kind === "fn" && d.contracts.length > 0)
+            .map(d => d.name),
+    );
+    const fnsWithContracts = fnsWithContractsSet.size;
+    const contractSkipped = new Set(
+        contractDiagnostics
+            .filter(
+                d =>
+                    d.diagnostic === "contract_skipped_unsupported_params" &&
+                    fnsWithContractsSet.has(d.functionName),
+            )
+            .map(d => d.functionName),
+    ).size;
+
+    return {
+        effects: {
+            checked: fnCount - effectSkipped,
+            skipped: effectSkipped,
+            total: fnCount,
+        },
+        contracts: {
+            proven: fnsWithContracts - contractSkipped,
+            skipped: contractSkipped,
+            total: fnsWithContracts,
+        },
+    };
 }

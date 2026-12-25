@@ -16,6 +16,7 @@ import type { EdictModule, FunctionDef, Contract, Expression, EnumDef, Param } f
 import type { StructuredError } from "../errors/structured-errors.js";
 import {
     contractFailure,
+    contractVerificationUnsupported,
     verificationTimeout,
     undecidablePredicate,
     preconditionNotMet,
@@ -28,6 +29,7 @@ import { walkExpression } from "../ast/walk.js";
 import {
     createParamVariables,
     findEnumDef,
+    findUniqueEnumForVariant,
     resolveParamType,
     translateExpr,
     translateExprList,
@@ -35,10 +37,9 @@ import {
 } from "./translate.js";
 import { translateSemanticAssertion } from "./translate-semantic.js";
 import { computeVerificationHash } from "./hash.js";
-import type { SolverContext, SmtModel } from "./solver-context.js";
+import { CONTRACT_SOLVER_TIMEOUT_MS, type SolverContext, type SmtModel } from "./solver-context.js";
 import { Worker } from "node:worker_threads";
 
-const TIMEOUT_MS = 5000;
 const WORKER_TIMEOUT_MS = 30_000;
 
 /**
@@ -59,6 +60,8 @@ export interface ContractVerifyOptions {
      * that need to avoid worker overhead or test verification logic directly.
      */
     useWorker?: boolean;
+    /** Optional worker request timeout override in milliseconds (default: 30_000). */
+    workerTimeoutMs?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -214,7 +217,7 @@ export async function contractVerify(
     if (z3FallbackWork.length > 0) {
         let freshResults: VerifyFunctionResult;
         if (useWorker) {
-            freshResults = await verifyInWorker(module, z3FallbackWork);
+            freshResults = await verifyInWorker(module, z3FallbackWork, options.workerTimeoutMs);
         } else {
             freshResults = await verifyDirect(module, z3FallbackWork);
         }
@@ -222,19 +225,27 @@ export async function contractVerify(
         errors.push(...freshResults.errors);
         diagnostics.push(...freshResults.diagnostics);
 
-        for (const work of z3FallbackWork) {
-            const fnName = work.fn.name;
-            const fnErrors = freshResults.errors.filter(e => {
-                const rec = e as unknown as Record<string, unknown>;
-                if ("functionName" in rec && rec.functionName === fnName) return true;
-                if ("callerName" in rec && rec.callerName === fnName) return true;
-                return false;
-            });
-            const fnDiags = freshResults.diagnostics.filter(d =>
-                d.functionName === fnName,
-            );
-            if (fnErrors.length === 0) {
-                verificationCache.set(work.hash, { errors: [], diagnostics: [...fnDiags] });
+        // Never cache any work item when a worker-level failure/timeout occurred
+        const hasWorkerError = freshResults.errors.some(
+            e =>
+                ("functionName" in e && e.functionName === "<worker>") ||
+                ("nodeId" in e && e.nodeId === "worker"),
+        );
+
+        if (!hasWorkerError) {
+            for (const work of z3FallbackWork) {
+                const fnName = work.fn.name;
+                const fnErrors = freshResults.errors.filter(e => {
+                    if ("functionName" in e && e.functionName === fnName) return true;
+                    if ("callerName" in e && e.callerName === fnName) return true;
+                    return false;
+                });
+                const fnDiags = freshResults.diagnostics.filter(d =>
+                    d.functionName === fnName,
+                );
+                if (fnErrors.length === 0) {
+                    verificationCache.set(work.hash, { errors: [], diagnostics: [...fnDiags] });
+                }
             }
         }
     }
@@ -283,6 +294,7 @@ async function verifyDirect(
 // so Node exits cleanly). Recreated automatically if a request times out or crashes.
 
 interface PendingWorkerReq {
+    worker: Worker;
     resolve: (result: VerifyFunctionResult) => void;
     timer: ReturnType<typeof setTimeout>;
 }
@@ -338,28 +350,42 @@ function getPersistentWorker(): Worker {
     worker.on("message", (msg: { id?: number; type: string; data?: VerifyFunctionResult; message?: string }) => {
         if (msg.id === undefined) return;
         const req = pendingWorkerReqs.get(msg.id);
-        if (!req) return;
+        if (!req || req.worker !== worker) return;
         pendingWorkerReqs.delete(msg.id);
         clearTimeout(req.timer);
-        if (pendingWorkerReqs.size === 0) worker.unref();
+        if (![...pendingWorkerReqs.values()].some(r => r.worker === worker)) {
+            worker.unref();
+        }
         if (msg.type === "result" && msg.data) {
             req.resolve(msg.data);
         } else {
-            req.resolve({ errors: [], diagnostics: [] });
+            const reason = msg.message ? `worker_error: ${msg.message}` : "worker_error";
+            req.resolve({
+                errors: [contractVerificationUnsupported("worker", "worker", "<worker>", reason)],
+                diagnostics: [],
+            });
         }
     });
 
-    const failAllPending = () => {
+    const failAllPending = (reason: string) => {
         if (persistentWorker === worker) persistentWorker = null;
         for (const [id, req] of pendingWorkerReqs) {
+            if (req.worker !== worker) continue;
             pendingWorkerReqs.delete(id);
             clearTimeout(req.timer);
-            req.resolve({ errors: [], diagnostics: [] });
+            req.resolve({
+                errors: [contractVerificationUnsupported("worker", "worker", "<worker>", reason)],
+                diagnostics: [],
+            });
         }
     };
 
-    worker.on("error", failAllPending);
-    worker.on("exit", failAllPending);
+    worker.on("error", (err: Error) => {
+        failAllPending(`worker_error: ${err.message}`);
+    });
+    worker.on("exit", (code: number) => {
+        failAllPending(`worker_exit:${code}`);
+    });
 
     persistentWorker = worker;
     return worker;
@@ -372,6 +398,7 @@ function getPersistentWorker(): Worker {
 async function verifyInWorker(
     module: EdictModule,
     uncachedWork: { fn: FunctionDef; hash: string; phase: "post" | "callsite" }[],
+    workerTimeoutMs: number = WORKER_TIMEOUT_MS,
 ): Promise<VerifyFunctionResult> {
     const workItems = uncachedWork.map(w => ({
         fnName: w.fn.name,
@@ -387,13 +414,30 @@ async function verifyInWorker(
             pendingWorkerReqs.delete(id);
             dropPersistentWorker();
             resolve({
-                errors: [verificationTimeout("worker", "worker", "<worker>", WORKER_TIMEOUT_MS)],
+                errors: [verificationTimeout("worker", "worker", "<worker>", workerTimeoutMs)],
                 diagnostics: [],
             });
-        }, WORKER_TIMEOUT_MS);
+        }, workerTimeoutMs);
 
-        pendingWorkerReqs.set(id, { resolve, timer });
-        worker.postMessage({ id, module, workItems });
+        pendingWorkerReqs.set(id, { worker, resolve, timer });
+        try {
+            worker.postMessage({ id, module, workItems });
+        } catch (err) {
+            pendingWorkerReqs.delete(id);
+            clearTimeout(timer);
+            if (![...pendingWorkerReqs.values()].some(r => r.worker === worker)) {
+                worker.unref();
+            }
+            resolve({
+                errors: [contractVerificationUnsupported(
+                    "worker",
+                    "worker",
+                    "<worker>",
+                    `worker_post_error: ${err instanceof Error ? err.message : String(err)}`,
+                )],
+                diagnostics: [],
+            });
+        }
     });
 }
 
@@ -871,7 +915,7 @@ export async function verifyFunction(
 
         // Create a fresh solver for each postcondition
         const solver = new ctx.Solver();
-        solver.set("timeout", TIMEOUT_MS);
+        solver.set("timeout", CONTRACT_SOLVER_TIMEOUT_MS);
 
         // Assert implicit parameter constraints (enum tag bounds, string_length >= 0)
         if (tctx.paramConstraints) {
@@ -892,7 +936,7 @@ export async function verifyFunction(
 
         // Assert negation of postcondition (must be Bool sort)
         try {
-            solver.add(ctx.Not(z3Post as unknown as ReturnType<SolverContext["Bool"]["val"]>));
+            solver.add(ctx.Not(z3Post));
         } catch {
             errors.push(undecidablePredicate(fn.id, post.id, fn.name, "non_boolean_postcondition"));
             continue;
@@ -906,7 +950,7 @@ export async function verifyFunction(
             const counterexample = extractCounterexample(model, fn.params, tctx);
             errors.push(contractFailure(fn.id, post.id, fn.name, "post", counterexample, post.semantic?.assertion));
         } else if (result === "unknown") {
-            errors.push(verificationTimeout(fn.id, post.id, fn.name, TIMEOUT_MS));
+            errors.push(verificationTimeout(fn.id, post.id, fn.name, CONTRACT_SOLVER_TIMEOUT_MS));
         }
     }
 
@@ -927,19 +971,6 @@ interface CallSiteInfo {
     pathConditions: Expression[];
     /** In-scope let bindings active at this call site (in declaration order) */
     letBindings: { name: string; value: Expression }[];
-}
-
-/**
- * Find the unique EnumDef containing a unit variant name, if unambiguous.
- */
-function findUniqueEnumForVariant(module: EdictModule | undefined, variantName: string): EnumDef | undefined {
-    if (!module) return undefined;
-    const matches = module.definitions.filter(
-        (d): d is EnumDef =>
-            d.kind === "enum" &&
-            d.variants.some(v => v.name === variantName && v.fields.length === 0),
-    );
-    return matches.length === 1 ? matches[0] : undefined;
 }
 
 /**
@@ -1324,7 +1355,7 @@ export async function verifyCallSitePreconditions(
 
     for (const { site, pre, z3Pre, z3PathConds } of checks) {
         const solver = new ctx.Solver();
-        solver.set("timeout", TIMEOUT_MS);
+        solver.set("timeout", CONTRACT_SOLVER_TIMEOUT_MS);
 
         // Assert implicit caller parameter constraints (enum tag bounds, string_length >= 0)
         if (tctx.paramConstraints) {
@@ -1335,15 +1366,16 @@ export async function verifyCallSitePreconditions(
 
         for (const z3PathCond of z3PathConds) {
             try {
-                solver.add(z3PathCond as unknown as ReturnType<SolverContext["Bool"]["val"]>);
+                solver.add(z3PathCond);
             } catch {
                 // Non-boolean path condition — skip
             }
         }
 
         try {
-            solver.add(ctx.Not(z3Pre as unknown as ReturnType<SolverContext["Bool"]["val"]>));
+            solver.add(ctx.Not(z3Pre));
         } catch {
+            errors.push(undecidablePredicate(site.callSiteId, pre.id, callerFn.name, "non_boolean_precondition"));
             continue;
         }
 
@@ -1362,7 +1394,7 @@ export async function verifyCallSitePreconditions(
             ));
         } else if (result === "unknown") {
             errors.push(verificationTimeout(
-                callerFn.id, pre.id, callerFn.name, TIMEOUT_MS,
+                callerFn.id, pre.id, callerFn.name, CONTRACT_SOLVER_TIMEOUT_MS,
             ));
         }
     }
@@ -1460,7 +1492,7 @@ function verifyFunctionSync(
         }
 
         const solver = new ctx.Solver();
-        solver.set("timeout", TIMEOUT_MS);
+        solver.set("timeout", CONTRACT_SOLVER_TIMEOUT_MS);
 
         if (tctx.paramConstraints) {
             for (const pc of tctx.paramConstraints) solver.add(pc);
@@ -1469,7 +1501,7 @@ function verifyFunctionSync(
         if (resultBinding !== null) solver.add(resultBinding);
 
         try {
-            solver.add(ctx.Not(z3Post as unknown as ReturnType<SolverContext["Bool"]["val"]>));
+            solver.add(ctx.Not(z3Post));
         } catch {
             errors.push(undecidablePredicate(fn.id, post.id, fn.name, "non_boolean_postcondition"));
             continue;
@@ -1482,7 +1514,7 @@ function verifyFunctionSync(
             const counterexample = extractCounterexample(model, fn.params, tctx);
             errors.push(contractFailure(fn.id, post.id, fn.name, "post", counterexample, post.semantic?.assertion));
         } else if (result === "unknown") {
-            errors.push(verificationTimeout(fn.id, post.id, fn.name, TIMEOUT_MS));
+            errors.push(verificationTimeout(fn.id, post.id, fn.name, CONTRACT_SOLVER_TIMEOUT_MS));
         }
     }
 
@@ -1508,7 +1540,7 @@ function verifyCallSitePreconditionsSync(
 
     for (const { site, pre, z3Pre, z3PathConds } of checks) {
         const solver = new ctx.Solver();
-        solver.set("timeout", TIMEOUT_MS);
+        solver.set("timeout", CONTRACT_SOLVER_TIMEOUT_MS);
 
         if (tctx.paramConstraints) {
             for (const pc of tctx.paramConstraints) solver.add(pc);
@@ -1517,13 +1549,14 @@ function verifyCallSitePreconditionsSync(
 
         for (const z3PathCond of z3PathConds) {
             try {
-                solver.add(z3PathCond as unknown as ReturnType<SolverContext["Bool"]["val"]>);
+                solver.add(z3PathCond);
             } catch { /* Non-boolean path condition — skip */ }
         }
 
         try {
-            solver.add(ctx.Not(z3Pre as unknown as ReturnType<SolverContext["Bool"]["val"]>));
+            solver.add(ctx.Not(z3Pre));
         } catch {
+            errors.push(undecidablePredicate(site.callSiteId, pre.id, callerFn.name, "non_boolean_precondition"));
             continue;
         }
 
@@ -1538,7 +1571,7 @@ function verifyCallSitePreconditionsSync(
             ));
         } else if (result === "unknown") {
             errors.push(verificationTimeout(
-                callerFn.id, pre.id, callerFn.name, TIMEOUT_MS,
+                callerFn.id, pre.id, callerFn.name, CONTRACT_SOLVER_TIMEOUT_MS,
             ));
         }
     }

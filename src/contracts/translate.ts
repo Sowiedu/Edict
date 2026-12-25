@@ -49,6 +49,20 @@ export function findEnumDef(module: EdictModule | undefined, name: string): Enum
     );
 }
 
+/** Find the unique EnumDef containing a unit variant name, if unambiguous. */
+export function findUniqueEnumForVariant(
+    module: EdictModule | undefined,
+    variantName: string,
+): EnumDef | undefined {
+    if (!module) return undefined;
+    const matches = module.definitions.filter(
+        (d): d is EnumDef =>
+            d.kind === "enum" &&
+            d.variants.some(v => v.name === variantName && v.fields.length === 0),
+    );
+    return matches.length === 1 ? matches[0] : undefined;
+}
+
 /** Unwrap top-level TypeDef aliases with cycle protection. */
 export function resolveParamType(
     type: TypeExpr | undefined,
