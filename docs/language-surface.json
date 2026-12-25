@@ -179,6 +179,7 @@
     "randomInt": "Bounded PRNG integer (Go math/rand / Python random.randint)",
     "randomUuid": "RFC 4122 UUID v4 generator (Web Crypto randomUUID / Node crypto)",
     "readFile": "Read UTF-8 file contents (POSIX / Node fs.readFileSync / Rust std::fs)",
+    "regexCaptures": "Regular expression first-match capture group extraction returning [full, g1, ...] (Rust regex::Regex::captures, Go regexp.FindStringSubmatch)",
     "regexMatch": "Regular expression match extraction (ECMA-262 / POSIX / Rust regex)",
     "regexReplace": "Regular expression replacement (ECMA-262 / Rust regex)",
     "regexTest": "Regular expression boolean test (ECMA-262 RegExp.test / Rust is_match)",
