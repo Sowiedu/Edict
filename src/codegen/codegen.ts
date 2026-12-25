@@ -339,11 +339,39 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
             );
         }
 
-        // Export the "main" function if it exists
-        const mainFn = irModule.functions.find(f => f.name === "main");
-        if (mainFn) {
-            mod.addFunctionExport("main", "main");
+        // Export "main" (if present) and any function marked with `export: true`
+        // via thin __env-free trampoline wrappers so host callers never see the
+        // internal closure environment pointer at param 0.
+        const exportedNames = new Set<string>();
+        for (const irFn of irModule.functions) {
+            if (irFn.name !== "main" && irFn.export !== true) continue;
+            if (exportedNames.has(irFn.name)) continue;
+            exportedNames.add(irFn.name);
+
+            const userParamTypes = irFn.params.map(p => edictTypeToWasm(p.resolvedType));
+            const wrapperParamType = userParamTypes.length > 0
+                ? binaryen.createType(userParamTypes)
+                : binaryen.none;
+            const returnType = irFn.body.length === 0
+                ? binaryen.none
+                : edictTypeToWasm(irFn.resolvedReturnType);
+            const callArgs: binaryen.ExpressionRef[] = [
+                mod.i32.const(0),
+                ...userParamTypes.map((wt, i) => mod.local.get(i, wt)),
+            ];
+            const wrapperName = `__export_${irFn.name}`;
+            mod.addFunction(
+                wrapperName,
+                wrapperParamType,
+                returnType,
+                [],
+                mod.call(irFn.name, callArgs, returnType),
+            );
+            mod.addFunctionExport(wrapperName, irFn.name);
         }
+
+        // Export bump allocator and heap management helpers for host callers
+        mod.addFunctionExport("__alloc", "__alloc");
 
         // Export getter/setter functions for globals needed by host builtins
         mod.addFunction(

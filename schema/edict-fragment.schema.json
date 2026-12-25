@@ -211,6 +211,10 @@
           "description": "Structured blame / provenance annotation.\nTracks which agent produced a module or function, when, and with what confidence.",
           "$ref": "#/definitions/BlameAnnotation"
         },
+        "export": {
+          "description": "Whether this function is exported from the compiled WASM module.",
+          "type": "boolean"
+        },
         "body": {
           "type": "array",
           "items": {

@@ -278,6 +278,7 @@ function lowerFunction(fn: FunctionDef, ctx: LoweringContext): IRFunction {
         body,
         closureEnv: [],
         isLambda: false,
+        ...(fn.export !== undefined ? { export: fn.export } : {}),
     };
 }
 
