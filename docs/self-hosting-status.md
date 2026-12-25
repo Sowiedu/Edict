@@ -2,7 +2,7 @@
 
 > Definitive status of WASM self-hosting: what works, what's shipped, and remaining limitations.
 
-**Date**: 2026-03-19
+**Date**: 2026-12-25
 **Parent issue**: [#81](https://github.com/Sowiedu/Edict/issues/81)
 **Related**: [#134](https://github.com/Sowiedu/Edict/issues/134) (feasibility study), [#156](https://github.com/Sowiedu/Edict/issues/156) (check-only PoC), [#198](https://github.com/Sowiedu/Edict/issues/198) (binaryen replacement), [#200](https://github.com/Sowiedu/Edict/issues/200) (packaging), [#205](https://github.com/Sowiedu/Edict/issues/205)–[#208](https://github.com/Sowiedu/Edict/issues/208) (custom QF-LIA solver)
 
@@ -12,25 +12,25 @@
 
 **Edict is now truly self-hosted in two ways:**
 
-1. **Edict compiling Edict (v2 optimizing fixed-point bootstrap):** [`bootstrap/compiler.edict.json`](../bootstrap/compiler.edict.json) is a full-parity, optimizing Edict compiler written in pure functional Edict JSON AST (141 definitions, ~17.7k AST nodes, 944 KB). Stage 0 (TypeScript) compiles it to `stage1.wasm` (59.5 KB); `stage1.wasm` compiles itself to `stage2.wasm` (54.7 KB); `stage2.wasm` compiles itself to `stage3.wasm` (54.7 KB), reaching a **bit-for-bit identical fixed point (`stage2 === stage3`)** that is **8.1% smaller** and **1.66x faster** than Stage 0 TypeScript (35.2 ms vs 58.4 ms warmed on Apple Silicon, ~502k AST nodes/sec) with **40/40 (100%) example parity**. Highlights:
+1. **Edict compiling Edict (v3 full-checking fixed-point bootstrap):** [`bootstrap/compiler.edict.json`](../bootstrap/compiler.edict.json) is a self-hosted Edict compiler written in pure functional Edict JSON AST (218 definitions, 20,786 AST nodes, 1,473 KB). Stage 0 (TypeScript) compiles it to `stage1.wasm` (94,938 B); `stage1.wasm` compiles itself to `stage2.wasm` (87,695 B); `stage2.wasm` compiles itself to `stage3.wasm` (87,695 B), reaching a **bit-for-bit identical fixed point (`stage2 === stage3`)** that is **7.6% smaller** than Stage 0 with **40/40 (100%) example parity**, **37/37 (100%) error-recovery corpus parity** (matching TypeScript error types across schema, resolver, type, complexity, effect, approval, and contract checks), and **0 disagreements** on differential fuzzing. With full checking enabled in both compilers, Stage 2 self-compiles in **117.3 ms** vs Stage 0 TypeScript in **43.4 ms** (warmed on Apple Silicon; Stage 0 remains the default compiler for users). Highlights:
    - **Auto-derived O(1) builtin metadata table** generated directly from `ALL_BUILTINS` (zero drift)
-   - **Full language parity (40/40 examples):** closures with free-variable capture analysis, uniform `__env` ABI + `call_indirect` + Table/Element sections, all 5 WASM-native HOF builtins (`array_map`, `array_filter`, `array_reduce`, `array_find`, `array_sort`) emitted on demand, `Int64`, `Float`, multi-module arrays, and typed/inferred external imports
-   - **Pure-Edict static analysis & diagnostics:** duplicate-ID validation, pure-Edict Levenshtein edit-distance suggestions (`undefined_reference`), O(V+E) transitive call-graph effect checking (`effect_violation`), and built-in QF-LIA interval/bound contract verification with concrete counterexamples (`contract_failure`)
+   - **Full language parity (40/40 examples):** closures with free-variable capture analysis, uniform `__env` ABI + `call_indirect` + Table/Element sections, all 5 WASM-native HOF builtins (`array_map`, `array_filter`, `array_reduce`, `array_find`, `array_sort`) and 12 WASM-native array/string builtins emitted on demand, `Int64`, `Float`, multi-module arrays, and typed/inferred external imports
+   - **Pure-Edict static analysis & diagnostics (37/37 corpus parity):** schema & duplicate-ID validation (`unsupported_schema_version`, `unknown_node_kind`, `missing_field`, `invalid_field_type`, `invalid_effect`, `conflicting_effects`, `invalid_operator`, `invalid_basic_type_name`, `duplicate_definition`), name resolution with pure-Edict Levenshtein suggestions (`undefined_reference`), bidirectional type checking (`type_mismatch`, `unit_mismatch`, `arity_mismatch`, `not_a_function`, record/enum/tool checks), complexity budgets, multi-effect & approval propagation (`effect_in_pure`, `effect_violation`, `approval_propagation_missing`), and contract/precondition verification (`contract_failure`, `precondition_not_met`)
    - **Optimizing WASM codegen:** reachability DCE tree-shaking from `main`, constant folding, algebraic identities, strength reduction (`*2`/`*4`/`*8` -> `i32.shl`), constant-condition dead-branch elimination, automatic self-TCO, geometric 2x `memory.grow` (`__alloc`), and value-based `__string_eq`
-   - **High-performance runtime builtins:** 32-way persistent HAMT maps (`map_*`), cached WASM linear-memory views + ASCII fast-path string interning, persistent O(1) byte ropes (`bytes_*`), zero-allocation JSON handle traversal (`json_*`), and bitwise/char helpers
+   - **High-performance runtime builtins:** WASM-native growable arrays & strings with COW linear reuse (1M array pushes in 1.78 ms vs JS 3.79 ms; 1M string appends in 3.65 ms vs JS 6.42 ms), 32-way persistent HAMT maps (`map_*`), cached WASM linear-memory views + ASCII fast-path string interning, persistent O(1) byte ropes (`bytes_*`), zero-allocation JSON handle traversal (`json_*`), and bitwise/char helpers
 2. **TypeScript compiler inside QuickJS-WASM:** The full TypeScript pipeline (phases 1–6) also runs inside a QuickJS sandbox via `EdictQuickJS.compileAndRun()`.
 
 This was achieved through three key innovations:
 1. **Pure-JS WASM encoder** (#198) — replaced binaryen, enabling WASM codegen without `WebAssembly` API
-2. **Built-in QF-LIA solver** (#205–#208) — replaced Z3 for quantifier-free linear arithmetic contracts
-3. **Pure-JS WASM interpreter** — stack-based MVP interpreter enabling WASM execution without the `WebAssembly` API
+2. **Sound built-in Tier 1 SMT solver** — handles linear arithmetic, boolean logic, ITEs, and interval/sign proofs in ~0.3 ms uncached before falling back to Z3 for quantifiers/arrays
+3. **Pure-JS WASM interpreter** — stack-based MVP + bulk-memory (`memory.copy`) interpreter enabling WASM execution without the `WebAssembly` API
 
 The `EdictQuickJS` class provides three modes:
-- **Check-only** (phases 1–3): schema validation, name resolution, type checking, effect checking at **3.7x slowdown** vs native Node.js, in a **365.7 KB** bundle.
-- **Full compile** (phases 1–5): check + WASM codegen + contract verification (QF-LIA) in a **925 KB** bundle.
+- **Check-only** (phases 1–3): schema validation, name resolution, type checking, effect checking in a **410.6 KB** bundle.
+- **Full compile** (phases 1–5): check + WASM codegen + contract verification in a **1.1 MB** bundle.
 - **Compile and run** (phases 1–6): full self-hosting loop — JSON AST → check → compile → execute, all inside QuickJS.
 
-Available as `edict-lang/quickjs` sub-export (#200). 2675 tests across 136 files.
+Available as `edict-lang/quickjs` sub-export (#200).
 
 ---
 
@@ -61,6 +61,7 @@ Programs compiled and executed entirely inside QuickJS-WASM via `compileAndRun()
 | fibonacci.edict.json | `main()` → 55 | 55 | ✅ |
 | hello.edict.json | prints "Hello, World!" | output captured | ✅ |
 | constants.edict.json | `main()` → 85 | 85 | ✅ |
+| closures.edict.json | `main()` → 11 | 11 (WASM-native arrays) | ✅ |
 
 ---
 
@@ -68,10 +69,10 @@ Programs compiled and executed entirely inside QuickJS-WASM via `compileAndRun()
 
 | Bundle | Format | Size | Contents |
 |--------|--------|------|----------|
-| **Check-only** | IIFE | **365.7 KB** | Phases 1–3: validate, resolve, typeCheck, effectCheck, lint, patch, compose |
-| **Full (compile + run)** | IIFE | **925 KB** | Phases 1–6: check + WASM codegen + QF-LIA contract verification + WASM interpreter |
-| Browser check-only | ESM | 340.5 KB | Same scope as IIFE check bundle |
-| Browser full | ESM | 811.4 KB | Full pipeline with WASM encoder |
+| **Check-only** | IIFE | **410.6 KB** | Phases 1–3: validate, resolve, typeCheck, effectCheck, lint, patch, compose |
+| **Full (compile + run)** | IIFE | **1.1 MB** | Phases 1–6: check + WASM codegen + contract verification + WASM interpreter |
+| Browser check-only | ESM | 383.0 KB | Same scope as IIFE check bundle |
+| Browser full | ESM | 1.0 MB | Full pipeline with WASM encoder |
 
 The IIFE bundles are built by `scripts/build-quickjs-bundle.ts`. Node.js modules are shimmed to empty stubs via esbuild. Z3 is excluded entirely.
 
@@ -139,7 +140,7 @@ QuickJS doesn't support `import`/`export`. Solved by using IIFE format bundles v
 
 ### Interpreter Host Builtins
 
-The WASM interpreter provides a minimal set of host builtins (`print`, `println`, basic arithmetic). Programs using advanced builtins (e.g., `array_map`, `array_get`, `array_filter`) will receive an `unimplemented host builtin` error. This can be extended by adding more builtins to the interpreter's host import set.
+The WASM interpreter provides a minimal set of host builtins (`print`, `println`, basic arithmetic), while array and string builtins now compile directly into WASM (so `closures.edict.json` and array/string programs execute natively inside QuickJS). Programs using host-only builtins (e.g., `sha256`, `http_get`) will receive an `unimplemented host builtin` error.
 
 ### Contract Verification Scope
 
