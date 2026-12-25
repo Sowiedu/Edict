@@ -611,3 +611,147 @@ describe("E2E — ASTs with zero manual IDs", () => {
         expect(res.ok).toBe(true);
     });
 });
+
+// =============================================================================
+// Compact bare child nodes (compact keys without `k` inside known parent fields)
+// =============================================================================
+
+describe("compact bare child nodes with compact keys", () => {
+    it("expands bare enum variants using compact key 'n' into valid VariantDef with auto-ID", () => {
+        const compactEnum = {
+            k: "en",
+            n: "St",
+            vs: [
+                { n: "Ok" },
+                { n: "Err", fs: [{ n: "msg", t: { k: "b", n: "String" } }] },
+            ],
+        };
+
+        const expanded = expandCompact(compactEnum) as Record<string, unknown>;
+        expect(expanded.kind).toBe("enum");
+        expect(expanded.name).toBe("St");
+        const variants = expanded.variants as Record<string, unknown>[];
+        expect(variants).toHaveLength(2);
+        expect(variants[0]).toMatchObject({ kind: "variant", name: "Ok", fields: [] });
+        expect(variants[0]!.id).toMatch(/^auto-variant-/);
+        expect(variants[1]).toMatchObject({ kind: "variant", name: "Err" });
+        expect(variants[1]!.id).toMatch(/^auto-variant-/);
+        const errFields = variants[1]!.fields as Record<string, unknown>[];
+        expect(errFields[0]).toMatchObject({
+            kind: "field",
+            name: "msg",
+            type: { kind: "basic", name: "String" },
+        });
+        expect(errFields[0]!.id).toMatch(/^auto-field-/);
+    });
+
+    it("expands bare record fields, field_init, params, arms, and contracts end-to-end through check + compile + run", async () => {
+        const compactMod = {
+            k: "mod",
+            n: "bare_compact_e2e",
+            ds: [
+                {
+                    k: "rec",
+                    n: "Pair",
+                    fs: [
+                        { n: "a", t: { k: "b", n: "Int" } },
+                        { n: "b", t: { k: "b", n: "Int" } },
+                    ],
+                },
+                {
+                    k: "en",
+                    n: "St",
+                    vs: [{ n: "Ok" }, { n: "Fail" }],
+                },
+                {
+                    k: "fn",
+                    n: "score",
+                    ps: [
+                        { n: "p", t: { k: "n", n: "Pair" } },
+                        { n: "s", t: { k: "n", n: "St" } },
+                    ],
+                    fx: ["pure"],
+                    rt: { k: "b", n: "Int" },
+                    b: [
+                        {
+                            k: "m",
+                            tg: { k: "id", n: "s" },
+                            am: [
+                                {
+                                    pt: { k: "ct", n: "Ok", fs: [] },
+                                    b: [
+                                        {
+                                            k: "bin",
+                                            op: "+",
+                                            l: { k: "acc", tg: { k: "id", n: "p" }, fd: "a" },
+                                            r: { k: "acc", tg: { k: "id", n: "p" }, fd: "b" },
+                                        },
+                                    ],
+                                },
+                                {
+                                    b: [{ k: "lit", v: 0 }],
+                                },
+                            ],
+                        },
+                    ],
+                },
+                {
+                    k: "fn",
+                    n: "main",
+                    fx: ["pure"],
+                    rt: { k: "b", n: "Int" },
+                    b: [
+                        {
+                            k: "c",
+                            fn: { k: "id", n: "score" },
+                            as: [
+                                {
+                                    k: "rexp",
+                                    n: "Pair",
+                                    fs: [
+                                        { n: "a", v: { k: "lit", v: 19 } },
+                                        { n: "b", v: { k: "lit", v: 23 } },
+                                    ],
+                                },
+                                { k: "ec", en: "St", vr: "Ok" },
+                            ],
+                        },
+                    ],
+                },
+            ],
+        };
+
+        const checked = await check(compactMod);
+        expect(checked.errors).toEqual([]);
+        expect(checked.ok).toBe(true);
+
+        const compiled = compile(checked.module!, {
+            backend: "typescript",
+            typeInfo: checked.typeInfo,
+        });
+        expect(compiled.ok).toBe(true);
+        if (compiled.ok) {
+            const ran = await runDirect(compiled.wasm);
+            expect(ran.exitCode).toBe(0);
+            expect(ran.returnValue).toBe(42);
+        }
+    });
+
+    it("expands compact 'cd' key inside bare contract objects under 'ct'", () => {
+        const compactFn = {
+            k: "fn",
+            n: "f",
+            ps: [{ n: "x", t: { k: "b", n: "Int" } }],
+            fx: ["pure"],
+            rt: { k: "b", n: "Int" },
+            ct: [
+                { cd: { k: "bin", op: ">", l: { k: "id", n: "x" }, r: { k: "lit", v: 0 } } },
+            ],
+            b: [{ k: "id", n: "x" }],
+        };
+        const expanded = expandCompact(compactFn) as Record<string, unknown>;
+        const contracts = expanded.contracts as Record<string, unknown>[];
+        expect(contracts[0]).toHaveProperty("condition");
+        expect((contracts[0]!.condition as Record<string, unknown>).kind).toBe("binop");
+    });
+});

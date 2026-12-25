@@ -380,7 +380,7 @@ function lowerExpr(
 ): IRExpr {
     switch (expr.kind) {
         case "literal":
-            return lowerLiteral(expr);
+            return lowerLiteral(expr, ctx);
 
         case "ident":
             return lowerIdent(expr, ctx, scope);
@@ -447,10 +447,13 @@ function lowerExpr(
 
 function lowerLiteral(
     expr: Expression & { kind: "literal" },
+    ctx: LoweringContext,
 ): IRExpr {
     let resolvedType: TypeExpr;
     if (expr.type) {
         resolvedType = expr.type;
+    } else if (ctx.typeInfo.inferredLiteralTypes?.has(expr.id)) {
+        resolvedType = ctx.typeInfo.inferredLiteralTypes.get(expr.id)!;
     } else if (typeof expr.value === "boolean") {
         resolvedType = BOOL_TYPE;
     } else if (typeof expr.value === "string") {
@@ -973,6 +976,8 @@ function resolveExprType(
     switch (expr.kind) {
         case "literal": {
             if (expr.type) return expr.type;
+            const inferred = ctx.typeInfo.inferredLiteralTypes?.get(expr.id);
+            if (inferred) return inferred;
             if (typeof expr.value === "boolean") return BOOL_TYPE;
             if (typeof expr.value === "string") return STRING_TYPE;
             if (typeof expr.value === "number") {

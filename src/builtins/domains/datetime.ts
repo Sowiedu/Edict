@@ -38,6 +38,81 @@ function formatUtcShortDate(epochMs: bigint): string {
     return `${SHORT_MONTHS[d.getUTCMonth()]!} ${d.getUTCDate()}`;
 }
 
+const TZ_FORMATTER_CACHE = new Map<string, Intl.DateTimeFormat>();
+
+function getTzFormatter(timeZone: string): Intl.DateTimeFormat {
+    const cached = TZ_FORMATTER_CACHE.get(timeZone);
+    if (cached) return cached;
+    try {
+        const fmt = new Intl.DateTimeFormat("en-US", {
+            timeZone,
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+            hourCycle: "h23",
+        });
+        if (TZ_FORMATTER_CACHE.size < 64) {
+            TZ_FORMATTER_CACHE.set(timeZone, fmt);
+        }
+        return fmt;
+    } catch {
+        if (timeZone !== "UTC") {
+            return getTzFormatter("UTC");
+        }
+        throw new Error("Unable to initialize UTC Intl.DateTimeFormat");
+    }
+}
+
+function formatDateTz(epochMs: bigint, timeZone: string, fmt: string): string {
+    const d = new Date(Number(epochMs));
+    if (Number.isNaN(d.getTime())) return "";
+    const formatter = getTzFormatter(timeZone || "UTC");
+    const parts = formatter.formatToParts(d);
+    let year = "0000";
+    let month = "01";
+    let day = "01";
+    let hour = "00";
+    let minute = "00";
+    let second = "00";
+    for (const part of parts) {
+        switch (part.type) {
+            case "year":
+                year = part.value.padStart(4, "0");
+                break;
+            case "month":
+                month = part.value.padStart(2, "0");
+                break;
+            case "day":
+                day = part.value.padStart(2, "0");
+                break;
+            case "hour":
+                hour = part.value === "24" ? "00" : part.value.padStart(2, "0");
+                break;
+            case "minute":
+                minute = part.value.padStart(2, "0");
+                break;
+            case "second":
+                second = part.value.padStart(2, "0");
+                break;
+        }
+    }
+    const monthIdx = Number(month) - 1;
+    const shortMonth = SHORT_MONTHS[monthIdx] ?? "";
+    const tokens: Record<string, string> = {
+        YYYY: year,
+        MMM: shortMonth,
+        MM: month,
+        DD: day,
+        HH: hour,
+        mm: minute,
+        ss: second,
+    };
+    return fmt.replace(/YYYY|MMM|MM|DD|HH|mm|ss/g, (tok) => tokens[tok] ?? tok);
+}
+
 export const DATETIME_BUILTINS: BuiltinDef[] = [
     {
         name: "now",
@@ -99,6 +174,23 @@ export const DATETIME_BUILTINS: BuiltinDef[] = [
             kind: "host",
             factory: (ctx: HostContext) => (epochMs: bigint): number =>
                 writeStringResult(ctx.state, formatUtcShortDate(epochMs), ctx.encoder),
+        },
+    },
+    {
+        name: "datetime_format_tz",
+        type: {
+            kind: "fn_type",
+            params: [INT64_TYPE, STRING_TYPE, STRING_TYPE],
+            effects: ["pure"],
+            returnType: STRING_TYPE,
+        },
+        impl: {
+            kind: "host",
+            factory: (ctx: HostContext) => (epochMs: bigint, tzPtr: number, fmtPtr: number): number => {
+                const timeZone = readString(ctx.state, tzPtr, ctx.decoder);
+                const fmt = readString(ctx.state, fmtPtr, ctx.decoder);
+                return writeStringResult(ctx.state, formatDateTz(epochMs, timeZone, fmt), ctx.encoder);
+            },
         },
     },
 ];

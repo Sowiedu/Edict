@@ -284,7 +284,7 @@ function collectExistingIds(value: unknown, ids: Set<string>): void {
     if (typeof obj.id === "string") {
         ids.add(obj.id);
     }
-    if (typeof obj.i === "string" && "k" in obj && !("kind" in obj)) {
+    if (typeof obj.i === "string" && !("kind" in obj)) {
         ids.add(obj.i);
     }
     for (const val of Object.values(obj)) {
@@ -455,11 +455,17 @@ export function expandCompact(ast: unknown, reservedIds?: ReadonlySet<string>): 
 
         // --- Step 1: Expand compact keys ---
         const hasCompactKind = "k" in obj && !("kind" in obj);
+        const isBareChildNode = !("k" in obj) && !("kind" in obj) && parentFieldName !== undefined && (
+            parentFieldName === "contracts"
+            || Object.hasOwn(FIELD_TO_KIND, parentFieldName)
+            || (parentFieldName === "fields" && parentKind !== undefined && Object.hasOwn(FIELD_PARENT_KIND_MAP, parentKind))
+        );
+        const shouldExpandKeys = hasCompactKind || isBareChildNode;
 
         const expanded: Record<string, unknown> = {};
 
         for (const [key, val] of Object.entries(obj)) {
-            const fullKey = hasCompactKind && Object.hasOwn(KEY_MAP, key)
+            const fullKey = shouldExpandKeys && Object.hasOwn(KEY_MAP, key)
                 ? KEY_MAP[key]!
                 : key;
 
@@ -491,8 +497,11 @@ export function expandCompact(ast: unknown, reservedIds?: ReadonlySet<string>): 
                 inferredKind = FIELD_TO_KIND[parentFieldName];
             }
 
-            // Only inject if the object looks like a real node (has name or value)
-            if (inferredKind && ("name" in expanded || "value" in expanded)) {
+            // Only inject if the object looks like a real node
+            const looksLikeNode = inferredKind === "arm"
+                ? ("pattern" in expanded || "body" in expanded)
+                : ("name" in expanded || "value" in expanded);
+            if (inferredKind && looksLikeNode) {
                 expanded.kind = inferredKind;
                 autoInjectedKind = true;
             }
