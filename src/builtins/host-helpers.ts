@@ -27,6 +27,14 @@ export interface RuntimeState {
     mapNodes?: unknown[];
     /** Per-execution arena for persistent immutable byte ropes (bytes_* builtins). */
     bytesNodes?: unknown[];
+    /** Per-execution cache: WASM string ptr → decoded JS string (strings are immutable). */
+    strReadCache?: Map<number, string>;
+    /** Per-execution intern table: short JS string → WASM string ptr (avoids duplicate heap allocations). */
+    strWriteCache?: Map<string, number>;
+    /** Cached linear-memory views (invalidated automatically when memory.grow detaches buffer). */
+    memBuf?: ArrayBuffer;
+    memU8?: Uint8Array;
+    memDV?: DataView;
 }
 
 interface WasmInstance {
@@ -70,6 +78,16 @@ export function getMemoryBuffer(state: RuntimeState): ArrayBuffer {
     return (state.instance!.exports.memory as { buffer: ArrayBuffer }).buffer;
 }
 
+function getMemoryViews(state: RuntimeState): { buf: ArrayBuffer; u8: Uint8Array; dv: DataView } {
+    const buf = getMemoryBuffer(state);
+    if (state.memBuf !== buf) {
+        state.memBuf = buf;
+        state.memU8 = new Uint8Array(buf);
+        state.memDV = new DataView(buf);
+    }
+    return { buf, u8: state.memU8!, dv: state.memDV! };
+}
+
 /**
  * Centralized heap allocator with bounds checking.
  * Allocates `size` bytes (8-byte aligned) from the bump allocator,
@@ -79,22 +97,39 @@ export function allocateHeap(state: RuntimeState, size: number): number {
     const getHeapPtr = state.instance!.exports.__get_heap_ptr as () => number;
     const setHeapPtr = state.instance!.exports.__set_heap_ptr as (v: number) => void;
     const ptr = getHeapPtr();
-    const aligned = Math.ceil(size / 8) * 8;
+    const aligned = (size + 7) & ~7;
     const newPtr = ptr + aligned;
     let memorySize = getMemoryBuffer(state).byteLength;
     if (newPtr > memorySize) {
         const mem = state.instance!.exports.memory;
         if (mem?.grow) {
-            const pagesNeeded = Math.ceil((newPtr - memorySize) / 65536);
+            const curPages = memorySize >>> 16;
+            const pagesNeeded = ((newPtr - memorySize) + 65535) >>> 16;
+            const growPages = pagesNeeded > curPages ? pagesNeeded : curPages;
             try {
-                const prev = mem.grow(pagesNeeded);
+                let prev = mem.grow(growPages);
+                if (prev === -1 && growPages > pagesNeeded) {
+                    prev = mem.grow(pagesNeeded);
+                }
                 if (prev === -1) {
                     throw new EdictOomError(ptr, memorySize);
                 }
                 memorySize = getMemoryBuffer(state).byteLength;
             } catch (e) {
                 if (e instanceof EdictOomError) throw e;
-                throw new EdictOomError(ptr, memorySize);
+                // Geometric grow may throw RangeError on max-page cap; retry exact pagesNeeded
+                if (growPages > pagesNeeded) {
+                    try {
+                        const prev = mem.grow(pagesNeeded);
+                        if (prev === -1) throw new EdictOomError(ptr, memorySize);
+                        memorySize = getMemoryBuffer(state).byteLength;
+                    } catch (e2) {
+                        if (e2 instanceof EdictOomError) throw e2;
+                        throw new EdictOomError(ptr, memorySize);
+                    }
+                } else {
+                    throw new EdictOomError(ptr, memorySize);
+                }
             }
         }
         if (newPtr > memorySize) {
@@ -115,6 +150,8 @@ export function resetHeap(state: RuntimeState): void {
     if (heapReset) {
         heapReset();
     }
+    state.strReadCache?.clear();
+    state.strWriteCache?.clear();
 }
 
 /**
@@ -143,36 +180,107 @@ export function withTemporaryHeap<T>(state: RuntimeState, fn: () => T): T {
         return fn();
     } finally {
         setHeapPtr(saved);
+        state.strReadCache?.clear();
+        state.strWriteCache?.clear();
     }
 }
+
+const MAX_INTERN_STR_LEN = 48;
 
 /**
  * Read a length-prefixed string from WASM memory.
  * Memory format: [len:i32][data:bytes] at the given pointer.
- * Returns the decoded JS string.
+ * Returns the decoded JS string (cached per execution since Edict strings are immutable).
  */
 export function readString(state: RuntimeState, ptr: number, decoder: TextDecoder): string {
-    const buf = getMemoryBuffer(state);
-    const view = new DataView(buf);
-    const len = view.getInt32(ptr, true); // little-endian
-    const bytes = new Uint8Array(buf, ptr + 4, len);
-    return decoder.decode(bytes);
+    let cache = state.strReadCache;
+    if (cache) {
+        const cached = cache.get(ptr);
+        if (cached !== undefined) return cached;
+    } else {
+        cache = new Map();
+        state.strReadCache = cache;
+    }
+    const { buf, u8, dv } = getMemoryViews(state);
+    const len = dv.getInt32(ptr, true); // little-endian
+    const start = ptr + 4;
+    let str: string;
+    if (len === 0) {
+        str = "";
+    } else if (len <= 64) {
+        // Zero-allocation ASCII fast path
+        let isAscii = true;
+        let s = "";
+        for (let i = 0; i < len; i++) {
+            const b = u8[start + i]!;
+            if (b >= 128) {
+                isAscii = false;
+                break;
+            }
+            s += String.fromCharCode(b);
+        }
+        str = isAscii ? s : decoder.decode(new Uint8Array(buf, start, len));
+    } else {
+        str = decoder.decode(new Uint8Array(buf, start, len));
+    }
+    cache.set(ptr, str);
+    return str;
 }
 
 /**
  * Write a string result into WASM memory as length-prefixed format:
  * [len:i32][data:bytes]. Advances __heap_ptr (8-byte aligned).
+ * Short strings (<= 48 chars) are interned per execution for O(1) reuse and
+ * pointer-equality fast paths in WASM __string_eq.
  * Returns ptr to the length header.
  */
 export function writeStringResult(state: RuntimeState, str: string, encoder: TextEncoder): number {
+    const slen = str.length;
+    if (slen <= MAX_INTERN_STR_LEN) {
+        let wcache = state.strWriteCache;
+        if (wcache) {
+            const existing = wcache.get(str);
+            if (existing !== undefined) return existing;
+        } else {
+            wcache = new Map();
+            state.strWriteCache = wcache;
+        }
+        // Check pure-ASCII fast path (avoids TextEncoder Uint8Array allocation)
+        let ascii = true;
+        for (let i = 0; i < slen; i++) {
+            if (str.charCodeAt(i) >= 128) {
+                ascii = false;
+                break;
+            }
+        }
+        let resultPtr: number;
+        if (ascii) {
+            resultPtr = allocateHeap(state, 4 + slen);
+            const { u8, dv } = getMemoryViews(state);
+            dv.setInt32(resultPtr, slen, true);
+            const off = resultPtr + 4;
+            for (let i = 0; i < slen; i++) {
+                u8[off + i] = str.charCodeAt(i);
+            }
+        } else {
+            const encoded = encoder.encode(str);
+            resultPtr = allocateHeap(state, 4 + encoded.length);
+            const { u8, dv } = getMemoryViews(state);
+            dv.setInt32(resultPtr, encoded.length, true);
+            u8.set(encoded, resultPtr + 4);
+        }
+        wcache.set(str, resultPtr);
+        if (!state.strReadCache) state.strReadCache = new Map();
+        state.strReadCache.set(resultPtr, str);
+        return resultPtr;
+    }
     const encoded = encoder.encode(str);
-    const totalSize = 4 + encoded.length; // 4-byte header + data
-    const resultPtr = allocateHeap(state, totalSize);
-    const buf = getMemoryBuffer(state);
-    const view = new DataView(buf);
-    view.setInt32(resultPtr, encoded.length, true); // write length header
-    const dest = new Uint8Array(buf, resultPtr + 4, encoded.length);
-    dest.set(encoded);
+    const resultPtr = allocateHeap(state, 4 + encoded.length);
+    const { u8, dv } = getMemoryViews(state);
+    dv.setInt32(resultPtr, encoded.length, true);
+    u8.set(encoded, resultPtr + 4);
+    if (!state.strReadCache) state.strReadCache = new Map();
+    state.strReadCache.set(resultPtr, str);
     return resultPtr;
 }
 
@@ -183,10 +291,10 @@ export function writeStringResult(state: RuntimeState, str: string, encoder: Tex
 export function writeArrayResult(state: RuntimeState, elements: number[]): number {
     const totalSize = 4 + elements.length * 4; // header + elements
     const resultPtr = allocateHeap(state, totalSize);
-    const view = new DataView(getMemoryBuffer(state));
-    view.setInt32(resultPtr, elements.length, true); // write length
+    const { dv } = getMemoryViews(state);
+    dv.setInt32(resultPtr, elements.length, true); // write length
     for (let i = 0; i < elements.length; i++) {
-        view.setInt32(resultPtr + 4 + i * 4, elements[i]!, true);
+        dv.setInt32(resultPtr + 4 + i * 4, elements[i]!, true);
     }
     return resultPtr;
 }
@@ -198,9 +306,9 @@ export function writeArrayResult(state: RuntimeState, elements: number[]): numbe
  */
 export function writeResultValue(state: RuntimeState, tag: number, value: number): number {
     const ptr = allocateHeap(state, 16);
-    const view = new DataView(getMemoryBuffer(state));
-    view.setInt32(ptr, tag, true);      // tag at offset 0
-    view.setInt32(ptr + 8, value, true); // value at offset 8 (matches EnumVariantLayout)
+    const { dv } = getMemoryViews(state);
+    dv.setInt32(ptr, tag, true);      // tag at offset 0
+    dv.setInt32(ptr + 8, value, true); // value at offset 8 (matches EnumVariantLayout)
     return ptr;
 }
 

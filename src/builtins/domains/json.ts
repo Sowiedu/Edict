@@ -32,12 +32,14 @@ function pushJsonNode(state: RuntimeState, value: unknown): number {
     return store.length - 1;
 }
 
-function getJsonNode(state: RuntimeState, handle: number): { found: boolean; value: unknown } {
+const NOT_FOUND = Symbol("not_found");
+
+function getJsonValue(state: RuntimeState, handle: number): unknown {
     const store = state.jsonNodes;
     if (!store || handle < 0 || handle >= store.length) {
-        return { found: false, value: undefined };
+        return NOT_FOUND;
     }
-    return { found: true, value: store[handle] };
+    return store[handle];
 }
 
 export const JSON_BUILTINS: BuiltinDef[] = [
@@ -104,10 +106,9 @@ export const JSON_BUILTINS: BuiltinDef[] = [
         impl: {
             kind: "host",
             factory: (ctx: HostContext) => (handle: number): number => {
-                const node = getJsonNode(ctx.state, handle);
+                const v = getJsonValue(ctx.state, handle);
                 let kind = "invalid";
-                if (node.found) {
-                    const v = node.value;
+                if (v !== NOT_FOUND) {
                     if (v === null) kind = "null";
                     else if (typeof v === "boolean") kind = "bool";
                     else if (typeof v === "number") kind = "number";
@@ -125,8 +126,7 @@ export const JSON_BUILTINS: BuiltinDef[] = [
         impl: {
             kind: "host",
             factory: (ctx: HostContext) => (handle: number): number => {
-                const node = getJsonNode(ctx.state, handle);
-                return node.found && node.value === true ? 1 : 0;
+                return getJsonValue(ctx.state, handle) === true ? 1 : 0;
             },
         },
     },
@@ -136,8 +136,8 @@ export const JSON_BUILTINS: BuiltinDef[] = [
         impl: {
             kind: "host",
             factory: (ctx: HostContext) => (handle: number): number => {
-                const node = getJsonNode(ctx.state, handle);
-                return node.found && typeof node.value === "number" ? (node.value | 0) : 0;
+                const v = getJsonValue(ctx.state, handle);
+                return typeof v === "number" ? (v | 0) : 0;
             },
         },
     },
@@ -147,8 +147,8 @@ export const JSON_BUILTINS: BuiltinDef[] = [
         impl: {
             kind: "host",
             factory: (ctx: HostContext) => (handle: number): number => {
-                const node = getJsonNode(ctx.state, handle);
-                return node.found && typeof node.value === "number" ? node.value : 0.0;
+                const v = getJsonValue(ctx.state, handle);
+                return typeof v === "number" ? v : 0.0;
             },
         },
     },
@@ -158,8 +158,8 @@ export const JSON_BUILTINS: BuiltinDef[] = [
         impl: {
             kind: "host",
             factory: (ctx: HostContext) => (handle: number): number => {
-                const node = getJsonNode(ctx.state, handle);
-                return node.found && typeof node.value === "number" && Number.isInteger(node.value) ? 1 : 0;
+                const v = getJsonValue(ctx.state, handle);
+                return typeof v === "number" && Number.isInteger(v) ? 1 : 0;
             },
         },
     },
@@ -169,8 +169,8 @@ export const JSON_BUILTINS: BuiltinDef[] = [
         impl: {
             kind: "host",
             factory: (ctx: HostContext) => (handle: number): number => {
-                const node = getJsonNode(ctx.state, handle);
-                const str = node.found && typeof node.value === "string" ? node.value : "";
+                const v = getJsonValue(ctx.state, handle);
+                const str = typeof v === "string" ? v : "";
                 return writeStringResult(ctx.state, str, ctx.encoder);
             },
         },
@@ -181,10 +181,10 @@ export const JSON_BUILTINS: BuiltinDef[] = [
         impl: {
             kind: "host",
             factory: (ctx: HostContext) => (handle: number): number => {
-                const node = getJsonNode(ctx.state, handle);
-                if (!node.found || node.value === null) return 0;
-                if (Array.isArray(node.value)) return node.value.length;
-                if (typeof node.value === "object") return Object.keys(node.value as Record<string, unknown>).length;
+                const v = getJsonValue(ctx.state, handle);
+                if (v === NOT_FOUND || v === null) return 0;
+                if (Array.isArray(v)) return v.length;
+                if (typeof v === "object") return Object.keys(v as Record<string, unknown>).length;
                 return 0;
             },
         },
@@ -195,11 +195,11 @@ export const JSON_BUILTINS: BuiltinDef[] = [
         impl: {
             kind: "host",
             factory: (ctx: HostContext) => (handle: number, idx: number): number => {
-                const node = getJsonNode(ctx.state, handle);
-                if (!node.found || !Array.isArray(node.value) || idx < 0 || idx >= node.value.length) {
+                const v = getJsonValue(ctx.state, handle);
+                if (!Array.isArray(v) || idx < 0 || idx >= v.length) {
                     return -1;
                 }
-                return pushJsonNode(ctx.state, node.value[idx]);
+                return pushJsonNode(ctx.state, v[idx]);
             },
         },
     },
@@ -209,12 +209,12 @@ export const JSON_BUILTINS: BuiltinDef[] = [
         impl: {
             kind: "host",
             factory: (ctx: HostContext) => (handle: number, keyPtr: number): number => {
-                const node = getJsonNode(ctx.state, handle);
-                if (!node.found || node.value === null || typeof node.value !== "object" || Array.isArray(node.value)) {
+                const v = getJsonValue(ctx.state, handle);
+                if (v === NOT_FOUND || v === null || typeof v !== "object" || Array.isArray(v)) {
                     return 0;
                 }
                 const key = readString(ctx.state, keyPtr, ctx.decoder);
-                return Object.hasOwn(node.value as Record<string, unknown>, key) ? 1 : 0;
+                return Object.hasOwn(v as Record<string, unknown>, key) ? 1 : 0;
             },
         },
     },
@@ -224,12 +224,12 @@ export const JSON_BUILTINS: BuiltinDef[] = [
         impl: {
             kind: "host",
             factory: (ctx: HostContext) => (handle: number, keyPtr: number): number => {
-                const node = getJsonNode(ctx.state, handle);
-                if (!node.found || node.value === null || typeof node.value !== "object" || Array.isArray(node.value)) {
+                const v = getJsonValue(ctx.state, handle);
+                if (v === NOT_FOUND || v === null || typeof v !== "object" || Array.isArray(v)) {
                     return -1;
                 }
                 const key = readString(ctx.state, keyPtr, ctx.decoder);
-                const obj = node.value as Record<string, unknown>;
+                const obj = v as Record<string, unknown>;
                 if (!Object.hasOwn(obj, key)) return -1;
                 return pushJsonNode(ctx.state, obj[key]);
             },
@@ -241,11 +241,11 @@ export const JSON_BUILTINS: BuiltinDef[] = [
         impl: {
             kind: "host",
             factory: (ctx: HostContext) => (handle: number): number => {
-                const node = getJsonNode(ctx.state, handle);
-                if (!node.found || node.value === null || typeof node.value !== "object" || Array.isArray(node.value)) {
+                const v = getJsonValue(ctx.state, handle);
+                if (v === NOT_FOUND || v === null || typeof v !== "object" || Array.isArray(v)) {
                     return writeArrayResult(ctx.state, []);
                 }
-                const keys = Object.keys(node.value as Record<string, unknown>);
+                const keys = Object.keys(v as Record<string, unknown>);
                 const ptrs = keys.map(k => writeStringResult(ctx.state, k, ctx.encoder));
                 return writeArrayResult(ctx.state, ptrs);
             },

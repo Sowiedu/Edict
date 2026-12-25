@@ -566,7 +566,7 @@ function hasSelfTailCall(exprs: IRExpr[], fnName: string): boolean {
  * traps on OOM, and advances __heap_ptr.
  */
 function generateAllocHelper(mod: binaryen.Module): void {
-    const size = 0, ptr = 1, newPtr = 2, curBytes = 3, pagesNeeded = 4;
+    const size = 0, ptr = 1, newPtr = 2, curPages = 3, pagesNeeded = 4, growPages = 5;
     const body = mod.block(null, [
         mod.local.set(ptr, mod.global.get("__heap_ptr", binaryen.i32)),
         mod.local.set(
@@ -579,23 +579,41 @@ function generateAllocHelper(mod: binaryen.Module): void {
                 ),
             ),
         ),
-        mod.local.set(curBytes, mod.i32.mul(mod.mem.size(), mod.i32.const(65536))),
+        mod.local.set(curPages, mod.mem.size()),
         mod.if(
-            mod.i32.gt_s(mod.local.get(newPtr, binaryen.i32), mod.local.get(curBytes, binaryen.i32)),
+            mod.i32.gt_s(
+                mod.local.get(newPtr, binaryen.i32),
+                mod.i32.shl(mod.local.get(curPages, binaryen.i32), mod.i32.const(16)),
+            ),
             mod.block(null, [
                 mod.local.set(
                     pagesNeeded,
-                    mod.i32.div_s(
+                    mod.i32.shr_u(
                         mod.i32.add(
-                            mod.i32.sub(mod.local.get(newPtr, binaryen.i32), mod.local.get(curBytes, binaryen.i32)),
+                            mod.i32.sub(
+                                mod.local.get(newPtr, binaryen.i32),
+                                mod.i32.shl(mod.local.get(curPages, binaryen.i32), mod.i32.const(16)),
+                            ),
                             mod.i32.const(65535),
                         ),
-                        mod.i32.const(65536),
+                        mod.i32.const(16),
+                    ),
+                ),
+                // Geometric 2x growth: max(pagesNeeded, curPages), with fallback to exact pagesNeeded
+                mod.local.set(
+                    growPages,
+                    mod.if(
+                        mod.i32.gt_s(mod.local.get(pagesNeeded, binaryen.i32), mod.local.get(curPages, binaryen.i32)),
+                        mod.local.get(pagesNeeded, binaryen.i32),
+                        mod.local.get(curPages, binaryen.i32),
                     ),
                 ),
                 mod.if(
-                    mod.i32.eq(mod.mem.grow(mod.local.get(pagesNeeded, binaryen.i32)), mod.i32.const(-1)),
-                    mod.unreachable(),
+                    mod.i32.eq(mod.mem.grow(mod.local.get(growPages, binaryen.i32)), mod.i32.const(-1)),
+                    mod.if(
+                        mod.i32.eq(mod.mem.grow(mod.local.get(pagesNeeded, binaryen.i32)), mod.i32.const(-1)),
+                        mod.unreachable(),
+                    ),
                 ),
             ], binaryen.none),
         ),
@@ -606,7 +624,7 @@ function generateAllocHelper(mod: binaryen.Module): void {
         "__alloc",
         binaryen.createType([binaryen.i32]),
         binaryen.i32,
-        [binaryen.i32, binaryen.i32, binaryen.i32, binaryen.i32],
+        [binaryen.i32, binaryen.i32, binaryen.i32, binaryen.i32, binaryen.i32],
         body,
     );
 }

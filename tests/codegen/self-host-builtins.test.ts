@@ -157,7 +157,7 @@ describe("Persistent Bytes & Bitwise Builtins", () => {
     it("covers edge cases across json, map, bytes, bitwise, and string char builtins", async () => {
         const { createHostImports } = await import("../../src/builtins/registry.js");
         const { wasmInstantiate } = await import("../../src/codegen/wasm-interpreter.js");
-        const { allocateHeap, writeStringResult, readString } = await import("../../src/builtins/host-helpers.js");
+        const { allocateHeap, writeStringResult, readString, resetHeap, withTemporaryHeap, EdictOomError } = await import("../../src/builtins/host-helpers.js");
         const { Module, i32, createType } = await import("../../src/codegen/wasm-encoder.js");
 
         // Build minimal WASM module exposing memory + heap pointer helpers so we can invoke all host builtins directly
@@ -266,11 +266,16 @@ describe("Persistent Bytes & Bitwise Builtins", () => {
         expect(host.array_length!(host.json_keys!(hArr))).toBe(0);
         expect(host.array_length!(host.json_keys!(-1))).toBe(0);
 
-        // Map edge cases: invalid handles, missing keys, delta & snapshot materialization (> 16 writes)
+        // Map edge cases: invalid handles, missing keys, 32-way HAMT deep branching, & FNV-1a hash collisions
         expect(host.map_get!(-1, mkStr("k"), 42)).toBe(42);
         expect(host.map_has!(-1, mkStr("k"))).toBe(0);
         expect(host.map_size!(-1)).toBe(0);
         expect(host.array_length!(host.map_keys!(-1))).toBe(0);
+
+        const emptyMap = host.map_new!();
+        expect(host.map_get!(emptyMap, mkStr("missing"), -9)).toBe(-9);
+        expect(host.map_has!(emptyMap, mkStr("missing"))).toBe(0);
+        expect(host.array_length!(host.map_keys!(emptyMap))).toBe(0);
 
         let m = host.map_set!(-1, mkStr("k0"), 100);
         expect(host.map_has!(m, mkStr("k0"))).toBe(1);
@@ -279,15 +284,48 @@ describe("Persistent Bytes & Bitwise Builtins", () => {
         expect(host.map_size!(m)).toBe(1);
         expect(host.array_length!(host.map_keys!(m))).toBe(1);
 
-        // Push 20 entries to cross SNAPSHOT_DEPTH (16) and exercise both base and delta paths
-        for (let i = 1; i <= 20; i++) {
+        // Same-value and updated-value leaf writes preserve persistence & size
+        const mSame = host.map_set!(m, mkStr("k0"), 100);
+        expect(host.map_size!(mSame)).toBe(1);
+        const mUpdated = host.map_set!(m, mkStr("k0"), 101);
+        expect(host.map_get!(m, mkStr("k0"), -1)).toBe(100);
+        expect(host.map_get!(mUpdated, mkStr("k0"), -1)).toBe(101);
+        expect(host.map_size!(mUpdated)).toBe(1);
+
+        // Insert 40 entries to force multi-level 32-way HAMT branches & mergeLeaves
+        for (let i = 1; i <= 40; i++) {
             m = host.map_set!(m, mkStr(`k${i}`), i * 10);
         }
-        expect(host.map_size!(m)).toBe(21);
+        expect(host.map_size!(m)).toBe(41);
         expect(host.map_get!(m, mkStr("k0"), -1)).toBe(100);
         expect(host.map_get!(m, mkStr("k16"), -1)).toBe(160);
-        expect(host.map_get!(m, mkStr("k20"), -1)).toBe(200);
-        expect(host.array_length!(host.map_keys!(m))).toBe(21);
+        expect(host.map_get!(m, mkStr("k40"), -1)).toBe(400);
+        expect(host.array_length!(host.map_keys!(m))).toBe(41);
+
+        // Exact 32-bit FNV-1a hash collision pair ("costarring" and "liquid" both hash to 0x5e4daa9d)
+        // plus "x_186" which shares the lowest 10 hash bits (0x29d) to exercise collision-branch split
+        let mc = host.map_set!(emptyMap, mkStr("costarring"), 11);
+        mc = host.map_set!(mc, mkStr("liquid"), 22);
+        expect(host.map_size!(mc)).toBe(2);
+        expect(host.map_get!(mc, mkStr("costarring"), -1)).toBe(11);
+        expect(host.map_get!(mc, mkStr("liquid"), -1)).toBe(22);
+        expect(host.map_get!(mc, mkStr("other_hash"), -1)).toBe(-1);
+        // Update existing colliding key (same value no-op and different value copy-on-write)
+        const mcSame = host.map_set!(mc, mkStr("liquid"), 22);
+        expect(host.map_size!(mcSame)).toBe(2);
+        const mcUpd = host.map_set!(mc, mkStr("liquid"), 33);
+        expect(host.map_get!(mc, mkStr("liquid"), -1)).toBe(22);
+        expect(host.map_get!(mcUpd, mkStr("liquid"), -1)).toBe(33);
+        expect(host.map_size!(mcUpd)).toBe(2);
+        // Collect keys from collision bucket
+        expect(host.array_length!(host.map_keys!(mcUpd))).toBe(2);
+        // Insert key sharing lowest 10 hash bits into collision bucket -> splits into branch
+        const mcSplit = host.map_set!(mcUpd, mkStr("x_186"), 44);
+        expect(host.map_size!(mcSplit)).toBe(3);
+        expect(host.map_get!(mcSplit, mkStr("costarring"), -1)).toBe(11);
+        expect(host.map_get!(mcSplit, mkStr("liquid"), -1)).toBe(33);
+        expect(host.map_get!(mcSplit, mkStr("x_186"), -1)).toBe(44);
+        expect(host.array_length!(host.map_keys!(mcSplit))).toBe(3);
 
         // Bytes edge cases: empty concat, get in/out of bounds, f64, base64 0/1/2/3 byte padding roundtrips
         const empty = host.bytes_new!();
@@ -305,6 +343,21 @@ describe("Persistent Bytes & Bitwise Builtins", () => {
         expect(rdStr(host.bytes_to_base64!(two))).toBe("QUI=");
         const three = host.bytes_push!(two, 0x43); // "ABC" -> "QUJD"
         expect(rdStr(host.bytes_to_base64!(three))).toBe("QUJD");
+
+        // Exercise pure-JS base64 fallback (browser/QuickJS path) for rem=0/1/2 and >32KB chunking
+        const savedBuffer = globalThis.Buffer;
+        try {
+            // @ts-expect-error testing pure-JS fallback when Buffer is absent
+            globalThis.Buffer = undefined;
+            expect(rdStr(host.bytes_to_base64!(one))).toBe("QQ==");
+            expect(rdStr(host.bytes_to_base64!(two))).toBe("QUI=");
+            expect(rdStr(host.bytes_to_base64!(three))).toBe("QUJD");
+            const bigStr = "A".repeat(30_000);
+            const bigBytes = host.bytes_from_string!(mkStr(bigStr));
+            expect(rdStr(host.bytes_to_base64!(bigBytes))).toBe(savedBuffer.from(bigStr).toString("base64"));
+        } finally {
+            globalThis.Buffer = savedBuffer;
+        }
 
         // Roundtrip base64 decode for all padding lengths + invalid chars
         expect(host.bytes_len!(host.bytes_from_base64!(mkStr("QQ==")))).toBe(1);
@@ -326,8 +379,30 @@ describe("Persistent Bytes & Bitwise Builtins", () => {
         expect(host.string_charCodeAt!(mkStr("AZ"), 5)).toBe(-1);
         expect(rdStr(host.string_fromCharCode!(65))).toBe("A");
 
-        // Exercise allocateHeap dynamic memory.grow path across page boundary
+        // String read/write caches: empty, ASCII interned hit, non-ASCII UTF-8, >64B long string, cache clear
+        const pEmpty = mkStr("");
+        expect(rdStr(pEmpty)).toBe("");
+        const pUtf8 = mkStr("héllo 🚀");
+        expect(rdStr(pUtf8)).toBe("héllo 🚀");
+        // Clear read cache to force uncached readString paths (empty, non-ASCII <=64B, >64B)
+        state.strReadCache?.clear();
+        expect(rdStr(pEmpty)).toBe("");
+        expect(rdStr(pUtf8)).toBe("héllo 🚀");
+        const longStr = "x".repeat(80);
+        const pLong = mkStr(longStr);
+        state.strReadCache?.clear();
+        expect(rdStr(pLong)).toBe(longStr);
+        withTemporaryHeap(state, () => {
+            expect(rdStr(mkStr("temp"))).toBe("temp");
+        });
+        resetHeap(state);
+
+        // Exercise allocateHeap dynamic geometric memory.grow, max-page cap fallback, and OOM
         const bigPtr = allocateHeap(state, 70_000);
         expect(bigPtr).toBeGreaterThanOrEqual(64);
+        // Module has max=4 pages (262,144B); requesting 1 more page tests exact-fit fallback when 2x would exceed max
+        const capPtr = allocateHeap(state, 60_000);
+        expect(capPtr).toBeGreaterThan(bigPtr);
+        expect(() => allocateHeap(state, 500_000)).toThrow(EdictOomError);
     });
 });

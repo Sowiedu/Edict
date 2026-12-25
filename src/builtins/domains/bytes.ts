@@ -64,23 +64,53 @@ function flattenBytes(root: BytesNode): Uint8Array {
 }
 
 const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64_CODES = new Uint8Array(64);
+for (let i = 0; i < 64; i++) B64_CODES[i] = B64_CHARS.charCodeAt(i);
 
 function uint8ToBase64(bytes: Uint8Array): string {
-    const chunks: string[] = [];
     const len = bytes.length;
-    for (let i = 0; i < len; i += 3) {
-        const b0 = bytes[i]!;
-        const b1 = i + 1 < len ? bytes[i + 1]! : 0;
-        const b2 = i + 2 < len ? bytes[i + 2]! : 0;
-        const triple = (b0 << 16) | (b1 << 8) | b2;
-        chunks.push(
-            B64_CHARS[(triple >>> 18) & 0x3F]!
-            + B64_CHARS[(triple >>> 12) & 0x3F]!
-            + (i + 1 < len ? B64_CHARS[(triple >>> 6) & 0x3F]! : "=")
-            + (i + 2 < len ? B64_CHARS[triple & 0x3F]! : "="),
-        );
+    if (len === 0) return "";
+    // Fast native path in Node.js; pure-JS fallback below for browser & QuickJS
+    if (typeof Buffer !== "undefined") {
+        return Buffer.from(bytes.buffer, bytes.byteOffset, len).toString("base64");
     }
-    return chunks.join("");
+    const outLen = ((len + 2) / 3 | 0) * 4;
+    const out = new Uint8Array(outLen);
+    let o = 0;
+    let i = 0;
+    const fullEnd = len - (len % 3);
+    while (i < fullEnd) {
+        const triple = (bytes[i++]! << 16) | (bytes[i++]! << 8) | bytes[i++]!;
+        out[o++] = B64_CODES[(triple >>> 18) & 0x3F]!;
+        out[o++] = B64_CODES[(triple >>> 12) & 0x3F]!;
+        out[o++] = B64_CODES[(triple >>> 6) & 0x3F]!;
+        out[o++] = B64_CODES[triple & 0x3F]!;
+    }
+    const rem = len - fullEnd;
+    if (rem === 1) {
+        const b0 = bytes[i]!;
+        out[o++] = B64_CODES[b0 >>> 2]!;
+        out[o++] = B64_CODES[(b0 & 0x03) << 4]!;
+        out[o++] = 61; // '='
+        out[o++] = 61; // '='
+    } else if (rem === 2) {
+        const b0 = bytes[i++]!;
+        const b1 = bytes[i]!;
+        out[o++] = B64_CODES[b0 >>> 2]!;
+        out[o++] = B64_CODES[((b0 & 0x03) << 4) | (b1 >>> 4)]!;
+        out[o++] = B64_CODES[(b1 & 0x0F) << 2]!;
+        out[o++] = 61; // '='
+    }
+    // Decode pure-ASCII Uint8Array via fast chunked String.fromCharCode
+    const CHUNK = 32768;
+    if (outLen <= CHUNK) {
+        return String.fromCharCode(...out);
+    }
+    let res = "";
+    for (let p = 0; p < outLen; p += CHUNK) {
+        res += String.fromCharCode(...out.subarray(p, Math.min(p + CHUNK, outLen)));
+    }
+    return res;
 }
 
 function base64ToUint8(b64: string): Uint8Array {
