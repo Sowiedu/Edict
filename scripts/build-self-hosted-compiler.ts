@@ -2267,6 +2267,99 @@ const FN_BUILD_FN_SEC_TRAMPS = fnDef("build_fn_sec_tramps", [
     ]),
 ]);
 
+// ABI manifest hash helper: matches src/codegen/ts-bridge.ts computeAbiHash() bit-for-bit
+const FN_ABI_STR_LT = fnDef("abi_str_lt", [["a", TStr], ["b", TStr], ["i", TInt]], TBool, [
+    let_("la", TInt, call("string_length", id("a"))),
+    let_("lb", TInt, call("string_length", id("b"))),
+    if_(bin(">=", id("i"), id("la")), [bin("<", id("la"), id("lb"))], [
+        if_(bin(">=", id("i"), id("lb")), [lit(false)], [
+            let_("ca", TInt, call("string_charCodeAt", id("a"), id("i"))),
+            let_("cb", TInt, call("string_charCodeAt", id("b"), id("i"))),
+            if_(bin("!=", id("ca"), id("cb")), [bin("<", id("ca"), id("cb"))], [
+                call("abi_str_lt", id("a"), id("b"), bin("+", id("i"), lit(1))),
+            ]),
+        ]),
+    ]),
+]);
+
+const FN_ABI_PSTR_FMT = fnDef("abi_pstr_fmt", [["pstr", TStr], ["i", TInt], ["acc", TStr]], TStr, [
+    if_(bin(">=", id("i"), call("string_length", id("pstr"))), [id("acc")], [
+        let_("ch", TInt, call("string_charCodeAt", id("pstr"), id("i"))),
+        let_("part", TStr, if_(bin("==", id("ch"), lit(108)), [lit("i64")], [
+            if_(bin("==", id("ch"), lit(102)), [lit("f64")], [lit("i32")]),
+        ])),
+        let_("next", TStr, if_(bin("==", id("acc"), lit("")), [id("part")], [bin("+", bin("+", id("acc"), lit(",")), id("part"))])),
+        call("abi_pstr_fmt", id("pstr"), bin("+", id("i"), lit(1)), id("next")),
+    ]),
+]);
+
+const FN_ABI_RET_FMT = fnDef("abi_ret_fmt", [["retW", TInt]], TStr, [
+    if_(bin("==", id("retW"), lit(0x7E)), [lit("i64")], [
+        if_(bin("==", id("retW"), lit(0x7C)), [lit("f64")], [
+            if_(bin("==", id("retW"), lit(0x40)), [lit("void")], [lit("i32")]),
+        ]),
+    ]),
+]);
+
+const FN_ABI_IS_MANIFEST_EXPORT = fnDef("abi_is_manifest_export", [["d", TInt]], TBool, [
+    if_(bin("!=", call("json_field_str", id("d"), lit("kind")), lit("fn")), [lit(false)], [
+        let_("fnm", TStr, call("json_field_str", id("d"), lit("name"))),
+        bin("or",
+            bin("==", id("fnm"), lit("main")),
+            bin("and",
+                call("json_has", id("d"), lit("export")),
+                bin("and",
+                    bin("==", call("json_kind", call("json_field", id("d"), lit("export"))), lit("bool")),
+                    call("json_bool", call("json_field", id("d"), lit("export"))),
+                ),
+            ),
+        ),
+    ]),
+]);
+
+const FN_ABI_FIND_MIN_IDX = fnDef("abi_find_min_idx", [
+    ["defMap", TInt], ["used", TInt], ["idx", TInt], ["len", TInt], ["bestIdx", TInt], ["bestName", TStr],
+], TInt, [
+    if_(bin(">=", id("idx"), id("len")), [id("bestIdx")], [
+        let_("d", TInt, call("map_get", id("defMap"), call("intToString", id("idx")), lit(-1))),
+        if_(call("abi_is_manifest_export", id("d")), [
+            let_("nm", TStr, call("json_field_str", id("d"), lit("name"))),
+            if_(un("not", call("map_has", id("used"), id("nm"))), [
+                if_(bin("or", bin("<", id("bestIdx"), lit(0)), call("abi_str_lt", id("nm"), id("bestName"), lit(0))), [
+                    call("abi_find_min_idx", id("defMap"), id("used"), bin("+", id("idx"), lit(1)), id("len"), id("idx"), id("nm")),
+                ], [call("abi_find_min_idx", id("defMap"), id("used"), bin("+", id("idx"), lit(1)), id("len"), id("bestIdx"), id("bestName"))]),
+            ], [call("abi_find_min_idx", id("defMap"), id("used"), bin("+", id("idx"), lit(1)), id("len"), id("bestIdx"), id("bestName"))]),
+        ], [call("abi_find_min_idx", id("defMap"), id("used"), bin("+", id("idx"), lit(1)), id("len"), id("bestIdx"), id("bestName"))]),
+    ]),
+]);
+
+const FN_ABI_BUILD_CANON = fnDef("abi_build_canon", [
+    ["defMap", TInt], ["ctx", TModCtx], ["dlen", TInt], ["used", TInt], ["acc", TStr],
+], TStr, [
+    let_("mi", TInt, call("abi_find_min_idx", id("defMap"), id("used"), lit(0), id("dlen"), lit(-1), lit(""))),
+    if_(bin("<", id("mi"), lit(0)), [id("acc")], [
+        let_("d", TInt, call("map_get", id("defMap"), call("intToString", id("mi")), lit(-1))),
+        let_("nm", TStr, call("json_field_str", id("d"), lit("name"))),
+        let_("pstr", TStr, call("map_get", acc(id("ctx"), "fnParams"), id("nm"), lit(""))),
+        let_("retW", TInt, call("map_get", acc(id("ctx"), "fnRetWasm"), id("nm"), lit(0x7F))),
+        let_("entry", TStr, bin("+", bin("+", bin("+", bin("+", bin("+", bin("+", lit("\""), id("nm")), lit("\"(")),
+            call("abi_pstr_fmt", id("pstr"), lit(0), lit(""))), lit(")->")), call("abi_ret_fmt", id("retW"))), lit(";"))),
+        call("abi_build_canon", id("defMap"), id("ctx"), id("dlen"), call("map_set", id("used"), id("nm"), lit(1)), bin("+", id("acc"), id("entry"))),
+    ]),
+]);
+
+const FN_ABI_FNV1A = fnDef("abi_fnv1a", [["b", TInt], ["i", TInt], ["len", TInt], ["h", TInt]], TInt, [
+    if_(bin(">=", id("i"), id("len")), [id("h")], [
+        let_("x", TInt, call("bit_xor", id("h"), call("bytes_get", id("b"), id("i")))),
+        call("abi_fnv1a", id("b"), bin("+", id("i"), lit(1)), id("len"), bin("*", id("x"), lit(16777619))),
+    ]),
+]);
+
+const FN_EMIT_ABI_HASH_BODY = fnDef("emit_abi_hash_body", [["abiHash", TInt]], TInt, [
+    let_("body", TInt, call("bytes_push", call("encode_i32", pushBytes(call("bytes_new"), 0x00, 0x41), id("abiHash")), lit(0x0B))),
+    call("bytes_concat", call("encode_u32", call("bytes_new"), call("bytes_len", id("body"))), id("body")),
+]);
+
 const FN_BUILD_EXPORT_TRAMPS = fnDef("build_export_tramps", [
     ["b", TInt], ["defMap", TInt], ["ctx", TModCtx], ["idx", TInt], ["len", TInt], ["trampIdx", TInt],
 ], TInt, [
@@ -5060,11 +5153,11 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                                         [id("w1")],
                                                     )),
 
-                                                    // Section 3: Function (6 helpers + hofs + reachable user fns + reachable lambdas + clean export trampolines)
+                                                    // Section 3: Function (6 helpers + hofs + reachable user fns + reachable lambdas + clean export trampolines + __abi_hash)
                                                     let_("hofCnt", TInt, call("count_hofs", acc(id("scan2"), "hofs"))),
                                                     let_("tblCnt", TInt, acc(id("ctx6"), "nextTableIdx")),
                                                     let_("expFnCnt", TInt, call("count_export_tramps", id("defMap"), id("ctx6"), lit(0), id("dlen"), lit(0))),
-                                                    let_("totLocalFns", TInt, bin("+", bin("+", bin("+", lit(6), id("hofCnt")), id("tblCnt")), id("expFnCnt"))),
+                                                    let_("totLocalFns", TInt, bin("+", bin("+", bin("+", bin("+", lit(6), id("hofCnt")), id("tblCnt")), id("expFnCnt")), lit(1))),
                                                     let_("sigM", TInt, acc(id("ctx6"), "typeSigMap")),
                                                     let_("fs0", TInt, call("encode_u32", call("bytes_new"), id("totLocalFns"))),
                                                     let_("fs1", TInt, call("encode_u32", id("fs0"), call("type_pool_get", id("sigM"), lit("i"), lit(0x7F)))),
@@ -5077,7 +5170,8 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                                     let_("fs8", TInt, call("build_fn_sec_user", id("fs7"), id("defMap"), id("ctx6"), lit(0), id("dlen"))),
                                                     let_("fs9", TInt, call("build_fn_sec_lams", id("fs8"), id("scan2"), id("ctx6"), lit(0), acc(id("scan2"), "lamCount"))),
                                                     let_("fs10", TInt, call("build_fn_sec_tramps", id("fs9"), id("defMap"), id("ctx6"), lit(0), id("dlen"))),
-                                                    let_("w3", TInt, call("encode_section", id("w2"), lit(3), id("fs10"))),
+                                                    let_("fs11", TInt, call("encode_u32", id("fs10"), call("type_pool_get", id("sigM"), lit(""), lit(0x7F)))),
+                                                    let_("w3", TInt, call("encode_section", id("w2"), lit(3), id("fs11"))),
 
                                                     // Section 4: Table (when any functions/lambdas exist)
                                                     let_("w4", TInt, if_(
@@ -5106,9 +5200,10 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                                     let_("gs3", TInt, call("build_const_globals", id("gs2"), id("defMap"), id("ctx6"), lit(0), id("dlen"))),
                                                     let_("w6", TInt, call("encode_section", id("w5"), lit(6), id("gs3"))),
 
-                                                    // Section 7: Export (memory + __alloc + 4 heap helpers + clean __env-free user trampolines)
+                                                    // Section 7: Export (memory + __alloc + 4 heap helpers + __abi_hash + clean __env-free user trampolines)
                                                     let_("trampBase", TInt, acc(id("ctx6"), "nextFnIdx")),
-                                                    let_("expCnt", TInt, bin("+", lit(6), id("expFnCnt"))),
+                                                    let_("abiHashIdx", TInt, bin("+", id("trampBase"), id("expFnCnt"))),
+                                                    let_("expCnt", TInt, bin("+", lit(7), id("expFnCnt"))),
                                                     let_("es0", TInt, call("encode_u32", call("bytes_new"), id("expCnt"))),
                                                     let_("es1", TInt, call("add_export", id("es0"), lit("memory"), lit(2), lit(0))),
                                                     let_("es1a", TInt, call("add_export", id("es1"), lit("__alloc"), lit(0), id("totImports"))),
@@ -5116,7 +5211,8 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                                     let_("es3", TInt, call("add_export", id("es2"), lit("__set_heap_ptr"), lit(0), bin("+", id("totImports"), lit(3)))),
                                                     let_("es4", TInt, call("add_export", id("es3"), lit("__heap_reset"), lit(0), bin("+", id("totImports"), lit(4)))),
                                                     let_("es5", TInt, call("add_export", id("es4"), lit("__get_heap_start"), lit(0), bin("+", id("totImports"), lit(5)))),
-                                                    let_("es6", TInt, call("build_export_tramps", id("es5"), id("defMap"), id("ctx6"), lit(0), id("dlen"), id("trampBase"))),
+                                                    let_("es5a", TInt, call("add_export", id("es5"), lit("__abi_hash"), lit(0), id("abiHashIdx"))),
+                                                    let_("es6", TInt, call("build_export_tramps", id("es5a"), id("defMap"), id("ctx6"), lit(0), id("dlen"), id("trampBase"))),
                                                     let_("w7", TInt, call("encode_section", id("w6"), lit(7), id("es6"))),
 
                                                     // Section 9: Element (populates table 0 with user fns + lifted lambdas)
@@ -5141,7 +5237,11 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                                     let_("cs4", TInt, call("emit_hof_bodies", id("cs3"), acc(id("scan2"), "hofs"), acc(id("ctx6"), "allocFnIdx"), id("cb1Type"), id("cb2Type"))),
                                                     let_("cs5", TInt, call("bytes_concat", id("cs4"), acc(id("lamBodies"), "wasmBytes"))),
                                                     let_("cs6", TInt, call("build_tramp_bodies", id("cs5"), id("defMap"), id("ctx6"), lit(0), id("dlen"))),
-                                                    let_("w10", TInt, call("encode_section", id("w9"), lit(10), id("cs6"))),
+                                                    let_("abiCanon", TStr, call("abi_build_canon", id("defMap"), id("ctx6"), id("dlen"), call("map_new"), lit("v2|"))),
+                                                    let_("abiBytes", TInt, call("bytes_from_string", id("abiCanon"))),
+                                                    let_("abiHash", TInt, call("abi_fnv1a", id("abiBytes"), lit(0), call("bytes_len", id("abiBytes")), lit(-2128831035))),
+                                                    let_("cs7", TInt, call("bytes_concat", id("cs6"), call("emit_abi_hash_body", id("abiHash")))),
+                                                    let_("w10", TInt, call("encode_section", id("w9"), lit(10), id("cs7"))),
 
                                                     // Section 11: Data (omit when no strings were interned; WASM memory is zero-initialized)
                                                     let_("w11", TInt, if_(bin(">", id("dataLen"), lit(8)), [
@@ -5169,10 +5269,6 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
             ),
         ],
     ),
-]);
-
-const FN_COMPILE_MODULE = fnDef("compile_module", [["jsonStr", TStr]], TCompileOut, [
-    call("compile_module_ex", id("jsonStr"), lit(true)),
 ]);
 
 const FN_RUN_ENTRY = fnDef("run_entry", [["runChecks", TBool]], TInt, [
@@ -5299,6 +5395,14 @@ const ALL_DEFINITIONS: Definition[] = [
     FN_COUNT_EXPORT_TRAMPS,
     FN_POOL_ADD_EXPORT_TRAMPS,
     FN_BUILD_FN_SEC_TRAMPS,
+    FN_ABI_STR_LT,
+    FN_ABI_PSTR_FMT,
+    FN_ABI_RET_FMT,
+    FN_ABI_IS_MANIFEST_EXPORT,
+    FN_ABI_FIND_MIN_IDX,
+    FN_ABI_BUILD_CANON,
+    FN_ABI_FNV1A,
+    FN_EMIT_ABI_HASH_BODY,
     FN_BUILD_EXPORT_TRAMPS,
     FN_EMIT_TRAMP_GETS,
     FN_BUILD_TRAMP_BODIES,
@@ -5395,7 +5499,6 @@ const ALL_DEFINITIONS: Definition[] = [
     FN_FIND_IO_DFS,
     FN_CHECK_EFFECTS,
     FN_COMPILE_MODULE_EX,
-    FN_COMPILE_MODULE,
     FN_RUN_ENTRY,
     FN_MAIN,
     FN_COMPILE_CHECKED,

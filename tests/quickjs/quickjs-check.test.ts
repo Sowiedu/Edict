@@ -274,16 +274,13 @@ describe.skipIf(!fullBundleExists)("QuickJS full compile (phases 1-5)", () => {
             }
         });
 
-        it("contracts.edict.json: contract verification runs (known safeDivide failure)", () => {
+        it("contracts.edict.json: sound built-in solver proves Float safeDivide contract", () => {
             const ast = loadExample("contracts.edict.json");
             const result = fullEdict.check(ast);
-            // contracts.edict.json has a safeDivide function whose postcondition
-            // (result * denominator == numerator) fails for integer division rounding.
-            // This is expected — the solver correctly catches it.
-            expect(result.ok).toBe(false);
-            expect(result.errors.length).toBeGreaterThan(0);
-            expect(result.errors[0]).toHaveProperty("error", "contract_failure");
-            expect(result.errors[0]).toHaveProperty("functionName", "safeDivide");
+            // safeDivide takes Float (Real) params, so (numerator / denominator) * denominator == numerator
+            // holds under real arithmetic (matching Z3 and validate-examples).
+            expect(result.ok).toBe(true);
+            expect(result.errors).toHaveLength(0);
         });
 
         it("arithmetic.edict.json (no contracts): passes with empty coverage", () => {

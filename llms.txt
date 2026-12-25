@@ -41,6 +41,7 @@ That's it. Schema → write AST → check → fix errors → compile → run.
 | `edict_invoke_skill` | Runs a packaged skill after verifying its integrity checksum |
 | `edict_deploy` | Compiles and packages a program for a target (`wasm_binary` or `cloudflare` Worker) |
 | `edict_invoke` | Calls a deployed Edict WASM service over HTTP |
+| `edict_emit_bridge` | Generates a zero-dependency typed TypeScript bridge and ABI manifest (`__abi_hash`) for a checked module |
 | `edict_support` | Sponsorship and support information for the project |
 
 ## MCP Resources

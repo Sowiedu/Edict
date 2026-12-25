@@ -37,7 +37,7 @@ npm run mcp       # stdio transport
 npx edict-lang    # after npm install
 ```
 
-**Tools**: `edict_schema`, `edict_version`, `edict_examples`, `edict_validate`, `edict_check`, `edict_compile`, `edict_run`, `edict_patch`, `edict_errors`, `edict_lint`, `edict_debug`, `edict_compose`, `edict_explain`, `edict_export`, `edict_import_skill`, `edict_generate_tests`, `edict_replay`, `edict_deploy`, `edict_invoke`, `edict_invoke_skill`, `edict_package`, `edict_support`
+**Tools**: `edict_schema`, `edict_version`, `edict_examples`, `edict_validate`, `edict_check`, `edict_compile`, `edict_run`, `edict_patch`, `edict_errors`, `edict_lint`, `edict_debug`, `edict_compose`, `edict_explain`, `edict_export`, `edict_import_skill`, `edict_generate_tests`, `edict_replay`, `edict_deploy`, `edict_invoke`, `edict_invoke_skill`, `edict_package`, `edict_support`, `edict_emit_bridge`
 
 **Resources**: `edict://schema`, `edict://schema/minimal`, `edict://examples`, `edict://errors`, `edict://schema/patch`, `edict://guide`, `edict://support`
 
@@ -74,7 +74,7 @@ src/
 ├── mcp/           # MCP server (tools + resources + prompts)
 └── errors/        # Structured error types
 
-tests/             # 2858 tests across 155 files
+tests/             # 2919 tests across 163 files
 examples/          # 41 example programs (⭐→⭐⭐⭐ difficulty in README)
 schema/            # Auto-generated JSON Schema
 ```

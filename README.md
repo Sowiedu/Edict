@@ -73,7 +73,7 @@ npx edict-lang          # start MCP server
 
 ```bash
 npm install
-npm test          # 2858 tests across 155 files
+npm test          # 2919 tests across 163 files
 npm run mcp       # start MCP server (stdio transport)
 ```
 
@@ -162,6 +162,7 @@ See [docs/quickjs-feasibility-report.md](docs/quickjs-feasibility-report.md) for
 | `edict_deploy` | Compiles and deploys an Edict program to edge runtimes (Cloudflare Workers) |
 | `edict_invoke` | Invokes a deployed Edict WASM service via HTTP |
 | `edict_invoke_skill` | Invokes a UASF skill package directly |
+| `edict_emit_bridge` | Generates a zero-dependency typed TypeScript bridge and ABI manifest (`__abi_hash` drift guard) |
 | `edict_package` | Packages a compiled program as a deployable skill bundle |
 | `edict_support` | Returns sponsorship and support information for the project |
 
@@ -275,7 +276,7 @@ src/
 ├── mcp/           # MCP server (tools + resources + prompts)
 └── errors/        # Structured error types
 
-tests/             # 2858 tests across 155 files
+tests/             # 2919 tests across 163 files
 examples/          # 41 example programs (⭐→⭐⭐⭐ difficulty in README)
 schema/            # Auto-generated JSON Schema
 ```

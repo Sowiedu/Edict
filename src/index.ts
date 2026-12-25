@@ -54,7 +54,7 @@ export type { CallEdge, CallGraph, EffectSource } from "./effects/call-graph.js"
 // ---------------------------------------------------------------------------
 export { contractVerify, clearVerificationCache, type ContractVerifyOptions } from "./contracts/verify.js";
 export type { ContractVerifyResult } from "./contracts/verify.js";
-export { getZ3, getSolver, resetZ3 } from "./contracts/z3-context.js";
+export { getZ3, getSolver, isZ3Ready, resetZ3 } from "./contracts/z3-context.js";
 export { translateExpr, translateExprList, createParamVariables } from "./contracts/translate.js";
 export type { TranslationContext, TranslationError } from "./contracts/translate.js";
 export { computeVerificationHash } from "./contracts/hash.js";
@@ -82,7 +82,7 @@ export type { CheckResult } from "./check.js";
 // ---------------------------------------------------------------------------
 // Browser Pipeline: validate → resolve → typeCheck → effectCheck (no contracts)
 // ---------------------------------------------------------------------------
-export { checkBrowser } from "./check-browser.js";
+export { checkBrowser, computeVerificationCoverage } from "./check-browser.js";
 export type { CheckBrowserResult, CheckBrowserSuccess, CheckBrowserFailure } from "./check-browser.js";
 
 // ---------------------------------------------------------------------------
@@ -292,8 +292,8 @@ export {
     checkAndCompileWithSelfHosted,
     isSelfHostedCompilerAvailable,
 } from "./codegen/self-hosted-compiler.js";
-export { generateTsBridge } from "./codegen/ts-bridge.js";
-export type { TsBridgeOptions } from "./codegen/ts-bridge.js";
+export { generateTsBridge, buildAbiManifest, computeAbiHash } from "./codegen/ts-bridge.js";
+export type { TsBridgeOptions, AbiManifest, AbiExportEntry } from "./codegen/ts-bridge.js";
 export { analyzeProvenSafeChecks } from "./contracts/proven-safe.js";
 export type { ProvenSafeReport } from "./contracts/proven-safe.js";
 export { verifyTermination } from "./contracts/termination.js";
@@ -358,7 +358,8 @@ export type { ExplainResult, ExplainResultFound, ExplainResultNotFound, RepairAc
 // ---------------------------------------------------------------------------
 // Compact AST Format: token-efficient abbreviated AST representation
 // ---------------------------------------------------------------------------
-export { expandCompact, assignMissingIds, isCompactAst, compactSchemaReference, KIND_SYNONYMS } from "./compact/expand.js";
+export { expandCompact, assignMissingIds, compactAst, isCompactAst, compactSchemaReference, KIND_SYNONYMS } from "./compact/expand.js";
+export type { CompactAstOptions } from "./compact/expand.js";
 
 // ---------------------------------------------------------------------------
 // Lint: non-blocking code quality warnings

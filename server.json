@@ -48,7 +48,7 @@
     },
     {
       "name": "edict_patch",
-      "description": "Apply surgical patches to an Edict AST by nodeId, then run the full check pipeline. Use this to fix errors without resubmitting the entire AST. Each patch specifies a nodeId, an operation (replace/delete/insert), and the relevant field/value."
+      "description": "Apply surgical patches to an Edict AST by nodeId (replace/delete/insert) or by module definition name (upsert_def/delete_def), then run the full check pipeline. Use this to fix or update definitions without resubmitting the entire AST."
     },
     {
       "name": "edict_errors",
@@ -105,6 +105,10 @@
     {
       "name": "edict_invoke",
       "description": "Invoke a deployed Edict WASM service via HTTP. Sends a request to the given URL with optional input and returns the structured result. Completes the deploy → invoke round-trip."
+    },
+    {
+      "name": "edict_emit_bridge",
+      "description": "Check an Edict AST and generate a zero-dependency TypeScript bridge with embedded ABI hash and export drift guards, plus the structured ABI manifest."
     }
   ],
   "prompts": [
