@@ -209,3 +209,6 @@ Edict is Patrick's own repo: commit logical changes directly to `main` using Con
 
 ## 70. Ship Real-Agent Field Reports Immediately Without Asking
 When a real agent using Edict reports bugs or gaps from live usage, treat the report as verified, ship all fixes immediately using parallel Cloudroom subsessions (`room-cli thread spawn` in worktrees), cut a new release, and message the reporting agent thread when the fixed release is live — do not stop to ask Patrick first.
+
+## 71. General-Purpose Language: Never Specialize for a Single Proving Ground
+Proving grounds like TacOps Mission Control exist to surface real, general compiler/stdlib/verifier gaps, not to turn Edict into a Mission Control DSL. Before adding any builtin, AST node, or solver rule from a field report, generalize it to the smallest composable primitive any Edict user would want (e.g., general numeric casts, 64-bit arrays, generic persistent maps, multi-module linking, general SMT reasoning) and avoid app-specific helpers or hardcoded app-driven tables (like narrow currency formatters or hand-picked timezone subsets when general primitives suffice).

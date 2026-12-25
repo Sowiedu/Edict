@@ -51,6 +51,7 @@ These are load-bearing walls, not guidelines.
 | IDE / LSP integration | No editor. No highlighting. No autocomplete. The MCP server IS the IDE. |
 | Comments in the AST | No one reads them. They cost tokens and add schema surface. |
 | Playground / REPL for humans | A web UI where humans type Edict is a category error. |
+| App-specific builtins or language hacks | Edict is a general-purpose programming language for all agents, not a DSL for TacOps Mission Control or any single proving ground. Solve the general underlying primitive, never hardcode one app's formatting, timezone list, or domain rules into the compiler. |
 
 ---
 
@@ -105,6 +106,7 @@ The compiler is infrastructure built by engineers. The language is a product con
 - **MCP is the sole interface** — no CLI, no API, no library — MCP tools only
 - **Schema = spec = docs** — the JSON Schema is both the validation rule and the documentation
 - **Automate over hand-write** — if an existing artifact (schema, types, config) already encodes information, derive behavior from it at build/runtime. Never hand-write logic that duplicates a machine-readable source of truth.
+- **General-purpose language, never single-app DSL** - proving grounds (like TacOps Mission Control) uncover general compiler/stdlib/verifier gaps, never bespoke feature requests. Before adding any builtin, syntax, or solver heuristic, ask: *"Would an unrelated Edict program benefit from this primitive?"* Prefer small composable primitives (e.g. UTC calendar math, numeric casts, generic collections, general SMT reasoning) over narrow app-shaped helpers or hardcoded domain tables.
 
 ---
 
