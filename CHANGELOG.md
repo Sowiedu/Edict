@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.30.0](https://github.com/Sowiedu/Edict/compare/v1.29.0...v1.30.0) (2026-12-25)
+
+
+### Features
+
+* **codegen,builtins:** add zero-import WASM string-to-number parsing and 64-bit float math builtins (p4-3) ([98e1766](https://github.com/Sowiedu/Edict/commit/98e1766a155f8be3dd5dd95e0600d924bbc92ba9))
+* **codegen:** convert all 15 JSON builtins to zero-import pure-WASM generators (p4-2) ([ff6cbf8](https://github.com/Sowiedu/Edict/commit/ff6cbf864b3099baa9232537df91d61b5d4b1dfb))
+* **contracts:** assume record invariants, translate numeric/rounding builtins, and upgrade Tier-1 SMT (p4-4, p4-5) ([19194cc](https://github.com/Sowiedu/Edict/commit/19194cc0416e64578e556da124fce16a748dcfb7))
+* **multi-module,bridge,checker:** module-private scoping, embedded WASM bridge, and bidirectional Float coercion (p4-1, p4-6, p4-7) ([154c391](https://github.com/Sowiedu/Edict/commit/154c391dd34977b55a5d310c18d0318d3c061d0c))
+* **stage2,checker:** wire Round 4 WASM JSON & parsing builtins into Stage 2 and unpack Option/Result match bindings ([5c7a0c9](https://github.com/Sowiedu/Edict/commit/5c7a0c9bc4b31393e9201a69664de99e41e74939))
+
+
+### Bug Fixes
+
+* **codegen:** lexicographical String &lt;, &lt;=, &gt;, &gt;= in Stage 0 & Stage 2 and TsBridgeOptions.interfaceName alias ([98828f8](https://github.com/Sowiedu/Edict/commit/98828f8447c5aac3e0d47412aa810faf60ef7ecb))
+* **codegen:** support typed i64/f64 payloads in Option and Result match bindings ([fbc0d53](https://github.com/Sowiedu/Edict/commit/fbc0d5393f538e7234be10bbe92ffaa794479cbb))
+* **contracts:** support result.&lt;field&gt; in record-returning function postconditions (p4-9) ([b98a2f9](https://github.com/Sowiedu/Edict/commit/b98a2f9a72befcd33085bf5c9b948a855363de15))
+
 ## [1.29.0](https://github.com/Sowiedu/Edict/compare/v1.28.0...v1.29.0) (2026-12-25)
 
 
