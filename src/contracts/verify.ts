@@ -38,6 +38,7 @@ import {
     resolveArrayGetRecordType,
     resolveKnownLengthExpr,
     resolveParamType,
+    translateArrayBodyLengthConstraints,
     translateExpr,
     translateExprList,
     translateRecordBodyConstraints,
@@ -904,6 +905,17 @@ function prepareFunctionVerification(
         );
         if (recConstraints) {
             recordResultConstraints = recConstraints;
+        }
+    } else if (resolvedRet?.kind === "array") {
+        const arrConstraints = translateArrayBodyLengthConstraints(
+            tctx,
+            fn.body,
+            resolvedRet.element,
+            firstContract.id,
+            fn.name,
+        );
+        if (arrConstraints) {
+            recordResultConstraints = arrConstraints;
         }
     } else {
         cachedBodyExpr = translateExprList(tctx, fn.body, firstContract.id, fn.name);

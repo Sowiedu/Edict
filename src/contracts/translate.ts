@@ -49,6 +49,8 @@ export interface TranslationContext {
     arrayGetInvariants?: Map<string, any[]>;
     /** True when translating a contract predicate (pre/post/invariant) rather than a body expression */
     inContractPredicate?: boolean;
+    /** Top-level function name currently being verified for inductive self-call reasoning */
+    inductiveTargetFn?: string;
 }
 
 export interface TranslationError {
@@ -1218,7 +1220,12 @@ function inferFallbackLetType(
                 (fnName === "array_slice" ||
                     fnName === "array_reverse" ||
                     fnName === "array_concat" ||
-                    fnName === "array_push") &&
+                    fnName === "array_push" ||
+                    fnName === "array_pop" ||
+                    fnName === "array_set" ||
+                    fnName === "array_sort" ||
+                    fnName === "array_sortBy" ||
+                    fnName === "array_filter") &&
                 expr.args.length >= 1
             ) {
                 const arrType = resolveParamType(inferFallbackLetType(expr.args[0]!, module, tctx), module);
@@ -1763,7 +1770,14 @@ export function applyLetBinding(
             }
         }
     } else if (resolvedType?.kind === "array") {
-        const lenVar = ctx.Int.const(`__arr_len_${freshName}`);
+        const computedLen = translateArrayLengthExpr(
+            tctx,
+            valueExpr,
+            contractId,
+            functionName,
+            constraintsTarget,
+        );
+        const lenVar = computedLen ?? ctx.Int.const(`__arr_len_${freshName}`);
         tctx.variables.set(`__arr_len_${name}`, lenVar);
         tctx.variables.delete(name);
         tctx.variables.delete(`__str_len_${name}`);
@@ -1771,9 +1785,30 @@ export function applyLetBinding(
         tctx.recordVarTypes?.delete(name);
         if (!tctx.arrayElementTypes) tctx.arrayElementTypes = new Map();
         tctx.arrayElementTypes.set(name, resolvedType.element);
-        constraintsTarget.push(lenVar.ge(ctx.Int.val(0)));
+        if (computedLen === null) {
+            constraintsTarget.push(lenVar.ge(ctx.Int.val(0)));
+        }
         tctx.errors.length = prevErrLen;
         return;
+    } else if (resolvedType === undefined) {
+        // Handle length-tracked array operations whose element type could not be inferred (e.g., array_map)
+        const computedLen = translateArrayLengthExpr(
+            tctx,
+            valueExpr,
+            contractId,
+            functionName,
+            constraintsTarget,
+        );
+        if (computedLen !== null) {
+            tctx.variables.set(`__arr_len_${name}`, computedLen);
+            tctx.variables.delete(name);
+            tctx.variables.delete(`__str_len_${name}`);
+            tctx.enumVarTypes?.delete(name);
+            tctx.recordVarTypes?.delete(name);
+            tctx.arrayElementTypes?.delete(name);
+            tctx.errors.length = prevErrLen;
+            return;
+        }
     } else if (resolvedType?.kind === "named") {
         const enumDef = findEnumDef(tctx.module, resolvedType.name);
         if (isUnitEnumDef(enumDef)) {
@@ -2035,7 +2070,701 @@ export function resolveKnownLengthExpr(
             return getOrCreateFieldLengthVar(tctx, prefix, resAcc.varName, resAcc.smtName);
         }
     }
+    if (kind === "array") {
+        return translateArrayLengthExpr(tctx, expr, "array_len", "array_len");
+    }
     return null;
+}
+
+// ---------------------------------------------------------------------------
+// Array-returning expression length tracking (`array_length(result)`)
+// ---------------------------------------------------------------------------
+
+function translateArrayLengthList(
+    tctx: TranslationContext,
+    exprs: Expression[],
+    contractId: string,
+    functionName: string,
+    outConstraints?: any[],
+): any | null {
+    if (exprs.length === 0) return null;
+
+    const savedVars = new Map(tctx.variables);
+    const savedEnumTypes = tctx.enumVarTypes ? new Map(tctx.enumVarTypes) : undefined;
+    const savedRecordTypes = tctx.recordVarTypes ? new Map(tctx.recordVarTypes) : undefined;
+    const savedRecordPrefixes = tctx.recordVarSmtPrefix ? new Map(tctx.recordVarSmtPrefix) : undefined;
+    const savedArrayElemTypes = tctx.arrayElementTypes ? new Map(tctx.arrayElementTypes) : undefined;
+
+    const constraintsTarget = outConstraints ?? (tctx.paramConstraints ??= []);
+    for (let i = 0; i < exprs.length - 1; i++) {
+        const e = exprs[i]!;
+        if (e.kind === "let") {
+            const errBefore = tctx.errors.length;
+            applyLetBinding(
+                tctx,
+                { name: e.name, type: e.type, value: e.value },
+                contractId,
+                functionName,
+                constraintsTarget,
+            );
+            tctx.errors.length = errBefore;
+        }
+    }
+
+    const tailLen = translateArrayLengthExpr(
+        tctx,
+        exprs[exprs.length - 1]!,
+        contractId,
+        functionName,
+        constraintsTarget,
+    );
+
+    tctx.variables = savedVars;
+    tctx.enumVarTypes = savedEnumTypes;
+    tctx.recordVarTypes = savedRecordTypes;
+    tctx.recordVarSmtPrefix = savedRecordPrefixes;
+    tctx.arrayElementTypes = savedArrayElemTypes;
+
+    return tailLen;
+}
+
+function translateModularArrayCalleeLength(
+    callerTctx: TranslationContext,
+    callExpr: Expression & { kind: "call" },
+    calleeDef: FunctionDef,
+    contractId: string,
+    enclosingFnName: string,
+    constraintsTarget: any[],
+): any | null {
+    const module = callerTctx.module;
+    if (!module || calleeDef.params.length !== callExpr.args.length) return null;
+    const calleeName = calleeDef.name;
+    if (
+        calleeName === enclosingFnName ||
+        callerTctx.visitedFunctions?.has(calleeName) ||
+        calleeCanReach(module, calleeName, enclosingFnName)
+    ) {
+        return null;
+    }
+
+    const calleePosts = calleeDef.contracts.filter(c => c.kind === "post" && c.condition);
+    if (calleePosts.length === 0) return null;
+
+    const { ctx } = callerTctx;
+    const seq = callerTctx.letCounter ?? 0;
+    callerTctx.letCounter = seq + 1;
+    const resLenVar = ctx.Int.const(`__call_arr_len_${calleeName}_${seq}`);
+
+    const calleeVars = new Map<string, any>();
+    const calleeEnumTypes = new Map<string, EnumDef>();
+    const calleeRecordTypes = new Map<string, RecordDef>();
+    const calleeRecordPrefixes = new Map<string, string>();
+    const calleeArrayElemTypes = new Map<string, TypeExpr>();
+    const calleeStringParams = new Set<string>();
+    const calleeArrayParams = new Set<string>(["result"]);
+    const calleeUnsupportedParams = new Set<string>();
+    const out: any[] = [];
+
+    calleeVars.set("__arr_len_result", resLenVar);
+    const resolvedRet = resolveParamType(calleeDef.returnType, module);
+    if (resolvedRet?.kind === "array") {
+        calleeArrayElemTypes.set("result", resolvedRet.element);
+    }
+
+    const savedErrLen = callerTctx.errors.length;
+    for (let i = 0; i < calleeDef.params.length; i++) {
+        const param = calleeDef.params[i]!;
+        const arg = callExpr.args[i]!;
+        const resolvedParamType = resolveParamType(param.type, module);
+
+        if (resolvedParamType?.kind === "basic" && resolvedParamType.name === "String") {
+            calleeStringParams.add(param.name);
+            const lenExpr = resolveKnownLengthExpr(callerTctx, arg, "string");
+            if (lenExpr !== null) calleeVars.set(`__str_len_${param.name}`, lenExpr);
+            continue;
+        }
+        if (resolvedParamType?.kind === "array") {
+            calleeArrayParams.add(param.name);
+            calleeArrayElemTypes.set(param.name, resolvedParamType.element);
+            const lenExpr = translateArrayLengthExpr(callerTctx, arg, contractId, enclosingFnName, out);
+            if (lenExpr !== null) calleeVars.set(`__arr_len_${param.name}`, lenExpr);
+            continue;
+        }
+
+        const z3Arg = translateExpr(callerTctx, arg, contractId, enclosingFnName);
+        callerTctx.errors.length = savedErrLen;
+        if (z3Arg !== null) {
+            calleeVars.set(param.name, z3Arg);
+            if (resolvedParamType?.kind === "named") {
+                const enumDef = findEnumDef(module, resolvedParamType.name);
+                if (isUnitEnumDef(enumDef)) calleeEnumTypes.set(param.name, enumDef);
+            }
+        } else {
+            if (resolvedParamType?.kind === "named") {
+                const recDef = findRecordDef(module, resolvedParamType.name);
+                if (recDef) calleeRecordTypes.set(param.name, recDef);
+            }
+            calleeUnsupportedParams.add(param.name);
+        }
+    }
+
+    const calleeTctx: TranslationContext = {
+        ctx,
+        variables: calleeVars,
+        errors: [],
+        module,
+        callDepth: (callerTctx.callDepth ?? 0) + 1,
+        visitedFunctions: new Set([...(callerTctx.visitedFunctions ?? []), calleeName]),
+        paramConstraints: out,
+        stringParams: calleeStringParams,
+        arrayParams: calleeArrayParams,
+        unsupportedParams: calleeUnsupportedParams,
+        enumVarTypes: calleeEnumTypes,
+        recordVarTypes: calleeRecordTypes,
+        recordVarSmtPrefix: calleeRecordPrefixes,
+        arrayElementTypes: calleeArrayElemTypes,
+        letCounter: callerTctx.letCounter ?? 0,
+        condCounter: callerTctx.condCounter ?? 0,
+        inContractPredicate: true,
+    };
+
+    const calleePres = calleeDef.contracts.filter(c => c.kind === "pre" && c.condition);
+    const z3Pres: any[] = [];
+    for (const pre of calleePres) {
+        const z3Pre = translateExpr(calleeTctx, pre.condition!, pre.id, calleeName);
+        calleeTctx.errors = [];
+        if (z3Pre === null || !isBoolSort(z3Pre)) {
+            callerTctx.letCounter = calleeTctx.letCounter;
+            return null;
+        }
+        z3Pres.push(z3Pre);
+    }
+
+    const preConj =
+        z3Pres.length === 0
+            ? null
+            : z3Pres.length === 1
+                ? z3Pres[0]
+                : ctx.And(...z3Pres);
+
+    let addedPost = false;
+    for (const post of calleePosts) {
+        const z3Post = translateExpr(calleeTctx, post.condition!, post.id, calleeName);
+        calleeTctx.errors = [];
+        if (z3Post !== null && isBoolSort(z3Post)) {
+            out.push(preConj !== null ? ctx.Implies(preConj, z3Post) : z3Post);
+            addedPost = true;
+        }
+    }
+
+    callerTctx.letCounter = calleeTctx.letCounter;
+    callerTctx.condCounter = calleeTctx.condCounter;
+    if (!addedPost) return null;
+
+    constraintsTarget.push(resLenVar.ge(ctx.Int.val(0)), ...out);
+    return resLenVar;
+}
+
+/**
+ * Compute an SMT Int expression representing the length of an array-valued
+ * expression (`array` literal, length-tracked `ident`/field `access`,
+ * `array_push`, `array_pop`, `array_concat`, `array_sort`, `array_sortBy`,
+ * `array_reverse`, `array_map`, `array_set`, `array_filter`, `array_slice`,
+ * `if`/`else`, `match`, `block`, and pure or contracted user helper calls).
+ */
+function translateArrayLengthExpr(
+    tctx: TranslationContext,
+    expr: Expression,
+    contractId: string,
+    functionName: string,
+    outConstraints?: any[],
+): any | null {
+    const { ctx } = tctx;
+    const constraintsTarget = outConstraints ?? (tctx.paramConstraints ??= []);
+    const zero = ctx.Int.val(0);
+
+    switch (expr.kind) {
+        case "array":
+            return ctx.Int.val(expr.elements.length);
+
+        case "ident":
+            return tctx.variables.get(`__arr_len_${expr.name}`) ?? null;
+
+        case "access": {
+            const resAcc = resolveAccessChain(tctx, expr);
+            if (!resAcc) return null;
+            const existing = tctx.variables.get(`__arr_len_${resAcc.varName}`);
+            if (existing !== undefined) return existing;
+            if (resAcc.fieldType?.kind === "array") {
+                return getOrCreateFieldLengthVar(tctx, "__arr_len_", resAcc.varName, resAcc.smtName);
+            }
+            return null;
+        }
+
+        case "block":
+            return translateArrayLengthList(tctx, expr.body, contractId, functionName, constraintsTarget);
+
+        case "if": {
+            if (!expr.else || expr.else.length === 0) return null;
+
+            const condErrBefore = tctx.errors.length;
+            const condParamBefore = tctx.paramConstraints?.length ?? 0;
+            const rawCond = translateExpr(tctx, expr.condition, contractId, functionName);
+            tctx.errors.length = condErrBefore;
+            const condValid = rawCond !== null && isBoolSort(rawCond);
+
+            if (condValid && outConstraints && outConstraints !== tctx.paramConstraints && tctx.paramConstraints && tctx.paramConstraints.length > condParamBefore) {
+                outConstraints.push(...tctx.paramConstraints.splice(condParamBefore));
+            } else if (!condValid && tctx.paramConstraints) {
+                tctx.paramConstraints.length = condParamBefore;
+            }
+
+            if (!condValid && tctx.inContractPredicate) return null;
+
+            const thenLen = translateArrayLengthList(tctx, expr.then, contractId, functionName, constraintsTarget);
+            const elseLen = translateArrayLengthList(tctx, expr.else, contractId, functionName, constraintsTarget);
+            if (thenLen === null || elseLen === null) return null;
+
+            let cond = rawCond;
+            if (!condValid) {
+                const seq = tctx.condCounter ?? 0;
+                tctx.condCounter = seq + 1;
+                cond = ctx.Bool.const(`__cond_${seq}`);
+            }
+            return ctx.If(cond, thenLen, elseLen);
+        }
+
+        case "match": {
+            if (expr.arms.length === 0) return null;
+
+            const targetErrBefore = tctx.errors.length;
+            const targetParamBefore = tctx.paramConstraints?.length ?? 0;
+            const target = translateExpr(tctx, expr.target, contractId, functionName);
+            tctx.errors.length = targetErrBefore;
+            if (target !== null && outConstraints && outConstraints !== tctx.paramConstraints && tctx.paramConstraints && tctx.paramConstraints.length > targetParamBefore) {
+                outConstraints.push(...tctx.paramConstraints.splice(targetParamBefore));
+            } else if (target === null && tctx.paramConstraints) {
+                tctx.paramConstraints.length = targetParamBefore;
+            }
+
+            const translateArmLen = (arm: { pattern: Pattern; body: Expression[] }, bindTarget: boolean, enumDef?: EnumDef): any | null => {
+                const savedVars = new Map(tctx.variables);
+                const savedEnumTypes = tctx.enumVarTypes ? new Map(tctx.enumVarTypes) : undefined;
+                const savedRecordTypes = tctx.recordVarTypes ? new Map(tctx.recordVarTypes) : undefined;
+                const savedRecordPrefixes = tctx.recordVarSmtPrefix ? new Map(tctx.recordVarSmtPrefix) : undefined;
+                const savedArrayElemTypes = tctx.arrayElementTypes ? new Map(tctx.arrayElementTypes) : undefined;
+                if (bindTarget && arm.pattern.kind === "binding" && target !== null) {
+                    tctx.variables.set(arm.pattern.name, target);
+                    if (enumDef) {
+                        if (!tctx.enumVarTypes) tctx.enumVarTypes = new Map();
+                        tctx.enumVarTypes.set(arm.pattern.name, enumDef);
+                    }
+                } else if (!bindTarget) {
+                    deletePatternBindings(tctx, arm.pattern);
+                }
+                const armLen = translateArrayLengthList(tctx, arm.body, contractId, functionName, constraintsTarget);
+                tctx.variables = savedVars;
+                tctx.enumVarTypes = savedEnumTypes;
+                tctx.recordVarTypes = savedRecordTypes;
+                tctx.recordVarSmtPrefix = savedRecordPrefixes;
+                tctx.arrayElementTypes = savedArrayElemTypes;
+                return armLen;
+            };
+
+            if (target === null) {
+                if (tctx.inContractPredicate) return null;
+                const armLens: any[] = [];
+                for (const arm of expr.arms) {
+                    const len = translateArmLen(arm, false);
+                    if (len === null) return null;
+                    armLens.push(len);
+                }
+                let result = armLens[armLens.length - 1]!;
+                for (let i = armLens.length - 2; i >= 0; i--) {
+                    const seq = tctx.condCounter ?? 0;
+                    tctx.condCounter = seq + 1;
+                    result = ctx.If(ctx.Bool.const(`__cond_${seq}`), armLens[i]!, result);
+                }
+                return result;
+            }
+
+            const valueArms: { condVal: any; arm: typeof expr.arms[number]; tagIndex?: number }[] = [];
+            let defaultArm: typeof expr.arms[number] | null = null;
+            let enumDef: EnumDef | undefined;
+            let allModeled = true;
+
+            for (const arm of expr.arms) {
+                if (arm.pattern.kind === "literal_pattern") {
+                    const litErr = tctx.errors.length;
+                    const litVal = translateLiteral(tctx, arm.pattern.value, contractId, functionName);
+                    tctx.errors.length = litErr;
+                    if (litVal === null) {
+                        allModeled = false;
+                        break;
+                    }
+                    valueArms.push({ condVal: litVal, arm });
+                } else if (arm.pattern.kind === "constructor" && arm.pattern.fields.length === 0) {
+                    if (!enumDef) enumDef = resolveMatchEnumDef(tctx, expr);
+                    if (!enumDef) {
+                        allModeled = false;
+                        break;
+                    }
+                    const tagIdx = enumDef.variants.findIndex(v => v.name === (arm.pattern as { kind: "constructor"; name: string }).name);
+                    if (tagIdx < 0) {
+                        allModeled = false;
+                        break;
+                    }
+                    valueArms.push({ condVal: ctx.Int.val(tagIdx), arm, tagIndex: tagIdx });
+                } else if (arm.pattern.kind === "wildcard" || arm.pattern.kind === "binding") {
+                    defaultArm = arm;
+                    break;
+                } else {
+                    allModeled = false;
+                    break;
+                }
+            }
+
+            if (allModeled) {
+                let defaultLen: any | null = null;
+                let remaining = valueArms;
+                if (defaultArm) {
+                    defaultLen = translateArmLen(defaultArm, true, enumDef);
+                } else if (enumDef && valueArms.length > 0 && valueArms.every(a => a.tagIndex !== undefined)) {
+                    const seenTags = new Set<number>();
+                    const deduped: typeof valueArms = [];
+                    for (const a of valueArms) {
+                        if (!seenTags.has(a.tagIndex!)) {
+                            seenTags.add(a.tagIndex!);
+                            deduped.push(a);
+                        }
+                    }
+                    if (seenTags.size === enumDef.variants.length) {
+                        defaultLen = translateArmLen(deduped[deduped.length - 1]!.arm, false, enumDef);
+                        remaining = deduped.slice(0, -1);
+                    }
+                }
+                if (defaultLen !== null) {
+                    let result = defaultLen;
+                    for (let i = remaining.length - 1; i >= 0; i--) {
+                        const a = remaining[i]!;
+                        const armLen = translateArmLen(a.arm, false, enumDef);
+                        if (armLen === null) return null;
+                        result = ctx.If(target.eq(a.condVal), armLen, result);
+                    }
+                    return result;
+                }
+            }
+
+            if (tctx.inContractPredicate) return null;
+            const armLens: any[] = [];
+            for (const arm of expr.arms) {
+                const len = translateArmLen(arm, false);
+                if (len === null) return null;
+                armLens.push(len);
+            }
+            let result = armLens[armLens.length - 1]!;
+            for (let i = armLens.length - 2; i >= 0; i--) {
+                const seq = tctx.condCounter ?? 0;
+                tctx.condCounter = seq + 1;
+                result = ctx.If(ctx.Bool.const(`__cond_${seq}`), armLens[i]!, result);
+            }
+            return result;
+        }
+
+        case "call": {
+            if (expr.fn.kind !== "ident") return null;
+            const calleeName = expr.fn.name;
+
+            if (calleeName === "array_push" && expr.args.length === 2) {
+                const aLen = translateArrayLengthExpr(tctx, expr.args[0]!, contractId, functionName, constraintsTarget);
+                return aLen !== null ? aLen.add(ctx.Int.val(1)) : null;
+            }
+
+            if (calleeName === "array_pop" && expr.args.length === 1) {
+                const aLen = translateArrayLengthExpr(tctx, expr.args[0]!, contractId, functionName, constraintsTarget);
+                return aLen !== null ? ctx.If(aLen.gt(zero), aLen.sub(ctx.Int.val(1)), zero) : null;
+            }
+
+            if (calleeName === "array_concat" && expr.args.length === 2) {
+                const aLen = translateArrayLengthExpr(tctx, expr.args[0]!, contractId, functionName, constraintsTarget);
+                const bLen = translateArrayLengthExpr(tctx, expr.args[1]!, contractId, functionName, constraintsTarget);
+                return aLen !== null && bLen !== null ? aLen.add(bLen) : null;
+            }
+
+            if (
+                (calleeName === "array_sort" ||
+                    calleeName === "array_sortBy" ||
+                    calleeName === "array_reverse" ||
+                    calleeName === "array_map" ||
+                    calleeName === "array_set") &&
+                expr.args.length >= 1
+            ) {
+                return translateArrayLengthExpr(tctx, expr.args[0]!, contractId, functionName, constraintsTarget);
+            }
+
+            if (calleeName === "array_filter" && expr.args.length === 2) {
+                const aLen = translateArrayLengthExpr(tctx, expr.args[0]!, contractId, functionName, constraintsTarget);
+                const seq = tctx.builtinCounter ?? 0;
+                tctx.builtinCounter = seq + 1;
+                const filteredLen = ctx.Int.const(`__arr_filter_len_${seq}`);
+                constraintsTarget.push(filteredLen.ge(zero));
+                if (aLen !== null) {
+                    constraintsTarget.push(filteredLen.le(aLen));
+                }
+                return filteredLen;
+            }
+
+            if (calleeName === "array_slice" && expr.args.length === 3) {
+                const aLen = translateArrayLengthExpr(tctx, expr.args[0]!, contractId, functionName, constraintsTarget);
+                if (aLen === null) return null;
+
+                const errBefore = tctx.errors.length;
+                const paramBefore = tctx.paramConstraints?.length ?? 0;
+                const startZ3 = translateExpr(tctx, expr.args[1]!, contractId, functionName);
+                const endZ3 = translateExpr(tctx, expr.args[2]!, contractId, functionName);
+                tctx.errors.length = errBefore;
+
+                if (
+                    startZ3 !== null &&
+                    endZ3 !== null &&
+                    !isBoolSort(startZ3) &&
+                    !isBoolSort(endZ3) &&
+                    startZ3.sort?.name?.() === "Int" &&
+                    endZ3.sort?.name?.() === "Int"
+                ) {
+                    if (outConstraints && outConstraints !== tctx.paramConstraints && tctx.paramConstraints && tctx.paramConstraints.length > paramBefore) {
+                        outConstraints.push(...tctx.paramConstraints.splice(paramBefore));
+                    }
+                    // Fast path for the common prefix slice `array_slice(a, 0, end)`
+                    if (expr.args[1]!.kind === "literal" && expr.args[1]!.value === 0) {
+                        return ctx.If(endZ3.lt(zero), zero, ctx.If(endZ3.gt(aLen), aLen, endZ3));
+                    }
+                    const seq = tctx.builtinCounter ?? 0;
+                    tctx.builtinCounter = seq + 1;
+                    const sVar = ctx.Int.const(`__slice_s_${seq}`);
+                    const eVar = ctx.Int.const(`__slice_e_${seq}`);
+                    constraintsTarget.push(
+                        sVar.eq(ctx.If(startZ3.lt(zero), zero, ctx.If(startZ3.gt(aLen), aLen, startZ3))),
+                        eVar.eq(ctx.If(endZ3.lt(zero), zero, ctx.If(endZ3.gt(aLen), aLen, endZ3))),
+                    );
+                    return ctx.If(eVar.ge(sVar), eVar.sub(sVar), zero);
+                }
+
+                if (tctx.paramConstraints) tctx.paramConstraints.length = paramBefore;
+                const seq = tctx.builtinCounter ?? 0;
+                tctx.builtinCounter = seq + 1;
+                const sliceLen = ctx.Int.const(`__arr_slice_len_${seq}`);
+                constraintsTarget.push(sliceLen.ge(zero), sliceLen.le(aLen));
+                return sliceLen;
+            }
+
+            // User-defined helper returning Array<T>: inline or apply modular postconditions
+            if (!tctx.module) return null;
+            const calleeDef = tctx.module.definitions.find(
+                (d): d is FunctionDef => d.kind === "fn" && d.name === calleeName,
+            );
+            if (!calleeDef || expr.args.length !== calleeDef.params.length) return null;
+            const resolvedCalleeRet = resolveParamType(calleeDef.returnType, tctx.module);
+            if (resolvedCalleeRet?.kind !== "array") return null;
+
+            const depth = tctx.callDepth ?? 0;
+            const visited = tctx.visitedFunctions ?? new Set<string>();
+            const canInline =
+                calleeDef.effects.includes("pure") &&
+                calleeDef.body.length > 0 &&
+                depth < MAX_CALL_DEPTH &&
+                !visited.has(calleeName);
+
+            if (!canInline) {
+                return translateModularArrayCalleeLength(
+                    tctx,
+                    expr,
+                    calleeDef,
+                    contractId,
+                    functionName,
+                    constraintsTarget,
+                );
+            }
+
+            const savedVars = new Map(tctx.variables);
+            const savedEnumTypes = tctx.enumVarTypes ? new Map(tctx.enumVarTypes) : undefined;
+            const savedRecordTypes = tctx.recordVarTypes ? new Map(tctx.recordVarTypes) : undefined;
+            const savedRecordPrefixes = tctx.recordVarSmtPrefix ? new Map(tctx.recordVarSmtPrefix) : undefined;
+            const savedArrayElemTypes = tctx.arrayElementTypes ? new Map(tctx.arrayElementTypes) : undefined;
+            const savedStringParams = tctx.stringParams ? new Set(tctx.stringParams) : undefined;
+            const savedArrayParams = tctx.arrayParams ? new Set(tctx.arrayParams) : undefined;
+            const savedUnsupportedParams = tctx.unsupportedParams ? new Set(tctx.unsupportedParams) : undefined;
+            const savedInContractPredicate = tctx.inContractPredicate;
+            const savedDepth = tctx.callDepth;
+            const savedVisited = tctx.visitedFunctions;
+
+            const nextVars = new Map<string, any>();
+            const nextEnumTypes = new Map<string, EnumDef>();
+            const nextRecordTypes = new Map<string, RecordDef>();
+            const nextRecordPrefixes = new Map<string, string>();
+            const nextArrayElemTypes = new Map<string, TypeExpr>();
+            const nextStringParams = new Set<string>();
+            const nextArrayParams = new Set<string>();
+            const nextUnsupportedParams = new Set<string>();
+            let aborted = false;
+
+            for (let i = 0; i < calleeDef.params.length; i++) {
+                const param = calleeDef.params[i]!;
+                const arg = expr.args[i]!;
+                const resolvedType = resolveParamType(param.type, tctx.module);
+
+                if (resolvedType?.kind === "basic" && resolvedType.name === "String") {
+                    nextStringParams.add(param.name);
+                    const lenExpr = resolveKnownLengthExpr(tctx, arg, "string");
+                    if (lenExpr !== null) nextVars.set(`__str_len_${param.name}`, lenExpr);
+                    continue;
+                }
+                if (resolvedType?.kind === "array") {
+                    nextArrayParams.add(param.name);
+                    nextArrayElemTypes.set(param.name, resolvedType.element);
+                    const lenExpr = translateArrayLengthExpr(tctx, arg, contractId, functionName, constraintsTarget);
+                    if (lenExpr !== null) nextVars.set(`__arr_len_${param.name}`, lenExpr);
+                    continue;
+                }
+
+                const errBefore = tctx.errors.length;
+                const z3Arg = translateExpr(tctx, arg, contractId, functionName);
+                tctx.errors.length = errBefore;
+                if (z3Arg !== null) {
+                    nextVars.set(param.name, z3Arg);
+                    if (resolvedType?.kind === "named") {
+                        const enumDef = findEnumDef(tctx.module, resolvedType.name);
+                        if (isUnitEnumDef(enumDef)) nextEnumTypes.set(param.name, enumDef);
+                    }
+                } else {
+                    const enumDefForParam =
+                        resolvedType?.kind === "named" ? findEnumDef(tctx.module, resolvedType.name) : undefined;
+                    const isScalarOrEnum =
+                        (resolvedType?.kind === "basic" &&
+                            (resolvedType.name === "Int" ||
+                                resolvedType.name === "Int64" ||
+                                resolvedType.name === "Float" ||
+                                resolvedType.name === "Bool")) ||
+                        isUnitEnumDef(enumDefForParam);
+                    if (isScalarOrEnum) {
+                        aborted = true;
+                        break;
+                    }
+                    if (resolvedType?.kind === "named") {
+                        const recDef = findRecordDef(tctx.module, resolvedType.name);
+                        if (recDef) nextRecordTypes.set(param.name, recDef);
+                    }
+                    nextUnsupportedParams.add(param.name);
+                }
+            }
+
+            if (aborted) {
+                return translateModularArrayCalleeLength(
+                    tctx,
+                    expr,
+                    calleeDef,
+                    contractId,
+                    functionName,
+                    constraintsTarget,
+                );
+            }
+
+            tctx.variables = nextVars;
+            tctx.enumVarTypes = nextEnumTypes;
+            tctx.recordVarTypes = nextRecordTypes;
+            tctx.recordVarSmtPrefix = nextRecordPrefixes;
+            tctx.arrayElementTypes = nextArrayElemTypes;
+            tctx.stringParams = nextStringParams;
+            tctx.arrayParams = nextArrayParams;
+            tctx.unsupportedParams = nextUnsupportedParams;
+            tctx.inContractPredicate = false;
+            tctx.callDepth = depth + 1;
+            tctx.visitedFunctions = new Set(visited);
+            tctx.visitedFunctions.add(calleeName);
+
+            const inlinedLen = translateArrayLengthList(
+                tctx,
+                calleeDef.body,
+                contractId,
+                calleeName,
+                constraintsTarget,
+            );
+
+            tctx.variables = savedVars;
+            tctx.enumVarTypes = savedEnumTypes;
+            tctx.recordVarTypes = savedRecordTypes;
+            tctx.recordVarSmtPrefix = savedRecordPrefixes;
+            tctx.arrayElementTypes = savedArrayElemTypes;
+            tctx.stringParams = savedStringParams;
+            tctx.arrayParams = savedArrayParams;
+            tctx.unsupportedParams = savedUnsupportedParams;
+            tctx.inContractPredicate = savedInContractPredicate;
+            tctx.callDepth = savedDepth;
+            tctx.visitedFunctions = savedVisited;
+
+            if (inlinedLen !== null) return inlinedLen;
+            return translateModularArrayCalleeLength(
+                tctx,
+                expr,
+                calleeDef,
+                contractId,
+                functionName,
+                constraintsTarget,
+            );
+        }
+
+        default:
+            return null;
+    }
+}
+
+/**
+ * Register `"result"` as an array variable with non-negative SMT length
+ * `__arr_len_result >= 0` and translate an Array-returning function body into
+ * SMT constraints binding `__arr_len_result` to the returned array's length.
+ *
+ * Enables postconditions referencing `array_length(result)` (such as
+ * `array_length(result) <= cap` or `array_length(result) == array_length(xs)`)
+ * to verify across both Tier-1 synchronous and Tier-2 Z3 solvers.
+ *
+ * @param tctx - Active translation context
+ * @param body - Function body expressions
+ * @param elementType - Element type of the returned `Array<T>`
+ * @param contractId - Contract node ID for error attribution
+ * @param functionName - Enclosing function name
+ * @returns Array of Bool SMT constraints binding `__arr_len_result`, or `null` if body length could not be extracted
+ */
+export function translateArrayBodyLengthConstraints(
+    tctx: TranslationContext,
+    body: Expression[],
+    elementType: TypeExpr,
+    contractId: string,
+    functionName: string,
+): any[] | null {
+    const { ctx } = tctx;
+    if (!tctx.arrayParams) tctx.arrayParams = new Set();
+    tctx.arrayParams.add("result");
+    if (!tctx.arrayElementTypes) tctx.arrayElementTypes = new Map();
+    tctx.arrayElementTypes.set("result", elementType);
+
+    const resLenVar = ctx.Int.const("__arr_len_result");
+    tctx.variables.set("__arr_len_result", resLenVar);
+    if (!tctx.paramConstraints) tctx.paramConstraints = [];
+    tctx.paramConstraints.push(resLenVar.ge(ctx.Int.val(0)));
+
+    if (body.length === 0) return null;
+
+    const localConstraints: any[] = [];
+    const bodyLen = translateArrayLengthList(
+        tctx,
+        body,
+        contractId,
+        functionName,
+        localConstraints,
+    );
+    if (bodyLen === null) return null;
+
+    return [...localConstraints, resLenVar.eq(bodyLen)];
 }
 
 function emitRecordCopyConstraints(
@@ -2294,20 +3023,32 @@ function emitModularRecordCalleeConstraints(
     targetPrefix: string,
     contractId: string,
     enclosingFnName: string,
+    allowInductiveSelf: boolean = false,
 ): any[] {
     const module = callerTctx.module;
     if (!module || calleeDef.params.length !== callExpr.args.length) return [];
     const calleeName = calleeDef.name;
-    if (
-        calleeName === enclosingFnName ||
-        callerTctx.visitedFunctions?.has(calleeName) ||
-        calleeCanReach(module, calleeName, enclosingFnName)
-    ) {
+    if (!allowInductiveSelf) {
+        if (
+            calleeName === enclosingFnName ||
+            callerTctx.visitedFunctions?.has(calleeName) ||
+            calleeCanReach(module, calleeName, enclosingFnName)
+        ) {
+            return [];
+        }
+    } else if (calleeName !== callerTctx.inductiveTargetFn) {
         return [];
     }
 
     const calleePosts = calleeDef.contracts.filter(c => c.kind === "post" && c.condition);
-    if (calleePosts.length === 0) return [];
+    const out: any[] = [];
+
+    if (allowInductiveSelf) {
+        // Sound inductive base property: any valid returned instance of `recordDef` satisfies its invariants
+        assertRecordInvariants(callerTctx, targetPrefix, recordDef, contractId, enclosingFnName, out);
+    }
+
+    if (calleePosts.length === 0) return allowInductiveSelf ? out : [];
 
     const { ctx } = callerTctx;
     const calleeVars = new Map<string, any>();
@@ -2318,7 +3059,7 @@ function emitModularRecordCalleeConstraints(
     const calleeStringParams = new Set<string>();
     const calleeArrayParams = new Set<string>();
     const calleeUnsupportedParams = new Set<string>();
-    const out: any[] = [];
+    const freshRecordParamsToAssume: { paramName: string; recDef: RecordDef }[] = [];
 
     const dotPrefix = `${targetPrefix}.`;
     const strPrefix = `__str_len_${targetPrefix}.`;
@@ -2340,7 +3081,7 @@ function emitModularRecordCalleeConstraints(
         }
     }
     calleeRecordTypes.set("result", recordDef);
-    calleeRecordPrefixes.set("result", targetPrefix);
+    calleeRecordPrefixes.set("result", callerTctx.recordVarSmtPrefix?.get(targetPrefix) ?? targetPrefix);
 
     const savedErrLen = callerTctx.errors.length;
     for (let i = 0; i < calleeDef.params.length; i++) {
@@ -2357,23 +3098,114 @@ function emitModularRecordCalleeConstraints(
         if (resolvedParamType?.kind === "array") {
             calleeArrayParams.add(param.name);
             calleeArrayElemTypes.set(param.name, resolvedParamType.element);
-            const lenExpr = resolveKnownLengthExpr(callerTctx, arg, "array");
+            const lenExpr = translateArrayLengthExpr(callerTctx, arg, contractId, enclosingFnName, out);
             if (lenExpr !== null) calleeVars.set(`__arr_len_${param.name}`, lenExpr);
             continue;
         }
 
+        const paramBefore = callerTctx.paramConstraints?.length ?? 0;
         const z3Arg = translateExpr(callerTctx, arg, contractId, enclosingFnName);
         callerTctx.errors.length = savedErrLen;
         if (z3Arg !== null) {
+            if (callerTctx.paramConstraints && callerTctx.paramConstraints.length > paramBefore) {
+                out.push(...callerTctx.paramConstraints.splice(paramBefore));
+            }
             calleeVars.set(param.name, z3Arg);
             if (resolvedParamType?.kind === "named") {
                 const enumDef = findEnumDef(module, resolvedParamType.name);
                 if (isUnitEnumDef(enumDef)) calleeEnumTypes.set(param.name, enumDef);
             }
         } else {
+            if (callerTctx.paramConstraints) callerTctx.paramConstraints.length = paramBefore;
             if (resolvedParamType?.kind === "named") {
                 const recDef = findRecordDef(module, resolvedParamType.name);
-                if (recDef) calleeRecordTypes.set(param.name, recDef);
+                if (recDef) {
+                    calleeRecordTypes.set(param.name, recDef);
+                    if (arg.kind === "ident" && callerTctx.recordVarTypes?.get(arg.name) === recDef) {
+                        const srcPrefix = callerTctx.recordVarSmtPrefix?.get(arg.name) ?? arg.name;
+                        calleeRecordPrefixes.set(param.name, srcPrefix);
+                        const srcDot = `${arg.name}.`;
+                        const srcStr = `__str_len_${arg.name}.`;
+                        const srcArr = `__arr_len_${arg.name}.`;
+                        for (const [k, v] of callerTctx.variables) {
+                            if (k.startsWith(srcDot)) {
+                                calleeVars.set(`${param.name}.${k.slice(srcDot.length)}`, v);
+                            } else if (k.startsWith(srcStr)) {
+                                calleeVars.set(`__str_len_${param.name}.${k.slice(srcStr.length)}`, v);
+                            } else if (k.startsWith(srcArr)) {
+                                calleeVars.set(`__arr_len_${param.name}.${k.slice(srcArr.length)}`, v);
+                            }
+                        }
+                        if (callerTctx.enumVarTypes) {
+                            for (const [k, v] of callerTctx.enumVarTypes) {
+                                if (k.startsWith(srcDot)) {
+                                    calleeEnumTypes.set(`${param.name}.${k.slice(srcDot.length)}`, v);
+                                }
+                            }
+                        }
+                    } else if (arg.kind === "record_expr") {
+                        for (const f of recDef.fields) {
+                            const init = arg.fields.find(fi => fi.name === f.name)?.value ?? f.defaultValue;
+                            if (!init) continue;
+                            const ft = resolveParamType(f.type, module);
+                            if (ft?.kind === "basic" && ft.name === "String") {
+                                const lenExpr = resolveKnownLengthExpr(callerTctx, init, "string");
+                                if (lenExpr !== null) calleeVars.set(`__str_len_${param.name}.${f.name}`, lenExpr);
+                                continue;
+                            }
+                            if (ft?.kind === "array") {
+                                const lenExpr = translateArrayLengthExpr(callerTctx, init, contractId, enclosingFnName, out);
+                                if (lenExpr !== null) calleeVars.set(`__arr_len_${param.name}.${f.name}`, lenExpr);
+                                continue;
+                            }
+                            const fErr = callerTctx.errors.length;
+                            const fParam = callerTctx.paramConstraints?.length ?? 0;
+                            const z3Field = translateExpr(callerTctx, init, contractId, enclosingFnName);
+                            callerTctx.errors.length = fErr;
+                            if (z3Field !== null) {
+                                if (callerTctx.paramConstraints && callerTctx.paramConstraints.length > fParam) {
+                                    out.push(...callerTctx.paramConstraints.splice(fParam));
+                                }
+                                calleeVars.set(`${param.name}.${f.name}`, z3Field);
+                                if (ft?.kind === "named") {
+                                    const enumDef = findEnumDef(module, ft.name);
+                                    if (isUnitEnumDef(enumDef)) calleeEnumTypes.set(`${param.name}.${f.name}`, enumDef);
+                                }
+                            } else if (callerTctx.paramConstraints) {
+                                callerTctx.paramConstraints.length = fParam;
+                            }
+                        }
+                    } else {
+                        const arrRec = arg.kind === "call" ? resolveArrayGetRecord(callerTctx, arg, out) : null;
+                        if (arrRec && arrRec.recDef.name === recDef.name) {
+                            calleeRecordPrefixes.set(param.name, arrRec.smtPrefix);
+                            const srcDot = `${arrRec.rootName}.`;
+                            const srcStr = `__str_len_${arrRec.rootName}.`;
+                            const srcArr = `__arr_len_${arrRec.rootName}.`;
+                            for (const [k, v] of callerTctx.variables) {
+                                if (k.startsWith(srcDot)) {
+                                    calleeVars.set(`${param.name}.${k.slice(srcDot.length)}`, v);
+                                } else if (k.startsWith(srcStr)) {
+                                    calleeVars.set(`__str_len_${param.name}.${k.slice(srcStr.length)}`, v);
+                                } else if (k.startsWith(srcArr)) {
+                                    calleeVars.set(`__arr_len_${param.name}.${k.slice(srcArr.length)}`, v);
+                                }
+                            }
+                            if (callerTctx.enumVarTypes) {
+                                for (const [k, v] of callerTctx.enumVarTypes) {
+                                    if (k.startsWith(srcDot)) {
+                                        calleeEnumTypes.set(`${param.name}.${k.slice(srcDot.length)}`, v);
+                                    }
+                                }
+                            }
+                        } else {
+                            const seq = callerTctx.letCounter ?? 0;
+                            callerTctx.letCounter = seq + 1;
+                            calleeRecordPrefixes.set(param.name, `__arg_${param.name}_${seq}`);
+                            freshRecordParamsToAssume.push({ paramName: param.name, recDef });
+                        }
+                    }
+                }
             }
             calleeUnsupportedParams.add(param.name);
         }
@@ -2399,6 +3231,10 @@ function emitModularRecordCalleeConstraints(
         inContractPredicate: true,
     };
 
+    for (const { paramName, recDef } of freshRecordParamsToAssume) {
+        assertRecordInvariants(calleeTctx, paramName, recDef, contractId, calleeName, out);
+    }
+
     const calleePres = calleeDef.contracts.filter(c => c.kind === "pre" && c.condition);
     const z3Pres: any[] = [];
     for (const pre of calleePres) {
@@ -2406,7 +3242,7 @@ function emitModularRecordCalleeConstraints(
         calleeTctx.errors = [];
         if (z3Pre === null || !isBoolSort(z3Pre)) {
             callerTctx.letCounter = calleeTctx.letCounter;
-            return [];
+            return allowInductiveSelf ? out : [];
         }
         z3Pres.push(z3Pre);
     }
@@ -2430,7 +3266,7 @@ function emitModularRecordCalleeConstraints(
 
     callerTctx.letCounter = calleeTctx.letCounter;
     callerTctx.condCounter = calleeTctx.condCounter;
-    return addedPost ? out : [];
+    return addedPost || (allowInductiveSelf && out.length > 0) ? out : [];
 }
 
 function emitRecordCallConstraints(
@@ -2472,6 +3308,22 @@ function emitRecordCallConstraints(
     const resolvedCalleeRet = resolveParamType(calleeDef.returnType, tctx.module);
     if (resolvedCalleeRet?.kind !== "named" || resolvedCalleeRet.name !== recordDef.name) {
         return [];
+    }
+
+    // Direct self-recursion on the Record-returning function currently being verified:
+    // emit inductive hypothesis (record invariants + pre => post on self-call result)
+    // instead of unrolling or dropping the recursive branch.
+    if (tctx.inductiveTargetFn !== undefined && calleeName === tctx.inductiveTargetFn) {
+        return emitModularRecordCalleeConstraints(
+            tctx,
+            expr,
+            calleeDef,
+            recordDef,
+            targetPrefix,
+            contractId,
+            functionName,
+            true,
+        );
     }
 
     const depth = tctx.callDepth ?? 0;
@@ -3115,16 +3967,22 @@ export function translateRecordBodyConstraints(
 ): any[] | null {
     registerRecordResultVariables(tctx, recordDef, "result", "result", new Set());
     if (body.length === 0) return null;
-    const constraints = emitRecordListConstraints(
-        tctx,
-        body,
-        recordDef,
-        "result",
-        contractId,
-        functionName,
-        new Set([recordDef.name]),
-    );
-    return constraints.length > 0 ? constraints : null;
+    const prevInductiveTarget = tctx.inductiveTargetFn;
+    tctx.inductiveTargetFn = functionName;
+    try {
+        const constraints = emitRecordListConstraints(
+            tctx,
+            body,
+            recordDef,
+            "result",
+            contractId,
+            functionName,
+            new Set([recordDef.name]),
+        );
+        return constraints.length > 0 ? constraints : null;
+    } finally {
+        tctx.inductiveTargetFn = prevInductiveTarget;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3609,8 +4467,35 @@ function translateCall(
                 }
             }
         }
+        const computedLen = translateArrayLengthExpr(tctx, arg, contractId, functionName);
+        if (computedLen !== null) {
+            return computedLen;
+        }
         tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "call:array_length:unsupported_arg" });
         return null;
+    }
+
+    // Built-in json_len(h): deterministic non-negative Int per handle expression (`>= 0`)
+    if (calleeName === "json_len") {
+        if (expr.args.length !== 1) {
+            tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "call:arity:json_len" });
+            return null;
+        }
+        const argVal = translateExpr(tctx, expr.args[0]!, contractId, functionName);
+        if (argVal === null) return null;
+        if (isBoolSort(argVal)) {
+            tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "call:json_len:non_numeric" });
+            return null;
+        }
+        const key = `__json_len_${argVal.toString()}`;
+        let lenVar = tctx.variables.get(key);
+        if (!lenVar) {
+            lenVar = tctx.ctx.Int.const(key);
+            tctx.variables.set(key, lenVar);
+            if (!tctx.paramConstraints) tctx.paramConstraints = [];
+            tctx.paramConstraints.push(lenVar.ge(tctx.ctx.Int.val(0)));
+        }
+        return lenVar;
     }
 
     // Built-in intToInt64(x): lossless mathematical integer widening (identity in SMT Int)
@@ -3854,7 +4739,11 @@ function translateCall(
             functionName,
             postConstraints,
         );
-        if (postConstraints.length === 0) return null;
+        // Inside function bodies (`inContractPredicate === false`), soundly
+        // over-approximate uncontracted scalar / unit-enum helper calls as fresh
+        // typed SMT constants (matching `applyLetBinding`) so enclosing expressions
+        // like `max(0, helper(arr))` can still prove bounds cleanly.
+        if (postConstraints.length === 0 && tctx.inContractPredicate !== false) return null;
 
         tctx.errors.length = errLenBefore;
         if (!tctx.paramConstraints) tctx.paramConstraints = [];

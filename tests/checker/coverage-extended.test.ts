@@ -114,7 +114,7 @@ describe("type checker — final coverage targets", () => {
         expect(errors).toEqual([]);
     });
 
-    it("handles constructor pattern on non-named target (L475)", () => {
+    it("rejects constructor pattern on non-named target (L475)", () => {
         const { errors } = typeCheck(mod({
             definitions: [{
                 kind: "fn", id: "fn-1", name: "test",
@@ -131,10 +131,15 @@ describe("type checker — final coverage targets", () => {
                 }],
             }],
         }));
-        expect(errors).toEqual([]);
+        expect(errors).toEqual([{
+            error: "type_mismatch",
+            nodeId: "a-1",
+            expected: { kind: "basic", name: "Int" },
+            actual: { kind: "named", name: "Foo" },
+        }]);
     });
 
-    it("handles constructor pattern on named non-enum type (L484)", () => {
+    it("rejects constructor pattern on named non-enum type (L484)", () => {
         const { errors } = typeCheck(mod({
             definitions: [
                 { kind: "record", id: "r-1", name: "Point", fields: [] },
@@ -154,10 +159,15 @@ describe("type checker — final coverage targets", () => {
                 },
             ],
         }));
-        expect(errors).toEqual([]);
+        expect(errors).toEqual([{
+            error: "type_mismatch",
+            nodeId: "a-1",
+            expected: { kind: "named", name: "Point" },
+            actual: { kind: "named", name: "Foo" },
+        }]);
     });
 
-    it("handles constructor pattern with unknown variant name (L492)", () => {
+    it("rejects constructor pattern with unknown variant name (L492)", () => {
         const { errors } = typeCheck(mod({
             definitions: [
                 {
@@ -180,7 +190,14 @@ describe("type checker — final coverage targets", () => {
                 },
             ],
         }));
-        expect(errors).toEqual([]);
+        expect(errors).toHaveLength(1);
+        expect(errors[0]).toMatchObject({
+            error: "unknown_variant",
+            nodeId: "a-1",
+            enumName: "Color",
+            variantName: "Blue",
+            availableVariants: ["Red"],
+        });
     });
 
     it("handles + with non-numeric, non-string operands (L295)", () => {

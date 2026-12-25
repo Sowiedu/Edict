@@ -874,7 +874,7 @@ function inferMatch(
 
     for (const arm of expr.arms) {
         const armEnv = env.child();
-        inferPattern(arm.pattern, targetType, armEnv, env, errors);
+        inferPattern(arm.pattern, targetType, armEnv, env, errors, arm.id);
         armTypes.push(inferExprList(arm.body, armEnv, errors, typeInfo));
     }
 
@@ -914,6 +914,7 @@ function inferPattern(
     armEnv: TypeEnv,
     rootEnv: TypeEnv,
     errors: StructuredError[],
+    armId: string,
 ): void {
     switch (pattern.kind) {
         case "binding":
@@ -938,60 +939,110 @@ function inferPattern(
             if (isUnknown(targetType)) {
                 // If target is unknown, bind sub-patterns as unknown
                 for (const sub of pattern.fields) {
-                    inferPattern(sub, UNKNOWN_TYPE, armEnv, rootEnv, errors);
+                    inferPattern(sub, UNKNOWN_TYPE, armEnv, rootEnv, errors, armId);
                 }
                 break;
             }
 
             const resolvedTarget = resolveType(targetType, rootEnv);
+            if (isUnknown(resolvedTarget) || resolvedTarget.kind === "type_var") {
+                for (const sub of pattern.fields) {
+                    inferPattern(sub, UNKNOWN_TYPE, armEnv, rootEnv, errors, armId);
+                }
+                break;
+            }
+
             if (resolvedTarget.kind === "option") {
+                if (pattern.name !== "Some" && pattern.name !== "None") {
+                    const avail = ["Some", "None"];
+                    const cands = findCandidates(pattern.name, avail);
+                    const suggestion: FixSuggestion = {
+                        nodeId: armId,
+                        field: "pattern.name",
+                        value: cands[0] ?? (pattern.fields.length === 0 ? "None" : "Some"),
+                    };
+                    errors.push(unknownVariant(armId, "Option", pattern.name, avail, suggestion));
+                    for (const sub of pattern.fields) {
+                        inferPattern(sub, UNKNOWN_TYPE, armEnv, rootEnv, errors, armId);
+                    }
+                    break;
+                }
+                const expectedArity = pattern.name === "Some" ? 1 : 0;
+                if (pattern.fields.length !== expectedArity) {
+                    errors.push(arityMismatch(armId, expectedArity, pattern.fields.length));
+                }
                 const payloadType = pattern.name === "Some" ? resolvedTarget.inner : UNKNOWN_TYPE;
                 for (let i = 0; i < pattern.fields.length; i++) {
-                    inferPattern(pattern.fields[i]!, i === 0 ? payloadType : UNKNOWN_TYPE, armEnv, rootEnv, errors);
+                    inferPattern(pattern.fields[i]!, i === 0 ? payloadType : UNKNOWN_TYPE, armEnv, rootEnv, errors, armId);
                 }
                 break;
             }
+
             if (resolvedTarget.kind === "result") {
-                const payloadType =
-                    pattern.name === "Ok"
-                        ? resolvedTarget.ok
-                        : pattern.name === "Err"
-                            ? resolvedTarget.err
-                            : UNKNOWN_TYPE;
+                if (pattern.name !== "Ok" && pattern.name !== "Err") {
+                    const avail = ["Ok", "Err"];
+                    const cands = findCandidates(pattern.name, avail);
+                    const suggestion: FixSuggestion = {
+                        nodeId: armId,
+                        field: "pattern.name",
+                        value: cands[0] ?? avail[0]!,
+                    };
+                    errors.push(unknownVariant(armId, "Result", pattern.name, avail, suggestion));
+                    for (const sub of pattern.fields) {
+                        inferPattern(sub, UNKNOWN_TYPE, armEnv, rootEnv, errors, armId);
+                    }
+                    break;
+                }
+                if (pattern.fields.length !== 1) {
+                    errors.push(arityMismatch(armId, 1, pattern.fields.length));
+                }
+                const payloadType = pattern.name === "Ok" ? resolvedTarget.ok : resolvedTarget.err;
                 for (let i = 0; i < pattern.fields.length; i++) {
-                    inferPattern(pattern.fields[i]!, i === 0 ? payloadType : UNKNOWN_TYPE, armEnv, rootEnv, errors);
+                    inferPattern(pattern.fields[i]!, i === 0 ? payloadType : UNKNOWN_TYPE, armEnv, rootEnv, errors, armId);
                 }
                 break;
             }
+
             if (resolvedTarget.kind !== "named") {
-                // Can't destructure non-named types
+                // Can't destructure a non-enum concrete type (basic, array, tuple, fn_type, etc.)
+                errors.push(typeMismatch(armId, resolvedTarget, { kind: "named", name: pattern.name }));
                 for (const sub of pattern.fields) {
-                    inferPattern(sub, UNKNOWN_TYPE, armEnv, rootEnv, errors);
+                    inferPattern(sub, UNKNOWN_TYPE, armEnv, rootEnv, errors, armId);
                 }
                 break;
             }
 
             const enumDef = rootEnv.lookupTypeDef(resolvedTarget.name);
             if (!enumDef || enumDef.kind !== "enum") {
+                errors.push(typeMismatch(armId, resolvedTarget, { kind: "named", name: pattern.name }));
                 for (const sub of pattern.fields) {
-                    inferPattern(sub, UNKNOWN_TYPE, armEnv, rootEnv, errors);
+                    inferPattern(sub, UNKNOWN_TYPE, armEnv, rootEnv, errors, armId);
                 }
                 break;
             }
 
             const variant = enumDef.variants.find((v) => v.name === pattern.name);
             if (!variant) {
-                // Already caught by resolver, but bind sub-patterns
+                const availVariants = enumDef.variants.map((v) => v.name);
+                const cands = findCandidates(pattern.name, availVariants);
+                const suggestion: FixSuggestion | undefined = cands.length > 0
+                    ? { nodeId: armId, field: "pattern.name", value: cands[0] }
+                    : (availVariants.length > 0 ? { nodeId: armId, field: "pattern.name", value: availVariants[0] } : undefined);
+                errors.push(unknownVariant(armId, enumDef.name, pattern.name, availVariants, suggestion));
                 for (const sub of pattern.fields) {
-                    inferPattern(sub, UNKNOWN_TYPE, armEnv, rootEnv, errors);
+                    inferPattern(sub, UNKNOWN_TYPE, armEnv, rootEnv, errors, armId);
                 }
                 break;
+            }
+
+            if (pattern.fields.length !== variant.fields.length) {
+                errors.push(arityMismatch(armId, variant.fields.length, pattern.fields.length));
             }
 
             // Bind positional fields
             for (let i = 0; i < pattern.fields.length; i++) {
                 const fieldType = i < variant.fields.length ? variant.fields[i]!.type : UNKNOWN_TYPE;
-                inferPattern(pattern.fields[i]!, fieldType, armEnv, rootEnv, errors);
+                inferPattern(pattern.fields[i]!, fieldType, armEnv, rootEnv, errors, armId);
             }
             break;
         }
