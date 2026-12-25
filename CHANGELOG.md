@@ -1,5 +1,31 @@
 # Changelog
 
+## [1.28.0](https://github.com/Sowiedu/Edict/compare/v1.27.0...v1.28.0) (2026-12-25)
+
+
+### Features
+
+* **bootstrap,api:** emit __abi_hash in Stage 2, wire public exports, and sync docs/server.json ([212fe6f](https://github.com/Sowiedu/Edict/commit/212fe6fa0d7833ae18657c695658e7e8b0c25dcb))
+* **bootstrap,codegen:** synchronous Tier-1 SMT verification in checkAndCompileWithSelfHosted and WASM-native array_sortBy ([ad686d2](https://github.com/Sowiedu/Edict/commit/ad686d2d41ede3b723e9bfa7b8da3189ae6e2dbe))
+* **bootstrap,codegen:** verify Stage 2 contracts via Tier 1 SMT and add WASM-native array_sortBy ([c18f04a](https://github.com/Sowiedu/Edict/commit/c18f04a6301a9a523fffc4839428c1b4a1525a3f))
+* **bootstrap,deploy:** wire 16 Round 2 WASM-native builtins into Stage 2 and add datetime_format_tz scaffold ([2a24024](https://github.com/Sowiedu/Edict/commit/2a240244b6188552a3b4c9fd30d2d340d7684073))
+* **bridge,compact,checker,datetime:** oxlint-clean fast TS bridge with loadBridgeSync, compact bare keys, Float literal coercion, and datetime_format_tz ([7e75334](https://github.com/Sowiedu/Edict/commit/7e7533482e60f03f8d187e7e7afd015c0f8ca067))
+* **builtins:** add financial/time-series aggregation builtins, fix BUG-2/3/7, and housekeeping cleanups ([381e44d](https://github.com/Sowiedu/Edict/commit/381e44d844a834c9b2cdc1fe768462bc8a5ed975))
+* **builtins:** add financial/time-series aggregation builtins, fix json/jsdoc/scaffold bugs, and clean up docs/tests ([bb53a9a](https://github.com/Sowiedu/Edict/commit/bb53a9a303d8328ff5e8f6d81f8dae3960907398))
+* **codegen,builtins:** move 13 string/math builtins to WASM-native and add string_contains_ci + string_glob_match ([0a54073](https://github.com/Sowiedu/Edict/commit/0a54073a3443f4ddc53dc963bf92c3000f540297))
+* **codegen,compact,patch,mcp:** add ABI drift guard, edict_emit_bridge, compactAst, and upsert/delete_def patches ([8d807a2](https://github.com/Sowiedu/Edict/commit/8d807a2678581d5ddbee89911bc8395c169f9b5c))
+* **codegen,compact,patch,mcp:** add ABI manifest + __abi_hash drift guard, edict_emit_bridge, compactAst, upsert_def, and codegen cleanup ([f9aed81](https://github.com/Sowiedu/Edict/commit/f9aed8159e8c5e3bc4b5013212b0c48784af31ce))
+* **codegen:** add 15 WASM-native string & math builtins (p2-4, p2-8 [#2](https://github.com/Sowiedu/Edict/issues/2)) ([40ff7e2](https://github.com/Sowiedu/Edict/commit/40ff7e21f684cbec587d552f9bdcd255b8f6e50b))
+* **contracts:** model Int64 params, Array&lt;T&gt; length, and abstract let-bound scalars with modular postconditions ([723ffc0](https://github.com/Sowiedu/Edict/commit/723ffc0f3dbc2a6c5c3019b1434b8cd6ae294720))
+* **p2-6..p2-8:** oxlint-clean fast TS bridge, compact bare-child keys, Float literal coercion, datetime_format_tz ([e9fc6fa](https://github.com/Sowiedu/Edict/commit/e9fc6fa4c8a315edf635e30c54263bdb9ab2a8db))
+
+
+### Bug Fixes
+
+* **contracts,browser,replay:** fix Z3 worker false-proof cache bug, unsound browser solver, browser builtins, replay serialization, and deduplicate contract/SHA-256 helpers ([3c05daf](https://github.com/Sowiedu/Edict/commit/3c05daf2563fa6af004387e137c28169972c8f3b))
+* **contracts,browser,replay:** fix Z3 worker soundness, callsite non-bool, browser coverage/builtins, replay, and contract cleanups ([9eabf47](https://github.com/Sowiedu/Edict/commit/9eabf472629e69f2f918c6949b8150645cd1ebfb))
+* **contracts:** model Int64, Array length, and abstract unmodeled let-scalars in Z3/SMT (p2-1..p2-3) ([1b89bb0](https://github.com/Sowiedu/Edict/commit/1b89bb0c4496bae7c27d1e79a07be9d9c3637e0e))
+
 ## [1.27.0](https://github.com/Sowiedu/Edict/compare/v1.26.0...v1.27.0) (2026-12-25)
 
 
