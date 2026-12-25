@@ -1,5 +1,5 @@
 // =============================================================================
-// Crypto domain — sha256, md5, hmac (pure WASM-native, zero host imports)
+// Crypto domain — sha256, md5, hmac, hmac_hex_key (pure WASM-native, zero host imports)
 // =============================================================================
 
 import type { BuiltinDef } from "../builtin-types.js";
@@ -8,6 +8,7 @@ import {
     generateSha256,
     generateMd5,
     generateHmac,
+    generateHmacHexKey,
 } from "../../codegen/wasm-runtime-builtins.js";
 
 export const CRYPTO_BUILTINS: BuiltinDef[] = [
@@ -30,5 +31,15 @@ export const CRYPTO_BUILTINS: BuiltinDef[] = [
             returnType: STRING_TYPE,
         },
         impl: { kind: "wasm", generator: generateHmac },
+    },
+    {
+        name: "hmac_hex_key",
+        type: {
+            kind: "fn_type",
+            params: [STRING_TYPE, STRING_TYPE, STRING_TYPE],
+            effects: ["pure"],
+            returnType: STRING_TYPE,
+        },
+        impl: { kind: "wasm", generator: generateHmacHexKey },
     },
 ];
