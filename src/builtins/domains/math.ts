@@ -1,5 +1,5 @@
 // =============================================================================
-// Math domain — abs, min, max, pow, sqrt, floor, ceil, round
+// Math domain — abs, min, max, pow, sqrt, floor, ceil, round, floorFloat, ceilFloat, roundFloat
 // =============================================================================
 
 import type { BuiltinDef } from "../builtin-types.js";
@@ -13,6 +13,9 @@ import {
     generateMathFloor,
     generateMathCeil,
     generateMathRound,
+    generateFloorFloat,
+    generateCeilFloat,
+    generateRoundFloat,
 } from "../../codegen/wasm-runtime-builtins.js";
 
 export const MATH_BUILTINS: BuiltinDef[] = [
@@ -55,5 +58,20 @@ export const MATH_BUILTINS: BuiltinDef[] = [
         name: "round",
         type: { kind: "fn_type", params: [FLOAT_TYPE], effects: ["pure"], returnType: INT_TYPE },
         impl: { kind: "wasm", generator: generateMathRound },
+    },
+    {
+        name: "floorFloat",
+        type: { kind: "fn_type", params: [FLOAT_TYPE], effects: ["pure"], returnType: FLOAT_TYPE },
+        impl: { kind: "wasm", generator: generateFloorFloat },
+    },
+    {
+        name: "ceilFloat",
+        type: { kind: "fn_type", params: [FLOAT_TYPE], effects: ["pure"], returnType: FLOAT_TYPE },
+        impl: { kind: "wasm", generator: generateCeilFloat },
+    },
+    {
+        name: "roundFloat",
+        type: { kind: "fn_type", params: [FLOAT_TYPE], effects: ["pure"], returnType: FLOAT_TYPE },
+        impl: { kind: "wasm", generator: generateRoundFloat },
     },
 ];

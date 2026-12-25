@@ -1,5 +1,7 @@
 // =============================================================================
-// Type conversion domain — intToString, floatToString, boolToString, format_currency
+// Type conversion domain — intToString, floatToString, boolToString,
+// floatToInt, floatToInt64, intToFloat, stringToInt, stringToInt64,
+// stringToFloat, format_currency
 // =============================================================================
 
 import type { BuiltinDef } from "../builtin-types.js";
@@ -9,7 +11,11 @@ import {
     generateFloatToString,
     generateBoolToString,
     generateFloatToInt,
+    generateFloatToInt64,
     generateIntToFloat,
+    generateStringToInt,
+    generateStringToInt64,
+    generateStringToFloat,
     generateFormatCurrency,
 } from "../../codegen/wasm-runtime-builtins.js";
 
@@ -35,9 +41,44 @@ export const TYPE_CONVERSION_BUILTINS: BuiltinDef[] = [
         impl: { kind: "wasm", generator: generateFloatToInt },
     },
     {
+        name: "floatToInt64",
+        type: { kind: "fn_type", params: [FLOAT_TYPE], effects: ["pure"], returnType: INT64_TYPE },
+        impl: { kind: "wasm", generator: generateFloatToInt64 },
+    },
+    {
         name: "intToFloat",
         type: { kind: "fn_type", params: [INT_TYPE], effects: ["pure"], returnType: FLOAT_TYPE },
         impl: { kind: "wasm", generator: generateIntToFloat },
+    },
+    {
+        name: "stringToInt",
+        type: {
+            kind: "fn_type",
+            params: [STRING_TYPE],
+            effects: ["pure"],
+            returnType: { kind: "option", inner: INT_TYPE },
+        },
+        impl: { kind: "wasm", generator: generateStringToInt },
+    },
+    {
+        name: "stringToInt64",
+        type: {
+            kind: "fn_type",
+            params: [STRING_TYPE],
+            effects: ["pure"],
+            returnType: { kind: "option", inner: INT64_TYPE },
+        },
+        impl: { kind: "wasm", generator: generateStringToInt64 },
+    },
+    {
+        name: "stringToFloat",
+        type: {
+            kind: "fn_type",
+            params: [STRING_TYPE],
+            effects: ["pure"],
+            returnType: { kind: "option", inner: FLOAT_TYPE },
+        },
+        impl: { kind: "wasm", generator: generateStringToFloat },
     },
     {
         name: "format_currency",
