@@ -1,0 +1,1042 @@
+// =============================================================================
+// Zero-Dependency TypeScript Bridge Generator
+// =============================================================================
+// Generates a standalone TypeScript wrapper for a compiled Edict WASM module.
+// Zero external imports (no edict-lang, no z3-solver, no MCP SDK).
+//
+// Matches Edict's exact WASM linear-memory ABI:
+// - Strings:  [len: i32 (LE)][utf8 bytes...] allocated via __alloc(4 + byteLen)
+//             (with fallback to __get_heap_ptr/__set_heap_ptr + 8-byte alignment
+//             + memory.grow if __alloc is not exported).
+// - Records:  fields at fieldIndex * 8 bytes (i32 / i64 / f64 little-endian).
+// - Enums:    tag (i32) at offset 0, variant fields at 8 + fieldIndex * 8 bytes.
+// - Option:   None = tag 0 (8B), Some(v) = tag 1 with value at offset 8 (16B).
+// - Result:   Ok(v) = tag 0 with value at offset 8 (16B),
+//             Err(e) = tag 1 with error at offset 8 (16B).
+// - Arrays:   growable layout [ARRAY_MAGIC: i32][cap: i32][len: i32][elem0: i32]...
+//             where the array pointer points to [len: i32].
+// - Tuples:   elements at elementIndex * 8 bytes (i32 / i64 / f64 little-endian).
+// - Exports:  'main' (if present) plus any FunctionDef with `export: true`,
+//             invoked with clean __env-free WASM export signatures.
+
+import type {
+    EdictModule,
+    FunctionDef,
+    RecordDef,
+    EnumDef,
+    TypeDef,
+} from "../ast/nodes.js";
+import type { TypeExpr } from "../ast/types.js";
+import { ARRAY_MAGIC } from "./wasm-runtime-builtins.js";
+
+// =============================================================================
+// Public Options & Types
+// =============================================================================
+
+/** Options controlling generated TypeScript bridge code. */
+export interface TsBridgeOptions {
+    /**
+     * Default value for `autoResetHeap` when callers do not pass it to
+     * `createBridge` / `loadBridge`. Defaults to `true` (ideal for pure
+     * request-scoped calls).
+     */
+    defaultAutoResetHeap?: boolean;
+    /**
+     * Name of the generated TypeScript interface describing the bridge object.
+     * Defaults to `"EdictBridge"`.
+     */
+    bridgeInterfaceName?: string;
+}
+
+// =============================================================================
+// Internal Helpers & Type Analysis
+// =============================================================================
+
+const JS_RESERVED_WORDS = new Set([
+    "break", "case", "catch", "class", "const", "continue", "debugger", "default",
+    "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for",
+    "function", "if", "import", "in", "instanceof", "new", "null", "return", "super",
+    "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while",
+    "with", "yield", "let", "static", "implements", "interface", "package", "private",
+    "protected", "public", "await",
+]);
+
+const VALID_JS_IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+const DEFAULT_INT_TYPE: TypeExpr = { kind: "basic", name: "Int" };
+
+type SlotWasmKind = "i32" | "i64" | "f64";
+
+interface ModuleTypeIndex {
+    records: Map<string, RecordDef>;
+    enums: Map<string, EnumDef>;
+    aliases: Map<string, TypeDef>;
+}
+
+interface HelperUsage {
+    needsAlloc: boolean;
+    needsGetViews: boolean;
+    needsReadString: boolean;
+    needsWriteString: boolean;
+    needsResultType: boolean;
+    readRecords: Set<string>;
+    writeRecords: Set<string>;
+    readEnums: Set<string>;
+    writeEnums: Set<string>;
+}
+
+function isExportedFunction(fn: FunctionDef): boolean {
+    if (fn.name === "main") return true;
+    return (fn as FunctionDef & { export?: boolean }).export === true;
+}
+
+function safeParamIdent(name: string, index: number): string {
+    if (!VALID_JS_IDENT.test(name) || JS_RESERVED_WORDS.has(name)) {
+        return `_${name.replace(/[^A-Za-z0-9_$]/g, "_") || `arg${index}`}`;
+    }
+    return name;
+}
+
+function formatPropKey(name: string): string {
+    return VALID_JS_IDENT.test(name) ? name : JSON.stringify(name);
+}
+
+function formatPropAccess(objExpr: string, name: string): string {
+    return VALID_JS_IDENT.test(name) ? `${objExpr}.${name}` : `${objExpr}[${JSON.stringify(name)}]`;
+}
+
+/**
+ * Unwrap zero-cost erased wrapper types and module type aliases to get the
+ * runtime-significant TypeExpr.
+ */
+function resolveRuntimeType(
+    type: TypeExpr,
+    index: ModuleTypeIndex,
+    seen: Set<string> = new Set(),
+): TypeExpr {
+    switch (type.kind) {
+        case "refined":
+        case "confidence":
+        case "provenance":
+        case "fresh":
+            return resolveRuntimeType(type.base, index, seen);
+        case "unit_type":
+            return { kind: "basic", name: type.base };
+        case "named": {
+            const alias = index.aliases.get(type.name);
+            if (alias && !seen.has(type.name)) {
+                const nextSeen = new Set(seen);
+                nextSeen.add(type.name);
+                return resolveRuntimeType(alias.definition, index, nextSeen);
+            }
+            return type;
+        }
+        default:
+            return type;
+    }
+}
+
+/**
+ * Return the WASM scalar slot kind for a runtime TypeExpr.
+ */
+function slotWasmKind(type: TypeExpr, index: ModuleTypeIndex): SlotWasmKind {
+    const rt = resolveRuntimeType(type, index);
+    if (rt.kind === "basic") {
+        if (rt.name === "Float") return "f64";
+        if (rt.name === "Int64") return "i64";
+    }
+    return "i32";
+}
+
+/**
+ * Return the WASM parameter/return TS type ("number" | "bigint").
+ */
+function wasmTsType(type: TypeExpr, index: ModuleTypeIndex): "number" | "bigint" {
+    return slotWasmKind(type, index) === "i64" ? "bigint" : "number";
+}
+
+/**
+ * Convert an Edict TypeExpr into its generated TypeScript type expression.
+ */
+function typeToTs(type: TypeExpr, index: ModuleTypeIndex): string {
+    switch (type.kind) {
+        case "basic":
+            switch (type.name) {
+                case "Int":
+                case "Float":
+                    return "number";
+                case "Int64":
+                    return "bigint";
+                case "Bool":
+                    return "boolean";
+                case "String":
+                    return "string";
+            }
+            return "number";
+        case "named":
+            return type.name;
+        case "array":
+            return `Array<${typeToTs(type.element, index)}>`;
+        case "option":
+            return `(${typeToTs(type.inner, index)}) | null`;
+        case "result":
+            return `EdictResult<${typeToTs(type.ok, index)}, ${typeToTs(type.err, index)}>`;
+        case "tuple":
+            return `[${type.elements.map((e) => typeToTs(e, index)).join(", ")}]`;
+        case "unit_type":
+            return "number";
+        case "refined":
+        case "confidence":
+        case "provenance":
+        case "fresh":
+            return typeToTs(type.base, index);
+        case "capability":
+        case "fn_type":
+        case "type_var":
+            return "number";
+    }
+}
+
+/**
+ * Determine whether a TypeExpr requires heap marshalling when passed to or
+ * returned from WASM.
+ */
+function isHeapType(type: TypeExpr, index: ModuleTypeIndex): boolean {
+    const rt = resolveRuntimeType(type, index);
+    switch (rt.kind) {
+        case "basic":
+            return rt.name === "String";
+        case "named":
+            return index.records.has(rt.name) || index.enums.has(rt.name);
+        case "array":
+        case "option":
+        case "result":
+        case "tuple":
+            return true;
+        default:
+            return false;
+    }
+}
+
+/**
+ * Record all runtime helpers needed for reading (`dir === "read"`) or writing
+ * (`dir === "write"`) a value of `type`, traversing nested types transitively.
+ */
+function markTypeUsage(
+    type: TypeExpr,
+    dir: "read" | "write",
+    index: ModuleTypeIndex,
+    usage: HelperUsage,
+): void {
+    const rt = resolveRuntimeType(type, index);
+    switch (rt.kind) {
+        case "basic":
+            if (rt.name === "String") {
+                usage.needsGetViews = true;
+                if (dir === "read") {
+                    usage.needsReadString = true;
+                } else {
+                    usage.needsWriteString = true;
+                    usage.needsAlloc = true;
+                }
+            }
+            break;
+        case "named": {
+            const rec = index.records.get(rt.name);
+            if (rec) {
+                const set = dir === "read" ? usage.readRecords : usage.writeRecords;
+                if (set.has(rec.name)) return;
+                set.add(rec.name);
+                usage.needsGetViews = true;
+                if (dir === "write") usage.needsAlloc = true;
+                for (const f of rec.fields) {
+                    markTypeUsage(f.type, dir, index, usage);
+                }
+                return;
+            }
+            const en = index.enums.get(rt.name);
+            if (en) {
+                const set = dir === "read" ? usage.readEnums : usage.writeEnums;
+                if (set.has(en.name)) return;
+                set.add(en.name);
+                usage.needsGetViews = true;
+                if (dir === "write") usage.needsAlloc = true;
+                for (const v of en.variants) {
+                    for (const f of v.fields) {
+                        markTypeUsage(f.type, dir, index, usage);
+                    }
+                }
+            }
+            break;
+        }
+        case "array":
+            usage.needsGetViews = true;
+            if (dir === "write") usage.needsAlloc = true;
+            markTypeUsage(rt.element, dir, index, usage);
+            break;
+        case "option":
+            usage.needsGetViews = true;
+            if (dir === "write") usage.needsAlloc = true;
+            markTypeUsage(rt.inner, dir, index, usage);
+            break;
+        case "result":
+            usage.needsResultType = true;
+            usage.needsGetViews = true;
+            if (dir === "write") usage.needsAlloc = true;
+            markTypeUsage(rt.ok, dir, index, usage);
+            markTypeUsage(rt.err, dir, index, usage);
+            break;
+        case "tuple":
+            usage.needsGetViews = true;
+            if (dir === "write") usage.needsAlloc = true;
+            for (const el of rt.elements) {
+                markTypeUsage(el, dir, index, usage);
+            }
+            break;
+    }
+}
+
+/**
+ * Scan any TypeExpr (including inside record/enum/alias definitions) to check if
+ * `EdictResult<T, E>` should be emitted.
+ */
+function markResultTypesInTypeExpr(type: TypeExpr, usage: HelperUsage): void {
+    switch (type.kind) {
+        case "result":
+            usage.needsResultType = true;
+            markResultTypesInTypeExpr(type.ok, usage);
+            markResultTypesInTypeExpr(type.err, usage);
+            break;
+        case "array":
+            markResultTypesInTypeExpr(type.element, usage);
+            break;
+        case "option":
+            markResultTypesInTypeExpr(type.inner, usage);
+            break;
+        case "tuple":
+            for (const el of type.elements) markResultTypesInTypeExpr(el, usage);
+            break;
+        case "refined":
+        case "confidence":
+        case "provenance":
+        case "fresh":
+            markResultTypesInTypeExpr(type.base, usage);
+            break;
+        case "fn_type":
+            for (const p of type.params) markResultTypesInTypeExpr(p, usage);
+            markResultTypesInTypeExpr(type.returnType, usage);
+            break;
+    }
+}
+
+// =============================================================================
+// Value Marshalling Code Emitters
+// =============================================================================
+
+/**
+ * Emit a TS expression converting a raw WASM value (`rawExpr`: i32/i64/f64)
+ * into its idiomatic TypeScript value of `type`.
+ */
+function emitDecodeWasmValue(
+    rawExpr: string,
+    type: TypeExpr,
+    index: ModuleTypeIndex,
+): string {
+    const rt = resolveRuntimeType(type, index);
+    switch (rt.kind) {
+        case "basic":
+            switch (rt.name) {
+                case "Int":
+                case "Float":
+                case "Int64":
+                    return rawExpr;
+                case "Bool":
+                    return `(${rawExpr} !== 0)`;
+                case "String":
+                    return `__readString(${rawExpr})`;
+            }
+            return rawExpr;
+        case "named":
+            if (index.records.has(rt.name)) {
+                return `__readRecord_${rt.name}(${rawExpr})`;
+            }
+            if (index.enums.has(rt.name)) {
+                return `__readEnum_${rt.name}(${rawExpr})`;
+            }
+            return rawExpr;
+        case "array": {
+            const elemDecode = slotWasmKind(rt.element, index) === "i64"
+                ? `BigInt(__raw)`
+                : emitDecodeWasmValue("__raw", rt.element, index);
+            return `((__arrPtr: number): ${typeToTs(rt, index)} => { `
+                + `const { dv: __dv } = __getViews(); `
+                + `const __len = __dv.getInt32(__arrPtr, true); `
+                + `const __out: ${typeToTs(rt, index)} = new Array(__len); `
+                + `for (let __i = 0; __i < __len; __i++) { `
+                + `const __raw = __dv.getInt32(__arrPtr + 4 + __i * 4, true); `
+                + `__out[__i] = ${elemDecode}; `
+                + `} return __out; })(${rawExpr})`;
+        }
+        case "option": {
+            const innerLoad = emitLoadSlot("__dv", "__optPtr", 8, rt.inner, index);
+            return `((__optPtr: number): ${typeToTs(rt, index)} => { `
+                + `const { dv: __dv } = __getViews(); `
+                + `if (__dv.getInt32(__optPtr, true) === 0) return null; `
+                + `return ${innerLoad}; })(${rawExpr})`;
+        }
+        case "result": {
+            const okLoad = emitLoadSlot("__dv", "__resPtr", 8, rt.ok, index);
+            const errLoad = emitLoadSlot("__dv", "__resPtr", 8, rt.err, index);
+            return `((__resPtr: number): ${typeToTs(rt, index)} => { `
+                + `const { dv: __dv } = __getViews(); `
+                + `if (__dv.getInt32(__resPtr, true) === 0) { return { ok: true, value: ${okLoad} }; } `
+                + `return { ok: false, error: ${errLoad} }; })(${rawExpr})`;
+        }
+        case "tuple": {
+            const loads = rt.elements.map((el, i) => emitLoadSlot("__dv", "__tupPtr", i * 8, el, index));
+            return `((__tupPtr: number): ${typeToTs(rt, index)} => { `
+                + `const { dv: __dv } = __getViews(); `
+                + `return [${loads.join(", ")}]; })(${rawExpr})`;
+        }
+        default:
+            return rawExpr;
+    }
+}
+
+/**
+ * Emit a TS expression reading a value of `type` from an 8-byte slot at
+ * `ptrExpr + offset` via `dvExpr`.
+ */
+function emitLoadSlot(
+    dvExpr: string,
+    ptrExpr: string,
+    offset: number,
+    type: TypeExpr,
+    index: ModuleTypeIndex,
+): string {
+    const addr = offset === 0 ? ptrExpr : `${ptrExpr} + ${offset}`;
+    const kind = slotWasmKind(type, index);
+    if (kind === "f64") {
+        return `${dvExpr}.getFloat64(${addr}, true)`;
+    }
+    if (kind === "i64") {
+        return `${dvExpr}.getBigInt64(${addr}, true)`;
+    }
+    const rawLoad = `${dvExpr}.getInt32(${addr}, true)`;
+    return emitDecodeWasmValue(rawLoad, type, index);
+}
+
+/**
+ * Emit a TS expression converting a TypeScript value (`valExpr`) of `type`
+ * into its raw WASM representation (i32/i64/f64).
+ */
+function emitEncodeWasmValue(
+    valExpr: string,
+    type: TypeExpr,
+    index: ModuleTypeIndex,
+): string {
+    const rt = resolveRuntimeType(type, index);
+    switch (rt.kind) {
+        case "basic":
+            switch (rt.name) {
+                case "Int":
+                    return `(${valExpr} | 0)`;
+                case "Float":
+                case "Int64":
+                    return valExpr;
+                case "Bool":
+                    return `(${valExpr} ? 1 : 0)`;
+                case "String":
+                    return `__writeString(${valExpr})`;
+            }
+            return valExpr;
+        case "named":
+            if (index.records.has(rt.name)) {
+                return `__writeRecord_${rt.name}(${valExpr})`;
+            }
+            if (index.enums.has(rt.name)) {
+                return `__writeEnum_${rt.name}(${valExpr})`;
+            }
+            return `(${valExpr} | 0)`;
+        case "array": {
+            const elemEncode = slotWasmKind(rt.element, index) === "i64"
+                ? `(Number(__el) | 0)`
+                : emitEncodeWasmValue("__el", rt.element, index);
+            return `((__items: ${typeToTs(rt, index)}): number => { `
+                + `const __rawElems = __items.map((__el) => ${elemEncode}); `
+                + `const __base = __alloc(12 + __rawElems.length * 4); `
+                + `const { dv: __dv } = __getViews(); `
+                + `__dv.setInt32(__base, ${ARRAY_MAGIC}, true); `
+                + `__dv.setInt32(__base + 4, __rawElems.length, true); `
+                + `const __ptr = __base + 8; `
+                + `__dv.setInt32(__ptr, __rawElems.length, true); `
+                + `for (let __i = 0; __i < __rawElems.length; __i++) { `
+                + `__dv.setInt32(__ptr + 4 + __i * 4, __rawElems[__i]!, true); `
+                + `} return __ptr; })(${valExpr})`;
+        }
+        case "option": {
+            const innerEncoded = emitEncodeWasmValue("__val", rt.inner, index);
+            const innerStore = emitStoreSlot("__dv", "__ptr", 8, "__inner", rt.inner, index);
+            return `((__val: ${typeToTs(rt, index)}): number => { `
+                + `if (__val === null || __val === undefined) { `
+                + `const __ptr = __alloc(8); `
+                + `const { dv: __dv } = __getViews(); `
+                + `__dv.setInt32(__ptr, 0, true); `
+                + `return __ptr; } `
+                + `const __inner = ${innerEncoded}; `
+                + `const __ptr = __alloc(16); `
+                + `const { dv: __dv } = __getViews(); `
+                + `__dv.setInt32(__ptr, 1, true); `
+                + `${innerStore}; `
+                + `return __ptr; })(${valExpr})`;
+        }
+        case "result": {
+            const okEncoded = emitEncodeWasmValue("__val.value", rt.ok, index);
+            const okStore = emitStoreSlot("__dv", "__ptr", 8, "__payload", rt.ok, index);
+            const errEncoded = emitEncodeWasmValue("__val.error", rt.err, index);
+            const errStore = emitStoreSlot("__dv", "__ptr", 8, "__payload", rt.err, index);
+            return `((__val: ${typeToTs(rt, index)}): number => { `
+                + `if (__val.ok) { `
+                + `const __payload = ${okEncoded}; `
+                + `const __ptr = __alloc(16); `
+                + `const { dv: __dv } = __getViews(); `
+                + `__dv.setInt32(__ptr, 0, true); `
+                + `${okStore}; `
+                + `return __ptr; } `
+                + `const __payload = ${errEncoded}; `
+                + `const __ptr = __alloc(16); `
+                + `const { dv: __dv } = __getViews(); `
+                + `__dv.setInt32(__ptr, 1, true); `
+                + `${errStore}; `
+                + `return __ptr; })(${valExpr})`;
+        }
+        case "tuple": {
+            const preWrites = rt.elements.map(
+                (el, i) => `const __e${i} = ${emitEncodeWasmValue(`__val[${i}]`, el, index)};`,
+            );
+            const stores = rt.elements.map(
+                (el, i) => `${emitStoreSlot("__dv", "__ptr", i * 8, `__e${i}`, el, index)};`,
+            );
+            return `((__val: ${typeToTs(rt, index)}): number => { `
+                + `${preWrites.join(" ")} `
+                + `const __ptr = __alloc(${rt.elements.length * 8}); `
+                + `const { dv: __dv } = __getViews(); `
+                + `${stores.join(" ")} `
+                + `return __ptr; })(${valExpr})`;
+        }
+        default:
+            return `(${valExpr} | 0)`;
+    }
+}
+
+/**
+ * Emit a TS statement storing an already-encoded WASM value (`encodedExpr`)
+ * into an 8-byte slot at `ptrExpr + offset` via `dvExpr`.
+ */
+function emitStoreSlot(
+    dvExpr: string,
+    ptrExpr: string,
+    offset: number,
+    encodedExpr: string,
+    type: TypeExpr,
+    index: ModuleTypeIndex,
+): string {
+    const addr = offset === 0 ? ptrExpr : `${ptrExpr} + ${offset}`;
+    const kind = slotWasmKind(type, index);
+    if (kind === "f64") {
+        return `${dvExpr}.setFloat64(${addr}, ${encodedExpr}, true)`;
+    }
+    if (kind === "i64") {
+        return `${dvExpr}.setBigInt64(${addr}, ${encodedExpr}, true)`;
+    }
+    return `${dvExpr}.setInt32(${addr}, ${encodedExpr}, true)`;
+}
+
+// =============================================================================
+// Record & Enum Helper Emitters
+// =============================================================================
+
+function emitRecordReader(rec: RecordDef, index: ModuleTypeIndex): string[] {
+    const lines: string[] = [];
+    lines.push(`    function __readRecord_${rec.name}(ptr: number): ${rec.name} {`);
+    if (rec.fields.length === 0) {
+        lines.push(`        void ptr;`);
+        lines.push(`        return {};`);
+    } else {
+        lines.push(`        const { dv } = __getViews();`);
+        lines.push(`        return {`);
+        for (let i = 0; i < rec.fields.length; i++) {
+            const f = rec.fields[i]!;
+            const load = emitLoadSlot("dv", "ptr", i * 8, f.type, index);
+            lines.push(`            ${formatPropKey(f.name)}: ${load},`);
+        }
+        lines.push(`        };`);
+    }
+    lines.push(`    }`);
+    return lines;
+}
+
+function emitRecordWriter(rec: RecordDef, index: ModuleTypeIndex): string[] {
+    const lines: string[] = [];
+    lines.push(`    function __writeRecord_${rec.name}(val: ${rec.name}): number {`);
+    if (rec.fields.length === 0) {
+        lines.push(`        void val;`);
+        lines.push(`        return __alloc(0);`);
+    } else {
+        // Encode all field values (allocating any nested heap children) BEFORE
+        // allocating/writing into the parent record so memory.grow cannot detach dv.
+        for (let i = 0; i < rec.fields.length; i++) {
+            const f = rec.fields[i]!;
+            const access = formatPropAccess("val", f.name);
+            lines.push(`        const __f${i} = ${emitEncodeWasmValue(access, f.type, index)};`);
+        }
+        lines.push(`        const ptr = __alloc(${rec.fields.length * 8});`);
+        lines.push(`        const { dv } = __getViews();`);
+        for (let i = 0; i < rec.fields.length; i++) {
+            const f = rec.fields[i]!;
+            lines.push(`        ${emitStoreSlot("dv", "ptr", i * 8, `__f${i}`, f.type, index)};`);
+        }
+        lines.push(`        return ptr;`);
+    }
+    lines.push(`    }`);
+    return lines;
+}
+
+function emitEnumReader(en: EnumDef, index: ModuleTypeIndex): string[] {
+    const lines: string[] = [];
+    lines.push(`    function __readEnum_${en.name}(ptr: number): ${en.name} {`);
+    lines.push(`        const { dv } = __getViews();`);
+    lines.push(`        const tag = dv.getInt32(ptr, true);`);
+    lines.push(`        switch (tag) {`);
+    for (let tag = 0; tag < en.variants.length; tag++) {
+        const v = en.variants[tag]!;
+        if (v.fields.length === 0) {
+            lines.push(`            case ${tag}:`);
+            lines.push(`                return { tag: ${JSON.stringify(v.name)} };`);
+        } else {
+            lines.push(`            case ${tag}:`);
+            lines.push(`                return {`);
+            lines.push(`                    tag: ${JSON.stringify(v.name)},`);
+            for (let i = 0; i < v.fields.length; i++) {
+                const f = v.fields[i]!;
+                const load = emitLoadSlot("dv", "ptr", 8 + i * 8, f.type, index);
+                lines.push(`                    ${formatPropKey(f.name)}: ${load},`);
+            }
+            lines.push(`                };`);
+        }
+    }
+    lines.push(`            default:`);
+    lines.push(`                throw new Error(\`Invalid ${en.name} enum tag: \${tag}\`);`);
+    lines.push(`        }`);
+    lines.push(`    }`);
+    return lines;
+}
+
+function emitEnumWriter(en: EnumDef, index: ModuleTypeIndex): string[] {
+    const lines: string[] = [];
+    lines.push(`    function __writeEnum_${en.name}(val: ${en.name}): number {`);
+    lines.push(`        switch (val.tag) {`);
+    for (let tag = 0; tag < en.variants.length; tag++) {
+        const v = en.variants[tag]!;
+        lines.push(`            case ${JSON.stringify(v.name)}: {`);
+        for (let i = 0; i < v.fields.length; i++) {
+            const f = v.fields[i]!;
+            const access = formatPropAccess("val", f.name);
+            lines.push(`                const __f${i} = ${emitEncodeWasmValue(access, f.type, index)};`);
+        }
+        lines.push(`                const ptr = __alloc(${8 + v.fields.length * 8});`);
+        lines.push(`                const { dv } = __getViews();`);
+        lines.push(`                dv.setInt32(ptr, ${tag}, true);`);
+        for (let i = 0; i < v.fields.length; i++) {
+            const f = v.fields[i]!;
+            lines.push(`                ${emitStoreSlot("dv", "ptr", 8 + i * 8, `__f${i}`, f.type, index)};`);
+        }
+        lines.push(`                return ptr;`);
+        lines.push(`            }`);
+    }
+    lines.push(`            default:`);
+    lines.push(`                throw new Error(\`Invalid ${en.name} enum variant: \${String((val as { tag?: unknown }).tag)}\`);`);
+    lines.push(`        }`);
+    lines.push(`    }`);
+    return lines;
+}
+
+// =============================================================================
+// Public Generator Entry Point
+// =============================================================================
+
+/**
+ * Generate a standalone, zero-dependency TypeScript bridge for an Edict module.
+ *
+ * The generated file has zero external imports and includes:
+ * - TypeScript interfaces and discriminated unions for all module `RecordDef`,
+ *   `EnumDef`, and `TypeDef` definitions.
+ * - `createBridge(instance, options?)` and `loadBridge(wasmBytes, imports?, options?)`
+ *   returning typed wrappers for `'main'` (if present) and every `FunctionDef`
+ *   with `export: true`, invoked via clean `__env`-free WASM export signatures.
+ * - Full ABI marshalling for `Int`, `Int64` (`bigint`), `Float`, `Bool`, `String`,
+ *   `Record`, `Enum`, `Array<T>`, `Option<T>`, `Result<T, E>`, and `Tuple`.
+ * - `resetHeap(): void` and `autoResetHeap` (default `true`) for leak-free
+ *   request-scoped execution.
+ *
+ * @param module - The Edict module AST whose exported functions and types to bridge
+ * @param options - Optional code generation settings
+ * @returns Complete, standalone TypeScript source code
+ */
+export function generateTsBridge(
+    module: EdictModule,
+    options?: TsBridgeOptions,
+): string {
+    const defaultAutoResetHeap = options?.defaultAutoResetHeap ?? true;
+    const bridgeInterfaceName = options?.bridgeInterfaceName ?? "EdictBridge";
+
+    const records: RecordDef[] = [];
+    const enums: EnumDef[] = [];
+    const aliases: TypeDef[] = [];
+    const exportedFns: FunctionDef[] = [];
+
+    const index: ModuleTypeIndex = {
+        records: new Map(),
+        enums: new Map(),
+        aliases: new Map(),
+    };
+
+    for (const def of module.definitions) {
+        switch (def.kind) {
+            case "record":
+                records.push(def);
+                index.records.set(def.name, def);
+                break;
+            case "enum":
+                enums.push(def);
+                index.enums.set(def.name, def);
+                break;
+            case "type":
+                aliases.push(def);
+                index.aliases.set(def.name, def);
+                break;
+            case "fn":
+                if (isExportedFunction(def)) {
+                    exportedFns.push(def);
+                }
+                break;
+        }
+    }
+
+    const usage: HelperUsage = {
+        needsAlloc: false,
+        needsGetViews: false,
+        needsReadString: false,
+        needsWriteString: false,
+        needsResultType: false,
+        readRecords: new Set(),
+        writeRecords: new Set(),
+        readEnums: new Set(),
+        writeEnums: new Set(),
+    };
+
+    // Detect Result<T, E> inside all declared types so EdictResult is always emitted when referenced
+    for (const alias of aliases) markResultTypesInTypeExpr(alias.definition, usage);
+    for (const rec of records) {
+        for (const f of rec.fields) markResultTypesInTypeExpr(f.type, usage);
+    }
+    for (const en of enums) {
+        for (const v of en.variants) {
+            for (const f of v.fields) markResultTypesInTypeExpr(f.type, usage);
+        }
+    }
+
+    // Mark marshalling helpers needed by exported function signatures
+    for (const fn of exportedFns) {
+        for (const p of fn.params) {
+            const pType = p.type ?? DEFAULT_INT_TYPE;
+            markTypeUsage(pType, "write", index, usage);
+        }
+        const isVoid = fn.body.length === 0 && !fn.returnType;
+        if (!isVoid) {
+            const retType = fn.returnType ?? DEFAULT_INT_TYPE;
+            markTypeUsage(retType, "read", index, usage);
+        }
+    }
+
+    const lines: string[] = [];
+
+    lines.push(`// Auto-generated standalone TypeScript bridge for Edict module "${module.name}"`);
+    lines.push(`// Zero external dependencies — safe for Node.js, browsers, Deno, Bun, and Workers.`);
+    lines.push(``);
+
+    // --- Shared utility types ---
+    if (usage.needsResultType) {
+        lines.push(`/** Discriminated union representing an Edict Result<T, E> value. */`);
+        lines.push(`export type EdictResult<T, E> = { ok: true; value: T } | { ok: false; error: E };`);
+        lines.push(``);
+    }
+
+    lines.push(`/** Runtime options for an instantiated Edict WASM bridge. */`);
+    lines.push(`export interface BridgeOptions {`);
+    lines.push(`    /** Reset the WASM bump-allocator heap after each call (default: ${defaultAutoResetHeap}). */`);
+    lines.push(`    autoResetHeap?: boolean;`);
+    lines.push(`}`);
+    lines.push(``);
+
+    // --- Type aliases ---
+    for (const alias of aliases) {
+        lines.push(`export type ${alias.name} = ${typeToTs(alias.definition, index)};`);
+        lines.push(``);
+    }
+
+    // --- Record interfaces ---
+    for (const rec of records) {
+        lines.push(`export interface ${rec.name} {`);
+        for (const f of rec.fields) {
+            lines.push(`    ${formatPropKey(f.name)}: ${typeToTs(f.type, index)};`);
+        }
+        lines.push(`}`);
+        lines.push(``);
+    }
+
+    // --- Enum discriminated unions ---
+    for (const en of enums) {
+        if (en.variants.length === 0) {
+            lines.push(`export type ${en.name} = never;`);
+        } else {
+            lines.push(`export type ${en.name} =`);
+            for (let i = 0; i < en.variants.length; i++) {
+                const v = en.variants[i]!;
+                const suffix = i === en.variants.length - 1 ? ";" : "";
+                if (v.fields.length === 0) {
+                    lines.push(`    | { tag: ${JSON.stringify(v.name)} }${suffix}`);
+                } else {
+                    const fieldParts = v.fields.map(
+                        (f) => `${formatPropKey(f.name)}: ${typeToTs(f.type, index)}`,
+                    );
+                    lines.push(`    | { tag: ${JSON.stringify(v.name)}; ${fieldParts.join("; ")} }${suffix}`);
+                }
+            }
+        }
+        lines.push(``);
+    }
+
+    // --- Bridge interface ---
+    lines.push(`/** Typed JS/TS interface for exported functions in module "${module.name}". */`);
+    lines.push(`export interface ${bridgeInterfaceName} {`);
+    for (const fn of exportedFns) {
+        const paramsStr = fn.params
+            .map((p, i) => `${safeParamIdent(p.name, i)}: ${typeToTs(p.type ?? DEFAULT_INT_TYPE, index)}`)
+            .join(", ");
+        const isVoid = fn.body.length === 0 && !fn.returnType;
+        const retStr = isVoid ? "void" : typeToTs(fn.returnType ?? DEFAULT_INT_TYPE, index);
+        lines.push(`    ${formatPropKey(fn.name)}(${paramsStr}): ${retStr};`);
+    }
+    lines.push(`    /** Reset the WASM bump-allocator heap via __heap_reset (no-op if not exported). */`);
+    lines.push(`    resetHeap(): void;`);
+    lines.push(`}`);
+    lines.push(``);
+
+    // --- createBridge ---
+    lines.push(`/**`);
+    lines.push(` * Create a typed bridge wrapping an already-instantiated Edict WebAssembly.Instance.`);
+    lines.push(` */`);
+    lines.push(`export function createBridge(`);
+    lines.push(`    instance: WebAssembly.Instance,`);
+    lines.push(`    options?: BridgeOptions,`);
+    lines.push(`): ${bridgeInterfaceName} {`);
+    lines.push(`    const __exports = instance.exports as Record<string, unknown>;`);
+    if (exportedFns.length > 0) {
+        lines.push(`    const __autoResetHeap = options?.autoResetHeap ?? ${defaultAutoResetHeap};`);
+    } else {
+        lines.push(`    void options;`);
+    }
+    lines.push(`    const __heapReset = typeof __exports.__heap_reset === "function"`);
+    lines.push(`        ? (__exports.__heap_reset as () => void)`);
+    lines.push(`        : null;`);
+
+    if (usage.needsGetViews || usage.needsAlloc) {
+        lines.push(`    const __memory = __exports.memory as WebAssembly.Memory;`);
+    }
+
+    if (usage.needsGetViews) {
+        lines.push(`    let __cachedBuf: ArrayBuffer | null = null;`);
+        lines.push(`    let __cachedDV: DataView | null = null;`);
+        lines.push(`    let __cachedU8: Uint8Array | null = null;`);
+        lines.push(``);
+        lines.push(`    function __getViews(): { dv: DataView; u8: Uint8Array } {`);
+        lines.push(`        const buf = __memory.buffer;`);
+        lines.push(`        if (__cachedBuf !== buf) {`);
+        lines.push(`            __cachedBuf = buf;`);
+        lines.push(`            __cachedDV = new DataView(buf);`);
+        lines.push(`            __cachedU8 = new Uint8Array(buf);`);
+        lines.push(`        }`);
+        lines.push(`        return { dv: __cachedDV!, u8: __cachedU8! };`);
+        lines.push(`    }`);
+    }
+
+    if (usage.needsAlloc) {
+        lines.push(`    const __wasmAlloc = typeof __exports.__alloc === "function"`);
+        lines.push(`        ? (__exports.__alloc as (size: number) => number)`);
+        lines.push(`        : null;`);
+        lines.push(`    const __getHeapPtr = typeof __exports.__get_heap_ptr === "function"`);
+        lines.push(`        ? (__exports.__get_heap_ptr as () => number)`);
+        lines.push(`        : null;`);
+        lines.push(`    const __setHeapPtr = typeof __exports.__set_heap_ptr === "function"`);
+        lines.push(`        ? (__exports.__set_heap_ptr as (v: number) => void)`);
+        lines.push(`        : null;`);
+        lines.push(``);
+        lines.push(`    function __alloc(size: number): number {`);
+        lines.push(`        if (__wasmAlloc) {`);
+        lines.push(`            return __wasmAlloc(size);`);
+        lines.push(`        }`);
+        lines.push(`        if (!__getHeapPtr || !__setHeapPtr) {`);
+        lines.push(`            throw new Error("WASM module exports neither __alloc nor __get_heap_ptr/__set_heap_ptr");`);
+        lines.push(`        }`);
+        lines.push(`        const ptr = __getHeapPtr();`);
+        lines.push(`        const aligned = (size + 7) & ~7;`);
+        lines.push(`        const newPtr = ptr + aligned;`);
+        lines.push(`        const memSize = __memory.buffer.byteLength;`);
+        lines.push(`        if (newPtr > memSize) {`);
+        lines.push(`            const curPages = memSize >>> 16;`);
+        lines.push(`            const pagesNeeded = ((newPtr - memSize) + 65535) >>> 16;`);
+        lines.push(`            const growPages = pagesNeeded > curPages ? pagesNeeded : curPages;`);
+        lines.push(`            let prev = -1;`);
+        lines.push(`            try {`);
+        lines.push(`                prev = __memory.grow(growPages);`);
+        lines.push(`            } catch {`);
+        lines.push(`                prev = -1;`);
+        lines.push(`            }`);
+        lines.push(`            if (prev === -1 && growPages > pagesNeeded) {`);
+        lines.push(`                try {`);
+        lines.push(`                    prev = __memory.grow(pagesNeeded);`);
+        lines.push(`                } catch {`);
+        lines.push(`                    prev = -1;`);
+        lines.push(`                }`);
+        lines.push(`            }`);
+        lines.push(`            if (prev === -1) {`);
+        lines.push(`                throw new Error(\`WASM out of memory: requested \${size} bytes at offset \${ptr} (limit \${memSize})\`);`);
+        lines.push(`            }`);
+        lines.push(`        }`);
+        lines.push(`        __setHeapPtr(newPtr);`);
+        lines.push(`        return ptr;`);
+        lines.push(`    }`);
+    }
+
+    if (usage.needsReadString) {
+        lines.push(`    const __textDecoder = new TextDecoder();`);
+        lines.push(``);
+        lines.push(`    function __readString(ptr: number): string {`);
+        lines.push(`        const { dv, u8 } = __getViews();`);
+        lines.push(`        const len = dv.getInt32(ptr, true);`);
+        lines.push(`        return __textDecoder.decode(u8.subarray(ptr + 4, ptr + 4 + len));`);
+        lines.push(`    }`);
+    }
+
+    if (usage.needsWriteString) {
+        lines.push(`    const __textEncoder = new TextEncoder();`);
+        lines.push(``);
+        lines.push(`    function __writeString(str: string): number {`);
+        lines.push(`        const bytes = __textEncoder.encode(str);`);
+        lines.push(`        const ptr = __alloc(4 + bytes.length);`);
+        lines.push(`        const { dv, u8 } = __getViews();`);
+        lines.push(`        dv.setInt32(ptr, bytes.length, true);`);
+        lines.push(`        u8.set(bytes, ptr + 4);`);
+        lines.push(`        return ptr;`);
+        lines.push(`    }`);
+    }
+
+    // Emit needed record readers/writers
+    for (const rec of records) {
+        if (usage.readRecords.has(rec.name)) {
+            lines.push(``);
+            lines.push(...emitRecordReader(rec, index));
+        }
+        if (usage.writeRecords.has(rec.name)) {
+            lines.push(``);
+            lines.push(...emitRecordWriter(rec, index));
+        }
+    }
+
+    // Emit needed enum readers/writers
+    for (const en of enums) {
+        if (usage.readEnums.has(en.name)) {
+            lines.push(``);
+            lines.push(...emitEnumReader(en, index));
+        }
+        if (usage.writeEnums.has(en.name)) {
+            lines.push(``);
+            lines.push(...emitEnumWriter(en, index));
+        }
+    }
+
+    // Emit bridge return object
+    lines.push(``);
+    lines.push(`    return {`);
+
+    for (const fn of exportedFns) {
+        const paramNames = fn.params.map((p, i) => safeParamIdent(p.name, i));
+        const paramsDecl = fn.params
+            .map((p, i) => `${paramNames[i]}: ${typeToTs(p.type ?? DEFAULT_INT_TYPE, index)}`)
+            .join(", ");
+        const isVoid = fn.body.length === 0 && !fn.returnType;
+        const retType = fn.returnType ?? DEFAULT_INT_TYPE;
+        const retTs = isVoid ? "void" : typeToTs(retType, index);
+        const wasmParamSig = fn.params
+            .map((p, i) => `a${i}: ${wasmTsType(p.type ?? DEFAULT_INT_TYPE, index)}`)
+            .join(", ");
+        const wasmRetSig = isVoid ? "void" : wasmTsType(retType, index);
+
+        lines.push(`        ${formatPropKey(fn.name)}(${paramsDecl}): ${retTs} {`);
+        lines.push(`            const __fn = __exports[${JSON.stringify(fn.name)}] as ((${wasmParamSig}) => ${wasmRetSig}) | undefined;`);
+        lines.push(`            if (typeof __fn !== "function") {`);
+        lines.push(`                throw new Error(\`WASM module does not export function ${JSON.stringify(fn.name)}\`);`);
+        lines.push(`            }`);
+        lines.push(`            try {`);
+        const callArgs: string[] = [];
+        for (let i = 0; i < fn.params.length; i++) {
+            const pType = fn.params[i]!.type ?? DEFAULT_INT_TYPE;
+            const argVar = `__arg${i}`;
+            lines.push(`                const ${argVar} = ${emitEncodeWasmValue(paramNames[i]!, pType, index)};`);
+            callArgs.push(argVar);
+        }
+        if (isVoid) {
+            lines.push(`                __fn(${callArgs.join(", ")});`);
+        } else {
+            const callExpr = `__fn(${callArgs.join(", ")})`;
+            if (isHeapType(retType, index) || resolveRuntimeType(retType, index).kind === "basic") {
+                lines.push(`                const __raw = ${callExpr};`);
+                lines.push(`                return ${emitDecodeWasmValue("__raw", retType, index)};`);
+            } else {
+                lines.push(`                return ${callExpr};`);
+            }
+        }
+        lines.push(`            } finally {`);
+        lines.push(`                if (__autoResetHeap && __heapReset) {`);
+        lines.push(`                    __heapReset();`);
+        lines.push(`                }`);
+        lines.push(`            }`);
+        lines.push(`        },`);
+    }
+
+    lines.push(`        resetHeap(): void {`);
+    lines.push(`            if (__heapReset) {`);
+    lines.push(`                __heapReset();`);
+    lines.push(`            }`);
+    lines.push(`        },`);
+    lines.push(`    };`);
+    lines.push(`}`);
+    lines.push(``);
+
+    // --- loadBridge ---
+    lines.push(`/**`);
+    lines.push(` * Instantiate a compiled Edict WASM binary and return a typed bridge.`);
+    lines.push(` */`);
+    lines.push(`export async function loadBridge(`);
+    lines.push(`    wasmBytes: Uint8Array,`);
+    lines.push(`    imports?: WebAssembly.Imports,`);
+    lines.push(`    options?: BridgeOptions,`);
+    lines.push(`): Promise<${bridgeInterfaceName}> {`);
+    lines.push(`    const { instance } = await WebAssembly.instantiate(wasmBytes as unknown as BufferSource, imports ?? {});`);
+    lines.push(`    return createBridge(instance, options);`);
+    lines.push(`}`);
+    lines.push(``);
+
+    return lines.join("\n");
+}

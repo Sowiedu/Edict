@@ -139,6 +139,7 @@ export const KEY_MAP: Record<string, string> = {
     rg: "range",
     fm: "from",
     to: "to",
+    ex: "export",
 };
 
 // =============================================================================
@@ -248,29 +249,170 @@ const DEFAULT_VALUES: Record<string, Record<string, unknown>> = {
 };
 
 // =============================================================================
+// Auto-ID Assignment — deterministic, collision-free IDs for omitted node IDs
+// =============================================================================
+
+/**
+ * Collect all existing string `id` values anywhere in an AST tree.
+ */
+function collectExistingIds(value: unknown, ids: Set<string>): void {
+    if (value === null || value === undefined || typeof value !== "object") {
+        return;
+    }
+    if (Array.isArray(value)) {
+        for (const item of value) {
+            collectExistingIds(item, ids);
+        }
+        return;
+    }
+    const obj = value as Record<string, unknown>;
+    if (typeof obj.id === "string") {
+        ids.add(obj.id);
+    }
+    if (typeof obj.i === "string" && "k" in obj && !("kind" in obj)) {
+        ids.add(obj.i);
+    }
+    for (const val of Object.values(obj)) {
+        collectExistingIds(val, ids);
+    }
+}
+
+/**
+ * Determine whether an expanded AST object node requires an auto-assigned `id`.
+ */
+function nodeNeedsAutoId(
+    obj: Record<string, unknown>,
+    depth: number,
+    skipRootArrayId: boolean,
+): boolean {
+    const kind = obj.kind;
+    if (typeof kind !== "string" || !NEEDS_ID_KINDS.has(kind)) {
+        return false;
+    }
+    if (kind === "array") {
+        // ArrayType (`{ kind: "array", element: TypeExpr }`) has no `id`;
+        // ArrayExpr (`{ kind: "array", elements: Expression[] }`) requires an `id`.
+        if ("element" in obj && !("elements" in obj)) {
+            return false;
+        }
+        if (skipRootArrayId && depth === 0) {
+            return false;
+        }
+    }
+    return !("id" in obj) || obj.id === undefined;
+}
+
+function assignMissingIdsInternal(ast: unknown, skipRootArrayId: boolean): unknown {
+    if (ast === null || ast === undefined || typeof ast !== "object") {
+        return ast;
+    }
+
+    const existingIds = new Set<string>();
+    collectExistingIds(ast, existingIds);
+
+    let counter = 0;
+    function nextAutoId(): string {
+        while (existingIds.has(`auto_${counter}`)) {
+            counter++;
+        }
+        const id = `auto_${counter}`;
+        existingIds.add(id);
+        counter++;
+        return id;
+    }
+
+    function visit(value: unknown, depth: number): unknown {
+        if (value === null || value === undefined || typeof value !== "object") {
+            return value;
+        }
+        if (Array.isArray(value)) {
+            let changed = false;
+            const out = new Array(value.length);
+            for (let i = 0; i < value.length; i++) {
+                const next = visit(value[i], depth + 1);
+                out[i] = next;
+                if (next !== value[i]) changed = true;
+            }
+            return changed ? out : value;
+        }
+
+        const obj = value as Record<string, unknown>;
+        const needsId = nodeNeedsAutoId(obj, depth, skipRootArrayId);
+        const assignedId = needsId ? nextAutoId() : undefined;
+
+        let changed = needsId;
+        const result: Record<string, unknown> = {};
+        if (needsId) {
+            // Preserve `kind` first when present for clean canonical key order
+            if ("kind" in obj) {
+                result.kind = obj.kind;
+            }
+            result.id = assignedId;
+        }
+
+        for (const [key, val] of Object.entries(obj)) {
+            if (needsId && (key === "kind" || key === "id")) {
+                continue;
+            }
+            const nextVal = visit(val, depth + 1);
+            result[key] = nextVal;
+            if (nextVal !== val) changed = true;
+        }
+
+        return changed ? result : value;
+    }
+
+    return visit(ast, 0);
+}
+
+/**
+ * Deterministically assign globally unique `id` values (`"auto_0"`, `"auto_1"`, ...)
+ * to every AST node that requires an `id` and omits it, without ever colliding
+ * with existing user-provided IDs anywhere in the AST.
+ *
+ * Idempotent on canonical ASTs that already have all IDs (returns the input
+ * unchanged with zero modifications to existing IDs).
+ *
+ * @param ast - Any JSON value (canonical AST or subtree)
+ * @returns An AST with all omitted required node IDs filled deterministically
+ */
+export function assignMissingIds(ast: unknown): unknown {
+    return assignMissingIdsInternal(ast, false);
+}
+
+// =============================================================================
 // Expansion + Normalization
 // =============================================================================
 
 /**
  * Recursively expand a compact-format AST to the canonical full format,
- * and normalize bare child nodes by auto-injecting `kind` and `id`.
+ * normalize bare child nodes by auto-injecting `kind`, and assign deterministic
+ * collision-free IDs to any node requiring an `id` that omits it.
  *
- * - Expands abbreviated keys (e.g., `"k"` → `"kind"`, `"rt"` → `"returnType"`)
+ * - Expands abbreviated keys (e.g., `"k"` → `"kind"`, `"rt"` → `"returnType"`, `"ex"` → `"export"`)
  * - Expands abbreviated kind values (e.g., `"lit"` → `"literal"`, `"bin"` → `"binop"`)
  * - Maps kind synonyms (e.g., `"struct"` → `"record"`, `"function"` → `"fn"`)
  * - Auto-injects `kind` on bare objects in known structural arrays (variants, fields, params, arms)
- * - Auto-generates `id` when missing on nodes that require it
- * - Passes through full-format ASTs unchanged (idempotent)
+ * - Auto-generates deterministic collision-free `id` values whenever a required `id` is omitted
+ * - Passes through full-format ASTs with existing IDs unchanged (idempotent)
  * - Unknown compact kinds pass through → validator will catch them
  *
  * @param ast - Any JSON value (compact or full format)
  * @returns The same AST with all compact abbreviations expanded to canonical form
  */
 export function expandCompact(ast: unknown): unknown {
+    const existingIds = new Set<string>();
+    collectExistingIds(ast, existingIds);
+
     let autoIdCounter = 0;
 
-    function nextAutoId(kind: string): string {
-        return `auto-${kind}-${String(++autoIdCounter).padStart(3, "0")}`;
+    function nextBareAutoId(kind: string): string {
+        let candidate: string;
+        do {
+            candidate = `auto-${kind}-${String(++autoIdCounter).padStart(3, "0")}`;
+        } while (existingIds.has(candidate));
+        existingIds.add(candidate);
+        return candidate;
     }
 
     function expand(
@@ -340,7 +482,7 @@ export function expandCompact(ast: unknown): unknown {
         // --- Step 4: Auto-inject id when auto-kind was injected ---
         const kind = expanded.kind as string | undefined;
         if (autoInjectedKind && kind && !("id" in expanded) && NEEDS_ID_KINDS.has(kind)) {
-            expanded.id = nextAutoId(kind);
+            expanded.id = nextBareAutoId(kind);
         }
 
         // --- Step 5: Auto-inject default empty arrays ---
@@ -372,7 +514,8 @@ export function expandCompact(ast: unknown): unknown {
         return expanded;
     }
 
-    return expand(ast);
+    const expanded = expand(ast);
+    return assignMissingIdsInternal(expanded, true);
 }
 
 // =============================================================================
