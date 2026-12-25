@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.26.0](https://github.com/Sowiedu/Edict/compare/v1.25.0...v1.26.0) (2026-12-25)
+
+
+### Features
+
+* **bootstrap:** add full static checking to self-hosted compiler (37/37 parity) ([d12d695](https://github.com/Sowiedu/Edict/commit/d12d6951523ae2654d67c8ff3e1f00be009ab4c0))
+* **bootstrap:** optimize v3 self-hosted checker, add COW TCO reuse, and close codegen parity gaps ([5649e7d](https://github.com/Sowiedu/Edict/commit/5649e7d73b6b6c1bfc89dbe958abb0c8f9a2a75e))
+* **codegen:** make self-hosted Stage 2 WASM the default compiler backend ([c1b2e25](https://github.com/Sowiedu/Edict/commit/c1b2e25a0ccee437eff1f17931f4f5ba13fd9a0a))
+
+
+### Bug Fixes
+
+* **ir:** fix 32-bit mul folding, trap preservation, and add differential fuzzing ([9c72d5f](https://github.com/Sowiedu/Edict/commit/9c72d5fb564d7fad131b16df208c94e2afa5c5dc))
+
+
+### Performance Improvements
+
+* **codegen:** compile array and string builtins to WASM with COW reuse ([a4dd072](https://github.com/Sowiedu/Edict/commit/a4dd0722c2a36bfac17f0ec5066a82d7276e1d0c))
+* **contracts:** add sound Tier 1 SMT solver and persistent warm Z3 worker ([7f689f1](https://github.com/Sowiedu/Edict/commit/7f689f1988c000999bb459a2be92bd932ace5b6d))
+* **incremental:** cache checked modules for sub-millisecond single-function edits ([81cf134](https://github.com/Sowiedu/Edict/commit/81cf13455a03053c99f24df2fa79ba3a6d82e943))
+* **runtime:** add Baker-rerooting maps, cached static string reads, fused json_field_str, and inline bitwise ops ([381bfa8](https://github.com/Sowiedu/Edict/commit/381bfa8d0dd037f281273d9e583bd86e8a741443))
+
 ## [1.25.0](https://github.com/Sowiedu/Edict/compare/v1.24.1...v1.25.0) (2026-12-25)
 
 
