@@ -11,6 +11,10 @@ import { typeCheck, type TypedModuleInfo } from "./checker/check.js";
 import { complexityCheck } from "./checker/complexity.js";
 import { effectCheck } from "./effects/effect-check.js";
 import { contractVerify } from "./contracts/verify.js";
+import { verifyRecordInvariants } from "./contracts/record-invariants.js";
+import { verifyTermination } from "./contracts/termination.js";
+import { analyzeProvenSafeChecks } from "./contracts/proven-safe.js";
+import { buildVerificationVerdict, type VerificationVerdict } from "./contracts/verdict.js";
 import type { EdictModule } from "./ast/nodes.js";
 import { expandCompact } from "./compact/expand.js";
 import { migrateToLatest } from "./migration/migrate.js";
@@ -29,6 +33,10 @@ export interface CheckResult {
     coverage?: VerificationCoverage;
     /** Contract verification cache statistics */
     cacheStats?: { hits: number; misses: number };
+    /** Node IDs of array_get calls statically proven in-bounds (enables bounds-check erasure) */
+    provenSafeNodes?: ReadonlySet<string>;
+    /** Tamper-evident verification verdict & trust certificate */
+    verdict?: VerificationVerdict;
 }
 
 /**
@@ -88,6 +96,21 @@ export async function check(ast: unknown): Promise<CheckResult> {
         return { ok: false, errors: contractResult.errors, diagnostics: [...effectResult.diagnostics, ...contractResult.diagnostics] };
     }
 
+    // Phase 4b — Record-level type invariant verification
+    const recordInvariantErrors = await verifyRecordInvariants(module);
+    if (recordInvariantErrors.length > 0) {
+        return { ok: false, errors: recordInvariantErrors, diagnostics: [...effectResult.diagnostics, ...contractResult.diagnostics] };
+    }
+
+    // Phase 4c — Static termination verification (total functions)
+    const terminationResult = verifyTermination(module);
+    if (terminationResult.errors.length > 0) {
+        return { ok: false, errors: terminationResult.errors, diagnostics: [...effectResult.diagnostics, ...contractResult.diagnostics] };
+    }
+
+    // Phase 4d — Proof-guided bounds-check & div-zero safety analysis
+    const provenSafe = analyzeProvenSafeChecks(module);
+
     // Combine all diagnostics
     const diagnostics = [...effectResult.diagnostics, ...contractResult.diagnostics];
 
@@ -125,6 +148,16 @@ export async function check(ast: unknown): Promise<CheckResult> {
         },
     };
 
+    // Build tamper-evident Verification Verdict & Trust Certificate
+    const verdict = buildVerificationVerdict({
+        module,
+        diagnostics,
+        errors: [],
+        totalFunctions: terminationResult.totalFunctions,
+        boundsChecksEliminated: provenSafe.provenArrayGetIds.size,
+        divChecksEliminated: provenSafe.provenDivIds.size,
+    });
+
     // Cache validated module analysis on both original AST and migrated module
     // so subsequent incrementalCheck(before, after) calls skip unchanged definitions.
     const cachedState = {
@@ -137,5 +170,15 @@ export async function check(ast: unknown): Promise<CheckResult> {
         cacheCheckedModule(module, cachedState);
     }
 
-    return { ok: true, errors: [], module, typeInfo, diagnostics, coverage, cacheStats: contractResult.cacheStats };
+    return {
+        ok: true,
+        errors: [],
+        module,
+        typeInfo,
+        diagnostics,
+        coverage,
+        cacheStats: contractResult.cacheStats,
+        provenSafeNodes: provenSafe.provenArrayGetIds,
+        verdict,
+    };
 }

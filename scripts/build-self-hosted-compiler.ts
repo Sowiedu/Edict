@@ -1160,9 +1160,11 @@ const FN_MIGHT_BE_STRING = fnDef("might_be_string", [
             arm(litPat("ident"), blk(
                 let_("nm", TStr, call("json_field_str", id("expr"), lit("name"))),
                 if_(call("map_has", acc(id("sc"), "edictTypes"), id("nm")), [
-                    bin("==", call("map_get", acc(id("sc"), "edictTypes"), id("nm"), lit("")), lit("String")),
+                    let_("et", TStr, call("map_get", acc(id("sc"), "edictTypes"), id("nm"), lit(""))),
+                    bin("==", id("et"), lit("String")),
                 ], [if_(call("map_has", id("fnRetMap"), id("nm")), [
-                    bin("==", call("map_get", id("fnRetMap"), id("nm"), lit("")), lit("String")),
+                    let_("et", TStr, call("map_get", id("fnRetMap"), id("nm"), lit(""))),
+                    bin("==", id("et"), lit("String")),
                 ], [lit(true)])]),
             )),
             arm(litPat("call"), blk(
@@ -1170,7 +1172,8 @@ const FN_MIGHT_BE_STRING = fnDef("might_be_string", [
                 if_(bin("==", call("json_field_str", id("fnN"), lit("kind")), lit("ident")), [
                     let_("cn", TStr, call("json_field_str", id("fnN"), lit("name"))),
                     if_(call("map_has", id("fnRetMap"), id("cn")), [
-                        bin("==", call("map_get", id("fnRetMap"), id("cn"), lit("")), lit("String")),
+                        let_("et", TStr, call("map_get", id("fnRetMap"), id("cn"), lit(""))),
+                        bin("==", id("et"), lit("String")),
                     ], [
                         let_("bs", TBuiltinSig, call("builtin_sig", id("bmeta"), id("cn"))),
                         if_(acc(id("bs"), "found"), [bin("==", acc(id("bs"), "retEdict"), lit("String"))], [lit(true)]),

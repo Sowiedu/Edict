@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { validate } from "../../src/validator/validate.js";
+import { validate, validateNormalized } from "../../src/validator/validate.js";
 import { validateTypeExpr, validateExpression } from "../../src/validator/node-validators.js";
 import { IdTracker } from "../../src/validator/id-tracker.js";
 import type { StructuredError } from "../../src/errors/structured-errors.js";
@@ -61,11 +61,14 @@ describe("invalid programs", () => {
         );
     });
 
-    it("rejects module missing id", () => {
-        expectErrors(
-            { kind: "module", name: "test", imports: [], definitions: [] },
-            { error: "missing_field", field: "id" },
-        );
+    it("rejects normalized module missing id", () => {
+        const result = validateNormalized({ kind: "module", name: "test", imports: [], definitions: [] });
+        expect(result.ok).toBe(false);
+        if (!result.ok) {
+            expect(result.errors).toEqual(
+                expect.arrayContaining([expect.objectContaining({ error: "missing_field", field: "id" })]),
+            );
+        }
     });
 
     it("rejects module missing imports", () => {

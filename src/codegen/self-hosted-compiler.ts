@@ -16,6 +16,7 @@ import type { EdictHostAdapter } from "./host-adapter.js";
 import type { RuntimeState } from "../builtins/host-helpers.js";
 import { createHostImports } from "../builtins/registry.js";
 import { PRELOADED_AST_SENTINEL } from "../builtins/domains/json.js";
+import { expandCompact } from "../compact/expand.js";
 
 /* eslint-disable @typescript-eslint/no-namespace */
 declare namespace WebAssembly {
@@ -95,10 +96,16 @@ function runSelfHostedExport(
     const mod = loadCompilerModule();
     if (!mod) return null;
 
+    // Expand compact ASTs and assign missing node IDs so Stage 2 natively supports
+    // compact and auto-ID ASTs identically to check().
+    const normalizedAst = Array.isArray(ast)
+        ? ast.map(m => expandCompact(m))
+        : expandCompact(ast);
+
     const state: RuntimeState = {
         outputParts: [],
         instance: null,
-        preloadedAst: ast,
+        preloadedAst: normalizedAst,
         rawBytesOut: true,
     };
 

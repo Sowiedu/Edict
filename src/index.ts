@@ -254,6 +254,9 @@ export {
     verificationTimeout,
     undecidablePredicate,
     preconditionNotMet,
+    terminationNotProven,
+    recordInvariantViolation,
+    contractVerificationUnsupported,
     // Patch errors
     patchNodeNotFound,
     patchInvalidField,
@@ -289,6 +292,25 @@ export {
     checkAndCompileWithSelfHosted,
     isSelfHostedCompilerAvailable,
 } from "./codegen/self-hosted-compiler.js";
+export { generateTsBridge } from "./codegen/ts-bridge.js";
+export type { TsBridgeOptions } from "./codegen/ts-bridge.js";
+export { analyzeProvenSafeChecks } from "./contracts/proven-safe.js";
+export type { ProvenSafeReport } from "./contracts/proven-safe.js";
+export { verifyTermination } from "./contracts/termination.js";
+export type { TerminationResult } from "./contracts/termination.js";
+export { verifyRecordInvariants } from "./contracts/record-invariants.js";
+export {
+    buildVerificationVerdict,
+    verifyVerdictIntegrity,
+} from "./contracts/verdict.js";
+export type {
+    VerificationVerdict,
+    VerdictStatus,
+    TrustedAxiom,
+    ContractVerdictEntry,
+    VerificationGuarantees,
+    BuildVerdictInput,
+} from "./contracts/verdict.js";
 export type {
     CompileResult,
     CompileSuccess,
@@ -336,7 +358,7 @@ export type { ExplainResult, ExplainResultFound, ExplainResultNotFound, RepairAc
 // ---------------------------------------------------------------------------
 // Compact AST Format: token-efficient abbreviated AST representation
 // ---------------------------------------------------------------------------
-export { expandCompact, isCompactAst, compactSchemaReference, KIND_SYNONYMS } from "./compact/expand.js";
+export { expandCompact, assignMissingIds, isCompactAst, compactSchemaReference, KIND_SYNONYMS } from "./compact/expand.js";
 
 // ---------------------------------------------------------------------------
 // Lint: non-blocking code quality warnings
@@ -354,6 +376,7 @@ export type {
     ApprovalMissingOnIoWarning,
     ToolCallNoRetryWarning,
     ToolCallNoTimeoutWarning,
+    VacuousContractWarning,
 } from "./lint/warnings.js";
 export {
     unusedVariable,
@@ -366,6 +389,7 @@ export {
     approvalMissingOnIo,
     toolCallNoRetry,
     toolCallNoTimeout,
+    vacuousContract,
 } from "./lint/warnings.js";
 
 // ---------------------------------------------------------------------------
