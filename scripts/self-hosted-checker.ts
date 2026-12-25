@@ -571,9 +571,11 @@ const FN_V3_REG_ENUM_VS = fnDef("v3_reg_enum_vs", [["ename", TStr], ["vs", TInt]
         let_("vnm", TStr, call("json_field_str", id("v"), lit("name"))),
         let_("m1", TInt, call("map_set", id("m"), strCat(id("ename"), lit("."), id("vnm")), lit(1))),
         let_("fs", TInt, call("json_field", id("v"), lit("fields"))),
+        let_("flen", TInt, if_(bin(">=", id("fs"), lit(0)), [call("json_len", id("fs"))], [lit(0)])),
+        let_("m1b", TInt, call("map_set", id("m1"), strCat(id("ename"), lit("."), id("vnm"), lit("#len")), call("intToString", id("flen")))),
         let_("m2", TInt, if_(bin(">=", id("fs"), lit(0)),
-            [call("v3_reg_enum_var_fs", id("ename"), id("vnm"), id("fs"), lit(0), call("json_len", id("fs")), id("m1"), id("am"))],
-            [id("m1")])),
+            [call("v3_reg_enum_var_fs", id("ename"), id("vnm"), id("fs"), lit(0), id("flen"), id("m1b"), id("am"))],
+            [id("m1b")])),
         call("v3_reg_enum_vs", id("ename"), id("vs"), bin("+", id("i"), lit(1)), id("len"), id("m2"), id("am")),
     ]),
 ]);
@@ -861,6 +863,83 @@ const FN_V3_TC_ENUM_INITS = fnDef("v3_tc_enum_inits", [
     ]),
 ]);
 
+const FN_V3_CHECK_PATTERN = fnDef("v3_check_pattern", [
+    ["pat", TInt], ["tgtType", TStr], ["armId", TStr], ["env", TV3Env],
+], TStr, [
+    let_("pk", TStr, call("json_field_str", id("pat"), lit("kind"))),
+    if_(bin("or", bin("!=", id("pk"), lit("constructor")), bin("or", bin("==", id("tgtType"), lit("Any")), bin("==", id("tgtType"), lit("")))), [
+        lit(""),
+    ], [
+        let_("vname", TStr, call("json_field_str", id("pat"), lit("name"))),
+        let_("fs", TInt, call("json_field", id("pat"), lit("fields"))),
+        let_("flen", TInt, if_(bin(">=", id("fs"), lit(0)), [call("json_len", id("fs"))], [lit(0)])),
+        if_(call("string_startsWith", id("tgtType"), lit("Opt:")), [
+            if_(bin("and", bin("!=", id("vname"), lit("Some")), bin("!=", id("vname"), lit("None"))), [
+                strCat(lit("{\"error\":\"unknown_variant\",\"nodeId\":\""), id("armId"), lit("\",\"enumName\":\"Option\",\"variantName\":\""), id("vname"), lit("\"}")),
+            ], [
+                let_("expA", TInt, if_(bin("==", id("vname"), lit("Some")), [lit(1)], [lit(0)])),
+                if_(bin("!=", id("flen"), id("expA")), [
+                    strCat(lit("{\"error\":\"arity_mismatch\",\"nodeId\":\""), id("armId"), lit("\",\"expected\":"), call("intToString", id("expA")), lit(",\"actual\":"), call("intToString", id("flen")), lit("}")),
+                ], [
+                    call("v3_check_pat_fields", id("fs"), lit(0), id("flen"), id("tgtType"), id("vname"), id("armId"), id("env")),
+                ]),
+            ]),
+        ], [if_(call("string_startsWith", id("tgtType"), lit("Res:")), [
+            if_(bin("and", bin("!=", id("vname"), lit("Ok")), bin("!=", id("vname"), lit("Err"))), [
+                strCat(lit("{\"error\":\"unknown_variant\",\"nodeId\":\""), id("armId"), lit("\",\"enumName\":\"Result\",\"variantName\":\""), id("vname"), lit("\"}")),
+            ], [
+                if_(bin("!=", id("flen"), lit(1)), [
+                    strCat(lit("{\"error\":\"arity_mismatch\",\"nodeId\":\""), id("armId"), lit("\",\"expected\":1,\"actual\":"), call("intToString", id("flen")), lit("}")),
+                ], [
+                    call("v3_check_pat_fields", id("fs"), lit(0), id("flen"), id("tgtType"), id("vname"), id("armId"), id("env")),
+                ]),
+            ]),
+        ], [if_(call("string_startsWith", id("tgtType"), lit("Named:")), [
+            let_("ename", TStr, call("substring", id("tgtType"), lit(6), call("string_length", id("tgtType")))),
+            if_(un("not", call("map_has", acc(id("env"), "enumExists"), id("ename"))), [
+                strCat(lit("{\"error\":\"type_mismatch\",\"nodeId\":\""), id("armId"), lit("\",\"expected\":\""), id("ename"), lit("\",\"actual\":\""), id("vname"), lit("\"}")),
+            ], [if_(un("not", call("map_has", acc(id("env"), "enumVars"), strCat(id("ename"), lit("."), id("vname")))), [
+                strCat(lit("{\"error\":\"unknown_variant\",\"nodeId\":\""), id("armId"), lit("\",\"enumName\":\""), id("ename"), lit("\",\"variantName\":\""), id("vname"), lit("\"}")),
+            ], [
+                let_("expLenStr", TStr, call("map_get", acc(id("env"), "enumVars"), strCat(id("ename"), lit("."), id("vname"), lit("#len")), lit(""))),
+                if_(bin("and", bin("!=", id("expLenStr"), lit("")), bin("!=", id("expLenStr"), call("intToString", id("flen")))), [
+                    strCat(lit("{\"error\":\"arity_mismatch\",\"nodeId\":\""), id("armId"), lit("\",\"expected\":"), id("expLenStr"), lit(",\"actual\":"), call("intToString", id("flen")), lit("}")),
+                ], [
+                    call("v3_check_pat_fields", id("fs"), lit(0), id("flen"), id("tgtType"), id("vname"), id("armId"), id("env")),
+                ]),
+            ])]),
+        ], [
+            strCat(lit("{\"error\":\"type_mismatch\",\"nodeId\":\""), id("armId"), lit("\",\"expected\":\""), id("tgtType"), lit("\",\"actual\":\""), id("vname"), lit("\"}")),
+        ])])]),
+    ]),
+]);
+
+const FN_V3_CHECK_PAT_FIELDS = fnDef("v3_check_pat_fields", [
+    ["fs", TInt], ["i", TInt], ["len", TInt], ["tgtType", TStr], ["vname", TStr], ["armId", TStr], ["env", TV3Env],
+], TStr, [
+    if_(bin(">=", id("i"), id("len")), [lit("")], [
+        let_("f", TInt, call("json_at", id("fs"), id("i"))),
+        let_("ft", TStr, if_(call("string_startsWith", id("tgtType"), lit("Opt:")), [
+            if_(bin("and", bin("==", id("i"), lit(0)), bin("==", id("vname"), lit("Some"))),
+                [call("substring", id("tgtType"), lit(4), call("string_length", id("tgtType")))],
+                [lit("Any")]),
+        ], [if_(call("string_startsWith", id("tgtType"), lit("Res:")), [
+            if_(bin("and", bin("==", id("i"), lit(0)), bin("==", id("vname"), lit("Ok"))),
+                [call("v3_res_ok", id("tgtType"))],
+                [if_(bin("and", bin("==", id("i"), lit(0)), bin("==", id("vname"), lit("Err"))),
+                    [call("v3_res_err", id("tgtType"))],
+                    [lit("Any")])]),
+        ], [if_(call("string_startsWith", id("tgtType"), lit("Named:")), [
+            let_("ename", TStr, call("substring", id("tgtType"), lit(6), call("string_length", id("tgtType")))),
+            call("map_get", acc(id("env"), "enumVars"), strCat(id("ename"), lit("."), id("vname"), lit("#"), call("intToString", id("i"))), lit("Any")),
+        ], [lit("Any")])])])),
+        let_("err", TStr, call("v3_check_pattern", id("f"), id("ft"), id("armId"), id("env"))),
+        if_(bin("!=", id("err"), lit("")), [id("err")], [
+            call("v3_check_pat_fields", id("fs"), bin("+", id("i"), lit(1)), id("len"), id("tgtType"), id("vname"), id("armId"), id("env")),
+        ]),
+    ]),
+]);
+
 const FN_V3_BIND_PATTERN = fnDef("v3_bind_pattern", [
     ["pat", TInt], ["tgtType", TStr], ["locals", TInt], ["env", TV3Env],
 ], TInt, [
@@ -904,27 +983,32 @@ const FN_V3_TC_ARMS = fnDef("v3_tc_arms", [
     if_(bin(">=", id("i"), id("len")), [recExpr("V3TC", { typ: id("resT"), locals: id("locals"), err: lit("") })], [
         let_("a", TInt, call("json_at", id("arms"), id("i"))),
         let_("pat", TInt, call("json_field", id("a"), lit("pattern"))),
-        let_("loc2", TInt, call("v3_bind_pattern", id("pat"), id("tgtType"), id("locals"), id("env"))),
-        let_("bd", TInt, call("json_field", id("a"), lit("body"))),
-        let_("blen", TInt, call("json_len", id("bd"))),
-        let_("r", TV3TC, call("v3_tc_expr_list", id("bd"), lit(0), id("blen"), id("loc2"), id("env"), lit("Any"))),
-        if_(bin("!=", acc(id("r"), "err"), lit("")), [id("r")], [
-            let_("at", TStr, acc(id("r"), "typ")),
-            let_("curCoerc", TBool, bin("and", bin("==", id("at"), lit("Int")), bin("and", bin(">", id("blen"), lit(0)), call("v3_is_float_coercible", call("json_at", id("bd"), bin("-", id("blen"), lit(1))))))),
-            if_(bin("==", id("resT"), lit("Any")), [
-                call("v3_tc_arms", id("arms"), bin("+", id("i"), lit(1)), id("len"), id("tgtType"), id("locals"), id("env"), id("at"),
-                    if_(bin("==", id("at"), lit("Any")), [id("prevCoerc")], [id("curCoerc")])),
-            ], [if_(bin("==", id("at"), lit("Any")), [
-                call("v3_tc_arms", id("arms"), bin("+", id("i"), lit(1)), id("len"), id("tgtType"), id("locals"), id("env"), id("resT"), id("prevCoerc")),
-            ], [if_(bin("and", bin("==", id("resT"), lit("Float")), id("curCoerc")), [
-                call("v3_tc_arms", id("arms"), bin("+", id("i"), lit(1)), id("len"), id("tgtType"), id("locals"), id("env"), lit("Float"), lit(false)),
-            ], [if_(bin("and", bin("==", id("resT"), lit("Int")), bin("and", bin("==", id("at"), lit("Float")), id("prevCoerc"))), [
-                call("v3_tc_arms", id("arms"), bin("+", id("i"), lit(1)), id("len"), id("tgtType"), id("locals"), id("env"), lit("Float"), lit(false)),
-            ], [if_(call("v3_types_compat", id("resT"), id("at")), [
-                call("v3_tc_arms", id("arms"), bin("+", id("i"), lit(1)), id("len"), id("tgtType"), id("locals"), id("env"), id("resT"), bin("and", id("prevCoerc"), id("curCoerc"))),
-            ], [
-                recExpr("V3TC", { typ: lit("Any"), locals: id("locals"), err: strCat(lit("{\"error\":\"type_mismatch\",\"nodeId\":\""), call("v3_json_id", id("a")), lit("\",\"expected\":\""), id("resT"), lit("\",\"actual\":\""), id("at"), lit("\"}") ) }),
-            ])])])])]),
+        let_("patErr", TStr, call("v3_check_pattern", id("pat"), id("tgtType"), call("v3_json_id", id("a")), id("env"))),
+        if_(bin("!=", id("patErr"), lit("")), [
+            recExpr("V3TC", { typ: lit("Any"), locals: id("locals"), err: id("patErr") }),
+        ], [
+            let_("loc2", TInt, call("v3_bind_pattern", id("pat"), id("tgtType"), id("locals"), id("env"))),
+            let_("bd", TInt, call("json_field", id("a"), lit("body"))),
+            let_("blen", TInt, call("json_len", id("bd"))),
+            let_("r", TV3TC, call("v3_tc_expr_list", id("bd"), lit(0), id("blen"), id("loc2"), id("env"), lit("Any"))),
+            if_(bin("!=", acc(id("r"), "err"), lit("")), [id("r")], [
+                let_("at", TStr, acc(id("r"), "typ")),
+                let_("curCoerc", TBool, bin("and", bin("==", id("at"), lit("Int")), bin("and", bin(">", id("blen"), lit(0)), call("v3_is_float_coercible", call("json_at", id("bd"), bin("-", id("blen"), lit(1))))))),
+                if_(bin("==", id("resT"), lit("Any")), [
+                    call("v3_tc_arms", id("arms"), bin("+", id("i"), lit(1)), id("len"), id("tgtType"), id("locals"), id("env"), id("at"),
+                        if_(bin("==", id("at"), lit("Any")), [id("prevCoerc")], [id("curCoerc")])),
+                ], [if_(bin("==", id("at"), lit("Any")), [
+                    call("v3_tc_arms", id("arms"), bin("+", id("i"), lit(1)), id("len"), id("tgtType"), id("locals"), id("env"), id("resT"), id("prevCoerc")),
+                ], [if_(bin("and", bin("==", id("resT"), lit("Float")), id("curCoerc")), [
+                    call("v3_tc_arms", id("arms"), bin("+", id("i"), lit(1)), id("len"), id("tgtType"), id("locals"), id("env"), lit("Float"), lit(false)),
+                ], [if_(bin("and", bin("==", id("resT"), lit("Int")), bin("and", bin("==", id("at"), lit("Float")), id("prevCoerc"))), [
+                    call("v3_tc_arms", id("arms"), bin("+", id("i"), lit(1)), id("len"), id("tgtType"), id("locals"), id("env"), lit("Float"), lit(false)),
+                ], [if_(call("v3_types_compat", id("resT"), id("at")), [
+                    call("v3_tc_arms", id("arms"), bin("+", id("i"), lit(1)), id("len"), id("tgtType"), id("locals"), id("env"), id("resT"), bin("and", id("prevCoerc"), id("curCoerc"))),
+                ], [
+                    recExpr("V3TC", { typ: lit("Any"), locals: id("locals"), err: strCat(lit("{\"error\":\"type_mismatch\",\"nodeId\":\""), call("v3_json_id", id("a")), lit("\",\"expected\":\""), id("resT"), lit("\",\"actual\":\""), id("at"), lit("\"}") ) }),
+                ])])])])]),
+            ]),
         ]),
     ]),
 ]);
@@ -2078,8 +2162,10 @@ const FN_CHECK_MODULE_V3_POST = fnDef("check_module_v3_post", [
         let_("bmetaTC", TInt, call("unwrapOkOr", call("json_parse", lit(V3_BUILTIN_TC_JSON)), lit(-1))),
         let_("am", TInt, call("v3_collect_aliases", id("defMap"), lit(0), id("dlen"), call("map_new"))),
         let_("eEx0", TInt, call("map_set", call("map_set", call("map_new"), lit("Option"), lit(1)), lit("Result"), lit(1))),
-        let_("eVr0", TInt, call("map_set", call("map_set", call("map_set", call("map_set", call("map_new"),
-            lit("Option.None"), lit(1)), lit("Option.Some"), lit(1)), lit("Result.Ok"), lit(1)), lit("Result.Err"), lit(1))),
+        let_("eVr0", TInt, call("map_set", call("map_set", call("map_set", call("map_set",
+            call("map_set", call("map_set", call("map_set", call("map_set", call("map_new"),
+                lit("Option.None"), lit(1)), lit("Option.Some"), lit(1)), lit("Result.Ok"), lit(1)), lit("Result.Err"), lit(1)),
+            lit("Option.None#len"), lit("0")), lit("Option.Some#len"), lit("1")), lit("Result.Ok#len"), lit("1")), lit("Result.Err#len"), lit("1"))),
         let_("imps", TInt, call("v3_reg_imps", id("impMap"), lit(0), id("ilen"), call("map_new"))),
         let_("env0", TV3Env, recExpr("V3Env", {
             bmeta: id("bmetaTC"),
@@ -2160,6 +2246,8 @@ export const CHECKER_DEFINITIONS: Definition[] = [
     FN_V3_TC_CALL_ARGS,
     FN_V3_TC_EXPR_LIST,
     FN_V3_TC_ENUM_INITS,
+    FN_V3_CHECK_PATTERN,
+    FN_V3_CHECK_PAT_FIELDS,
     FN_V3_BIND_PATTERN,
     FN_V3_BIND_PAT_FIELDS,
     FN_V3_TC_ARMS,
