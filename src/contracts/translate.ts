@@ -4,7 +4,7 @@
 // Translates Edict AST Expression nodes into Z3 SMT expressions.
 // Unsupported expression kinds return null and push a TranslationError.
 
-import type { Expression, Param, EdictModule, FunctionDef } from "../ast/nodes.js";
+import type { Expression, Param, EdictModule, FunctionDef, EnumDef, TypeDef, TypeExpr } from "../ast/nodes.js";
 import type { SolverContext } from "./solver-context.js";
 
 export interface TranslationContext {
@@ -13,18 +13,60 @@ export interface TranslationContext {
     /** name → Z3 variable */
     variables: Map<string, any>;
     errors: TranslationError[];
-    /** Module for function lookup during call inlining (optional) */
+    /** Module for function and enum lookup during call inlining / enum modeling (optional) */
     module?: EdictModule;
     /** Current call inlining depth for recursion guard (default 0) */
     callDepth?: number;
     /** Functions currently being inlined to prevent recursion */
     visitedFunctions?: Set<string>;
+    /** Implicit solver constraints from parameter types (enum tag bounds, string_length >= 0) */
+    paramConstraints?: any[];
+    /** String-typed parameters (length modeled via __str_len_<name> >= 0) */
+    stringParams?: Set<string>;
+    /** Uninterpreted parameters whose types cannot be modeled directly (Record, Array, etc.) */
+    unsupportedParams?: Set<string>;
+    /** EnumDef lookup by variable name for enum-typed parameters and let bindings */
+    enumVarTypes?: Map<string, EnumDef>;
 }
 
 export interface TranslationError {
     contractId: string;
     functionName: string;
     unsupportedNodeKind: string;
+    /** Name of the unsupported/unmodeled parameter that caused this error, if applicable */
+    unsupportedParam?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Type / Enum resolution helpers
+// ---------------------------------------------------------------------------
+
+/** Look up an EnumDef by name in a module. */
+export function findEnumDef(module: EdictModule | undefined, name: string): EnumDef | undefined {
+    if (!module) return undefined;
+    return module.definitions.find(
+        (d): d is EnumDef => d.kind === "enum" && d.name === name,
+    );
+}
+
+/** Unwrap top-level TypeDef aliases with cycle protection. */
+export function resolveParamType(
+    type: TypeExpr | undefined,
+    module: EdictModule | undefined,
+    seen = new Set<string>(),
+): TypeExpr | undefined {
+    if (!type) return undefined;
+    if (type.kind === "named" && module && !seen.has(type.name)) {
+        const alias = module.definitions.find(
+            (d): d is TypeDef => d.kind === "type" && d.name === type.name,
+        );
+        if (alias) {
+            const nextSeen = new Set(seen);
+            nextSeen.add(type.name);
+            return resolveParamType(alias.definition, module, nextSeen);
+        }
+    }
+    return type;
 }
 
 // ---------------------------------------------------------------------------
@@ -33,7 +75,15 @@ export interface TranslationError {
 
 /**
  * Create Z3 variables for each function parameter based on Param.type.
- * Returns false if any param has an unsupported type (no Z3 variable created for it).
+ * - Scalar params (Int, Float, Bool) always get Z3 variables.
+ * - Enum params (named resolving to an EnumDef in tctx.module) get a bounded Int
+ *   variable (0 <= v < variants.length) with bounds added to tctx.paramConstraints.
+ * - String params get a non-negative Int variable `__str_len_<name> >= 0` for
+ *   `string_length(s)` while leaving raw string operations unmodeled.
+ * - Other unsupported params (Record, Array, etc.) are left uninterpreted and
+ *   recorded in tctx.unsupportedParams rather than aborting other params.
+ *
+ * Returns true iff every parameter is fully modeled as a scalar or unit enum.
  */
 export function createParamVariables(
     tctx: TranslationContext,
@@ -42,9 +92,21 @@ export function createParamVariables(
     let allSupported = true;
     const { ctx } = tctx;
 
+    if (!tctx.paramConstraints) tctx.paramConstraints = [];
+    if (!tctx.stringParams) tctx.stringParams = new Set();
+    if (!tctx.unsupportedParams) tctx.unsupportedParams = new Set();
+    if (!tctx.enumVarTypes) tctx.enumVarTypes = new Map();
+
     for (const p of params) {
-        if (p.type!.kind === "basic") {
-            switch (p.type!.name) {
+        const resolvedType = resolveParamType(p.type, tctx.module);
+        if (!resolvedType) {
+            tctx.unsupportedParams.add(p.name);
+            allSupported = false;
+            continue;
+        }
+
+        if (resolvedType.kind === "basic") {
+            switch (resolvedType.name) {
                 case "Int":
                     tctx.variables.set(p.name, ctx.Int.const(p.name));
                     break;
@@ -54,10 +116,38 @@ export function createParamVariables(
                 case "Bool":
                     tctx.variables.set(p.name, ctx.Bool.const(p.name));
                     break;
+                case "String": {
+                    const lenVar = ctx.Int.const(`__str_len_${p.name}`);
+                    tctx.variables.set(`__str_len_${p.name}`, lenVar);
+                    tctx.paramConstraints.push(lenVar.ge(ctx.Int.val(0)));
+                    tctx.stringParams.add(p.name);
+                    allSupported = false;
+                    break;
+                }
                 default:
+                    tctx.unsupportedParams.add(p.name);
                     allSupported = false;
             }
+        } else if (resolvedType.kind === "named") {
+            const enumDef = findEnumDef(tctx.module, resolvedType.name);
+            const isUnitEnum =
+                enumDef !== undefined &&
+                enumDef.variants.length > 0 &&
+                enumDef.variants.every(variant => variant.fields.length === 0);
+            if (isUnitEnum) {
+                const v = ctx.Int.const(p.name);
+                tctx.variables.set(p.name, v);
+                tctx.enumVarTypes.set(p.name, enumDef);
+                tctx.paramConstraints.push(
+                    v.ge(ctx.Int.val(0)),
+                    v.lt(ctx.Int.val(enumDef.variants.length)),
+                );
+            } else {
+                tctx.unsupportedParams.add(p.name);
+                allSupported = false;
+            }
         } else {
+            tctx.unsupportedParams.add(p.name);
             allSupported = false;
         }
     }
@@ -110,6 +200,9 @@ export function translateExpr(
         case "block":
             return translateBlock(tctx, expr, contractId, functionName);
 
+        case "enum_constructor":
+            return translateEnumConstructor(tctx, expr, contractId, functionName);
+
         case "forall":
         case "exists":
             return translateQuantifier(tctx, expr, contractId, functionName);
@@ -159,8 +252,15 @@ function translateIdent(
     const v = tctx.variables.get(name);
     if (v !== undefined) return v;
 
-    // Unknown identifier — not a param or result
-    tctx.errors.push({ contractId, functionName, unsupportedNodeKind: `ident:${name}` });
+    // Track whether this missing identifier is an unsupported/string parameter
+    const isUnsupportedParam =
+        tctx.unsupportedParams?.has(name) || tctx.stringParams?.has(name);
+    tctx.errors.push({
+        contractId,
+        functionName,
+        unsupportedNodeKind: `ident:${name}`,
+        ...(isUnsupportedParam ? { unsupportedParam: name } : {}),
+    });
     return null;
 }
 
@@ -263,6 +363,42 @@ function translateAccess(
 // Expression list (shared helper for multi-expression walking)
 // ---------------------------------------------------------------------------
 
+function bindLetVariable(
+    tctx: TranslationContext,
+    name: string,
+    valueExpr: Expression,
+    contractId: string,
+    functionName: string,
+): void {
+    // Preserve string length for let-bound string literals or string params
+    if (valueExpr.kind === "literal" && typeof valueExpr.value === "string") {
+        tctx.variables.set(`__str_len_${name}`, tctx.ctx.Int.val(valueExpr.value.length));
+        return;
+    }
+    if (
+        valueExpr.kind === "ident" &&
+        !tctx.variables.has(valueExpr.name) &&
+        tctx.variables.has(`__str_len_${valueExpr.name}`)
+    ) {
+        tctx.variables.set(`__str_len_${name}`, tctx.variables.get(`__str_len_${valueExpr.name}`));
+        return;
+    }
+
+    const val = translateExpr(tctx, valueExpr, contractId, functionName);
+    if (val !== null) {
+        tctx.variables.set(name, val);
+        if (valueExpr.kind === "enum_constructor") {
+            const enumDef = findEnumDef(tctx.module, valueExpr.enumName);
+            if (enumDef) {
+                if (!tctx.enumVarTypes) tctx.enumVarTypes = new Map();
+                tctx.enumVarTypes.set(name, enumDef);
+            }
+        } else if (valueExpr.kind === "ident" && tctx.enumVarTypes?.has(valueExpr.name)) {
+            tctx.enumVarTypes.set(name, tctx.enumVarTypes.get(valueExpr.name)!);
+        }
+    }
+}
+
 /**
  * Walk an Expression[] accumulating `let` bindings, returning the last
  * expression's Z3 translation. Used by: if branches, match arms, block
@@ -278,8 +414,7 @@ export function translateExprList(
     for (let i = 0; i < exprs.length - 1; i++) {
         const e = exprs[i]!;
         if (e.kind === "let") {
-            const val = translateExpr(tctx, e.value, contractId, functionName);
-            if (val !== null) tctx.variables.set(e.name, val);
+            bindLetVariable(tctx, e.name, e.value, contractId, functionName);
         }
         // Non-let intermediates ignored (pure, no side effects)
     }
@@ -305,10 +440,16 @@ function translateIf(
     const cond = translateExpr(tctx, expr.condition, contractId, functionName);
     if (cond === null) return null;
 
+    const savedVars = new Map(tctx.variables);
+    const savedEnumTypes = tctx.enumVarTypes ? new Map(tctx.enumVarTypes) : undefined;
     const thenVal = translateExprList(tctx, expr.then, contractId, functionName);
+    tctx.variables = new Map(savedVars);
+    tctx.enumVarTypes = savedEnumTypes ? new Map(savedEnumTypes) : undefined;
     if (thenVal === null) return null;
 
     const elseVal = translateExprList(tctx, expr.else, contractId, functionName);
+    tctx.variables = savedVars;
+    tctx.enumVarTypes = savedEnumTypes;
     if (elseVal === null) return null;
 
     return tctx.ctx.If(cond, thenVal, elseVal);
@@ -324,17 +465,80 @@ function translateLet(
     contractId: string,
     functionName: string,
 ): any | null {
-    const val = translateExpr(tctx, expr.value, contractId, functionName);
-    if (val !== null) {
-        tctx.variables.set(expr.name, val);
-    }
+    bindLetVariable(tctx, expr.name, expr.value, contractId, functionName);
     // let is not a value-producing expression
     return null;
 }
 
 // ---------------------------------------------------------------------------
+// Enum constructor (unit variants) → integer variant tag index
+// ---------------------------------------------------------------------------
+
+function translateEnumConstructor(
+    tctx: TranslationContext,
+    expr: Expression & { kind: "enum_constructor" },
+    contractId: string,
+    functionName: string,
+): any | null {
+    if (expr.fields.length > 0) {
+        tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "enum_constructor:with_fields" });
+        return null;
+    }
+
+    const enumDef = findEnumDef(tctx.module, expr.enumName);
+    if (!enumDef) {
+        tctx.errors.push({
+            contractId,
+            functionName,
+            unsupportedNodeKind: `enum_constructor:unknown_enum:${expr.enumName}`,
+        });
+        return null;
+    }
+
+    const tagIndex = enumDef.variants.findIndex(v => v.name === expr.variant);
+    if (tagIndex < 0) {
+        tctx.errors.push({
+            contractId,
+            functionName,
+            unsupportedNodeKind: `enum_constructor:unknown_variant:${expr.enumName}.${expr.variant}`,
+        });
+        return null;
+    }
+
+    return tctx.ctx.Int.val(tagIndex);
+}
+
+// ---------------------------------------------------------------------------
 // Match expression → chained Z3 ite
 // ---------------------------------------------------------------------------
+
+function resolveMatchEnumDef(
+    tctx: TranslationContext,
+    expr: Expression & { kind: "match" },
+): EnumDef | undefined {
+    if (expr.target.kind === "ident") {
+        const known = tctx.enumVarTypes?.get(expr.target.name);
+        if (known) return known;
+    } else if (expr.target.kind === "enum_constructor") {
+        const known = findEnumDef(tctx.module, expr.target.enumName);
+        if (known) return known;
+    }
+
+    if (tctx.module) {
+        const ctorNames = expr.arms
+            .filter(a => a.pattern.kind === "constructor")
+            .map(a => (a.pattern as { kind: "constructor"; name: string }).name);
+        if (ctorNames.length > 0) {
+            const matches = tctx.module.definitions.filter(
+                (d): d is EnumDef =>
+                    d.kind === "enum" &&
+                    ctorNames.every(name => d.variants.some(v => v.name === name)),
+            );
+            if (matches.length === 1) return matches[0];
+        }
+    }
+    return undefined;
+}
 
 function translateMatch(
     tctx: TranslationContext,
@@ -350,16 +554,49 @@ function translateMatch(
         return null;
     }
 
-    // Separate literal arms from wildcard/binding
-    const literalArms: { value: number | string | boolean; body: Expression[] }[] = [];
+    // Separate value arms (literal / unit enum constructor) from wildcard/binding
+    const valueArms: { condVal: any; body: Expression[]; tagIndex?: number }[] = [];
     let wildcardBody: Expression[] | null = null;
     let bindingName: string | null = null;
+    let enumDef: EnumDef | undefined;
 
     for (const arm of expr.arms) {
         switch (arm.pattern.kind) {
-            case "literal_pattern":
-                literalArms.push({ value: arm.pattern.value, body: arm.body });
+            case "literal_pattern": {
+                const litVal = translateLiteral(tctx, arm.pattern.value, contractId, functionName);
+                if (litVal === null) return null;
+                valueArms.push({ condVal: litVal, body: arm.body });
                 break;
+            }
+            case "constructor": {
+                if (arm.pattern.fields.length > 0) {
+                    tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "match:constructor_with_fields" });
+                    return null;
+                }
+                if (!enumDef) {
+                    enumDef = resolveMatchEnumDef(tctx, expr);
+                }
+                if (!enumDef) {
+                    tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "match:constructor" });
+                    return null;
+                }
+                const ctorName = arm.pattern.name;
+                const tagIdx = enumDef.variants.findIndex(v => v.name === ctorName);
+                if (tagIdx < 0) {
+                    tctx.errors.push({
+                        contractId,
+                        functionName,
+                        unsupportedNodeKind: `match:unknown_variant:${ctorName}`,
+                    });
+                    return null;
+                }
+                valueArms.push({
+                    condVal: tctx.ctx.Int.val(tagIdx),
+                    body: arm.body,
+                    tagIndex: tagIdx,
+                });
+                break;
+            }
             case "wildcard":
                 wildcardBody = arm.body;
                 break;
@@ -369,49 +606,72 @@ function translateMatch(
                 bindingName = arm.pattern.name;
                 break;
             default:
-                // constructor patterns not supported
-                tctx.errors.push({ contractId, functionName, unsupportedNodeKind: `match:${arm.pattern.kind}` });
+                tctx.errors.push({ contractId, functionName, unsupportedNodeKind: `match:${(arm.pattern as any).kind}` });
                 return null;
         }
     }
 
-    // Must have a wildcard/binding for ite default
-    if (wildcardBody === null) {
+    const translateArmBody = (body: Expression[], bindName: string | null): any | null => {
+        const savedVars = new Map(tctx.variables);
+        const savedEnumTypes = tctx.enumVarTypes ? new Map(tctx.enumVarTypes) : undefined;
+        if (bindName !== null) {
+            tctx.variables.set(bindName, target);
+            if (enumDef) {
+                if (!tctx.enumVarTypes) tctx.enumVarTypes = new Map();
+                tctx.enumVarTypes.set(bindName, enumDef);
+            }
+        }
+        const val = translateExprList(tctx, body, contractId, functionName);
+        tctx.variables = savedVars;
+        tctx.enumVarTypes = savedEnumTypes;
+        return val;
+    };
+
+    // Determine default arm: wildcard/binding, or exhaustive enum constructor coverage
+    let defaultVal: any;
+    let remainingArms = valueArms;
+
+    if (wildcardBody !== null) {
+        defaultVal = translateArmBody(wildcardBody, bindingName);
+        if (defaultVal === null) return null;
+    } else if (enumDef && valueArms.length > 0 && valueArms.every(a => a.tagIndex !== undefined)) {
+        // Deduplicate by tag index (first match wins) and check exhaustiveness
+        const seenTags = new Set<number>();
+        const deduped: typeof valueArms = [];
+        for (const arm of valueArms) {
+            if (!seenTags.has(arm.tagIndex!)) {
+                seenTags.add(arm.tagIndex!);
+                deduped.push(arm);
+            }
+        }
+        if (seenTags.size !== enumDef.variants.length) {
+            tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "match:no_wildcard" });
+            return null;
+        }
+        const lastArm = deduped[deduped.length - 1]!;
+        defaultVal = translateArmBody(lastArm.body, null);
+        if (defaultVal === null) return null;
+        remainingArms = deduped.slice(0, -1);
+    } else {
         tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "match:no_wildcard" });
         return null;
     }
 
-    // Translate wildcard/binding body as the default
-    let defaultVal: any;
-    if (bindingName !== null) {
-        // Save variables, bind target → name, translate, restore
-        const savedVars = new Map(tctx.variables);
-        tctx.variables.set(bindingName, target);
-        defaultVal = translateExprList(tctx, wildcardBody, contractId, functionName);
-        tctx.variables = savedVars;
-    } else {
-        defaultVal = translateExprList(tctx, wildcardBody, contractId, functionName);
-    }
-    if (defaultVal === null) return null;
-
     // Build chained ite from right to left
     let result = defaultVal;
-    for (let i = literalArms.length - 1; i >= 0; i--) {
-        const arm = literalArms[i]!;
-        const litVal = translateLiteral(tctx, arm.value, contractId, functionName);
-        if (litVal === null) return null;
-
-        const bodyVal = translateExprList(tctx, arm.body, contractId, functionName);
+    for (let i = remainingArms.length - 1; i >= 0; i--) {
+        const arm = remainingArms[i]!;
+        const bodyVal = translateArmBody(arm.body, null);
         if (bodyVal === null) return null;
 
-        result = tctx.ctx.If(target.eq(litVal), bodyVal, result);
+        result = tctx.ctx.If(target.eq(arm.condVal), bodyVal, result);
     }
 
     return result;
 }
 
 // ---------------------------------------------------------------------------
-// Call expression → inline pure single-expr callee body
+// Call expression → builtin string_length or inline pure callee body
 // ---------------------------------------------------------------------------
 
 const MAX_CALL_DEPTH = 5;
@@ -422,13 +682,42 @@ function translateCall(
     contractId: string,
     functionName: string,
 ): any | null {
-    // Only ident-based calls can be inlined
+    // Only ident-based calls can be translated
     if (expr.fn.kind !== "ident") {
         tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "call:complex_fn" });
         return null;
     }
 
     const calleeName = expr.fn.name;
+
+    // Built-in string_length(s): return __str_len_<s> or literal string length
+    if (calleeName === "string_length") {
+        if (expr.args.length !== 1) {
+            tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "call:arity:string_length" });
+            return null;
+        }
+        const arg = expr.args[0]!;
+        if (arg.kind === "literal" && typeof arg.value === "string") {
+            return tctx.ctx.Int.val(arg.value.length);
+        }
+        if (arg.kind === "ident") {
+            const lenVar = tctx.variables.get(`__str_len_${arg.name}`);
+            if (lenVar !== undefined) {
+                return lenVar;
+            }
+            if (tctx.unsupportedParams?.has(arg.name)) {
+                tctx.errors.push({
+                    contractId,
+                    functionName,
+                    unsupportedNodeKind: `ident:${arg.name}`,
+                    unsupportedParam: arg.name,
+                });
+                return null;
+            }
+        }
+        tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "call:string_length:unsupported_arg" });
+        return null;
+    }
 
     // Need module context for function lookup
     if (!tctx.module) {
@@ -476,21 +765,63 @@ function translateCall(
         return null;
     }
 
-    // Translate arguments
-    const translatedArgs: any[] = [];
-    for (const arg of expr.args) {
-        const z3Arg = translateExpr(tctx, arg, contractId, functionName);
-        if (z3Arg === null) return null;
-        translatedArgs.push(z3Arg);
-    }
-
-    // Save variable state
+    // Save variable & param metadata state
     const savedVars = new Map(tctx.variables);
+    const savedEnumTypes = tctx.enumVarTypes ? new Map(tctx.enumVarTypes) : undefined;
+    const savedStringParams = tctx.stringParams ? new Set(tctx.stringParams) : undefined;
+    const savedUnsupportedParams = tctx.unsupportedParams ? new Set(tctx.unsupportedParams) : undefined;
 
-    // Bind callee params to translated args
+    const nextVars = new Map<string, any>();
+    const nextEnumTypes = new Map<string, EnumDef>();
+    const nextStringParams = new Set<string>();
+    const nextUnsupportedParams = new Set<string>();
+
+    // Translate and bind callee params (supporting String length, Enum, and partial params)
     for (let i = 0; i < calleeDef.params.length; i++) {
-        tctx.variables.set(calleeDef.params[i]!.name, translatedArgs[i]);
+        const param = calleeDef.params[i]!;
+        const arg = expr.args[i]!;
+        const resolvedType = resolveParamType(param.type, tctx.module);
+
+        if (resolvedType?.kind === "basic" && resolvedType.name === "String") {
+            nextStringParams.add(param.name);
+            if (arg.kind === "literal" && typeof arg.value === "string") {
+                nextVars.set(`__str_len_${param.name}`, tctx.ctx.Int.val(arg.value.length));
+            } else if (arg.kind === "ident" && savedVars.has(`__str_len_${arg.name}`)) {
+                nextVars.set(`__str_len_${param.name}`, savedVars.get(`__str_len_${arg.name}`));
+            }
+            continue;
+        }
+
+        const prevErrLen = tctx.errors.length;
+        const z3Arg = translateExpr(tctx, arg, contractId, functionName);
+        if (z3Arg !== null) {
+            nextVars.set(param.name, z3Arg);
+            if (resolvedType?.kind === "named") {
+                const enumDef = findEnumDef(tctx.module, resolvedType.name);
+                if (enumDef) nextEnumTypes.set(param.name, enumDef);
+            }
+        } else {
+            const enumDefForParam =
+                resolvedType?.kind === "named" ? findEnumDef(tctx.module, resolvedType.name) : undefined;
+            const isScalarOrEnum =
+                (resolvedType?.kind === "basic" &&
+                    (resolvedType.name === "Int" || resolvedType.name === "Float" || resolvedType.name === "Bool")) ||
+                (enumDefForParam !== undefined &&
+                    enumDefForParam.variants.length > 0 &&
+                    enumDefForParam.variants.every(v => v.fields.length === 0));
+            if (isScalarOrEnum) {
+                return null;
+            }
+            // Unsupported param type — leave uninterpreted; body fails only if it actually uses it
+            tctx.errors.length = prevErrLen;
+            nextUnsupportedParams.add(param.name);
+        }
     }
+
+    tctx.variables = nextVars;
+    tctx.enumVarTypes = nextEnumTypes;
+    tctx.stringParams = nextStringParams;
+    tctx.unsupportedParams = nextUnsupportedParams;
 
     // Set recursion guard state
     const savedDepth = tctx.callDepth;
@@ -504,6 +835,9 @@ function translateCall(
 
     // Restore state
     tctx.variables = savedVars;
+    tctx.enumVarTypes = savedEnumTypes;
+    tctx.stringParams = savedStringParams;
+    tctx.unsupportedParams = savedUnsupportedParams;
     tctx.callDepth = savedDepth;
     tctx.visitedFunctions = savedVisited;
 

@@ -77,12 +77,19 @@ export function checkBrowserFull(ast: unknown): CheckBrowserFullResult {
     // Compute verification coverage
     const module = checkResult.module;
     const fnCount = module.definitions.filter(d => d.kind === "fn").length;
-    const fnsWithContracts = module.definitions.filter(
-        d => d.kind === "fn" && d.contracts.length > 0,
-    ).length;
+    const fnsWithContractsSet = new Set(
+        module.definitions
+            .filter(d => d.kind === "fn" && d.contracts.length > 0)
+            .map(d => d.name),
+    );
+    const fnsWithContracts = fnsWithContractsSet.size;
     const contractSkipped = new Set(
         contractResult.diagnostics
-            .filter(d => d.diagnostic === "contract_skipped_unsupported_params")
+            .filter(
+                d =>
+                    d.diagnostic === "contract_skipped_unsupported_params" &&
+                    fnsWithContractsSet.has(d.functionName),
+            )
             .map(d => d.functionName),
     ).size;
 

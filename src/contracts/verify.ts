@@ -12,7 +12,7 @@
 // dispatched to a worker thread so the MCP server stays responsive.
 
 
-import type { EdictModule, FunctionDef, Contract, Expression } from "../ast/nodes.js";
+import type { EdictModule, FunctionDef, Contract, Expression, EnumDef, Param } from "../ast/nodes.js";
 import type { StructuredError } from "../errors/structured-errors.js";
 import {
     contractFailure,
@@ -27,13 +27,15 @@ import { createSoundBuiltinSolver } from "./solver/sound-solver.js";
 import { walkExpression } from "../ast/walk.js";
 import {
     createParamVariables,
+    findEnumDef,
+    resolveParamType,
     translateExpr,
     translateExprList,
     type TranslationContext,
 } from "./translate.js";
 import { translateSemanticAssertion } from "./translate-semantic.js";
 import { computeVerificationHash } from "./hash.js";
-import type { SolverContext } from "./solver-context.js";
+import type { SolverContext, SmtModel } from "./solver-context.js";
 import { Worker } from "node:worker_threads";
 
 const TIMEOUT_MS = 5000;
@@ -129,10 +131,19 @@ export async function contractVerify(
     type UncachedWork = { fn: FunctionDef; hash: string; phase: "post" | "callsite" };
     const uncachedWork: UncachedWork[] = [];
 
+    // Include enum variant signatures in cache keys so enum edits invalidate cached proofs
+    const enumDefs = module.definitions.filter((d): d is EnumDef => d.kind === "enum");
+    const enumKeySuffix = enumDefs.length > 0
+        ? ":enums:" + enumDefs
+            .map(e => `${e.name}(${e.variants.map(v => `${v.name}:${v.fields.length}`).join(",")})`)
+            .sort()
+            .join("|")
+        : "";
+
     // Phase 1: Check postcondition cache for functions with contracts
     for (const fn of fnsWithContracts) {
         const deps = calleeDepsWithPre.get(fn.name) ?? new Map();
-        const hash = "post:" + computeVerificationHash(fn, deps);
+        const hash = "post:" + computeVerificationHash(fn, deps) + enumKeySuffix;
         const cached = verificationCache.get(hash);
         if (cached) {
             cacheHits++;
@@ -148,7 +159,7 @@ export async function contractVerify(
     if (hasPreconditions) {
         for (const fn of allFunctions) {
             const deps = calleeDepsWithPre.get(fn.name) ?? new Map();
-            const hash = "cs:" + computeVerificationHash(fn, deps);
+            const hash = "cs:" + computeVerificationHash(fn, deps) + enumKeySuffix;
             const cached = verificationCache.get(hash);
             if (cached) {
                 cacheHits++;
@@ -453,12 +464,372 @@ function walkForDeps(
 }
 
 // ---------------------------------------------------------------------------
-// Per-function verification
+// Per-function verification (shared helpers + async/sync implementations)
 // ---------------------------------------------------------------------------
 
 interface VerifyFunctionResult {
     errors: StructuredError[];
     diagnostics: AnalysisDiagnostic[];
+}
+
+interface PreparedFunctionVerification {
+    tctx: TranslationContext;
+    postconds: Contract[];
+    translatedPres: any[];
+    resultBinding: any | null;
+    cachedBodyExpr: any | null;
+    bodyBlockedByUnsupported: boolean;
+    done: boolean;
+}
+
+/**
+ * Find unsupported/string parameter names referenced in an expression.
+ * `string_length(s)` on a known String param is supported and excluded.
+ */
+function findReferencedUnsupportedParams(
+    expr: Expression,
+    tctx: TranslationContext,
+): string[] {
+    const unsupported = tctx.unsupportedParams;
+    const strParams = tctx.stringParams;
+    if ((!unsupported || unsupported.size === 0) && (!strParams || strParams.size === 0)) {
+        return [];
+    }
+
+    const found = new Set<string>();
+
+    function walk(node: Expression): void {
+        switch (node.kind) {
+            case "ident":
+                if (unsupported?.has(node.name) || strParams?.has(node.name)) {
+                    found.add(node.name);
+                }
+                break;
+            case "call":
+                if (
+                    node.fn.kind === "ident" &&
+                    node.fn.name === "string_length" &&
+                    node.args.length === 1 &&
+                    node.args[0]!.kind === "ident" &&
+                    strParams?.has(node.args[0]!.name)
+                ) {
+                    return;
+                }
+                walk(node.fn);
+                for (const arg of node.args) walk(arg);
+                break;
+            case "binop":
+                walk(node.left);
+                walk(node.right);
+                break;
+            case "unop":
+                walk(node.operand);
+                break;
+            case "if":
+                walk(node.condition);
+                for (const e of node.then) walk(e);
+                if (node.else) for (const e of node.else) walk(e);
+                break;
+            case "let":
+                walk(node.value);
+                break;
+            case "match":
+                walk(node.target);
+                for (const arm of node.arms) {
+                    for (const e of arm.body) walk(e);
+                }
+                break;
+            case "block":
+                for (const e of node.body) walk(e);
+                break;
+            case "access":
+                walk(node.target);
+                break;
+            case "array":
+            case "tuple_expr":
+                for (const e of node.elements) walk(e);
+                break;
+            case "record_expr":
+            case "enum_constructor":
+                for (const f of node.fields) walk(f.value);
+                break;
+            case "string_interp":
+                for (const p of node.parts) walk(p);
+                break;
+            case "forall":
+            case "exists":
+                walk(node.range.from);
+                walk(node.range.to);
+                walk(node.body);
+                break;
+            case "lambda":
+                for (const e of node.body) walk(e);
+                break;
+            case "tool_call":
+                for (const a of node.args) walk(a.value);
+                if (node.fallback) walk(node.fallback);
+                break;
+            case "literal":
+                break;
+        }
+    }
+
+    walk(expr);
+    return [...found];
+}
+
+function exprReferencesResult(expr: Expression): boolean {
+    let found = false;
+    walkExpression(expr, {
+        enter(node) {
+            if (node.kind === "ident" && node.name === "result") {
+                found = true;
+            }
+        },
+    });
+    return found;
+}
+
+function isUnsupportedReturnType(fn: FunctionDef, module: EdictModule): boolean {
+    const ret = resolveParamType(fn.returnType, module);
+    if (!ret) return false;
+    if (ret.kind === "basic") {
+        return ret.name !== "Int" && ret.name !== "Float" && ret.name !== "Bool";
+    }
+    if (ret.kind === "named") {
+        const enumDef = findEnumDef(module, ret.name);
+        return (
+            !enumDef ||
+            enumDef.variants.length === 0 ||
+            enumDef.variants.some(v => v.fields.length > 0)
+        );
+    }
+    return true;
+}
+
+function pushSkippedUnsupportedOnce(
+    diagnostics: AnalysisDiagnostic[],
+    fn: FunctionDef,
+    paramNames: string[],
+): void {
+    if (diagnostics.some(d => d.diagnostic === "contract_skipped_unsupported_params" && d.functionName === fn.name)) {
+        return;
+    }
+    const detail = paramNames.length > 0
+        ? paramNames.join(", ")
+        : fn.params.map(p => p.name).join(", ");
+    diagnostics.push(analysisDiagnostic(
+        "contract_skipped_unsupported_params",
+        fn.name,
+        fn.id,
+        "contracts",
+        detail,
+    ));
+}
+
+function extractCounterexample(
+    model: SmtModel,
+    params: Param[],
+    tctx: TranslationContext,
+): Record<string, unknown> {
+    const counterexample: Record<string, unknown> = {};
+    for (const p of params) {
+        const v = tctx.variables.get(p.name);
+        if (v) {
+            try {
+                const val = model.eval(v, true);
+                counterexample[p.name] = val.toString();
+            } catch {
+                counterexample[p.name] = "?";
+            }
+        } else if (tctx.stringParams?.has(p.name)) {
+            const lenVar = tctx.variables.get(`__str_len_${p.name}`);
+            if (lenVar) {
+                try {
+                    const val = model.eval(lenVar, true);
+                    counterexample[`string_length(${p.name})`] = val.toString();
+                } catch {
+                    counterexample[`string_length(${p.name})`] = "?";
+                }
+            }
+        }
+    }
+    return counterexample;
+}
+
+function prepareFunctionVerification(
+    ctx: SolverContext,
+    fn: FunctionDef,
+    module: EdictModule,
+    errors: StructuredError[],
+    diagnostics: AnalysisDiagnostic[],
+): PreparedFunctionVerification {
+    const tctx: TranslationContext = {
+        ctx,
+        variables: new Map(),
+        errors: [],
+        module,
+    };
+
+    // Always create Z3 variables for all supported scalar/enum params and string lengths.
+    // Unsupported params (Record, Array, etc.) are left uninterpreted without aborting.
+    createParamVariables(tctx, fn.params);
+
+    // Separate contracts into preconditions and postconditions
+    const preconds: Contract[] = [];
+    const postconds: Contract[] = [];
+    for (const c of fn.contracts) {
+        if (c.kind === "pre") preconds.push(c);
+        else postconds.push(c);
+    }
+
+    // If no postconditions, nothing to verify here
+    if (postconds.length === 0) {
+        return {
+            tctx,
+            postconds,
+            translatedPres: [],
+            resultBinding: null,
+            cachedBodyExpr: null,
+            bodyBlockedByUnsupported: false,
+            done: true,
+        };
+    }
+
+    // Translate body to bind `result` (supports multi-expression bodies)
+    const firstContract = fn.contracts[0]!;
+    const cachedBodyExpr = translateExprList(tctx, fn.body, firstContract.id, fn.name);
+    const bodyUnsupportedErrors = tctx.errors
+        .map(e => e.unsupportedParam)
+        .filter((p): p is string => p !== undefined);
+    const bodyRefsUnsupported = fn.body.flatMap(e => findReferencedUnsupportedParams(e, tctx));
+    const bodyBlockedByUnsupported =
+        cachedBodyExpr === null &&
+        (bodyUnsupportedErrors.length > 0 || bodyRefsUnsupported.length > 0 || isUnsupportedReturnType(fn, module));
+
+    if (cachedBodyExpr !== null) {
+        const sortName = cachedBodyExpr.sort.name();
+        const resultVar = sortName === "Int"
+            ? ctx.Int.const("result")
+            : sortName === "Real"
+                ? ctx.Real.const("result")
+                : sortName === "Bool"
+                    ? ctx.Bool.const("result")
+                    : null;
+
+        if (resultVar !== null) {
+            tctx.variables.set("result", resultVar);
+            // If returnType resolves to an EnumDef, tag `result` for match in postconditions
+            const resolvedRet = resolveParamType(fn.returnType, module);
+            if (resolvedRet?.kind === "named") {
+                const retEnum = findEnumDef(module, resolvedRet.name);
+                if (retEnum) {
+                    if (!tctx.enumVarTypes) tctx.enumVarTypes = new Map();
+                    tctx.enumVarTypes.set("result", retEnum);
+                }
+            }
+        }
+    }
+    // Clear translation errors from body translation (they're not contract errors)
+    tctx.errors = [];
+
+    // Translate all preconditions
+    const translatedPres: any[] = [];
+    for (const pre of preconds) {
+        if (!pre.condition) continue; // semantic assertions are postcondition-only
+        const z3Pre = translateExpr(tctx, pre.condition, pre.id, fn.name);
+        if (z3Pre === null) {
+            const preUnsupported = [
+                ...tctx.errors
+                    .filter(e => e.contractId === pre.id && e.unsupportedParam)
+                    .map(e => e.unsupportedParam!),
+                ...findReferencedUnsupportedParams(pre.condition, tctx),
+            ];
+            if (preUnsupported.length > 0) {
+                // Precondition references an unsupported param — skip verification cleanly
+                tctx.errors = [];
+                pushSkippedUnsupportedOnce(diagnostics, fn, [...new Set(preUnsupported)]);
+                return {
+                    tctx,
+                    postconds,
+                    translatedPres,
+                    resultBinding: null,
+                    cachedBodyExpr,
+                    bodyBlockedByUnsupported,
+                    done: true,
+                };
+            }
+            // Genuine untranslatable precondition → all postconditions become undecidable
+            for (const post of postconds) {
+                errors.push(undecidablePredicate(fn.id, post.id, fn.name, "untranslatable_precondition"));
+            }
+            flushTranslationErrors(tctx, fn.id, errors);
+            return {
+                tctx,
+                postconds,
+                translatedPres,
+                resultBinding: null,
+                cachedBodyExpr,
+                bodyBlockedByUnsupported,
+                done: true,
+            };
+        }
+        translatedPres.push(z3Pre);
+    }
+
+    // Create result binding (result == body) using cached body translation
+    let resultBinding: any | null = null;
+    if (cachedBodyExpr !== null && tctx.variables.has("result")) {
+        resultBinding = tctx.variables.get("result")!.eq(cachedBodyExpr);
+    }
+
+    return {
+        tctx,
+        postconds,
+        translatedPres,
+        resultBinding,
+        cachedBodyExpr,
+        bodyBlockedByUnsupported,
+        done: false,
+    };
+}
+
+function handleNullPostTranslation(
+    fn: FunctionDef,
+    post: Contract,
+    prep: PreparedFunctionVerification,
+    errors: StructuredError[],
+    diagnostics: AnalysisDiagnostic[],
+): void {
+    const { tctx, cachedBodyExpr, bodyBlockedByUnsupported } = prep;
+    const relevantErrors = tctx.errors.filter(e => e.contractId === post.id);
+    tctx.errors = tctx.errors.filter(e => e.contractId !== post.id);
+
+    const unsupportedParams = new Set<string>();
+    for (const te of relevantErrors) {
+        if (te.unsupportedParam) unsupportedParams.add(te.unsupportedParam);
+    }
+    if (post.condition) {
+        for (const p of findReferencedUnsupportedParams(post.condition, tctx)) {
+            unsupportedParams.add(p);
+        }
+    }
+
+    const blockedOnUnsupportedResult =
+        cachedBodyExpr === null &&
+        bodyBlockedByUnsupported &&
+        post.condition !== undefined &&
+        exprReferencesResult(post.condition) &&
+        relevantErrors.some(e => e.unsupportedNodeKind === "ident:result");
+
+    if (unsupportedParams.size > 0 || blockedOnUnsupportedResult) {
+        pushSkippedUnsupportedOnce(diagnostics, fn, [...unsupportedParams]);
+        return;
+    }
+
+    for (const te of relevantErrors) {
+        errors.push(undecidablePredicate(fn.id, te.contractId, fn.name, te.unsupportedNodeKind));
+    }
 }
 
 /**
@@ -480,86 +851,13 @@ export async function verifyFunction(
     const errors: StructuredError[] = [];
     const diagnostics: AnalysisDiagnostic[] = [];
 
-    // Create translation context
-    const tctx: TranslationContext = {
-        ctx,
-        variables: new Map(),
-        errors: [],
-        module,
-    };
+    const prep = prepareFunctionVerification(ctx, fn, module, errors, diagnostics);
+    if (prep.done) return { errors, diagnostics };
 
-    // Create Z3 variables for all parameters
-    const allParamsSupported = createParamVariables(tctx, fn.params);
-
-    if (!allParamsSupported) {
-        // Can't verify functions with unsupported param types — report diagnostic
-        diagnostics.push(analysisDiagnostic(
-            "contract_skipped_unsupported_params",
-            fn.name,
-            fn.id,
-            "contracts",
-            fn.params.map(p => p.name).join(", "),
-        ));
-        return { errors, diagnostics };
-    }
-
-    // Translate body to bind `result` (supports multi-expression bodies)
-    const firstContract = fn.contracts[0]!;
-    const cachedBodyExpr = translateExprList(tctx, fn.body, firstContract.id, fn.name);
-    if (cachedBodyExpr !== null) {
-        // Create `result` variable with same sort as the body expression
-        const sortName = cachedBodyExpr.sort.name();
-        const resultVar = sortName === "Int"
-            ? ctx.Int.const("result")
-            : sortName === "Real"
-                ? ctx.Real.const("result")
-                : sortName === "Bool"
-                    ? ctx.Bool.const("result")
-                    : null;
-
-        if (resultVar !== null) {
-            tctx.variables.set("result", resultVar);
-        }
-    }
-    // Clear translation errors from body translation (they're not contract errors)
-    tctx.errors = [];
-
-    // Separate contracts into preconditions and postconditions
-    const preconds: Contract[] = [];
-    const postconds: Contract[] = [];
-    for (const c of fn.contracts) {
-        if (c.kind === "pre") preconds.push(c);
-        else postconds.push(c);
-    }
-
-    // If no postconditions, nothing to verify
-    if (postconds.length === 0) return { errors, diagnostics };
-
-    // Translate all preconditions
-    const translatedPres: any[] = [];
-    for (const pre of preconds) {
-        if (!pre.condition) continue; // semantic assertions are postcondition-only
-        const z3Pre = translateExpr(tctx, pre.condition, pre.id, fn.name);
-        if (z3Pre === null) {
-            // Can't translate precondition — all postconditions become undecidable
-            for (const post of postconds) {
-                errors.push(undecidablePredicate(fn.id, post.id, fn.name, "untranslatable_precondition"));
-            }
-            flushTranslationErrors(tctx, fn.id, errors);
-            return { errors, diagnostics };
-        }
-        translatedPres.push(z3Pre);
-    }
-
-    // Create result binding (result == body) using cached body translation
-    let resultBinding: any | null = null;
-    if (cachedBodyExpr !== null && tctx.variables.has("result")) {
-        resultBinding = tctx.variables.get("result")!.eq(cachedBodyExpr);
-    }
+    const { tctx, postconds, translatedPres, resultBinding } = prep;
 
     // Verify each postcondition
     for (const post of postconds) {
-        // Translate: either semantic assertion or manual condition
         let z3Post: any | null = null;
         if (post.semantic) {
             z3Post = translateSemanticAssertion(tctx, post.semantic);
@@ -567,18 +865,20 @@ export async function verifyFunction(
             z3Post = translateExpr(tctx, post.condition, post.id, fn.name);
         }
         if (z3Post === null) {
-            // Flush errors for this contract
-            const relevantErrors = tctx.errors.filter(e => e.contractId === post.id);
-            for (const te of relevantErrors) {
-                errors.push(undecidablePredicate(fn.id, te.contractId, fn.name, te.unsupportedNodeKind));
-            }
-            tctx.errors = tctx.errors.filter(e => e.contractId !== post.id);
+            handleNullPostTranslation(fn, post, prep, errors, diagnostics);
             continue;
         }
 
         // Create a fresh solver for each postcondition
         const solver = new ctx.Solver();
         solver.set("timeout", TIMEOUT_MS);
+
+        // Assert implicit parameter constraints (enum tag bounds, string_length >= 0)
+        if (tctx.paramConstraints) {
+            for (const pc of tctx.paramConstraints) {
+                solver.add(pc);
+            }
+        }
 
         // Assert preconditions
         for (const pre of translatedPres) {
@@ -594,7 +894,6 @@ export async function verifyFunction(
         try {
             solver.add(ctx.Not(z3Post as unknown as ReturnType<SolverContext["Bool"]["val"]>));
         } catch {
-            // z3Post is not a Bool — postcondition is non-boolean → undecidable
             errors.push(undecidablePredicate(fn.id, post.id, fn.name, "non_boolean_postcondition"));
             continue;
         }
@@ -603,30 +902,14 @@ export async function verifyFunction(
         const result = await solver.check();
 
         if (result === "sat") {
-            // Postcondition violated — extract counterexample
             const model = solver.model();
-            const counterexample: Record<string, unknown> = {};
-
-            for (const p of fn.params) {
-                const v = tctx.variables.get(p.name);
-                if (v) {
-                    try {
-                        const val = model.eval(v, true);
-                        counterexample[p.name] = val.toString();
-                    } catch {
-                        counterexample[p.name] = "?";
-                    }
-                }
-            }
-
+            const counterexample = extractCounterexample(model, fn.params, tctx);
             errors.push(contractFailure(fn.id, post.id, fn.name, "post", counterexample, post.semantic?.assertion));
         } else if (result === "unknown") {
             errors.push(verificationTimeout(fn.id, post.id, fn.name, TIMEOUT_MS));
         }
-        // result === "unsat" → proven, no error
     }
 
-    // Flush any remaining translation errors
     flushTranslationErrors(tctx, fn.id, errors);
 
     return { errors, diagnostics };
@@ -640,38 +923,73 @@ interface CallSiteInfo {
     calleeName: string;
     callSiteId: string;
     args: Expression[];
-    /** Path conditions from enclosing if branches that are known true at this call site */
+    /** Path conditions from enclosing if/match branches that are known true at this call site */
     pathConditions: Expression[];
+    /** In-scope let bindings active at this call site (in declaration order) */
+    letBindings: { name: string; value: Expression }[];
+}
+
+/**
+ * Find the unique EnumDef containing a unit variant name, if unambiguous.
+ */
+function findUniqueEnumForVariant(module: EdictModule | undefined, variantName: string): EnumDef | undefined {
+    if (!module) return undefined;
+    const matches = module.definitions.filter(
+        (d): d is EnumDef =>
+            d.kind === "enum" &&
+            d.variants.some(v => v.name === variantName && v.fields.length === 0),
+    );
+    return matches.length === 1 ? matches[0] : undefined;
 }
 
 /**
  * Collect all ident-based call sites from an expression list.
- * Returns callee name, call-site node id, and argument expressions.
+ * Returns callee name, call-site node id, argument expressions, path conditions,
+ * and enclosing let bindings.
  */
-function collectCallSites(exprs: Expression[]): CallSiteInfo[] {
+function collectCallSites(exprs: Expression[], module?: EdictModule): CallSiteInfo[] {
     const sites: CallSiteInfo[] = [];
 
-    function walk(expr: Expression, conditions: Expression[]): void {
+    function walkList(
+        list: Expression[],
+        conditions: Expression[],
+        letBindings: { name: string; value: Expression }[],
+    ): void {
+        const currentLets = [...letBindings];
+        for (const expr of list) {
+            walk(expr, conditions, currentLets);
+            if (expr.kind === "let") {
+                currentLets.push({ name: expr.name, value: expr.value });
+            }
+        }
+    }
+
+    function walk(
+        expr: Expression,
+        conditions: Expression[],
+        letBindings: { name: string; value: Expression }[],
+    ): void {
         switch (expr.kind) {
             case "call":
-                for (const arg of expr.args) walk(arg, conditions);
+                for (const arg of expr.args) walk(arg, conditions, letBindings);
                 if (expr.fn.kind === "ident") {
                     sites.push({
                         calleeName: expr.fn.name,
                         callSiteId: expr.id,
                         args: expr.args,
                         pathConditions: [...conditions],
+                        letBindings: [...letBindings],
                     });
                 } else {
-                    walk(expr.fn, conditions);
+                    walk(expr.fn, conditions, letBindings);
                 }
                 break;
             case "if": {
                 // Calls in the condition itself don't gain branch info
-                walk(expr.condition, conditions);
+                walk(expr.condition, conditions, letBindings);
                 // then branch: condition is true
                 const thenConds = [...conditions, expr.condition];
-                for (const e of expr.then) walk(e, thenConds);
+                walkList(expr.then, thenConds, letBindings);
                 // else branch: condition is false (synthesize not)
                 if (expr.else) {
                     const elseConds = [...conditions, {
@@ -680,43 +998,86 @@ function collectCallSites(exprs: Expression[]): CallSiteInfo[] {
                         op: "not" as const,
                         operand: expr.condition,
                     } satisfies Expression & { kind: "unop" }];
-                    for (const e of expr.else) walk(e, elseConds);
+                    walkList(expr.else, elseConds, letBindings);
                 }
                 break;
             }
             case "let":
-                walk(expr.value, conditions);
+                walk(expr.value, conditions, letBindings);
                 break;
-            case "match":
-                walk(expr.target, conditions);
-                for (const arm of expr.arms) for (const e of arm.body) walk(e, conditions);
+            case "match": {
+                walk(expr.target, conditions, letBindings);
+                const negatedPrev: Expression[] = [];
+                for (const arm of expr.arms) {
+                    let armMatchCond: Expression | null = null;
+                    if (arm.pattern.kind === "literal_pattern") {
+                        armMatchCond = {
+                            kind: "binop",
+                            id: "synth-match-eq",
+                            op: "==",
+                            left: expr.target,
+                            right: { kind: "literal", id: "synth-match-lit", value: arm.pattern.value },
+                        };
+                    } else if (arm.pattern.kind === "constructor" && arm.pattern.fields.length === 0) {
+                        const enumDef = findUniqueEnumForVariant(module, arm.pattern.name);
+                        if (enumDef) {
+                            armMatchCond = {
+                                kind: "binop",
+                                id: "synth-match-eq",
+                                op: "==",
+                                left: expr.target,
+                                right: {
+                                    kind: "enum_constructor",
+                                    id: "synth-match-enum",
+                                    enumName: enumDef.name,
+                                    variant: arm.pattern.name,
+                                    fields: [],
+                                },
+                            };
+                        }
+                    }
+
+                    const armConds = [...conditions, ...negatedPrev];
+                    if (armMatchCond) armConds.push(armMatchCond);
+                    walkList(arm.body, armConds, letBindings);
+
+                    if (armMatchCond) {
+                        negatedPrev.push({
+                            kind: "unop",
+                            id: "synth-match-not",
+                            op: "not",
+                            operand: armMatchCond,
+                        });
+                    }
+                }
                 break;
+            }
             case "block":
-                for (const e of expr.body) walk(e, conditions);
+                walkList(expr.body, conditions, letBindings);
                 break;
             case "binop":
-                walk(expr.left, conditions);
-                walk(expr.right, conditions);
+                walk(expr.left, conditions, letBindings);
+                walk(expr.right, conditions, letBindings);
                 break;
             case "unop":
-                walk(expr.operand, conditions);
+                walk(expr.operand, conditions, letBindings);
                 break;
             case "array":
             case "tuple_expr":
-                for (const e of expr.elements) walk(e, conditions);
+                for (const e of expr.elements) walk(e, conditions, letBindings);
                 break;
             case "record_expr":
             case "enum_constructor":
-                for (const f of expr.fields) walk(f.value, conditions);
+                for (const f of expr.fields) walk(f.value, conditions, letBindings);
                 break;
             case "access":
-                walk(expr.target, conditions);
+                walk(expr.target, conditions, letBindings);
                 break;
             case "forall":
             case "exists":
-                walk(expr.range.from, conditions);
-                walk(expr.range.to, conditions);
-                walk(expr.body, conditions);
+                walk(expr.range.from, conditions, letBindings);
+                walk(expr.range.to, conditions, letBindings);
+                walk(expr.body, conditions, letBindings);
                 break;
             case "lambda":
             case "literal":
@@ -725,8 +1086,221 @@ function collectCallSites(exprs: Expression[]): CallSiteInfo[] {
         }
     }
 
-    for (const expr of exprs) walk(expr, []);
+    walkList(exprs, [], []);
     return sites;
+}
+
+interface PreparedCallSitePreCheck {
+    site: CallSiteInfo;
+    callee: FunctionDef;
+    pre: Contract;
+    z3Pre: any;
+    z3PathConds: any[];
+}
+
+/**
+ * Prepare all translatable call-site precondition checks for a caller function.
+ * Leaves unsupported parameters uninterpreted so call sites whose precondition
+ * expressions only use scalar/enum/string_length arguments are still verified.
+ */
+function prepareCallSiteChecks(
+    ctx: SolverContext,
+    callerFn: FunctionDef,
+    functionDefs: Map<string, FunctionDef>,
+    module: EdictModule,
+    diagnostics: AnalysisDiagnostic[],
+): { tctx: TranslationContext; callerPres: any[]; checks: PreparedCallSitePreCheck[] } {
+    const tctx: TranslationContext = {
+        ctx,
+        variables: new Map(),
+        errors: [],
+        module,
+    };
+
+    const callSites = collectCallSites(callerFn.body, module);
+    if (callSites.length === 0) return { tctx, callerPres: [], checks: [] };
+
+    const relevantSites = callSites.filter(site => {
+        const callee = functionDefs.get(site.calleeName);
+        return callee && callee.contracts.some(c => c.kind === "pre");
+    });
+    if (relevantSites.length === 0) return { tctx, callerPres: [], checks: [] };
+
+    // Always create variables for supported scalar/enum params & string lengths
+    createParamVariables(tctx, callerFn.params);
+
+    // Translate caller's own preconditions (assumptions)
+    const callerPres: any[] = [];
+    for (const c of callerFn.contracts) {
+        if (c.kind === "pre" && c.condition) {
+            const z3Pre = translateExpr(tctx, c.condition, c.id, callerFn.name);
+            if (z3Pre !== null) callerPres.push(z3Pre);
+        }
+    }
+    tctx.errors = [];
+
+    const baseVars = new Map(tctx.variables);
+    const baseEnumTypes = tctx.enumVarTypes ? new Map(tctx.enumVarTypes) : new Map<string, EnumDef>();
+    const checks: PreparedCallSitePreCheck[] = [];
+
+    for (const site of relevantSites) {
+        const callee = functionDefs.get(site.calleeName)!;
+        if (site.args.length !== callee.params.length) continue;
+
+        // Apply enclosing let bindings in a scoped copy of caller variables
+        tctx.variables = new Map(baseVars);
+        tctx.enumVarTypes = new Map(baseEnumTypes);
+        for (const lb of site.letBindings) {
+            if (lb.value.kind === "literal" && typeof lb.value.value === "string") {
+                tctx.variables.set(`__str_len_${lb.name}`, ctx.Int.val(lb.value.value.length));
+                tctx.variables.delete(lb.name);
+            } else if (
+                lb.value.kind === "ident" &&
+                !tctx.variables.has(lb.value.name) &&
+                tctx.variables.has(`__str_len_${lb.value.name}`)
+            ) {
+                tctx.variables.set(`__str_len_${lb.name}`, tctx.variables.get(`__str_len_${lb.value.name}`));
+                tctx.variables.delete(lb.name);
+            } else {
+                const val = translateExpr(tctx, lb.value, "callsite", callerFn.name);
+                tctx.errors = [];
+                if (val !== null) {
+                    tctx.variables.set(lb.name, val);
+                    if (lb.value.kind === "enum_constructor") {
+                        const enumDef = findEnumDef(module, lb.value.enumName);
+                        if (enumDef) tctx.enumVarTypes.set(lb.name, enumDef);
+                    } else if (lb.value.kind === "ident" && tctx.enumVarTypes.has(lb.value.name)) {
+                        tctx.enumVarTypes.set(lb.name, tctx.enumVarTypes.get(lb.value.name)!);
+                    }
+                } else {
+                    tctx.variables.delete(lb.name);
+                    tctx.enumVarTypes.delete(lb.name);
+                }
+            }
+        }
+
+        // Translate call-site path conditions in caller's scoped context
+        const z3PathConds: any[] = [];
+        for (const pathCond of site.pathConditions) {
+            const z3PathCond = translateExpr(tctx, pathCond, "callsite", callerFn.name);
+            tctx.errors = [];
+            if (z3PathCond !== null) {
+                z3PathConds.push(z3PathCond);
+            }
+        }
+
+        // Build substituted callee parameter environment (partial args allowed!)
+        const calleeVars = new Map<string, any>();
+        const calleeEnumTypes = new Map<string, EnumDef>();
+        const calleeStringParams = new Set<string>();
+        const calleeUnsupportedParams = new Set<string>();
+        const argUnsupportedSources = new Map<string, string[]>();
+
+        for (let i = 0; i < callee.params.length; i++) {
+            const calleeParam = callee.params[i]!;
+            const arg = site.args[i]!;
+            const resolvedType = resolveParamType(calleeParam.type, module);
+
+            if (resolvedType?.kind === "basic" && resolvedType.name === "String") {
+                calleeStringParams.add(calleeParam.name);
+                if (arg.kind === "literal" && typeof arg.value === "string") {
+                    calleeVars.set(`__str_len_${calleeParam.name}`, ctx.Int.val(arg.value.length));
+                } else if (arg.kind === "ident" && tctx.variables.has(`__str_len_${arg.name}`)) {
+                    calleeVars.set(`__str_len_${calleeParam.name}`, tctx.variables.get(`__str_len_${arg.name}`));
+                } else {
+                    const refs = findReferencedUnsupportedParams(arg, tctx);
+                    if (refs.length > 0) argUnsupportedSources.set(calleeParam.name, refs);
+                }
+                continue;
+            }
+
+            const z3Arg = translateExpr(tctx, arg, "callsite", callerFn.name);
+            const argErrors = [...tctx.errors];
+            tctx.errors = [];
+
+            if (z3Arg !== null) {
+                calleeVars.set(calleeParam.name, z3Arg);
+                if (resolvedType?.kind === "named") {
+                    const enumDef = findEnumDef(module, resolvedType.name);
+                    if (enumDef) calleeEnumTypes.set(calleeParam.name, enumDef);
+                }
+            } else {
+                calleeUnsupportedParams.add(calleeParam.name);
+                const refs = [
+                    ...argErrors
+                        .map(e => e.unsupportedParam)
+                        .filter((p): p is string => p !== undefined),
+                    ...findReferencedUnsupportedParams(arg, tctx),
+                ];
+                if (refs.length > 0) argUnsupportedSources.set(calleeParam.name, [...new Set(refs)]);
+            }
+        }
+
+        // Translate each callee precondition with the substituted callee context
+        const calleePres = callee.contracts.filter(c => c.kind === "pre");
+        const savedVars = tctx.variables;
+        const savedEnumTypes = tctx.enumVarTypes;
+        const savedStringParams = tctx.stringParams;
+        const savedUnsupportedParams = tctx.unsupportedParams;
+
+        for (const pre of calleePres) {
+            if (!pre.condition) continue;
+
+            tctx.variables = new Map(calleeVars);
+            tctx.enumVarTypes = new Map(calleeEnumTypes);
+            tctx.stringParams = new Set(calleeStringParams);
+            tctx.unsupportedParams = new Set(calleeUnsupportedParams);
+            tctx.errors = [];
+
+            const z3Pre = translateExpr(tctx, pre.condition, pre.id, callerFn.name);
+            const preErrors = [...tctx.errors];
+            const preRefsUnsupported = z3Pre === null
+                ? findReferencedUnsupportedParams(pre.condition, tctx)
+                : [];
+
+            tctx.variables = savedVars;
+            tctx.enumVarTypes = savedEnumTypes;
+            tctx.stringParams = savedStringParams;
+            tctx.unsupportedParams = savedUnsupportedParams;
+            tctx.errors = [];
+
+            if (z3Pre === null) {
+                // Emit contract_skipped_unsupported_params only when this precondition
+                // actually couldn't translate due to an unsupported param.
+                const blamedParams = new Set<string>();
+                for (const pe of preErrors) {
+                    if (pe.unsupportedParam) {
+                        const mapped = argUnsupportedSources.get(pe.unsupportedParam);
+                        if (mapped) {
+                            for (const m of mapped) blamedParams.add(m);
+                        } else {
+                            blamedParams.add(pe.unsupportedParam);
+                        }
+                    }
+                }
+                for (const p of preRefsUnsupported) {
+                    const mapped = argUnsupportedSources.get(p);
+                    if (mapped) {
+                        for (const m of mapped) blamedParams.add(m);
+                    } else {
+                        blamedParams.add(p);
+                    }
+                }
+                if (blamedParams.size > 0) {
+                    pushSkippedUnsupportedOnce(diagnostics, callerFn, [...blamedParams]);
+                }
+                continue;
+            }
+
+            checks.push({ site, callee, pre, z3Pre, z3PathConds });
+        }
+    }
+
+    // Restore base caller variables for counterexample extraction
+    tctx.variables = baseVars;
+    tctx.enumVarTypes = baseEnumTypes;
+
+    return { tctx, callerPres, checks };
 }
 
 /**
@@ -744,148 +1318,52 @@ export async function verifyCallSitePreconditions(
     const errors: StructuredError[] = [];
     const diagnostics: AnalysisDiagnostic[] = [];
 
-    // Find all call sites in the caller's body
-    const callSites = collectCallSites(callerFn.body);
-    if (callSites.length === 0) return { errors, diagnostics };
+    const { tctx, callerPres, checks } = prepareCallSiteChecks(
+        ctx, callerFn, functionDefs, module, diagnostics,
+    );
 
-    // Filter to calls with preconditions (self-recursive calls now supported via path conditions)
-    const relevantSites = callSites.filter(site => {
-        const callee = functionDefs.get(site.calleeName);
-        return callee && callee.contracts.some(c => c.kind === "pre");
-    });
-    if (relevantSites.length === 0) return { errors, diagnostics };
+    for (const { site, pre, z3Pre, z3PathConds } of checks) {
+        const solver = new ctx.Solver();
+        solver.set("timeout", TIMEOUT_MS);
 
-    // Create translation context for the caller
-    const tctx: TranslationContext = {
-        ctx,
-        variables: new Map(),
-        errors: [],
-        module,
-    };
-
-    // Create Z3 variables for caller's params
-    const allParamsSupported = createParamVariables(tctx, callerFn.params);
-    if (!allParamsSupported) {
-        diagnostics.push(analysisDiagnostic(
-            "contract_skipped_unsupported_params",
-            callerFn.name,
-            callerFn.id,
-            "contracts",
-            callerFn.params.map(p => p.name).join(", "),
-        ));
-        return { errors, diagnostics };
-    }
-
-    // Translate caller's preconditions (assumptions)
-    const callerPres: any[] = [];
-    for (const c of callerFn.contracts) {
-        if (c.kind === "pre" && c.condition) {
-            const z3Pre = translateExpr(tctx, c.condition, c.id, callerFn.name);
-            if (z3Pre !== null) callerPres.push(z3Pre);
+        // Assert implicit caller parameter constraints (enum tag bounds, string_length >= 0)
+        if (tctx.paramConstraints) {
+            for (const pc of tctx.paramConstraints) solver.add(pc);
         }
-    }
-    tctx.errors = []; // Clear any translation errors from precond translation
 
-    // Check each relevant call site
-    for (const site of relevantSites) {
-        const callee = functionDefs.get(site.calleeName)!;
-        const calleePres = callee.contracts.filter(c => c.kind === "pre");
+        for (const cp of callerPres) solver.add(cp);
 
-        // Translate call-site arguments in caller's context
-        const translatedArgs: any[] = [];
-        let argsOk = true;
-        for (const arg of site.args) {
-            const z3Arg = translateExpr(tctx, arg, "callsite", callerFn.name);
-            if (z3Arg === null) {
-                argsOk = false;
-                break;
-            }
-            translatedArgs.push(z3Arg);
-        }
-        tctx.errors = []; // Clear arg translation errors
-        if (!argsOk) continue;
-
-        // Arity check
-        if (translatedArgs.length !== callee.params.length) continue;
-
-        // For each callee precondition, verify caller satisfies it
-        for (const pre of calleePres) {
-            // Save variable state
-            const savedVars = new Map(tctx.variables);
-
-            // Substitute callee params with translated args
-            for (let i = 0; i < callee.params.length; i++) {
-                tctx.variables.set(callee.params[i]!.name, translatedArgs[i]);
-            }
-
-            // Translate the precondition with substitutions active
-            if (!pre.condition) continue; // semantic assertions not used in preconditions
-            const z3Pre = translateExpr(tctx, pre.condition, pre.id, callerFn.name);
-
-            // Restore variables
-            tctx.variables = savedVars;
-            tctx.errors = [];
-
-            if (z3Pre === null) continue; // Can't verify this precondition
-
-            // Check: caller_preconds ∧ path_conditions ∧ ¬P[args/params]
-            const solver = new ctx.Solver();
-            solver.set("timeout", TIMEOUT_MS);
-
-            for (const cp of callerPres) solver.add(cp);
-
-            // Assert path conditions from enclosing if branches
-            for (const pathCond of site.pathConditions) {
-                const z3PathCond = translateExpr(tctx, pathCond, "callsite", callerFn.name);
-                tctx.errors = []; // Clear translation errors
-                if (z3PathCond !== null) {
-                    try {
-                        solver.add(z3PathCond as unknown as ReturnType<SolverContext["Bool"]["val"]>);
-                    } catch {
-                        // Non-boolean path condition — skip
-                    }
-                }
-            }
-
+        for (const z3PathCond of z3PathConds) {
             try {
-                solver.add(ctx.Not(z3Pre as unknown as ReturnType<SolverContext["Bool"]["val"]>));
+                solver.add(z3PathCond as unknown as ReturnType<SolverContext["Bool"]["val"]>);
             } catch {
-                // z3Pre is not a Bool — can't verify this precondition
-                continue;
+                // Non-boolean path condition — skip
             }
+        }
 
-            const result = await solver.check();
+        try {
+            solver.add(ctx.Not(z3Pre as unknown as ReturnType<SolverContext["Bool"]["val"]>));
+        } catch {
+            continue;
+        }
 
-            if (result === "sat") {
-                const model = solver.model();
-                const counterexample: Record<string, unknown> = {};
+        const result = await solver.check();
 
-                for (const p of callerFn.params) {
-                    const v = tctx.variables.get(p.name);
-                    if (v) {
-                        try {
-                            const val = model.eval(v, true);
-                            counterexample[p.name] = val.toString();
-                        } catch {
-                            counterexample[p.name] = "?";
-                        }
-                    }
-                }
-
-                errors.push(preconditionNotMet(
-                    callerFn.id,
-                    site.callSiteId,
-                    callerFn.name,
-                    site.calleeName,
-                    pre.id,
-                    counterexample,
-                ));
-            } else if (result === "unknown") {
-                errors.push(verificationTimeout(
-                    callerFn.id, pre.id, callerFn.name, TIMEOUT_MS,
-                ));
-            }
-            // "unsat" → proven ✔
+        if (result === "sat") {
+            const model = solver.model();
+            const counterexample = extractCounterexample(model, callerFn.params, tctx);
+            errors.push(preconditionNotMet(
+                callerFn.id,
+                site.callSiteId,
+                callerFn.name,
+                site.calleeName,
+                pre.id,
+                counterexample,
+            ));
+        } else if (result === "unknown") {
+            errors.push(verificationTimeout(
+                callerFn.id, pre.id, callerFn.name, TIMEOUT_MS,
+            ));
         }
     }
 
@@ -964,61 +1442,10 @@ function verifyFunctionSync(
     const errors: StructuredError[] = [];
     const diagnostics: AnalysisDiagnostic[] = [];
 
-    const tctx: TranslationContext = {
-        ctx, variables: new Map(), errors: [], module,
-    };
+    const prep = prepareFunctionVerification(ctx, fn, module, errors, diagnostics);
+    if (prep.done) return { errors, diagnostics };
 
-    const allParamsSupported = createParamVariables(tctx, fn.params);
-    if (!allParamsSupported) {
-        diagnostics.push(analysisDiagnostic(
-            "contract_skipped_unsupported_params", fn.name, fn.id, "contracts",
-            fn.params.map(p => p.name).join(", "),
-        ));
-        return { errors, diagnostics };
-    }
-
-    const firstContract = fn.contracts[0]!;
-    const cachedBodyExpr = translateExprList(tctx, fn.body, firstContract.id, fn.name);
-    if (cachedBodyExpr !== null) {
-        const sortName = cachedBodyExpr.sort.name();
-        const resultVar = sortName === "Int"
-            ? ctx.Int.const("result")
-            : sortName === "Real"
-                ? ctx.Real.const("result")
-                : sortName === "Bool"
-                    ? ctx.Bool.const("result")
-                    : null;
-        if (resultVar !== null) tctx.variables.set("result", resultVar);
-    }
-    tctx.errors = [];
-
-    const preconds: Contract[] = [];
-    const postconds: Contract[] = [];
-    for (const c of fn.contracts) {
-        if (c.kind === "pre") preconds.push(c);
-        else postconds.push(c);
-    }
-
-    if (postconds.length === 0) return { errors, diagnostics };
-
-    const translatedPres: any[] = [];
-    for (const pre of preconds) {
-        if (!pre.condition) continue;
-        const z3Pre = translateExpr(tctx, pre.condition, pre.id, fn.name);
-        if (z3Pre === null) {
-            for (const post of postconds) {
-                errors.push(undecidablePredicate(fn.id, post.id, fn.name, "untranslatable_precondition"));
-            }
-            flushTranslationErrors(tctx, fn.id, errors);
-            return { errors, diagnostics };
-        }
-        translatedPres.push(z3Pre);
-    }
-
-    let resultBinding: any | null = null;
-    if (cachedBodyExpr !== null && tctx.variables.has("result")) {
-        resultBinding = tctx.variables.get("result")!.eq(cachedBodyExpr);
-    }
+    const { tctx, postconds, translatedPres, resultBinding } = prep;
 
     for (const post of postconds) {
         let z3Post: any | null = null;
@@ -1028,17 +1455,16 @@ function verifyFunctionSync(
             z3Post = translateExpr(tctx, post.condition, post.id, fn.name);
         }
         if (z3Post === null) {
-            const relevantErrors = tctx.errors.filter(e => e.contractId === post.id);
-            for (const te of relevantErrors) {
-                errors.push(undecidablePredicate(fn.id, te.contractId, fn.name, te.unsupportedNodeKind));
-            }
-            tctx.errors = tctx.errors.filter(e => e.contractId !== post.id);
+            handleNullPostTranslation(fn, post, prep, errors, diagnostics);
             continue;
         }
 
         const solver = new ctx.Solver();
         solver.set("timeout", TIMEOUT_MS);
 
+        if (tctx.paramConstraints) {
+            for (const pc of tctx.paramConstraints) solver.add(pc);
+        }
         for (const pre of translatedPres) solver.add(pre);
         if (resultBinding !== null) solver.add(resultBinding);
 
@@ -1053,18 +1479,7 @@ function verifyFunctionSync(
 
         if (result === "sat") {
             const model = solver.model();
-            const counterexample: Record<string, unknown> = {};
-            for (const p of fn.params) {
-                const v = tctx.variables.get(p.name);
-                if (v) {
-                    try {
-                        const val = model.eval(v, true);
-                        counterexample[p.name] = val.toString();
-                    } catch {
-                        counterexample[p.name] = "?";
-                    }
-                }
-            }
+            const counterexample = extractCounterexample(model, fn.params, tctx);
             errors.push(contractFailure(fn.id, post.id, fn.name, "post", counterexample, post.semantic?.assertion));
         } else if (result === "unknown") {
             errors.push(verificationTimeout(fn.id, post.id, fn.name, TIMEOUT_MS));
@@ -1087,113 +1502,44 @@ function verifyCallSitePreconditionsSync(
     const errors: StructuredError[] = [];
     const diagnostics: AnalysisDiagnostic[] = [];
 
-    const callSites = collectCallSites(callerFn.body);
-    if (callSites.length === 0) return { errors, diagnostics };
+    const { tctx, callerPres, checks } = prepareCallSiteChecks(
+        ctx, callerFn, functionDefs, module, diagnostics,
+    );
 
-    const relevantSites = callSites.filter(site => {
-        const callee = functionDefs.get(site.calleeName);
-        return callee && callee.contracts.some(c => c.kind === "pre");
-    });
-    if (relevantSites.length === 0) return { errors, diagnostics };
+    for (const { site, pre, z3Pre, z3PathConds } of checks) {
+        const solver = new ctx.Solver();
+        solver.set("timeout", TIMEOUT_MS);
 
-    const tctx: TranslationContext = {
-        ctx, variables: new Map(), errors: [], module,
-    };
-
-    const allParamsSupported = createParamVariables(tctx, callerFn.params);
-    if (!allParamsSupported) {
-        diagnostics.push(analysisDiagnostic(
-            "contract_skipped_unsupported_params", callerFn.name, callerFn.id, "contracts",
-            callerFn.params.map(p => p.name).join(", "),
-        ));
-        return { errors, diagnostics };
-    }
-
-    const callerPres: any[] = [];
-    for (const c of callerFn.contracts) {
-        if (c.kind === "pre" && c.condition) {
-            const z3Pre = translateExpr(tctx, c.condition, c.id, callerFn.name);
-            if (z3Pre !== null) callerPres.push(z3Pre);
+        if (tctx.paramConstraints) {
+            for (const pc of tctx.paramConstraints) solver.add(pc);
         }
-    }
-    tctx.errors = [];
+        for (const cp of callerPres) solver.add(cp);
 
-    for (const site of relevantSites) {
-        const callee = functionDefs.get(site.calleeName)!;
-        const calleePres = callee.contracts.filter(c => c.kind === "pre");
-
-        const translatedArgs: any[] = [];
-        let argsOk = true;
-        for (const arg of site.args) {
-            const z3Arg = translateExpr(tctx, arg, "callsite", callerFn.name);
-            if (z3Arg === null) { argsOk = false; break; }
-            translatedArgs.push(z3Arg);
-        }
-        tctx.errors = [];
-        if (!argsOk) continue;
-
-        if (translatedArgs.length !== callee.params.length) continue;
-
-        for (const pre of calleePres) {
-            const savedVars = new Map(tctx.variables);
-
-            for (let i = 0; i < callee.params.length; i++) {
-                tctx.variables.set(callee.params[i]!.name, translatedArgs[i]);
-            }
-
-            if (!pre.condition) continue;
-            const z3Pre = translateExpr(tctx, pre.condition, pre.id, callerFn.name);
-            tctx.variables = savedVars;
-            tctx.errors = [];
-
-            if (z3Pre === null) continue;
-
-            const solver = new ctx.Solver();
-            solver.set("timeout", TIMEOUT_MS);
-
-            for (const cp of callerPres) solver.add(cp);
-
-            for (const pathCond of site.pathConditions) {
-                const z3PathCond = translateExpr(tctx, pathCond, "callsite", callerFn.name);
-                tctx.errors = [];
-                if (z3PathCond !== null) {
-                    try {
-                        solver.add(z3PathCond as unknown as ReturnType<SolverContext["Bool"]["val"]>);
-                    } catch { /* Non-boolean path condition — skip */ }
-                }
-            }
-
+        for (const z3PathCond of z3PathConds) {
             try {
-                solver.add(ctx.Not(z3Pre as unknown as ReturnType<SolverContext["Bool"]["val"]>));
-            } catch {
-                continue;
-            }
+                solver.add(z3PathCond as unknown as ReturnType<SolverContext["Bool"]["val"]>);
+            } catch { /* Non-boolean path condition — skip */ }
+        }
 
-            const result = solver.checkSync!();
+        try {
+            solver.add(ctx.Not(z3Pre as unknown as ReturnType<SolverContext["Bool"]["val"]>));
+        } catch {
+            continue;
+        }
 
-            if (result === "sat") {
-                const model = solver.model();
-                const counterexample: Record<string, unknown> = {};
-                for (const p of callerFn.params) {
-                    const v = tctx.variables.get(p.name);
-                    if (v) {
-                        try {
-                            const val = model.eval(v, true);
-                            counterexample[p.name] = val.toString();
-                        } catch {
-                            counterexample[p.name] = "?";
-                        }
-                    }
-                }
-                errors.push(preconditionNotMet(
-                    callerFn.id, site.callSiteId, callerFn.name,
-                    site.calleeName, pre.id, counterexample,
-                ));
-            } else if (result === "unknown") {
-                errors.push(verificationTimeout(
-                    callerFn.id, pre.id, callerFn.name, TIMEOUT_MS,
-                ));
-            }
+        const result = solver.checkSync!();
+
+        if (result === "sat") {
+            const model = solver.model();
+            const counterexample = extractCounterexample(model, callerFn.params, tctx);
+            errors.push(preconditionNotMet(
+                callerFn.id, site.callSiteId, callerFn.name,
+                site.calleeName, pre.id, counterexample,
+            ));
+        } else if (result === "unknown") {
+            errors.push(verificationTimeout(
+                callerFn.id, pre.id, callerFn.name, TIMEOUT_MS,
+            ));
         }
     }
 
