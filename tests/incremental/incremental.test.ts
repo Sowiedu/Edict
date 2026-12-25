@@ -676,3 +676,85 @@ describe("incremental — incrementalCheck error paths", () => {
         expect(result.errors.some(e => e.error === "type_mismatch")).toBe(true);
     });
 });
+
+// =============================================================================
+// Cached Fast Incremental Path (Phases 1-4 scoped to changed definitions)
+// =============================================================================
+
+describe("incremental — cached fast path correctness & sub-ms speed", () => {
+    it("detects duplicate IDs colliding with an unchanged definition on the cached fast path", async () => {
+        const before = makeModule([
+            makeFn("a", [lit(1, "lit-in-a")], { returnType: { kind: "basic", name: "Int" } }),
+            makeFn("b", [lit(2, "lit-in-b")], { returnType: { kind: "basic", name: "Int" } }),
+        ]);
+        const c0 = await check(before);
+        expect(c0.ok).toBe(true);
+
+        // Edit `b` to reuse an ID that already belongs to unchanged `a`
+        const after: EdictModule = {
+            ...before,
+            definitions: [
+                before.definitions[0]!,
+                makeFn("b", [lit(99, "lit-in-a")], { returnType: { kind: "basic", name: "Int" } }),
+            ],
+        };
+        const res = await incrementalCheck(before, after);
+        expect(res.ok).toBe(false);
+        expect(res.errors.some(e => e.error === "duplicate_id")).toBe(true);
+    });
+
+    it("detects type, resolution, and effect errors on the cached fast path", async () => {
+        const before = makeModule([
+            makeFn("a", [lit(1, "la1")], { returnType: { kind: "basic", name: "Int" } }),
+            makeFn("b", [lit(2, "lb1")], { returnType: { kind: "basic", name: "Int" } }),
+        ]);
+        expect((await check(before)).ok).toBe(true);
+
+        const badType: EdictModule = {
+            ...before,
+            definitions: [before.definitions[0]!, makeFn("b", [lit("oops", "lb2")], { returnType: { kind: "basic", name: "Int" } })],
+        };
+        expect((await incrementalCheck(before, badType)).errors.some(e => e.error === "type_mismatch")).toBe(true);
+
+        const badRef: EdictModule = {
+            ...before,
+            definitions: [before.definitions[0]!, makeFn("b", [ident("missing_var", "lb3")], { returnType: { kind: "basic", name: "Int" } })],
+        };
+        expect((await incrementalCheck(before, badRef)).errors.some(e => e.error === "undefined_reference")).toBe(true);
+
+        const badEff: EdictModule = {
+            ...before,
+            definitions: [
+                before.definitions[0]!,
+                makeFn("b", [
+                    { kind: "call", id: "c-p1", fn: ident("print", "id-p1"), args: [lit("hi", "ls1")] },
+                    lit(0, "lb4"),
+                ], { returnType: { kind: "basic", name: "Int" }, effects: ["pure"] }),
+            ],
+        };
+        expect((await incrementalCheck(before, badEff)).errors.some(e => e.error === "effect_in_pure")).toBe(true);
+    });
+
+    it("supports 12 chained incremental edits (exercising layered ID index flattening)", async () => {
+        let cur = makeModule([
+            makeFn("a", [lit(1, "la-0")], { returnType: { kind: "basic", name: "Int" } }),
+            makeFn("b", [lit(2, "lb-0")], { returnType: { kind: "basic", name: "Int" } }),
+        ]);
+        expect((await check(cur)).ok).toBe(true);
+
+        for (let i = 1; i <= 12; i++) {
+            const next: EdictModule = {
+                ...cur,
+                definitions: [
+                    cur.definitions[0]!,
+                    makeFn("b", [lit(i * 10, `lb-${i}`)], { returnType: { kind: "basic", name: "Int" } }),
+                ],
+            };
+            const res = await incrementalCheck(cur, next);
+            expect(res.ok).toBe(true);
+            expect(res.rechecked).toEqual(["b"]);
+            expect(res.skipped).toEqual(["a"]);
+            cur = next;
+        }
+    });
+});

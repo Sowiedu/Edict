@@ -90,7 +90,10 @@ export function collectCalls(exprs: Expression[]): CallEdge[] {
  * @param module - A validated Edict module
  * @returns `{ graph, effectSources, functionDefs, importedNames }`
  */
-export function buildCallGraph(module: EdictModule): {
+export function buildCallGraph(
+    module: EdictModule,
+    onlyDefs?: ReadonlySet<string>,
+): {
     graph: CallGraph;
     effectSources: Map<string, EffectSource>;
     importedNames: Set<string>;
@@ -149,9 +152,9 @@ export function buildCallGraph(module: EdictModule): {
         }
     }
 
-    // Build edges for each user function (not builtins)
+    // Build edges for each user function (or only scoped defs when running incrementally)
     for (const def of module.definitions) {
-        if (def.kind === "fn") {
+        if (def.kind === "fn" && (!onlyDefs || onlyDefs.has(def.name))) {
             graph.set(def.name, collectCalls(def.body));
         }
     }

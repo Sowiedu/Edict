@@ -39,8 +39,14 @@ export function validate(ast: unknown): ValidationResult {
     if (!migrated.ok) {
         return { ok: false, errors: migrated.errors };
     }
-    const finalAst = migrated.ast;
+    return validateNormalized(migrated.ast);
+}
 
+/**
+ * Validate an already-expanded, already-migrated AST (avoids duplicate
+ * expandCompact/migrateToLatest passes when called from check()).
+ */
+export function validateNormalized(finalAst: unknown): ValidationResult {
     const errors: StructuredError[] = [];
     const idTracker = new IdTracker();
 

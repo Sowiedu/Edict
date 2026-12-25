@@ -65,6 +65,13 @@ export interface TypeCheckResult {
 }
 import { UNKNOWN_TYPE, INT_TYPE, FLOAT_TYPE, STRING_TYPE, BOOL_TYPE } from "../ast/type-constants.js";
 
+export interface TypeCheckOptions {
+    /** When provided, only type-check definitions whose names are in this set. */
+    onlyDefs?: ReadonlySet<string>;
+    /** Base TypedModuleInfo to shallow-clone and update when running incrementally. */
+    baseTypeInfo?: TypedModuleInfo;
+}
+
 /**
  * Type-check a validated and name-resolved Edict module.
  *
@@ -72,18 +79,29 @@ import { UNKNOWN_TYPE, INT_TYPE, FLOAT_TYPE, STRING_TYPE, BOOL_TYPE } from "../a
  * them against annotations. Produces a side-table of inferred types (no AST mutation).
  *
  * @param module - A validated and resolved Edict module
+ * @param options - Optional incremental scoping options
  * @returns `{ errors, typeInfo }` — errors array (empty if well-typed) and inferred type side-table
  */
-export function typeCheck(module: EdictModule): TypeCheckResult {
+export function typeCheck(module: EdictModule, options?: TypeCheckOptions): TypeCheckResult {
     const errors: StructuredError[] = [];
-    const typeInfo: TypedModuleInfo = {
-        inferredReturnTypes: new Map(),
-        inferredLetTypes: new Map(),
-        inferredLambdaParamTypes: new Map(),
-        stringInterpCoercions: new Map(),
-        callArgCoercions: new Map(),
-        resolvedCallSiteEffects: new Map(),
-    };
+    const base = options?.baseTypeInfo;
+    const typeInfo: TypedModuleInfo = base
+        ? {
+            inferredReturnTypes: new Map(base.inferredReturnTypes),
+            inferredLetTypes: new Map(base.inferredLetTypes),
+            inferredLambdaParamTypes: new Map(base.inferredLambdaParamTypes),
+            stringInterpCoercions: new Map(base.stringInterpCoercions),
+            callArgCoercions: new Map(base.callArgCoercions),
+            resolvedCallSiteEffects: new Map(base.resolvedCallSiteEffects),
+        }
+        : {
+            inferredReturnTypes: new Map(),
+            inferredLetTypes: new Map(),
+            inferredLambdaParamTypes: new Map(),
+            stringInterpCoercions: new Map(),
+            callArgCoercions: new Map(),
+            resolvedCallSiteEffects: new Map(),
+        };
     const rootEnv = new TypeEnv();
 
     // Register built-in function signatures
@@ -121,8 +139,10 @@ export function typeCheck(module: EdictModule): TypeCheckResult {
         }
     }
 
-    // Type-check each definition
+    // Type-check each definition (or only changed definitions when scoped)
+    const onlyDefs = options?.onlyDefs;
     for (const def of module.definitions) {
+        if (onlyDefs && !onlyDefs.has(def.name)) continue;
         switch (def.kind) {
             case "fn":
                 checkFunction(def, rootEnv, errors, typeInfo);
@@ -136,7 +156,9 @@ export function typeCheck(module: EdictModule): TypeCheckResult {
 
     // Module-level capability verification:
     // Check that main's capability-typed params are covered by module.capabilities
-    checkModuleCapabilities(module, errors);
+    if (!onlyDefs || onlyDefs.has("main")) {
+        checkModuleCapabilities(module, errors);
+    }
 
     return { errors, typeInfo };
 }

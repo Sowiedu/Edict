@@ -51,10 +51,14 @@ function getNodeId(node: AnyNode): string | null {
     return isString(node["id"]) ? node["id"] : null;
 }
 
+const refCache = new Map<string, JsonSchema>();
+
 /**
  * Resolve a $ref string like "#/definitions/Expression" to its schema object.
  */
 function resolveRef(ref: string): JsonSchema {
+    const cached = refCache.get(ref);
+    if (cached) return cached;
     const prefix = "#/definitions/";
     if (!ref.startsWith(prefix)) {
         throw new Error(`Unsupported $ref: ${ref}`);
@@ -64,6 +68,7 @@ function resolveRef(ref: string): JsonSchema {
     if (!resolved) {
         throw new Error(`Unknown $ref: ${ref}`);
     }
+    refCache.set(ref, resolved);
     return resolved;
 }
 
@@ -843,6 +848,22 @@ export function validateFragment(
     }
 
     validateObject(node, fragmentSchema as unknown as JsonSchema, path, errors, idTracker);
+}
+
+/**
+ * Validate a single top-level Definition node (used by incremental validation).
+ */
+export function validateDefinition(
+    node: unknown,
+    path: string,
+    errors: StructuredError[],
+    idTracker: IdTracker,
+): void {
+    const defSchema = definitions["Definition"];
+    if (!defSchema) {
+        throw new Error("Definition not found in schema definitions");
+    }
+    validateValue(node, defSchema, path, errors, idTracker);
 }
 
 /**

@@ -28,4 +28,11 @@ export class IdTracker {
     getErrors(): StructuredError[] {
         return this.errors;
     }
+
+    /**
+     * Return the map of tracked IDs to their first seen AST path.
+     */
+    getSeen(): ReadonlyMap<string, string> {
+        return this.seen;
+    }
 }

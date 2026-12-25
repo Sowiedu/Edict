@@ -102,6 +102,74 @@ export function buildDepGraph(module: EdictModule): DepGraph {
     return { forward, reverse, allNames };
 }
 
+/**
+ * Incrementally update an existing DepGraph when only definitions in
+ * `changedNames` had their bodies/contracts edited (same set of top-level names).
+ * Avoids re-walking unchanged definitions.
+ */
+export function updateDepGraph(
+    base: DepGraph,
+    module: EdictModule,
+    changedNames: ReadonlySet<string>,
+): DepGraph {
+    const forward = new Map<string, Set<string>>(base.forward);
+    const reverse = new Map<string, Set<string>>();
+    for (const [k, s] of base.reverse) {
+        reverse.set(k, new Set(s));
+    }
+    const allNames = base.allNames;
+
+    for (const def of module.definitions) {
+        if (!changedNames.has(def.name)) continue;
+
+        // Remove old reverse edges from this definition
+        const oldDeps = forward.get(def.name);
+        if (oldDeps) {
+            for (const dep of oldDeps) {
+                reverse.get(dep)?.delete(def.name);
+            }
+        }
+
+        // Recompute forward edges ONLY for this changed definition
+        const deps = new Set<string>();
+        switch (def.kind) {
+            case "fn":
+                collectFnDeps(def, deps, allNames);
+                break;
+            case "const":
+                collectTypeDeps(def.type, deps, allNames);
+                collectExprTypeDeps(def.value, deps, allNames);
+                break;
+            case "record":
+                for (const field of def.fields) {
+                    collectTypeDeps(field.type, deps, allNames);
+                    if (field.defaultValue) collectExprTypeDeps(field.defaultValue, deps, allNames);
+                }
+                break;
+            case "enum":
+                for (const variant of def.variants) {
+                    for (const field of variant.fields) collectTypeDeps(field.type, deps, allNames);
+                }
+                break;
+            case "type":
+                collectTypeDeps(def.definition, deps, allNames);
+                break;
+        }
+
+        forward.set(def.name, deps);
+        for (const dep of deps) {
+            let rev = reverse.get(dep);
+            if (!rev) {
+                rev = new Set();
+                reverse.set(dep, rev);
+            }
+            rev.add(def.name);
+        }
+    }
+
+    return { forward, reverse, allNames };
+}
+
 // =============================================================================
 // Dependency Collectors
 // =============================================================================

@@ -14,7 +14,7 @@ import {
     type FixSuggestion,
     type AnalysisDiagnostic,
 } from "../errors/structured-errors.js";
-import { buildCallGraph } from "./call-graph.js";
+import { buildCallGraph, type EffectSource } from "./call-graph.js";
 import type { TypedModuleInfo } from "../checker/check.js";
 
 /**
@@ -23,6 +23,13 @@ import type { TypedModuleInfo } from "../checker/check.js";
 export interface EffectCheckResult {
     errors: StructuredError[];
     diagnostics: AnalysisDiagnostic[];
+}
+
+export interface EffectCheckOptions {
+    /** When provided, only collect calls and check effects for these function names. */
+    onlyDefs?: ReadonlySet<string>;
+    /** Cached diagnostics from unchanged definitions to preserve in output. */
+    baseDiagnostics?: AnalysisDiagnostic[];
 }
 
 /**
@@ -44,12 +51,27 @@ export interface EffectCheckResult {
  * @param typeInfo - Optional type checker output with resolved effect variable bindings
  * @returns `{ errors, diagnostics }` — effect violation errors and skipped-check diagnostics
  */
-export function effectCheck(module: EdictModule, typeInfo?: TypedModuleInfo): EffectCheckResult {
-    const { effectSources: functionDefs, graph, importedNames } = buildCallGraph(module);
+export function effectCheck(
+    module: EdictModule,
+    typeInfo?: TypedModuleInfo,
+    options?: EffectCheckOptions,
+): EffectCheckResult {
+    const onlyDefs = options?.onlyDefs;
+    const { effectSources: functionDefs, graph, importedNames } = buildCallGraph(module, onlyDefs);
     const errors: StructuredError[] = [];
     const diagnostics: AnalysisDiagnostic[] = [];
 
-    for (const [fnName, fn] of functionDefs) {
+    if (onlyDefs && options?.baseDiagnostics) {
+        for (const d of options.baseDiagnostics) {
+            if (!onlyDefs.has(d.functionName)) diagnostics.push(d);
+        }
+    }
+
+    const targets = onlyDefs
+        ? [...onlyDefs].map(name => [name, functionDefs.get(name)] as const).filter((e): e is [string, EffectSource] => e[1] !== undefined)
+        : [...functionDefs.entries()];
+
+    for (const [fnName, fn] of targets) {
         const edges = graph.get(fnName) ?? [];
         const callerEffects = new Set(fn.effects);
         const isPure = callerEffects.has("pure");
@@ -168,7 +190,7 @@ export function effectCheck(module: EdictModule, typeInfo?: TypedModuleInfo): Ef
     // =========================================================================
     // Approval propagation — if callee requires approval, caller must too
     // =========================================================================
-    for (const [fnName, fn] of functionDefs) {
+    for (const [fnName, fn] of targets) {
         const edges = graph.get(fnName) ?? [];
         const callerApproved = fn.approval?.required === true;
 

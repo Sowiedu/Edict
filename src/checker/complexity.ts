@@ -11,6 +11,12 @@ import { walkExpression } from "../ast/walk.js";
  * Used to constrain runaway agents from generating arbitrarily large programs.
  */
 export function complexityCheck(module: EdictModule): StructuredError[] {
+    // Fast path: when neither module.budget nor any function constraints exist,
+    // no complexity error can be produced.
+    if (!module.budget && !module.definitions.some(d => d.kind === "fn" && d.constraints)) {
+        return [];
+    }
+
     const errors: StructuredError[] = [];
 
     let totalAstNodes = 0;

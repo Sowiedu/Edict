@@ -53,10 +53,12 @@ interface NodeEntry {
  * @returns `{ ok: true, ast }` with the patched clone, or `{ ok: false, errors }` if any patch fails
  */
 export function applyPatches(ast: unknown, patches: AstPatch[]): PatchApplyResult {
-    // Deep clone to avoid mutation of the original
-    const cloned = JSON.parse(JSON.stringify(ast)) as unknown;
+    // Structural-sharing clone: for a module AST with definitions, only clone
+    // the definition(s) that actually contain a patched nodeId so untouched
+    // definitions preserve reference identity (`===`) for O(1) incremental diffing.
+    const cloned = cloneForPatches(ast, patches);
 
-    // Build node index
+    // Build node index (only over cloned module envelope + touched definitions when scoped)
     const index = buildNodeIndex(cloned);
 
     const errors: StructuredError[] = [];
@@ -74,6 +76,57 @@ export function applyPatches(ast: unknown, patches: AstPatch[]): PatchApplyResul
     }
 
     return { ok: true, ast: cloned, errors: [] };
+}
+
+/** Check if an AST subtree contains any id in `targetIds`. */
+function subtreeContainsAnyId(value: unknown, targetIds: ReadonlySet<string>): boolean {
+    if (value === null || value === undefined || typeof value !== "object") return false;
+    if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i++) {
+            if (subtreeContainsAnyId(value[i], targetIds)) return true;
+        }
+        return false;
+    }
+    const obj = value as Record<string, unknown>;
+    if (typeof obj["id"] === "string" && targetIds.has(obj["id"])) return true;
+    for (const k in obj) {
+        if (k === "id") continue;
+        const v = obj[k];
+        if (v !== null && typeof v === "object" && subtreeContainsAnyId(v, targetIds)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Clone an AST safely without mutating the original. For module ASTs, only
+ * deep-clones definitions touched by `patches` (preserving reference identity
+ * on all untouched definitions).
+ */
+function cloneForPatches(ast: unknown, patches: AstPatch[]): unknown {
+    if (
+        ast !== null
+        && typeof ast === "object"
+        && !Array.isArray(ast)
+        && (ast as Record<string, unknown>)["kind"] === "module"
+        && Array.isArray((ast as Record<string, unknown>)["definitions"])
+    ) {
+        const mod = ast as Record<string, unknown>;
+        const targetIds = new Set(patches.map(p => p.nodeId));
+        // If any patch targets the module root itself (e.g. insert/delete in definitions),
+        // shallow-clone the definitions array and clone any directly touched definitions.
+        const origDefs = mod["definitions"] as unknown[];
+        const newDefs = origDefs.map(def =>
+            subtreeContainsAnyId(def, targetIds) ? structuredClone(def) : def,
+        );
+        const clone: Record<string, unknown> = { ...mod, definitions: newDefs };
+        if (Array.isArray(mod["imports"]) && subtreeContainsAnyId(mod["imports"], targetIds)) {
+            clone["imports"] = structuredClone(mod["imports"]);
+        }
+        return clone;
+    }
+    return JSON.parse(JSON.stringify(ast)) as unknown;
 }
 
 // =============================================================================

@@ -37,7 +37,7 @@ import { UNKNOWN_TYPE } from "../ast/type-constants.js";
  * @param module - A structurally valid Edict module (must pass {@link validate} first)
  * @returns Array of resolution errors (empty if all names resolve)
  */
-export function resolve(module: EdictModule): StructuredError[] {
+export function resolve(module: EdictModule, onlyDefs?: ReadonlySet<string>): StructuredError[] {
     const errors: StructuredError[] = [];
 
     // Built-in functions live in a parent scope so user imports/defs shadow them
@@ -120,6 +120,7 @@ export function resolve(module: EdictModule): StructuredError[] {
     // =========================================================================
 
     for (const def of module.definitions) {
+        if (onlyDefs && !onlyDefs.has(def.name)) continue;
         switch (def.kind) {
             case "fn":
                 resolveFunctionDef(def, moduleScope, errors);

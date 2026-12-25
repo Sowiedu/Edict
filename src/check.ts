@@ -5,7 +5,7 @@
 // Stops early if an earlier phase fails.
 
 import type { StructuredError, AnalysisDiagnostic, VerificationCoverage } from "./errors/structured-errors.js";
-import { validate } from "./validator/validate.js";
+import { validateNormalized } from "./validator/validate.js";
 import { resolve } from "./resolver/resolve.js";
 import { typeCheck, type TypedModuleInfo } from "./checker/check.js";
 import { complexityCheck } from "./checker/complexity.js";
@@ -14,6 +14,7 @@ import { contractVerify } from "./contracts/verify.js";
 import type { EdictModule } from "./ast/nodes.js";
 import { expandCompact } from "./compact/expand.js";
 import { migrateToLatest } from "./migration/migrate.js";
+import { cacheCheckedModule } from "./incremental/cache.js";
 
 export interface CheckResult {
     ok: boolean;
@@ -49,8 +50,8 @@ export async function check(ast: unknown): Promise<CheckResult> {
         return { ok: false, errors: migrated.errors };
     }
     
-    // Phase 1 — Structural validation
-    const validation = validate(migrated.ast);
+    // Phase 1 — Structural validation (already expanded & migrated above)
+    const validation = validateNormalized(migrated.ast);
     if (!validation.ok) {
         return { ok: false, errors: validation.errors };
     }
@@ -116,6 +117,18 @@ export async function check(ast: unknown): Promise<CheckResult> {
             total: fnsWithContracts,
         },
     };
+
+    // Cache validated module analysis on both original AST and migrated module
+    // so subsequent incrementalCheck(before, after) calls skip unchanged definitions.
+    const cachedState = {
+        module,
+        typeInfo,
+        effectDiagnostics: effectResult.diagnostics,
+    };
+    cacheCheckedModule(ast, cachedState);
+    if (module !== ast) {
+        cacheCheckedModule(module, cachedState);
+    }
 
     return { ok: true, errors: [], module, typeInfo, diagnostics, coverage, cacheStats: contractResult.cacheStats };
 }
