@@ -25,6 +25,7 @@ import { replayTool } from "./replay.js";
 import { supportTool } from "./support.js";
 import { deployTool } from "./deploy.js";
 import { invokeTool } from "./invoke.js";
+import { emitBridgeTool } from "./emit_bridge.js";
 
 /** All registered MCP tools. Add new tools by creating a file and adding to this array. */
 export const ALL_TOOLS: EdictMcpTool[] = [
@@ -50,4 +51,5 @@ export const ALL_TOOLS: EdictMcpTool[] = [
     supportTool,
     deployTool,
     invokeTool,
+    emitBridgeTool,
 ];

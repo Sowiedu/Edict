@@ -93,7 +93,6 @@ function makeCC(mod: binaryen.Module): CompilationContext {
         enumLayouts: new Map(),
         fnTableIndices: new Map(),
         tableFunctions: [],
-        lambdaCounter: 0,
     };
 }
 

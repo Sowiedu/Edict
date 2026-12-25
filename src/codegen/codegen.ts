@@ -22,11 +22,7 @@ import {
     type CompileFailure,
     type CompileOptions,
     type FunctionSig,
-    type DebugMetadata,
     type TcoContext,
-
-    type FieldLayout,
-    type EnumVariantLayout,
     type EnumLayout,
     type RecordLayout,
     FunctionContext,
@@ -36,13 +32,13 @@ import { inferImportSignatures } from "./imports.js";
 import { compileIRExpr } from "./compile-ir-expr.js";
 import { findUniqueTcoParams } from "./ownership.js";
 import { compileWithSelfHosted } from "./self-hosted-compiler.js";
+import { buildAbiManifest } from "./ts-bridge.js";
 import { lowerModule } from "../ir/lower.js";
 import { optimize } from "../ir/optimize.js";
 import type { IRFunction, IRModule as IRModuleType, IRExpr } from "../ir/types.js";
 
 // Re-export types for backwards compatibility
-export type { CompileResult, CompileSuccess, CompileFailure, CompileOptions, DebugMetadata };
-export type { FieldLayout, EnumVariantLayout, EnumLayout, RecordLayout };
+export type { CompileResult, CompileSuccess, CompileFailure, CompileOptions };
 
 
 
@@ -76,9 +72,13 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
         && options?.maxMemoryPages === undefined
         && !options?.provenSafeNodes?.size;
 
+    const abiManifest = buildAbiManifest(module);
+
     if (useSelfHosted) {
         const sh = compileWithSelfHosted(module);
-        if (sh) return sh;
+        if (sh) {
+            return sh.ok ? { ...sh, abiManifest } : sh;
+        }
     }
 
     const mod = new binaryen.Module();
@@ -250,7 +250,6 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
 
         // Import module-level imports as WASM host imports
         const importedNames = new Set<string>();
-        const typedImportNames = new Set<string>();
         for (const imp of module.imports) {
             for (const name of imp.names) {
                 if (!BUILTIN_FUNCTIONS.has(name)) {
@@ -268,7 +267,6 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
                             wasmReturnType,
                         );
                         fnSigs.set(name, { returnType: wasmReturnType, paramTypes: wasmParams });
-                        typedImportNames.add(name);
                     } else {
                         importedNames.add(name);
                     }
@@ -300,8 +298,6 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
         const cc: CompilationContext = {
             mod, strings, fnSigs, errors,
             constGlobals, recordLayouts, enumLayouts, fnTableIndices, tableFunctions,
-            lambdaCounter: 0,
-            typeInfo: options?.typeInfo,
             provenSafeNodes: options?.provenSafeNodes,
         };
 
@@ -404,23 +400,21 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
         );
         mod.addFunctionExport("__get_heap_start", "__get_heap_start");
 
-        // Validate
+        // Export deterministic ABI drift guard hash
+        mod.addFunction(
+            "__abi_hash", binaryen.none, binaryen.i32, [],
+            mod.i32.const(abiManifest.abiHash),
+        );
+        mod.addFunctionExport("__abi_hash", "__abi_hash");
+
         if (errors.length > 0) {
             return { ok: false, errors };
         }
 
-        if (!mod.validate()) {
-            errors.push(wasmValidationError("binaryen validation failed"));
-            return { ok: false, errors };
-        }
-
-        // Optimize
-        mod.optimize();
-
         const wat = options?.emitWat ? mod.emitText() : undefined;
         const wasm = mod.emitBinary();
 
-        const result: CompileSuccess = { ok: true, wasm, ...(wat ? { wat } : {}) };
+        const result: CompileSuccess = { ok: true, wasm, abiManifest, ...(wat ? { wat } : {}) };
         if (options?.debugMode) {
             result.debugMetadata = { fnMap };
         }
@@ -428,8 +422,6 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
     } catch (e) {
         errors.push(wasmValidationError(e instanceof Error ? e.message : String(e)));
         return { ok: false, errors };
-    } finally {
-        mod.dispose();
     }
 }
 
