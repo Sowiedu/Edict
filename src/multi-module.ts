@@ -343,7 +343,15 @@ function canonicalDefKey(value: unknown): string {
         return `[${value.map(canonicalDefKey).join(",")}]`;
     }
     const obj = value as Record<string, unknown>;
-    const keys = Object.keys(obj).filter(k => k !== "id").sort();
+    const keys = Object.keys(obj)
+        .filter(k => {
+            if (k === "id") return false;
+            const v = obj[k];
+            if (v === undefined) return false;
+            if (k === "invariants" && Array.isArray(v) && v.length === 0) return false;
+            return true;
+        })
+        .sort();
     return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalDefKey(obj[k])}`).join(",")}}`;
 }
 
@@ -990,12 +998,25 @@ function classifyPublicSymbols(
         const imported = importedFrom.get(mod.name);
         const typeDefByName = new Map<string, RecordDef | EnumDef | TypeDef>();
 
+        // Collect names this module itself imports from internal modules so any
+        // local type/record/enum re-declaration with the same name stays public
+        // (identical re-declarations deduplicate cleanly; incompatible ones error
+        // as duplicate_definition instead of being silently mangled).
+        const localImportedNames = new Set<string>();
+        for (const imp of mod.imports) {
+            if (internalModules.has(imp.module)) {
+                for (const impName of imp.names) {
+                    localImportedNames.add(impName);
+                }
+            }
+        }
+
         for (const def of mod.definitions) {
             if (def.kind === "record" || def.kind === "enum" || def.kind === "type") {
                 typeDefByName.set(def.name, def);
                 const fullKey = `${def.kind}:${def.name}::${canonicalDefKey(def)}`;
                 const isSharedIdentical = (typeDefCanonModules.get(fullKey)?.size ?? 0) > 1;
-                if (imported?.has(def.name) || isSharedIdentical) {
+                if (imported?.has(def.name) || localImportedNames.has(def.name) || isSharedIdentical) {
                     pub.add(def.name);
                 }
             } else if (def.kind === "fn") {

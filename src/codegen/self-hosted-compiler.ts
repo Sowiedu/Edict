@@ -20,6 +20,8 @@ import type { RuntimeState } from "../builtins/host-helpers.js";
 import { createHostImports } from "../builtins/registry.js";
 import { isBuiltin } from "../builtins/builtin-meta.js";
 import { expandCompact } from "../compact/expand.js";
+import { migrateToLatest } from "../migration/migrate.js";
+import { validateNormalized } from "../validator/validate.js";
 import { contractVerifySync } from "../contracts/verify.js";
 import { createSoundBuiltinSolver } from "../contracts/solver/sound-solver.js";
 import { verifyTermination } from "../contracts/termination.js";
@@ -187,7 +189,44 @@ export function checkAndCompileWithSelfHosted(
     const mod = loadCompilerModule();
     if (!mod) return null;
 
-    const normalizedAst = normalizeAst(ast);
+    const expandedAst = normalizeAst(ast);
+
+    // Validate structural integrity before Stage 2 / Tier 1 SMT / termination checking
+    // so malformed compact or full ASTs return structured validation errors cleanly
+    // instead of throwing uncaught TypeErrors on missing fields.
+    let normalizedAst: unknown;
+    if (Array.isArray(expandedAst)) {
+        const migratedList: unknown[] = [];
+        const valErrors: StructuredError[] = [];
+        for (const item of expandedAst) {
+            const mig = migrateToLatest(item);
+            if (!mig.ok) {
+                valErrors.push(...mig.errors);
+                continue;
+            }
+            const val = validateNormalized(mig.ast);
+            if (!val.ok) {
+                valErrors.push(...val.errors);
+            } else {
+                migratedList.push(mig.ast);
+            }
+        }
+        if (valErrors.length > 0) {
+            return { ok: false, errors: valErrors };
+        }
+        normalizedAst = migratedList;
+    } else {
+        const mig = migrateToLatest(expandedAst);
+        if (!mig.ok) {
+            return { ok: false, errors: mig.errors };
+        }
+        const val = validateNormalized(mig.ast);
+        if (!val.ok) {
+            return { ok: false, errors: val.errors };
+        }
+        normalizedAst = mig.ast;
+    }
+
     const stage2Res = runSelfHostedExportNormalized(mod, normalizedAst, "main");
 
     if (stage2Res.ok) {
