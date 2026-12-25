@@ -80,6 +80,8 @@ export interface CompilationContext {
     readonly tableFunctions: string[];
     /** Side-table of inferred types from type checker (optional for backward compat) */
     readonly typeInfo?: TypedModuleInfo;
+    /** AST node IDs statically proven safe (e.g., bounds-check-free `array_get` calls) */
+    readonly provenSafeNodes?: ReadonlySet<string>;
     lambdaCounter: number;
 }
 
@@ -119,6 +121,12 @@ export interface CompileOptions {
     debugMode?: boolean;
     /** Compiler backend selection. Defaults to "self-hosted" (Stage 2 WASM) when available. */
     backend?: "self-hosted" | "typescript";
+    /**
+     * AST node IDs statically proven safe by `analyzeProvenSafeChecks` (e.g.,
+     * `array_get` calls proven in-bounds). Codegen eliminates redundant runtime
+     * bounds checks for these nodes by emitting direct unchecked memory loads.
+     */
+    provenSafeNodes?: ReadonlySet<string>;
 }
 
 /** Context for automatic self-tail-call optimization (TCO). */

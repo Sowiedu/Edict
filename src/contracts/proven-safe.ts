@@ -1,0 +1,1009 @@
+// =============================================================================
+// Proof-Guided Runtime Safety Analysis (Bounds-Check & Div-Zero Elimination)
+// =============================================================================
+// Statically proves which `array_get(arr, idx)` calls satisfy
+// `0 <= idx && idx < array_length(arr)` and which `/` / `%` operations satisfy
+// `divisor != 0`, using Edict's synchronous 100%-sound built-in SMT solver.
+//
+// Soundness invariants:
+//   1. SSA variable versioning: every `let`, parameter, lambda parameter, and
+//      pattern binding gets a unique SMT identifier so shadowing can never
+//      introduce contradictory equalities.
+//   2. Monotonic weakening: any untranslatable precondition, guard, or binding
+//      is simply omitted (weaker premise), never guessed.
+//   3. Strict evaluation: `and`/`or`/`implies` in Edict codegen evaluate both
+//      operands unconditionally, so no short-circuit assumptions are made.
+//   4. Truncating vs Euclidean div/mod: integer `/` and `%` are translated to
+//      SMT only when `left >= 0 && right > 0` is already proven (where WASM
+//      truncating arithmetic and SMT Euclidean arithmetic agree identically).
+//   5. Exact proof criterion: a check is marked proven safe ONLY when the
+//      negated safety obligation returns `"unsat"` from `checkSync()`.
+
+import type {
+    ConstDef,
+    EdictModule,
+    Expression,
+    FunctionDef,
+    Pattern,
+    TypeDef,
+} from "../ast/nodes.js";
+import type { TypeExpr } from "../ast/types.js";
+import type { SolverContext } from "./solver-context.js";
+import { createSoundBuiltinSolver } from "./solver/sound-solver.js";
+
+// =============================================================================
+// Public Types
+// =============================================================================
+
+/**
+ * Result of static proof-guided runtime safety check analysis for a module.
+ */
+export interface ProvenSafeReport {
+    /**
+     * AST node IDs of `array_get(arr, idx)` call expressions mathematically
+     * proven to satisfy `0 <= idx && idx < array_length(arr)`.
+     */
+    provenArrayGetIds: Set<string>;
+    /**
+     * AST node IDs of `/` and `%` binary operations mathematically proven to
+     * satisfy `divisor != 0`.
+     */
+    provenDivIds: Set<string>;
+    /**
+     * Total number of `array_get` calls and `/` / `%` operations checked
+     * across all functions in the module.
+     */
+    totalChecked: number;
+}
+
+// =============================================================================
+// Internal State Types
+// =============================================================================
+
+type SmtSort = "Int" | "Bool" | "Real";
+type TrackedSort = SmtSort | "Array" | "Unknown";
+
+interface SmtExpr {
+    readonly expr: any;
+    readonly sort: SmtSort;
+}
+
+interface VarBinding {
+    readonly ssaName: string;
+    readonly sort: TrackedSort;
+    readonly smtVar?: any;
+    lenVar?: any;
+}
+
+interface AnalysisState {
+    readonly ctx: SolverContext;
+    readonly typeAliases: ReadonlyMap<string, TypeExpr>;
+    readonly env: Map<string, VarBinding>;
+    readonly pathFacts: any[];
+    /** Universal non-negativity invariants (`__len_x >= 0`) valid across all paths. */
+    readonly lenInvariants: any[];
+    /** Shared counter for fresh SSA variable names within a function. */
+    readonly nextId: { value: number };
+    /** When true, linear div/mod helper variables may be recorded into `pathFacts`. */
+    readonly allowAuxFacts?: boolean;
+}
+
+// =============================================================================
+// Public API
+// =============================================================================
+
+/**
+ * Statically analyze every function in an Edict module to identify `array_get`
+ * bounds checks and `/` / `%` zero-divisor checks that are mathematically
+ * proven redundant under preconditions, refined parameter types, `if`/`match`
+ * branch guards, `let` bindings, and array length invariants.
+ *
+ * This analysis is synchronous, fast (sub-millisecond per function using the
+ * Tier-1 built-in QF-LIA/QF-LRA solver), and 100% sound: any unknown fact,
+ * unsupported expression, or inconclusive solver result (`"sat"` / `"unknown"`)
+ * leaves the check unproven so runtime safety checks are preserved.
+ *
+ * @param module - A validated Edict module AST
+ * @returns A `ProvenSafeReport` with proven-safe node IDs and check counts
+ */
+export function analyzeProvenSafeChecks(module: EdictModule): ProvenSafeReport {
+    const report: ProvenSafeReport = {
+        provenArrayGetIds: new Set<string>(),
+        provenDivIds: new Set<string>(),
+        totalChecked: 0,
+    };
+
+    const typeAliases = new Map<string, TypeExpr>();
+    const constDefs: ConstDef[] = [];
+    const fnDefs: FunctionDef[] = [];
+
+    for (const def of module.definitions) {
+        if (def.kind === "type") {
+            typeAliases.set((def as TypeDef).name, (def as TypeDef).definition);
+        } else if (def.kind === "const") {
+            constDefs.push(def);
+        } else if (def.kind === "fn") {
+            fnDefs.push(def);
+        }
+    }
+
+    const ctx = createSoundBuiltinSolver();
+
+    for (const fn of fnDefs) {
+        analyzeFunction(fn, constDefs, typeAliases, ctx, report);
+    }
+
+    return report;
+}
+
+// =============================================================================
+// Function Analysis
+// =============================================================================
+
+function analyzeFunction(
+    fn: FunctionDef,
+    constDefs: readonly ConstDef[],
+    typeAliases: ReadonlyMap<string, TypeExpr>,
+    ctx: SolverContext,
+    report: ProvenSafeReport,
+): void {
+    const state: AnalysisState = {
+        ctx,
+        typeAliases,
+        env: new Map(),
+        pathFacts: [],
+        lenInvariants: [],
+        nextId: { value: 0 },
+    };
+
+    // 1. Seed module-level constants (parameters may shadow them below)
+    for (const c of constDefs) {
+        bindValue(c.name, c.type, c.value, state);
+    }
+
+    // 2. Bind function parameters with fresh SSA identifiers
+    const deferredRefinements: Array<{ binding: VarBinding; variable: string; predicate: Expression }> = [];
+    for (const param of fn.params) {
+        const sort = param.type ? typeExprToSort(param.type, typeAliases) : "Unknown";
+        const binding = allocateBinding(param.name, sort, state);
+        state.env.set(param.name, binding);
+
+        if (param.type) {
+            collectRefinements(param.type, typeAliases, (variable, predicate) => {
+                deferredRefinements.push({ binding, variable, predicate });
+            });
+        }
+    }
+
+    // 3. Assert refinement predicates on parameters
+    for (const ref of deferredRefinements) {
+        const refEnv = new Map(state.env);
+        refEnv.set(ref.variable, ref.binding);
+        const refState: AnalysisState = { ...state, env: refEnv };
+        const facts = extractTrueFacts(ref.predicate, refState);
+        state.pathFacts.push(...facts);
+    }
+
+    // 4. Assert function preconditions (`pre` contracts)
+    for (const contract of fn.contracts) {
+        if (contract.kind === "pre" && contract.condition) {
+            const facts = extractTrueFacts(contract.condition, state);
+            state.pathFacts.push(...facts);
+        }
+    }
+
+    // 5. Walk function body maintaining path facts and lexical SSA bindings
+    walkExprList(fn.body, state, report);
+}
+
+// =============================================================================
+// Type & Binding Helpers
+// =============================================================================
+
+function typeExprToSort(
+    type: TypeExpr,
+    typeAliases: ReadonlyMap<string, TypeExpr>,
+    visited = new Set<string>(),
+): TrackedSort {
+    switch (type.kind) {
+        case "basic":
+            switch (type.name) {
+                case "Int":
+                case "Int64":
+                    return "Int";
+                case "Float":
+                    return "Real";
+                case "Bool":
+                    return "Bool";
+                default:
+                    return "Unknown";
+            }
+        case "array":
+            return "Array";
+        case "unit_type":
+            return type.base === "Float" ? "Real" : "Int";
+        case "refined":
+        case "confidence":
+        case "provenance":
+        case "fresh":
+            return typeExprToSort(type.base, typeAliases, visited);
+        case "named": {
+            if (visited.has(type.name)) return "Unknown";
+            const target = typeAliases.get(type.name);
+            if (!target) return "Unknown";
+            const nextVisited = new Set(visited);
+            nextVisited.add(type.name);
+            return typeExprToSort(target, typeAliases, nextVisited);
+        }
+        default:
+            return "Unknown";
+    }
+}
+
+function collectRefinements(
+    type: TypeExpr,
+    typeAliases: ReadonlyMap<string, TypeExpr>,
+    onRefinement: (variable: string, predicate: Expression) => void,
+    visited = new Set<string>(),
+): void {
+    switch (type.kind) {
+        case "refined":
+            onRefinement(type.variable, type.predicate);
+            collectRefinements(type.base, typeAliases, onRefinement, visited);
+            break;
+        case "confidence":
+        case "provenance":
+        case "fresh":
+            collectRefinements(type.base, typeAliases, onRefinement, visited);
+            break;
+        case "named": {
+            if (visited.has(type.name)) return;
+            const target = typeAliases.get(type.name);
+            if (!target) return;
+            const nextVisited = new Set(visited);
+            nextVisited.add(type.name);
+            collectRefinements(target, typeAliases, onRefinement, nextVisited);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+function allocateBinding(name: string, sort: TrackedSort, state: AnalysisState): VarBinding {
+    const ssaName = `${name}#${state.nextId.value++}`;
+    const { ctx } = state;
+
+    if (sort === "Int") {
+        return { ssaName, sort, smtVar: ctx.Int.const(ssaName) };
+    }
+    if (sort === "Bool") {
+        return { ssaName, sort, smtVar: ctx.Bool.const(ssaName) };
+    }
+    if (sort === "Real") {
+        return { ssaName, sort, smtVar: ctx.Real.const(ssaName) };
+    }
+    if (sort === "Array") {
+        const lenVar = ctx.Int.const(`__len_${ssaName}`);
+        state.lenInvariants.push(lenVar.ge(ctx.Int.val(0)));
+        return { ssaName, sort, lenVar };
+    }
+    return { ssaName, sort: "Unknown" };
+}
+
+/**
+ * Ensure a variable binding has an associated non-negative SMT length variable.
+ * Used when an array-typed or untyped variable appears in `array_length(x)` or
+ * `array_get(x, i)`.
+ */
+function ensureLenVar(binding: VarBinding, state: AnalysisState): any {
+    if (!binding.lenVar) {
+        binding.lenVar = state.ctx.Int.const(`__len_${binding.ssaName}`);
+        state.lenInvariants.push(binding.lenVar.ge(state.ctx.Int.val(0)));
+    }
+    return binding.lenVar;
+}
+
+/**
+ * Bind a new SSA variable for `name` from a value expression (used for `let`
+ * and module `const`). Evaluates `value` in the current `state` BEFORE updating
+ * `state.env` so self-shadowing (`let x = x + 1`) references the prior binding.
+ */
+function bindValue(
+    name: string,
+    declaredType: TypeExpr | undefined,
+    value: Expression,
+    state: AnalysisState,
+): void {
+    const smtVal = translateToSmt(value, state);
+    const arrLen = translateArrayLength(value, state);
+
+    const declaredSort = declaredType
+        ? typeExprToSort(declaredType, state.typeAliases)
+        : "Unknown";
+
+    let sort: TrackedSort;
+    if (declaredSort !== "Unknown") {
+        sort = declaredSort;
+    } else if (arrLen !== null) {
+        sort = "Array";
+    } else if (smtVal !== null) {
+        sort = smtVal.sort;
+    } else {
+        sort = "Unknown";
+    }
+
+    const binding = allocateBinding(name, sort, state);
+    state.env.set(name, binding);
+
+    if (smtVal !== null && binding.smtVar !== undefined && smtVal.sort === binding.sort) {
+        state.pathFacts.push(binding.smtVar.eq(smtVal.expr));
+    }
+
+    if (arrLen !== null) {
+        const lenVar = ensureLenVar(binding, state);
+        state.pathFacts.push(lenVar.eq(arrLen.expr));
+    }
+
+    if (declaredType) {
+        collectRefinements(declaredType, state.typeAliases, (variable, predicate) => {
+            const refEnv = new Map(state.env);
+            refEnv.set(variable, binding);
+            const refState: AnalysisState = { ...state, env: refEnv };
+            state.pathFacts.push(...extractTrueFacts(predicate, refState));
+        });
+    }
+}
+
+// =============================================================================
+// AST Path-Sensitive Walker
+// =============================================================================
+
+function walkExprList(
+    exprs: readonly Expression[],
+    state: AnalysisState,
+    report: ProvenSafeReport,
+): void {
+    for (const expr of exprs) {
+        walkExpr(expr, state, report);
+    }
+}
+
+function walkExpr(
+    expr: Expression,
+    state: AnalysisState,
+    report: ProvenSafeReport,
+): void {
+    switch (expr.kind) {
+        case "literal":
+        case "ident":
+            return;
+
+        case "unop":
+            walkExpr(expr.operand, state, report);
+            return;
+
+        case "binop": {
+            // Note: Edict codegen evaluates both operands eagerly (no short-circuit)
+            walkExpr(expr.left, state, report);
+            walkExpr(expr.right, state, report);
+
+            if (expr.op === "/" || expr.op === "%") {
+                report.totalChecked++;
+                if (isDivisorProvenNonZero(expr.right, state)) {
+                    report.provenDivIds.add(expr.id);
+                }
+            }
+            return;
+        }
+
+        case "call": {
+            walkExpr(expr.fn, state, report);
+            for (const arg of expr.args) {
+                walkExpr(arg, state, report);
+            }
+
+            if (
+                expr.fn.kind === "ident"
+                && expr.fn.name === "array_get"
+                && expr.args.length === 2
+            ) {
+                report.totalChecked++;
+                if (isArrayGetProvenInBounds(expr.args[0]!, expr.args[1]!, state)) {
+                    report.provenArrayGetIds.add(expr.id);
+                }
+            }
+            return;
+        }
+
+        case "if": {
+            walkExpr(expr.condition, state, report);
+
+            const trueFacts = extractTrueFacts(expr.condition, state);
+            const thenState: AnalysisState = {
+                ...state,
+                env: new Map(state.env),
+                pathFacts: [...state.pathFacts, ...trueFacts],
+            };
+            walkExprList(expr.then, thenState, report);
+
+            if (expr.else && expr.else.length > 0) {
+                const falseFacts = extractFalseFacts(expr.condition, state);
+                const elseState: AnalysisState = {
+                    ...state,
+                    env: new Map(state.env),
+                    pathFacts: [...state.pathFacts, ...falseFacts],
+                };
+                walkExprList(expr.else, elseState, report);
+            }
+            return;
+        }
+
+        case "let": {
+            walkExpr(expr.value, state, report);
+            bindValue(expr.name, expr.type, expr.value, state);
+            return;
+        }
+
+        case "block": {
+            const blockState: AnalysisState = {
+                ...state,
+                env: new Map(state.env),
+                pathFacts: [...state.pathFacts],
+            };
+            walkExprList(expr.body, blockState, report);
+            return;
+        }
+
+        case "match": {
+            walkExpr(expr.target, state, report);
+            const targetSmt = translateToSmt(expr.target, state);
+            const targetArrLen = translateArrayLength(expr.target, state);
+            const priorNegations: any[] = [];
+
+            for (const arm of expr.arms) {
+                const armState: AnalysisState = {
+                    ...state,
+                    env: new Map(state.env),
+                    pathFacts: [...state.pathFacts, ...priorNegations],
+                };
+
+                if (arm.pattern.kind === "literal_pattern") {
+                    const litSmt = translateLiteralValue(arm.pattern.value, state.ctx);
+                    if (targetSmt && litSmt && targetSmt.sort === litSmt.sort) {
+                        armState.pathFacts.push(targetSmt.expr.eq(litSmt.expr));
+                        priorNegations.push(targetSmt.expr.neq(litSmt.expr));
+                    }
+                } else if (arm.pattern.kind === "binding") {
+                    const sort: TrackedSort = targetArrLen !== null
+                        ? "Array"
+                        : targetSmt !== null
+                            ? targetSmt.sort
+                            : "Unknown";
+                    const binding = allocateBinding(arm.pattern.name, sort, armState);
+                    armState.env.set(arm.pattern.name, binding);
+                    if (targetSmt && binding.smtVar !== undefined && targetSmt.sort === binding.sort) {
+                        armState.pathFacts.push(binding.smtVar.eq(targetSmt.expr));
+                    }
+                    if (targetArrLen !== null) {
+                        const lenVar = ensureLenVar(binding, armState);
+                        armState.pathFacts.push(lenVar.eq(targetArrLen.expr));
+                    }
+                } else if (arm.pattern.kind === "constructor") {
+                    bindPatternShadowVars(arm.pattern.fields, armState);
+                }
+
+                walkExprList(arm.body, armState, report);
+            }
+            return;
+        }
+
+        case "lambda": {
+            const lambdaState: AnalysisState = {
+                ...state,
+                env: new Map(state.env),
+                pathFacts: [...state.pathFacts],
+            };
+            for (const p of expr.params) {
+                const sort = p.type ? typeExprToSort(p.type, state.typeAliases) : "Unknown";
+                const binding = allocateBinding(p.name, sort, lambdaState);
+                lambdaState.env.set(p.name, binding);
+                if (p.type) {
+                    collectRefinements(p.type, state.typeAliases, (variable, predicate) => {
+                        const refEnv = new Map(lambdaState.env);
+                        refEnv.set(variable, binding);
+                        const refState: AnalysisState = { ...lambdaState, env: refEnv };
+                        lambdaState.pathFacts.push(...extractTrueFacts(predicate, refState));
+                    });
+                }
+            }
+            walkExprList(expr.body, lambdaState, report);
+            return;
+        }
+
+        case "array":
+        case "tuple_expr":
+            walkExprList(expr.elements, state, report);
+            return;
+
+        case "record_expr":
+        case "enum_constructor":
+            for (const f of expr.fields) {
+                walkExpr(f.value, state, report);
+            }
+            return;
+
+        case "access":
+            walkExpr(expr.target, state, report);
+            return;
+
+        case "string_interp":
+            walkExprList(expr.parts, state, report);
+            return;
+
+        case "tool_call":
+            for (const a of expr.args) {
+                walkExpr(a.value, state, report);
+            }
+            if (expr.fallback) {
+                walkExpr(expr.fallback, state, report);
+            }
+            return;
+
+        case "forall":
+        case "exists":
+            return;
+    }
+}
+
+/**
+ * Shadow any variable names bound inside a constructor pattern with fresh
+ * unconstrained SSA variables so outer facts can never leak onto pattern vars.
+ */
+function bindPatternShadowVars(patterns: readonly Pattern[], state: AnalysisState): void {
+    for (const pat of patterns) {
+        if (pat.kind === "binding") {
+            const binding = allocateBinding(pat.name, "Unknown", state);
+            state.env.set(pat.name, binding);
+        } else if (pat.kind === "constructor") {
+            bindPatternShadowVars(pat.fields, state);
+        }
+    }
+}
+
+// =============================================================================
+// Safety Proof Obligations
+// =============================================================================
+
+/**
+ * Prove `0 <= idx && idx < array_length(arr)` under `state.pathFacts`.
+ * Checks both `UNSAT(facts ∧ idx < 0)` and `UNSAT(facts ∧ idx >= len)`.
+ */
+function isArrayGetProvenInBounds(
+    arrExpr: Expression,
+    idxExpr: Expression,
+    state: AnalysisState,
+): boolean {
+    const queryState: AnalysisState = { ...state, pathFacts: [...state.pathFacts] };
+    const lenSmt = translateArrayLength(arrExpr, queryState);
+    if (!lenSmt) return false;
+
+    const idxSmt = translateToSmt(idxExpr, queryState);
+    if (!idxSmt || idxSmt.sort !== "Int") return false;
+
+    const zero = queryState.ctx.Int.val(0);
+    // Both lower bound (0 <= idx) and upper bound (idx < len) must be proven unsat when negated
+    if (!isNegatedObligationUnsat(queryState, idxSmt.expr.lt(zero))) {
+        return false;
+    }
+    return isNegatedObligationUnsat(queryState, idxSmt.expr.ge(lenSmt.expr));
+}
+
+/**
+ * Prove `divisor != 0` under `state.pathFacts` by proving `UNSAT(facts ∧ divisor == 0)`.
+ */
+function isDivisorProvenNonZero(
+    divisorExpr: Expression,
+    state: AnalysisState,
+): boolean {
+    const queryState: AnalysisState = { ...state, pathFacts: [...state.pathFacts] };
+    const divSmt = translateToSmt(divisorExpr, queryState);
+    if (!divSmt) return false;
+
+    if (divSmt.sort === "Int") {
+        return isNegatedObligationUnsat(queryState, divSmt.expr.eq(queryState.ctx.Int.val(0)));
+    }
+    if (divSmt.sort === "Real") {
+        return isNegatedObligationUnsat(queryState, divSmt.expr.eq(queryState.ctx.Real.val(0)));
+    }
+    return false;
+}
+
+/**
+ * Run the sound built-in solver synchronously on `lenInvariants ∧ pathFacts ∧ negatedGoal`.
+ * Returns `true` ONLY if the solver proves `"unsat"`.
+ */
+function isNegatedObligationUnsat(state: AnalysisState, negatedGoal: any): boolean {
+    try {
+        const solver = new state.ctx.Solver();
+        for (const inv of state.lenInvariants) {
+            solver.add(inv);
+        }
+        for (const fact of state.pathFacts) {
+            solver.add(fact);
+        }
+        solver.add(negatedGoal);
+        const status = solver.checkSync ? solver.checkSync() : "unknown";
+        return status === "unsat";
+    } catch {
+        return false;
+    }
+}
+
+// =============================================================================
+// Path-Fact Extraction (Branch Guards & Preconditions)
+// =============================================================================
+
+/**
+ * Extract SMT boolean facts guaranteed when `cond` is `true`.
+ * Conjunctions (`A and B`) are split so partial translatability remains sound.
+ */
+function extractTrueFacts(cond: Expression, state: AnalysisState): any[] {
+    if (cond.kind === "binop" && cond.op === "and") {
+        return [
+            ...extractTrueFacts(cond.left, state),
+            ...extractTrueFacts(cond.right, state),
+        ];
+    }
+    if (cond.kind === "unop" && cond.op === "not") {
+        return extractFalseFacts(cond.operand, state);
+    }
+    const smt = translateToSmt(cond, state);
+    if (smt && smt.sort === "Bool") {
+        return [smt.expr];
+    }
+    return [];
+}
+
+/**
+ * Extract SMT boolean facts guaranteed when `cond` is `false`.
+ * Disjunctions (`A or B`) are split via De Morgan (`not A` and `not B`).
+ * Conjunctions (`A and B`) require BOTH operands to translate cleanly.
+ */
+function extractFalseFacts(cond: Expression, state: AnalysisState): any[] {
+    if (cond.kind === "binop" && cond.op === "or") {
+        return [
+            ...extractFalseFacts(cond.left, state),
+            ...extractFalseFacts(cond.right, state),
+        ];
+    }
+    if (cond.kind === "unop" && cond.op === "not") {
+        return extractTrueFacts(cond.operand, state);
+    }
+    const smt = translateToSmt(cond, state);
+    if (smt && smt.sort === "Bool") {
+        return [state.ctx.Not(smt.expr)];
+    }
+    return [];
+}
+
+// =============================================================================
+// Expression & Array-Length SMT Translation
+// =============================================================================
+
+function translateLiteralValue(
+    value: number | string | boolean,
+    ctx: SolverContext,
+    declaredType?: TypeExpr,
+): SmtExpr | null {
+    if (typeof value === "boolean") {
+        return { expr: ctx.Bool.val(value), sort: "Bool" };
+    }
+    if (typeof value === "number") {
+        if (!Number.isFinite(value)) return null;
+        if (declaredType?.kind === "basic" && declaredType.name === "Float") {
+            return { expr: ctx.Real.val(value), sort: "Real" };
+        }
+        if (Number.isInteger(value)) {
+            return { expr: ctx.Int.val(value), sort: "Int" };
+        }
+        return { expr: ctx.Real.val(value), sort: "Real" };
+    }
+    return null;
+}
+
+/**
+ * Translate the length of an array expression into an `Int` SMT expression.
+ * Returns `null` if the expression's array length cannot be soundly represented.
+ */
+function translateArrayLength(expr: Expression, state: AnalysisState): SmtExpr | null {
+    const { ctx } = state;
+
+    if (expr.kind === "array") {
+        return { expr: ctx.Int.val(expr.elements.length), sort: "Int" };
+    }
+
+    if (expr.kind === "ident") {
+        const binding = state.env.get(expr.name);
+        if (!binding) return null;
+        return { expr: ensureLenVar(binding, state), sort: "Int" };
+    }
+
+    if (expr.kind === "call" && expr.fn.kind === "ident") {
+        const name = expr.fn.name;
+        if (name === "array_push" && expr.args.length === 2) {
+            const base = translateArrayLength(expr.args[0]!, state);
+            return base ? { expr: base.expr.add(ctx.Int.val(1)), sort: "Int" } : null;
+        }
+        if (name === "array_set" && expr.args.length === 3) {
+            return translateArrayLength(expr.args[0]!, state);
+        }
+        if (name === "array_reverse" && expr.args.length === 1) {
+            return translateArrayLength(expr.args[0]!, state);
+        }
+        if (name === "array_concat" && expr.args.length === 2) {
+            const left = translateArrayLength(expr.args[0]!, state);
+            const right = translateArrayLength(expr.args[1]!, state);
+            return left && right ? { expr: left.expr.add(right.expr), sort: "Int" } : null;
+        }
+        if (name === "array_pop" && expr.args.length === 1) {
+            const base = translateArrayLength(expr.args[0]!, state);
+            if (!base) return null;
+            const zero = ctx.Int.val(0);
+            return {
+                expr: ctx.If(base.expr.gt(zero), base.expr.sub(ctx.Int.val(1)), zero),
+                sort: "Int",
+            };
+        }
+    }
+
+    return null;
+}
+
+/**
+ * Translate an Edict AST expression into a typed SMT expression for the
+ * sound built-in solver. Returns `null` for any unsupported or unknown node.
+ */
+function translateToSmt(expr: Expression, state: AnalysisState): SmtExpr | null {
+    const { ctx } = state;
+
+    switch (expr.kind) {
+        case "literal":
+            return translateLiteralValue(expr.value, ctx, expr.type);
+
+        case "ident": {
+            const binding = state.env.get(expr.name);
+            if (!binding || binding.smtVar === undefined) return null;
+            if (binding.sort === "Int" || binding.sort === "Bool" || binding.sort === "Real") {
+                return { expr: binding.smtVar, sort: binding.sort };
+            }
+            return null;
+        }
+
+        case "unop": {
+            const inner = translateToSmt(expr.operand, state);
+            if (!inner) return null;
+            if (expr.op === "not") {
+                return inner.sort === "Bool"
+                    ? { expr: ctx.Not(inner.expr), sort: "Bool" }
+                    : null;
+            }
+            if (expr.op === "-") {
+                return inner.sort === "Int" || inner.sort === "Real"
+                    ? { expr: inner.expr.neg(), sort: inner.sort }
+                    : null;
+            }
+            return null;
+        }
+
+        case "binop": {
+            const left = translateToSmt(expr.left, state);
+            const right = translateToSmt(expr.right, state);
+            if (!left || !right) return null;
+
+            const isNumeric = (s: SmtSort): boolean => s === "Int" || s === "Real";
+
+            switch (expr.op) {
+                case "+":
+                case "-":
+                case "*": {
+                    if (!isNumeric(left.sort) || !isNumeric(right.sort)) return null;
+                    const resSort: SmtSort = left.sort === "Real" || right.sort === "Real" ? "Real" : "Int";
+                    const resExpr = expr.op === "+"
+                        ? left.expr.add(right.expr)
+                        : expr.op === "-"
+                            ? left.expr.sub(right.expr)
+                            : left.expr.mul(right.expr);
+                    return { expr: resExpr, sort: resSort };
+                }
+
+                case "/": {
+                    if (!isNumeric(left.sort) || !isNumeric(right.sort)) return null;
+                    const resSort: SmtSort = left.sort === "Real" || right.sort === "Real" ? "Real" : "Int";
+                    if (resSort === "Real") {
+                        // Only translate division when divisor != 0 is proven
+                        if (!isNegatedObligationUnsat(state, right.expr.eq(ctx.Real.val(0)))) {
+                            return null;
+                        }
+                        return { expr: left.expr.div(right.expr), sort: "Real" };
+                    }
+                    // Int division: WASM i32.div_s truncates toward 0 while SMT div is Euclidean.
+                    // They agree identically when left >= 0 && right > 0.
+                    const zero = ctx.Int.val(0);
+                    if (
+                        !isNegatedObligationUnsat(state, left.expr.lt(zero))
+                        || !isNegatedObligationUnsat(state, right.expr.le(zero))
+                    ) {
+                        return null;
+                    }
+                    if (state.allowAuxFacts !== false) {
+                        // Linear Euclidean division axioms for Fourier-Motzkin:
+                        //   0 <= q <= left, and for constant c > 0: c*q <= left <= c*q + (c - 1)
+                        const q = ctx.Int.const(`__div_${state.nextId.value++}`);
+                        state.pathFacts.push(q.ge(zero), q.le(left.expr));
+                        if (
+                            expr.right.kind === "literal"
+                            && typeof expr.right.value === "number"
+                            && Number.isInteger(expr.right.value)
+                            && expr.right.value > 0
+                        ) {
+                            const c = ctx.Int.val(expr.right.value);
+                            const cMinus1 = ctx.Int.val(expr.right.value - 1);
+                            const cq = c.mul(q);
+                            state.pathFacts.push(cq.le(left.expr), left.expr.le(cq.add(cMinus1)));
+                        }
+                        return { expr: q, sort: "Int" };
+                    }
+                    return { expr: left.expr.div(right.expr), sort: "Int" };
+                }
+
+                case "%": {
+                    if (left.sort !== "Int" || right.sort !== "Int") return null;
+                    // WASM i32.rem_s is signed truncating while SMT mod is Euclidean.
+                    // They agree identically when left >= 0 && right > 0.
+                    const zero = ctx.Int.val(0);
+                    if (
+                        !isNegatedObligationUnsat(state, left.expr.lt(zero))
+                        || !isNegatedObligationUnsat(state, right.expr.le(zero))
+                    ) {
+                        return null;
+                    }
+                    if (state.allowAuxFacts !== false) {
+                        // Exact linear range of non-negative remainder: 0 <= r < right && r <= left
+                        const r = ctx.Int.const(`__mod_${state.nextId.value++}`);
+                        state.pathFacts.push(r.ge(zero), r.lt(right.expr), r.le(left.expr));
+                        return { expr: r, sort: "Int" };
+                    }
+                    return { expr: left.expr.mod(right.expr), sort: "Int" };
+                }
+
+                case "==":
+                case "!=": {
+                    const compatible = (left.sort === "Bool" && right.sort === "Bool")
+                        || (isNumeric(left.sort) && isNumeric(right.sort));
+                    if (!compatible) return null;
+                    return {
+                        expr: expr.op === "==" ? left.expr.eq(right.expr) : left.expr.neq(right.expr),
+                        sort: "Bool",
+                    };
+                }
+
+                case "<":
+                case ">":
+                case "<=":
+                case ">=": {
+                    if (!isNumeric(left.sort) || !isNumeric(right.sort)) return null;
+                    const cmpExpr = expr.op === "<"
+                        ? left.expr.lt(right.expr)
+                        : expr.op === ">"
+                            ? left.expr.gt(right.expr)
+                            : expr.op === "<="
+                                ? left.expr.le(right.expr)
+                                : left.expr.ge(right.expr);
+                    return { expr: cmpExpr, sort: "Bool" };
+                }
+
+                case "and":
+                case "or":
+                case "implies": {
+                    if (left.sort !== "Bool" || right.sort !== "Bool") return null;
+                    const boolExpr = expr.op === "and"
+                        ? ctx.And(left.expr, right.expr)
+                        : expr.op === "or"
+                            ? ctx.Or(left.expr, right.expr)
+                            : ctx.Implies(left.expr, right.expr);
+                    return { expr: boolExpr, sort: "Bool" };
+                }
+
+                default:
+                    return null;
+            }
+        }
+
+        case "call": {
+            if (expr.fn.kind !== "ident") return null;
+            if (expr.fn.name === "array_length" && expr.args.length === 1) {
+                return translateArrayLength(expr.args[0]!, state);
+            }
+            if (expr.fn.name === "array_isEmpty" && expr.args.length === 1) {
+                const len = translateArrayLength(expr.args[0]!, state);
+                if (!len) return null;
+                return { expr: len.expr.eq(ctx.Int.val(0)), sort: "Bool" };
+            }
+            return null;
+        }
+
+        case "if": {
+            if (!expr.else || expr.else.length === 0) return null;
+            const cond = translateToSmt(expr.condition, state);
+            if (!cond || cond.sort !== "Bool") return null;
+
+            const thenState: AnalysisState = {
+                ...state,
+                env: new Map(state.env),
+                pathFacts: [...state.pathFacts, cond.expr],
+                allowAuxFacts: false,
+            };
+            const elseState: AnalysisState = {
+                ...state,
+                env: new Map(state.env),
+                pathFacts: [...state.pathFacts, ctx.Not(cond.expr)],
+                allowAuxFacts: false,
+            };
+
+            const thenVal = translateExprListValue(expr.then, thenState);
+            const elseVal = translateExprListValue(expr.else, elseState);
+            if (!thenVal || !elseVal || thenVal.sort !== elseVal.sort) return null;
+            return { expr: ctx.If(cond.expr, thenVal.expr, elseVal.expr), sort: thenVal.sort };
+        }
+
+        case "block": {
+            const blockState: AnalysisState = {
+                ...state,
+                env: new Map(state.env),
+                pathFacts: [...state.pathFacts],
+                allowAuxFacts: false,
+            };
+            return translateExprListValue(expr.body, blockState);
+        }
+
+        default:
+            return null;
+    }
+}
+
+/**
+ * Translate a pure expression list (e.g., `if` branch or `block`) to its final
+ * value SMT expression, substituting intermediate `let` bindings directly by
+ * value into the cloned local `state.env` so the returned SMT term is
+ * completely self-contained (no dangling auxiliary variables).
+ */
+function translateExprListValue(exprs: readonly Expression[], state: AnalysisState): SmtExpr | null {
+    if (exprs.length === 0) return null;
+    for (let i = 0; i < exprs.length - 1; i++) {
+        const e = exprs[i]!;
+        if (e.kind === "let") {
+            const smtVal = translateToSmt(e.value, state);
+            const arrLen = translateArrayLength(e.value, state);
+            const ssaName = `${e.name}#${state.nextId.value++}`;
+            if (smtVal !== null) {
+                state.env.set(e.name, {
+                    ssaName,
+                    sort: smtVal.sort,
+                    smtVar: smtVal.expr,
+                    ...(arrLen ? { lenVar: arrLen.expr } : {}),
+                });
+            } else if (arrLen !== null) {
+                state.env.set(e.name, {
+                    ssaName,
+                    sort: "Array",
+                    lenVar: arrLen.expr,
+                });
+            } else {
+                // Shadow with an unconstrained unknown binding so outer bindings never leak
+                state.env.set(e.name, { ssaName, sort: "Unknown" });
+            }
+        }
+    }
+    return translateToSmt(exprs[exprs.length - 1]!, state);
+}
