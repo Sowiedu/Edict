@@ -45,6 +45,8 @@ export interface TranslationContext {
     builtinCounter?: number;
     /** Re-entrancy guard tracking active record invariant instantiations */
     assertingRecordInvariants?: Set<string>;
+    /** Cached SMT invariant constraints for canonical `array_get(arr, idx)` record instances */
+    arrayGetInvariants?: Map<string, any[]>;
     /** True when translating a contract predicate (pre/post/invariant) rather than a body expression */
     inContractPredicate?: boolean;
 }
@@ -766,15 +768,168 @@ interface ResolvedAccess {
     varName: string;
     smtName: string;
     fieldType?: TypeExpr;
+    /** Underlying parameter name when rooted at an `array_get(param, idx)` call */
+    sourceParam?: string;
+}
+
+/** Resolved canonical SMT record handle for `array_get(arr, idx)` on an `Array<Record>`. */
+export interface ResolvedArrayGetRecord {
+    rootName: string;
+    smtPrefix: string;
+    recDef: RecordDef;
+    sourceParam?: string;
 }
 
 /**
- * Resolve a field access chain (`r.f` or `r.a.b`) to a canonical variable name
- * and its declared Edict field type (if the root variable's RecordDef is known).
+ * Pure read-only check: if `expr` is `array_get(arr, idx)` whose array element
+ * type resolves to a `RecordDef`, return that `RecordDef` and any underlying
+ * array/record parameter name; otherwise return `null`.
+ *
+ * @param tctx - Active translation context
+ * @param expr - Call expression to inspect
+ * @returns Matching `RecordDef` and optional source parameter name, or `null`
+ */
+export function resolveArrayGetRecordType(
+    tctx: TranslationContext,
+    expr: Expression & { kind: "call" },
+): { recDef: RecordDef; sourceParam?: string } | null {
+    if (expr.fn.kind !== "ident" || expr.fn.name !== "array_get" || expr.args.length !== 2) {
+        return null;
+    }
+    const arrArg = expr.args[0]!;
+    let elemType: TypeExpr | undefined;
+    let sourceParam: string | undefined;
+
+    if (arrArg.kind === "ident") {
+        elemType = tctx.arrayElementTypes?.get(arrArg.name);
+        if (tctx.arrayParams?.has(arrArg.name) || tctx.unsupportedParams?.has(arrArg.name)) {
+            sourceParam = arrArg.name;
+        }
+    } else if (arrArg.kind === "access") {
+        const resAcc = resolveAccessChain(tctx, arrArg, false);
+        if (resAcc?.fieldType?.kind === "array") {
+            elemType = resAcc.fieldType.element;
+        }
+        sourceParam = resAcc?.sourceParam ?? (resAcc && tctx.unsupportedParams?.has(resAcc.rootName) ? resAcc.rootName : undefined);
+    } else {
+        const inferred = resolveParamType(inferFallbackLetType(arrArg, tctx.module, tctx), tctx.module);
+        if (inferred?.kind === "array") {
+            elemType = inferred.element;
+        }
+    }
+
+    const resolvedElem = resolveParamType(elemType, tctx.module);
+    if (resolvedElem?.kind !== "named") return null;
+    const recDef = findRecordDef(tctx.module, resolvedElem.name);
+    if (!recDef) return null;
+    return { recDef, ...(sourceParam ? { sourceParam } : {}) };
+}
+
+/**
+ * Resolve `array_get(arr, idx)` on an `Array<Record>` to a canonical SMT record
+ * instance (`__arr_get_<arrId>_<idxId>`), register its `RecordDef`, and ensure
+ * its record invariants are asserted into `outConstraints` (or `tctx.paramConstraints`).
+ *
+ * Identical `(arr, idx)` expressions share the same SMT prefix so repeated field
+ * reads, `let` bindings, `if` guards, and postconditions refer to the same element.
+ *
+ * @param tctx - Active translation context
+ * @param expr - Call expression (`array_get(arr, idx)`)
+ * @param outConstraints - Optional constraint sink instead of `tctx.paramConstraints`
+ * @returns Canonical record handle, or `null` if not an `Array<Record>` read
+ */
+export function resolveArrayGetRecord(
+    tctx: TranslationContext,
+    expr: Expression & { kind: "call" },
+    outConstraints?: any[],
+): ResolvedArrayGetRecord | null {
+    const info = resolveArrayGetRecordType(tctx, expr);
+    if (!info) return null;
+    const { recDef, sourceParam } = info;
+    const arrArg = expr.args[0]!;
+    const idxArg = expr.args[1]!;
+
+    let arrId: string;
+    if (arrArg.kind === "ident") {
+        const lenVar = tctx.variables.get(`__arr_len_${arrArg.name}`);
+        const lenStr = lenVar?.toString?.();
+        if (typeof lenStr === "string" && lenStr.startsWith("__arr_len_")) {
+            arrId = lenStr;
+        } else {
+            arrId = `arr_${arrArg.name}_${lenStr ?? "u"}`;
+        }
+    } else if (arrArg.kind === "access") {
+        const resAcc = resolveAccessChain(tctx, arrArg, true);
+        arrId = resAcc ? `acc_${resAcc.smtName}` : `arr_u_${(tctx.letCounter = (tctx.letCounter ?? 0) + 1)}`;
+    } else {
+        const seq = tctx.letCounter ?? 0;
+        tctx.letCounter = seq + 1;
+        arrId = `arr_e_${seq}`;
+    }
+
+    const errBefore = tctx.errors.length;
+    const paramBefore = tctx.paramConstraints?.length ?? 0;
+    const idxZ3 = translateExpr(tctx, idxArg, "array_get_idx", "array_get");
+    tctx.errors.length = errBefore;
+    let idxId: string;
+    if (idxZ3 !== null) {
+        idxId = idxZ3.toString();
+        if (outConstraints && outConstraints !== tctx.paramConstraints && tctx.paramConstraints && tctx.paramConstraints.length > paramBefore) {
+            outConstraints.push(...tctx.paramConstraints.splice(paramBefore));
+        }
+    } else {
+        if (tctx.paramConstraints) tctx.paramConstraints.length = paramBefore;
+        const seq = tctx.letCounter ?? 0;
+        tctx.letCounter = seq + 1;
+        idxId = `idx_${seq}`;
+    }
+
+    const rootName = `__arr_get_${arrId}_${idxId}`;
+    if (!tctx.recordVarTypes) tctx.recordVarTypes = new Map();
+    if (!tctx.recordVarSmtPrefix) tctx.recordVarSmtPrefix = new Map();
+    if (!tctx.arrayGetInvariants) tctx.arrayGetInvariants = new Map();
+
+    tctx.recordVarTypes.set(rootName, recDef);
+    tctx.recordVarSmtPrefix.set(rootName, rootName);
+
+    let cachedInvs = tctx.arrayGetInvariants.get(rootName);
+    if (!cachedInvs) {
+        cachedInvs = [];
+        assertRecordInvariants(
+            tctx,
+            rootName,
+            recDef,
+            "record_invariant_axiom",
+            rootName,
+            cachedInvs,
+        );
+        tctx.arrayGetInvariants.set(rootName, cachedInvs);
+    }
+
+    const target = outConstraints ?? (tctx.paramConstraints ??= []);
+    for (const inv of cachedInvs) {
+        if (!target.includes(inv)) {
+            target.push(inv);
+        }
+    }
+
+    return {
+        rootName,
+        smtPrefix: rootName,
+        recDef,
+        ...(sourceParam ? { sourceParam } : {}),
+    };
+}
+
+/**
+ * Resolve a field access chain (`r.f`, `r.a.b`, or `array_get(xs, i).f`) to a
+ * canonical variable name and its declared Edict field type (if the root
+ * variable's RecordDef is known).
  */
 function resolveAccessChain(
     tctx: TranslationContext,
     expr: Expression & { kind: "access" },
+    ensureInvariants: boolean = true,
 ): ResolvedAccess | null {
     const parts: string[] = [expr.field];
     let cur: Expression = expr.target;
@@ -782,14 +937,39 @@ function resolveAccessChain(
         parts.unshift(cur.field);
         cur = cur.target;
     }
-    if (cur.kind !== "ident") return null;
 
-    const rootName = cur.name;
+    let rootName: string;
+    let smtPrefix: string;
+    let recDef: RecordDef | undefined;
+    let sourceParam: string | undefined;
+
+    if (cur.kind === "ident") {
+        rootName = cur.name;
+        smtPrefix = tctx.recordVarSmtPrefix?.get(rootName) ?? rootName;
+        recDef = tctx.recordVarTypes?.get(rootName);
+    } else if (cur.kind === "call") {
+        if (ensureInvariants) {
+            const arrRec = resolveArrayGetRecord(tctx, cur);
+            if (!arrRec) return null;
+            rootName = arrRec.rootName;
+            smtPrefix = arrRec.smtPrefix;
+            recDef = arrRec.recDef;
+            sourceParam = arrRec.sourceParam;
+        } else {
+            const arrRecInfo = resolveArrayGetRecordType(tctx, cur);
+            if (!arrRecInfo) return null;
+            rootName = "__arr_get_ro";
+            smtPrefix = "__arr_get_ro";
+            recDef = arrRecInfo.recDef;
+            sourceParam = arrRecInfo.sourceParam;
+        }
+    } else {
+        return null;
+    }
+
     const suffix = parts.join(".");
     const varName = `${rootName}.${suffix}`;
-    const smtPrefix = tctx.recordVarSmtPrefix?.get(rootName) ?? rootName;
     const smtName = `${smtPrefix}.${suffix}`;
-    let recDef = tctx.recordVarTypes?.get(rootName);
     let fieldType: TypeExpr | undefined;
 
     for (let i = 0; i < parts.length; i++) {
@@ -808,7 +988,7 @@ function resolveAccessChain(
         }
     }
 
-    return { rootName, varName, smtName, fieldType };
+    return { rootName, varName, smtName, fieldType, ...(sourceParam ? { sourceParam } : {}) };
 }
 
 function getOrCreateFieldLengthVar(
@@ -840,14 +1020,15 @@ function translateAccess(
         return null;
     }
 
-    const { rootName, varName, smtName, fieldType } = resolved;
+    const { rootName, varName, smtName, fieldType, sourceParam } = resolved;
 
     // Reuse if already created (e.g. from record_expr let binding or earlier access)
     const existing = tctx.variables.get(varName);
     if (existing !== undefined) return existing;
 
     const { ctx } = tctx;
-    const rootIsUnsupported = tctx.unsupportedParams?.has(rootName) || rootName === "result";
+    const blamedParam = sourceParam ?? (tctx.unsupportedParams?.has(rootName) ? rootName : undefined);
+    const rootIsUnsupported = blamedParam !== undefined || rootName === "result";
 
     if (fieldType) {
         if (fieldType.kind === "basic") {
@@ -874,7 +1055,7 @@ function translateAccess(
                         contractId,
                         functionName,
                         unsupportedNodeKind: "access:string_field",
-                        ...(rootIsUnsupported ? { unsupportedParam: rootName } : {}),
+                        ...(rootIsUnsupported ? { unsupportedParam: blamedParam ?? rootName } : {}),
                     });
                     return null;
                 }
@@ -883,7 +1064,7 @@ function translateAccess(
                         contractId,
                         functionName,
                         unsupportedNodeKind: `access:unsupported_field:${String((fieldType as { name?: string }).name ?? "unknown")}`,
-                        ...(rootIsUnsupported ? { unsupportedParam: rootName } : {}),
+                        ...(rootIsUnsupported ? { unsupportedParam: blamedParam ?? rootName } : {}),
                     });
                     return null;
             }
@@ -894,7 +1075,7 @@ function translateAccess(
                 contractId,
                 functionName,
                 unsupportedNodeKind: "access:array_field",
-                ...(rootIsUnsupported ? { unsupportedParam: rootName } : {}),
+                ...(rootIsUnsupported ? { unsupportedParam: blamedParam ?? rootName } : {}),
             });
             return null;
         }
@@ -916,7 +1097,7 @@ function translateAccess(
                 contractId,
                 functionName,
                 unsupportedNodeKind: `access:unsupported_field:${fieldType.name}`,
-                ...(rootIsUnsupported ? { unsupportedParam: rootName } : {}),
+                ...(rootIsUnsupported ? { unsupportedParam: blamedParam ?? rootName } : {}),
             });
             return null;
         }
@@ -924,7 +1105,7 @@ function translateAccess(
             contractId,
             functionName,
             unsupportedNodeKind: `access:unsupported_field:${fieldType.kind}`,
-            ...(rootIsUnsupported ? { unsupportedParam: rootName } : {}),
+            ...(rootIsUnsupported ? { unsupportedParam: blamedParam ?? rootName } : {}),
         });
         return null;
     }
@@ -985,7 +1166,7 @@ function inferFallbackLetType(
         }
         case "access": {
             if (!tctx) return undefined;
-            return resolveAccessChain(tctx, expr)?.fieldType;
+            return resolveAccessChain(tctx, expr, false)?.fieldType;
         }
         case "record_expr":
             return { kind: "named", name: expr.name };
@@ -1023,7 +1204,7 @@ function inferFallbackLetType(
                     const elemType = tctx?.arrayElementTypes?.get(arrArg.name);
                     if (elemType) return elemType;
                 } else if (arrArg.kind === "access" && tctx) {
-                    const fieldType = resolveAccessChain(tctx, arrArg)?.fieldType;
+                    const fieldType = resolveAccessChain(tctx, arrArg, false)?.fieldType;
                     if (fieldType?.kind === "array") return fieldType.element;
                 } else if (arrArg.kind === "array" && arrArg.elements.length > 0) {
                     const elemType = inferFallbackLetType(arrArg.elements[0]!, module, tctx);
@@ -1032,6 +1213,16 @@ function inferFallbackLetType(
                     const arrType = resolveParamType(inferFallbackLetType(arrArg, module, tctx), module);
                     if (arrType?.kind === "array") return arrType.element;
                 }
+            }
+            if (
+                (fnName === "array_slice" ||
+                    fnName === "array_reverse" ||
+                    fnName === "array_concat" ||
+                    fnName === "array_push") &&
+                expr.args.length >= 1
+            ) {
+                const arrType = resolveParamType(inferFallbackLetType(expr.args[0]!, module, tctx), module);
+                if (arrType?.kind === "array") return arrType;
             }
             if (module) {
                 const fnDef = module.definitions.find(
@@ -1171,22 +1362,16 @@ function assertCalleePostconditions(
 
         if (resolvedParamType?.kind === "basic" && resolvedParamType.name === "String") {
             calleeStringParams.add(param.name);
-            if (arg.kind === "literal" && typeof arg.value === "string") {
-                calleeVars.set(`__str_len_${param.name}`, ctx.Int.val(arg.value.length));
-            } else if (arg.kind === "ident" && callerTctx.variables.has(`__str_len_${arg.name}`)) {
-                calleeVars.set(`__str_len_${param.name}`, callerTctx.variables.get(`__str_len_${arg.name}`));
-            }
+            const lenExpr = resolveKnownLengthExpr(callerTctx, arg, "string");
+            if (lenExpr !== null) calleeVars.set(`__str_len_${param.name}`, lenExpr);
             continue;
         }
 
         if (resolvedParamType?.kind === "array") {
             calleeArrayParams.add(param.name);
             calleeArrayElemTypes.set(param.name, resolvedParamType.element);
-            if (arg.kind === "array") {
-                calleeVars.set(`__arr_len_${param.name}`, ctx.Int.val(arg.elements.length));
-            } else if (arg.kind === "ident" && callerTctx.variables.has(`__arr_len_${arg.name}`)) {
-                calleeVars.set(`__arr_len_${param.name}`, callerTctx.variables.get(`__arr_len_${arg.name}`));
-            }
+            const lenExpr = resolveKnownLengthExpr(callerTctx, arg, "array");
+            if (lenExpr !== null) calleeVars.set(`__arr_len_${param.name}`, lenExpr);
             continue;
         }
 
@@ -1609,16 +1794,44 @@ export function applyLetBinding(
                 tctx.arrayElementTypes?.delete(name);
                 if (!tctx.recordVarTypes) tctx.recordVarTypes = new Map();
                 if (!tctx.recordVarSmtPrefix) tctx.recordVarSmtPrefix = new Map();
-                tctx.recordVarTypes.set(name, recDef);
-                tctx.recordVarSmtPrefix.set(name, freshName);
-                assertRecordInvariants(
-                    tctx,
-                    name,
-                    recDef,
-                    contractId,
-                    functionName,
-                    constraintsTarget,
-                );
+                const arrRec =
+                    valueExpr.kind === "call"
+                        ? resolveArrayGetRecord(tctx, valueExpr, constraintsTarget)
+                        : null;
+                if (arrRec && arrRec.recDef.name === recDef.name) {
+                    tctx.recordVarTypes.set(name, recDef);
+                    tctx.recordVarSmtPrefix.set(name, arrRec.smtPrefix);
+                    const srcDot = `${arrRec.rootName}.`;
+                    const srcStr = `__str_len_${arrRec.rootName}.`;
+                    const srcArr = `__arr_len_${arrRec.rootName}.`;
+                    for (const [k, v] of [...tctx.variables.entries()]) {
+                        if (k.startsWith(srcDot)) {
+                            tctx.variables.set(`${name}.${k.slice(srcDot.length)}`, v);
+                        } else if (k.startsWith(srcStr)) {
+                            tctx.variables.set(`__str_len_${name}.${k.slice(srcStr.length)}`, v);
+                        } else if (k.startsWith(srcArr)) {
+                            tctx.variables.set(`__arr_len_${name}.${k.slice(srcArr.length)}`, v);
+                        }
+                    }
+                    if (tctx.enumVarTypes) {
+                        for (const [k, v] of [...tctx.enumVarTypes.entries()]) {
+                            if (k.startsWith(srcDot)) {
+                                tctx.enumVarTypes.set(`${name}.${k.slice(srcDot.length)}`, v);
+                            }
+                        }
+                    }
+                } else {
+                    tctx.recordVarTypes.set(name, recDef);
+                    tctx.recordVarSmtPrefix.set(name, freshName);
+                    assertRecordInvariants(
+                        tctx,
+                        name,
+                        recDef,
+                        contractId,
+                        functionName,
+                        constraintsTarget,
+                    );
+                }
                 tctx.errors.length = prevErrLen;
                 return;
             }
@@ -1785,7 +1998,16 @@ function registerRecordResultVariables(
     }
 }
 
-function resolveKnownLengthExpr(
+/**
+ * Resolve a known SMT length expression for a String or Array expression
+ * (literals, length-tracked identifiers, or record field accesses).
+ *
+ * @param tctx - Active translation context
+ * @param expr - String or Array expression
+ * @param kind - `"string"` or `"array"`
+ * @returns SMT Int expression for the length, or `null` if unknown
+ */
+export function resolveKnownLengthExpr(
     tctx: TranslationContext,
     expr: Expression,
     kind: "string" | "array",
@@ -2064,6 +2286,153 @@ function emitRecordListConstraints(
     return [...localConstraints, ...tailAux, ...tailConstraints];
 }
 
+function emitModularRecordCalleeConstraints(
+    callerTctx: TranslationContext,
+    callExpr: Expression & { kind: "call" },
+    calleeDef: FunctionDef,
+    recordDef: RecordDef,
+    targetPrefix: string,
+    contractId: string,
+    enclosingFnName: string,
+): any[] {
+    const module = callerTctx.module;
+    if (!module || calleeDef.params.length !== callExpr.args.length) return [];
+    const calleeName = calleeDef.name;
+    if (
+        calleeName === enclosingFnName ||
+        callerTctx.visitedFunctions?.has(calleeName) ||
+        calleeCanReach(module, calleeName, enclosingFnName)
+    ) {
+        return [];
+    }
+
+    const calleePosts = calleeDef.contracts.filter(c => c.kind === "post" && c.condition);
+    if (calleePosts.length === 0) return [];
+
+    const { ctx } = callerTctx;
+    const calleeVars = new Map<string, any>();
+    const calleeEnumTypes = new Map<string, EnumDef>();
+    const calleeRecordTypes = new Map<string, RecordDef>();
+    const calleeRecordPrefixes = new Map<string, string>();
+    const calleeArrayElemTypes = new Map<string, TypeExpr>();
+    const calleeStringParams = new Set<string>();
+    const calleeArrayParams = new Set<string>();
+    const calleeUnsupportedParams = new Set<string>();
+    const out: any[] = [];
+
+    const dotPrefix = `${targetPrefix}.`;
+    const strPrefix = `__str_len_${targetPrefix}.`;
+    const arrPrefix = `__arr_len_${targetPrefix}.`;
+    for (const [k, v] of callerTctx.variables) {
+        if (k.startsWith(dotPrefix)) {
+            calleeVars.set(`result.${k.slice(dotPrefix.length)}`, v);
+        } else if (k.startsWith(strPrefix)) {
+            calleeVars.set(`__str_len_result.${k.slice(strPrefix.length)}`, v);
+        } else if (k.startsWith(arrPrefix)) {
+            calleeVars.set(`__arr_len_result.${k.slice(arrPrefix.length)}`, v);
+        }
+    }
+    if (callerTctx.enumVarTypes) {
+        for (const [k, v] of callerTctx.enumVarTypes) {
+            if (k.startsWith(dotPrefix)) {
+                calleeEnumTypes.set(`result.${k.slice(dotPrefix.length)}`, v);
+            }
+        }
+    }
+    calleeRecordTypes.set("result", recordDef);
+    calleeRecordPrefixes.set("result", targetPrefix);
+
+    const savedErrLen = callerTctx.errors.length;
+    for (let i = 0; i < calleeDef.params.length; i++) {
+        const param = calleeDef.params[i]!;
+        const arg = callExpr.args[i]!;
+        const resolvedParamType = resolveParamType(param.type, module);
+
+        if (resolvedParamType?.kind === "basic" && resolvedParamType.name === "String") {
+            calleeStringParams.add(param.name);
+            const lenExpr = resolveKnownLengthExpr(callerTctx, arg, "string");
+            if (lenExpr !== null) calleeVars.set(`__str_len_${param.name}`, lenExpr);
+            continue;
+        }
+        if (resolvedParamType?.kind === "array") {
+            calleeArrayParams.add(param.name);
+            calleeArrayElemTypes.set(param.name, resolvedParamType.element);
+            const lenExpr = resolveKnownLengthExpr(callerTctx, arg, "array");
+            if (lenExpr !== null) calleeVars.set(`__arr_len_${param.name}`, lenExpr);
+            continue;
+        }
+
+        const z3Arg = translateExpr(callerTctx, arg, contractId, enclosingFnName);
+        callerTctx.errors.length = savedErrLen;
+        if (z3Arg !== null) {
+            calleeVars.set(param.name, z3Arg);
+            if (resolvedParamType?.kind === "named") {
+                const enumDef = findEnumDef(module, resolvedParamType.name);
+                if (isUnitEnumDef(enumDef)) calleeEnumTypes.set(param.name, enumDef);
+            }
+        } else {
+            if (resolvedParamType?.kind === "named") {
+                const recDef = findRecordDef(module, resolvedParamType.name);
+                if (recDef) calleeRecordTypes.set(param.name, recDef);
+            }
+            calleeUnsupportedParams.add(param.name);
+        }
+    }
+
+    const calleeTctx: TranslationContext = {
+        ctx,
+        variables: calleeVars,
+        errors: [],
+        module,
+        callDepth: (callerTctx.callDepth ?? 0) + 1,
+        visitedFunctions: new Set([...(callerTctx.visitedFunctions ?? []), calleeName]),
+        paramConstraints: out,
+        stringParams: calleeStringParams,
+        arrayParams: calleeArrayParams,
+        unsupportedParams: calleeUnsupportedParams,
+        enumVarTypes: calleeEnumTypes,
+        recordVarTypes: calleeRecordTypes,
+        recordVarSmtPrefix: calleeRecordPrefixes,
+        arrayElementTypes: calleeArrayElemTypes,
+        letCounter: callerTctx.letCounter ?? 0,
+        condCounter: callerTctx.condCounter ?? 0,
+        inContractPredicate: true,
+    };
+
+    const calleePres = calleeDef.contracts.filter(c => c.kind === "pre" && c.condition);
+    const z3Pres: any[] = [];
+    for (const pre of calleePres) {
+        const z3Pre = translateExpr(calleeTctx, pre.condition!, pre.id, calleeName);
+        calleeTctx.errors = [];
+        if (z3Pre === null || !isBoolSort(z3Pre)) {
+            callerTctx.letCounter = calleeTctx.letCounter;
+            return [];
+        }
+        z3Pres.push(z3Pre);
+    }
+
+    const preConj =
+        z3Pres.length === 0
+            ? null
+            : z3Pres.length === 1
+                ? z3Pres[0]
+                : ctx.And(...z3Pres);
+
+    let addedPost = false;
+    for (const post of calleePosts) {
+        const z3Post = translateExpr(calleeTctx, post.condition!, post.id, calleeName);
+        calleeTctx.errors = [];
+        if (z3Post !== null && isBoolSort(z3Post)) {
+            out.push(preConj !== null ? ctx.Implies(preConj, z3Post) : z3Post);
+            addedPost = true;
+        }
+    }
+
+    callerTctx.letCounter = calleeTctx.letCounter;
+    callerTctx.condCounter = calleeTctx.condCounter;
+    return addedPost ? out : [];
+}
+
 function emitRecordCallConstraints(
     tctx: TranslationContext,
     expr: Expression & { kind: "call" },
@@ -2075,15 +2444,29 @@ function emitRecordCallConstraints(
 ): any[] {
     if (expr.fn.kind !== "ident" || !tctx.module) return [];
     const calleeName = expr.fn.name;
+
+    // Builtin array_get(Array<Record>, idx) returning `recordDef`: copy from canonical
+    // element record instance and assume its RecordDef invariants locally.
+    if (calleeName === "array_get") {
+        const localInvs: any[] = [];
+        const rec = resolveArrayGetRecord(tctx, expr, localInvs);
+        if (!rec || rec.recDef.name !== recordDef.name) return [];
+        const copy = emitRecordCopyConstraints(
+            tctx,
+            rec.rootName,
+            rec.smtPrefix,
+            true,
+            recordDef,
+            targetPrefix,
+            seenRecords,
+        );
+        return [...localInvs, ...copy];
+    }
+
     const calleeDef = tctx.module.definitions.find(
         (d): d is FunctionDef => d.kind === "fn" && d.name === calleeName,
     );
-    if (
-        !calleeDef ||
-        !calleeDef.effects.includes("pure") ||
-        calleeDef.body.length === 0 ||
-        expr.args.length !== calleeDef.params.length
-    ) {
+    if (!calleeDef || expr.args.length !== calleeDef.params.length) {
         return [];
     }
     const resolvedCalleeRet = resolveParamType(calleeDef.returnType, tctx.module);
@@ -2092,9 +2475,24 @@ function emitRecordCallConstraints(
     }
 
     const depth = tctx.callDepth ?? 0;
-    if (depth >= MAX_CALL_DEPTH) return [];
     const visited = tctx.visitedFunctions ?? new Set<string>();
-    if (visited.has(calleeName)) return [];
+    const canInline =
+        calleeDef.effects.includes("pure") &&
+        calleeDef.body.length > 0 &&
+        depth < MAX_CALL_DEPTH &&
+        !visited.has(calleeName);
+
+    if (!canInline) {
+        return emitModularRecordCalleeConstraints(
+            tctx,
+            expr,
+            calleeDef,
+            recordDef,
+            targetPrefix,
+            contractId,
+            functionName,
+        );
+    }
 
     const savedVars = new Map(tctx.variables);
     const savedEnumTypes = tctx.enumVarTypes ? new Map(tctx.enumVarTypes) : undefined;
@@ -2278,7 +2676,17 @@ function emitRecordCallConstraints(
     tctx.callDepth = savedDepth;
     tctx.visitedFunctions = savedVisited;
 
-    if (bodyConstraints.length === 0) return [];
+    if (bodyConstraints.length === 0) {
+        return emitModularRecordCalleeConstraints(
+            tctx,
+            expr,
+            calleeDef,
+            recordDef,
+            targetPrefix,
+            contractId,
+            functionName,
+        );
+    }
     return [...callAux, ...bodyConstraints];
 }
 
@@ -3396,14 +3804,78 @@ function translateCall(
         return null;
     }
 
+    // Arity check
+    if (expr.args.length !== calleeDef.params.length) {
+        tctx.errors.push({ contractId, functionName, unsupportedNodeKind: `call:arity:${calleeName}` });
+        return null;
+    }
+
+    const tryModularFallback = (errLenBefore: number): any | null => {
+        if (tctx.inContractPredicate) return null;
+        const resolvedRet = resolveParamType(calleeDef.returnType, tctx.module);
+        if (!resolvedRet) return null;
+
+        const { ctx } = tctx;
+        const seq = tctx.letCounter ?? 0;
+        const freshName = `__call_${calleeName}_${seq}`;
+        let freshVar: any | null = null;
+        let freshEnumDef: EnumDef | undefined;
+        const typeBounds: any[] = [];
+
+        if (resolvedRet.kind === "basic") {
+            if (resolvedRet.name === "Int" || resolvedRet.name === "Int64") {
+                freshVar = ctx.Int.const(freshName);
+            } else if (resolvedRet.name === "Float") {
+                freshVar = ctx.Real.const(freshName);
+            } else if (resolvedRet.name === "Bool") {
+                freshVar = ctx.Bool.const(freshName);
+            }
+        } else if (resolvedRet.kind === "named") {
+            const enumDef = findEnumDef(tctx.module, resolvedRet.name);
+            if (isUnitEnumDef(enumDef)) {
+                freshVar = ctx.Int.const(freshName);
+                freshEnumDef = enumDef;
+                typeBounds.push(
+                    freshVar.ge(ctx.Int.val(0)),
+                    freshVar.lt(ctx.Int.val(enumDef.variants.length)),
+                );
+            }
+        }
+        if (freshVar === null) return null;
+
+        tctx.letCounter = seq + 1;
+        const postConstraints: any[] = [];
+        assertCalleePostconditions(
+            tctx,
+            expr,
+            freshVar,
+            freshEnumDef,
+            contractId,
+            functionName,
+            postConstraints,
+        );
+        if (postConstraints.length === 0) return null;
+
+        tctx.errors.length = errLenBefore;
+        if (!tctx.paramConstraints) tctx.paramConstraints = [];
+        tctx.paramConstraints.push(...typeBounds, ...postConstraints);
+        return freshVar;
+    };
+
+    const callErrStart = tctx.errors.length;
+
     // Must be pure
     if (!calleeDef.effects.includes("pure")) {
+        const modular = tryModularFallback(callErrStart);
+        if (modular !== null) return modular;
         tctx.errors.push({ contractId, functionName, unsupportedNodeKind: `call:not_pure:${calleeName}` });
         return null;
     }
 
     // Must have non-empty body
     if (calleeDef.body.length === 0) {
+        const modular = tryModularFallback(callErrStart);
+        if (modular !== null) return modular;
         tctx.errors.push({ contractId, functionName, unsupportedNodeKind: `call:empty_body:${calleeName}` });
         return null;
     }
@@ -3411,19 +3883,17 @@ function translateCall(
     // Recursion guard
     const depth = tctx.callDepth ?? 0;
     if (depth >= MAX_CALL_DEPTH) {
+        const modular = tryModularFallback(callErrStart);
+        if (modular !== null) return modular;
         tctx.errors.push({ contractId, functionName, unsupportedNodeKind: `call:max_depth:${calleeName}` });
         return null;
     }
 
     const visited = tctx.visitedFunctions ?? new Set<string>();
     if (visited.has(calleeName)) {
+        const modular = tryModularFallback(callErrStart);
+        if (modular !== null) return modular;
         tctx.errors.push({ contractId, functionName, unsupportedNodeKind: `call:recursive:${calleeName}` });
-        return null;
-    }
-
-    // Arity check
-    if (expr.args.length !== calleeDef.params.length) {
-        tctx.errors.push({ contractId, functionName, unsupportedNodeKind: `call:arity:${calleeName}` });
         return null;
     }
 
@@ -3456,22 +3926,16 @@ function translateCall(
 
         if (resolvedType?.kind === "basic" && resolvedType.name === "String") {
             nextStringParams.add(param.name);
-            if (arg.kind === "literal" && typeof arg.value === "string") {
-                nextVars.set(`__str_len_${param.name}`, tctx.ctx.Int.val(arg.value.length));
-            } else if (arg.kind === "ident" && savedVars.has(`__str_len_${arg.name}`)) {
-                nextVars.set(`__str_len_${param.name}`, savedVars.get(`__str_len_${arg.name}`));
-            }
+            const lenExpr = resolveKnownLengthExpr(tctx, arg, "string");
+            if (lenExpr !== null) nextVars.set(`__str_len_${param.name}`, lenExpr);
             continue;
         }
 
         if (resolvedType?.kind === "array") {
             nextArrayParams.add(param.name);
             nextArrayElemTypes.set(param.name, resolvedType.element);
-            if (arg.kind === "array") {
-                nextVars.set(`__arr_len_${param.name}`, tctx.ctx.Int.val(arg.elements.length));
-            } else if (arg.kind === "ident" && savedVars.has(`__arr_len_${arg.name}`)) {
-                nextVars.set(`__arr_len_${param.name}`, savedVars.get(`__arr_len_${arg.name}`));
-            }
+            const lenExpr = resolveKnownLengthExpr(tctx, arg, "array");
+            if (lenExpr !== null) nextVars.set(`__arr_len_${param.name}`, lenExpr);
             continue;
         }
 
@@ -3496,6 +3960,8 @@ function translateCall(
                     enumDefForParam.variants.length > 0 &&
                     enumDefForParam.variants.every(v => v.fields.length === 0));
             if (isScalarOrEnum) {
+                const modular = tryModularFallback(callErrStart);
+                if (modular !== null) return modular;
                 return null;
             }
             // Unsupported param type — leave uninterpreted; track RecordDef if known
@@ -3537,10 +4003,27 @@ function translateCall(
                             }
                         }
                     } else {
-                        const seq = tctx.letCounter ?? 0;
-                        tctx.letCounter = seq + 1;
-                        nextRecordPrefixes.set(param.name, `__arg_${param.name}_${seq}`);
-                        freshRecordParamsToAssume.push({ paramName: param.name, recDef });
+                        const arrRec = arg.kind === "call" ? resolveArrayGetRecord(tctx, arg) : null;
+                        if (arrRec && arrRec.recDef.name === recDef.name) {
+                            nextRecordPrefixes.set(param.name, arrRec.smtPrefix);
+                            const srcDot = `${arrRec.rootName}.`;
+                            const srcStr = `__str_len_${arrRec.rootName}.`;
+                            const srcArr = `__arr_len_${arrRec.rootName}.`;
+                            for (const [k, v] of tctx.variables) {
+                                if (k.startsWith(srcDot)) {
+                                    nextVars.set(`${param.name}.${k.slice(srcDot.length)}`, v);
+                                } else if (k.startsWith(srcStr)) {
+                                    nextVars.set(`__str_len_${param.name}.${k.slice(srcStr.length)}`, v);
+                                } else if (k.startsWith(srcArr)) {
+                                    nextVars.set(`__arr_len_${param.name}.${k.slice(srcArr.length)}`, v);
+                                }
+                            }
+                        } else {
+                            const seq = tctx.letCounter ?? 0;
+                            tctx.letCounter = seq + 1;
+                            nextRecordPrefixes.set(param.name, `__arg_${param.name}_${seq}`);
+                            freshRecordParamsToAssume.push({ paramName: param.name, recDef });
+                        }
                     }
                 }
             }
@@ -3591,6 +4074,11 @@ function translateCall(
     tctx.inContractPredicate = savedInContractPredicate;
     tctx.callDepth = savedDepth;
     tctx.visitedFunctions = savedVisited;
+
+    if (result === null) {
+        const modular = tryModularFallback(callErrStart);
+        if (modular !== null) return modular;
+    }
 
     return result;
 }

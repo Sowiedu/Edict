@@ -34,6 +34,9 @@ import {
     findRecordDef,
     findUniqueEnumForVariant,
     isBoolSort,
+    resolveArrayGetRecord,
+    resolveArrayGetRecordType,
+    resolveKnownLengthExpr,
     resolveParamType,
     translateExpr,
     translateExprList,
@@ -553,9 +556,70 @@ interface PreparedFunctionVerification {
 }
 
 /**
+ * Resolve the terminal field type of a field access chain on a known RecordDef
+ * or `array_get(Array<Record>, idx)` without mutating `tctx`.
+ */
+function resolveAccessFieldTypeReadOnly(
+    node: Expression & { kind: "access" },
+    tctx: TranslationContext,
+): { fieldType?: TypeExpr; arrayGetIdx?: Expression } | null {
+    const parts: string[] = [node.field];
+    let cur: Expression = node.target;
+    while (cur.kind === "access") {
+        parts.unshift(cur.field);
+        cur = cur.target;
+    }
+
+    let recDef: RecordDef | undefined;
+    let arrayGetIdx: Expression | undefined;
+    if (cur.kind === "ident") {
+        recDef = tctx.recordVarTypes?.get(cur.name);
+    } else if (cur.kind === "call") {
+        const arrRec = resolveArrayGetRecordType(tctx, cur);
+        if (arrRec) {
+            recDef = arrRec.recDef;
+            arrayGetIdx = cur.args[1];
+        }
+    }
+    if (!recDef) return null;
+
+    let fieldType: TypeExpr | undefined;
+    for (let i = 0; i < parts.length; i++) {
+        if (!recDef) return { fieldType: undefined, arrayGetIdx };
+        const fieldDef = recDef.fields.find(f => f.name === parts[i]);
+        if (!fieldDef) return { fieldType: undefined, arrayGetIdx };
+        fieldType = resolveParamType(fieldDef.type, tctx.module);
+        if (i < parts.length - 1) {
+            recDef = fieldType?.kind === "named" ? findRecordDef(tctx.module, fieldType.name) : undefined;
+        }
+    }
+    return { fieldType, arrayGetIdx };
+}
+
+function isModeledScalarOrUnitEnumType(
+    t: TypeExpr | undefined,
+    module: EdictModule | undefined,
+): boolean {
+    if (!t) return false;
+    if (t.kind === "basic") {
+        return t.name === "Int" || t.name === "Int64" || t.name === "Float" || t.name === "Bool";
+    }
+    if (t.kind === "named") {
+        const enumDef = findEnumDef(module, t.name);
+        return (
+            enumDef !== undefined &&
+            enumDef.variants.length > 0 &&
+            enumDef.variants.every(v => v.fields.length === 0)
+        );
+    }
+    return false;
+}
+
+/**
  * Find unsupported/string/array parameter names referenced in an expression.
- * `string_length(s)` on a known String param and `array_length(a)` on a known
- * Array param are supported and excluded.
+ * `string_length(s)` on a known String param/field, `array_length(a)` on a known
+ * Array param/field, and modeled scalar/enum field reads on `array_get(Array<Record>, i)`
+ * are supported and excluded.
  */
 function findReferencedUnsupportedParams(
     expr: Expression,
@@ -582,23 +646,31 @@ function findReferencedUnsupportedParams(
                 }
                 break;
             case "call":
-                if (
-                    node.fn.kind === "ident" &&
-                    node.fn.name === "string_length" &&
-                    node.args.length === 1 &&
-                    node.args[0]!.kind === "ident" &&
-                    strParams?.has(node.args[0]!.name)
-                ) {
-                    return;
+                if (node.fn.kind === "ident" && node.fn.name === "string_length" && node.args.length === 1) {
+                    const arg = node.args[0]!;
+                    if (arg.kind === "ident" && strParams?.has(arg.name)) {
+                        return;
+                    }
+                    if (arg.kind === "access") {
+                        const info = resolveAccessFieldTypeReadOnly(arg, tctx);
+                        if (info?.fieldType?.kind === "basic" && info.fieldType.name === "String") {
+                            if (info.arrayGetIdx) walk(info.arrayGetIdx);
+                            return;
+                        }
+                    }
                 }
-                if (
-                    node.fn.kind === "ident" &&
-                    node.fn.name === "array_length" &&
-                    node.args.length === 1 &&
-                    node.args[0]!.kind === "ident" &&
-                    arrParams?.has(node.args[0]!.name)
-                ) {
-                    return;
+                if (node.fn.kind === "ident" && node.fn.name === "array_length" && node.args.length === 1) {
+                    const arg = node.args[0]!;
+                    if (arg.kind === "ident" && arrParams?.has(arg.name)) {
+                        return;
+                    }
+                    if (arg.kind === "access") {
+                        const info = resolveAccessFieldTypeReadOnly(arg, tctx);
+                        if (info?.fieldType?.kind === "array") {
+                            if (info.arrayGetIdx) walk(info.arrayGetIdx);
+                            return;
+                        }
+                    }
                 }
                 walk(node.fn);
                 for (const arg of node.args) walk(arg);
@@ -627,9 +699,15 @@ function findReferencedUnsupportedParams(
             case "block":
                 for (const e of node.body) walk(e);
                 break;
-            case "access":
+            case "access": {
+                const info = resolveAccessFieldTypeReadOnly(node, tctx);
+                if (info && isModeledScalarOrUnitEnumType(info.fieldType, tctx.module)) {
+                    if (info.arrayGetIdx) walk(info.arrayGetIdx);
+                    break;
+                }
                 walk(node.target);
                 break;
+            }
             case "array":
             case "tuple_expr":
                 for (const e of node.elements) walk(e);
@@ -1344,10 +1422,13 @@ function prepareCallSiteChecks(
 
             if (resolvedType?.kind === "basic" && resolvedType.name === "String") {
                 calleeStringParams.add(calleeParam.name);
-                if (arg.kind === "literal" && typeof arg.value === "string") {
-                    calleeVars.set(`__str_len_${calleeParam.name}`, ctx.Int.val(arg.value.length));
-                } else if (arg.kind === "ident" && tctx.variables.has(`__str_len_${arg.name}`)) {
-                    calleeVars.set(`__str_len_${calleeParam.name}`, tctx.variables.get(`__str_len_${arg.name}`));
+                const lenBefore = tctx.paramConstraints?.length ?? 0;
+                const lenExpr = resolveKnownLengthExpr(tctx, arg, "string");
+                if (tctx.paramConstraints && tctx.paramConstraints.length > lenBefore) {
+                    z3PathConds.push(...tctx.paramConstraints.splice(lenBefore));
+                }
+                if (lenExpr !== null) {
+                    calleeVars.set(`__str_len_${calleeParam.name}`, lenExpr);
                 } else {
                     const refs = findReferencedUnsupportedParams(arg, tctx);
                     if (refs.length > 0) argUnsupportedSources.set(calleeParam.name, refs);
@@ -1358,10 +1439,13 @@ function prepareCallSiteChecks(
             if (resolvedType?.kind === "array") {
                 calleeArrayParams.add(calleeParam.name);
                 calleeArrayElemTypes.set(calleeParam.name, resolvedType.element);
-                if (arg.kind === "array") {
-                    calleeVars.set(`__arr_len_${calleeParam.name}`, ctx.Int.val(arg.elements.length));
-                } else if (arg.kind === "ident" && tctx.variables.has(`__arr_len_${arg.name}`)) {
-                    calleeVars.set(`__arr_len_${calleeParam.name}`, tctx.variables.get(`__arr_len_${arg.name}`));
+                const lenBefore = tctx.paramConstraints?.length ?? 0;
+                const lenExpr = resolveKnownLengthExpr(tctx, arg, "array");
+                if (tctx.paramConstraints && tctx.paramConstraints.length > lenBefore) {
+                    z3PathConds.push(...tctx.paramConstraints.splice(lenBefore));
+                }
+                if (lenExpr !== null) {
+                    calleeVars.set(`__arr_len_${calleeParam.name}`, lenExpr);
                 } else {
                     const refs = findReferencedUnsupportedParams(arg, tctx);
                     if (refs.length > 0) argUnsupportedSources.set(calleeParam.name, refs);
@@ -1424,10 +1508,33 @@ function prepareCallSiteChecks(
                                 }
                             }
                         } else {
-                            const seq = tctx.letCounter ?? 0;
-                            tctx.letCounter = seq + 1;
-                            calleeRecordPrefixes.set(calleeParam.name, `__csarg_${calleeParam.name}_${seq}`);
-                            freshCalleeRecordParamsToAssume.push({ paramName: calleeParam.name, recDef });
+                            const arrRec = arg.kind === "call"
+                                ? resolveArrayGetRecord(tctx, arg, z3PathConds)
+                                : null;
+                            if (arrRec && arrRec.recDef.name === recDef.name) {
+                                calleeRecordPrefixes.set(calleeParam.name, arrRec.smtPrefix);
+                                for (const f of recDef.fields) {
+                                    const srcKey = `${arrRec.rootName}.${f.name}`;
+                                    const dstKey = `${calleeParam.name}.${f.name}`;
+                                    if (tctx.variables.has(srcKey)) {
+                                        calleeVars.set(dstKey, tctx.variables.get(srcKey));
+                                        if (tctx.enumVarTypes?.has(srcKey)) {
+                                            calleeEnumTypes.set(dstKey, tctx.enumVarTypes.get(srcKey)!);
+                                        }
+                                    }
+                                    if (tctx.variables.has(`__str_len_${srcKey}`)) {
+                                        calleeVars.set(`__str_len_${dstKey}`, tctx.variables.get(`__str_len_${srcKey}`));
+                                    }
+                                    if (tctx.variables.has(`__arr_len_${srcKey}`)) {
+                                        calleeVars.set(`__arr_len_${dstKey}`, tctx.variables.get(`__arr_len_${srcKey}`));
+                                    }
+                                }
+                            } else {
+                                const seq = tctx.letCounter ?? 0;
+                                tctx.letCounter = seq + 1;
+                                calleeRecordPrefixes.set(calleeParam.name, `__csarg_${calleeParam.name}_${seq}`);
+                                freshCalleeRecordParamsToAssume.push({ paramName: calleeParam.name, recDef });
+                            }
                         }
                     }
                 }

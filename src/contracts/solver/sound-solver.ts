@@ -1632,6 +1632,148 @@ const MAX_ABS_LEAVES = 64;
 const MAX_ABS_STEPS = 512;
 
 /**
+ * Sound UNSAT-only bounded branch prover shared by all over-approximation passes.
+ * Returns `true` ONLY when every reachable branch is proven UNSAT via linear
+ * Fourier-Motzkin or interval contradiction within the leaf/step budget.
+ * Returns `false` on any feasible leaf or budget abort so callers fall through safely.
+ */
+function proveAllBranchesUnsat(
+    constraints: Expr[],
+    sorts: Map<string, Sort>,
+    maxLeaves: number = MAX_ABS_LEAVES,
+    maxSteps: number = MAX_ABS_STEPS,
+): boolean {
+    let absLeaves = 0;
+    let absSteps = 0;
+    let aborted = false;
+
+    const proveAllUnsat = (queue: Expr[], state: BranchState): boolean => {
+        if (aborted) return false;
+        absSteps++;
+        if (absSteps > maxSteps) {
+            aborted = true;
+            return false;
+        }
+
+        const pending: Expr[] = [];
+        const work = [...queue];
+        for (let wi = 0; wi < work.length; wi++) {
+            const c = work[wi]!;
+            if (c.tag === "bool_const") {
+                if (!c.value) return true;
+                continue;
+            }
+            if (c.tag === "bool_binop" && c.op === "and") {
+                for (const sub of c.args) work.push(sub);
+                continue;
+            }
+            if (c.tag === "bool_var" || (c.tag === "bool_not" && c.operand.tag === "bool_var")) {
+                if (addAtomToBranch(state, c, sorts) === "unsat") return true;
+                continue;
+            }
+            if (c.tag === "cmp" || c.tag === "eq") {
+                if (!findFirstIte(c)) {
+                    if (addAtomToBranch(state, c, sorts) === "unsat") return true;
+                    continue;
+                }
+                pending.push(c);
+                continue;
+            }
+            if (c.tag === "neq") {
+                if (!findFirstIte(c) && isNumericExpr(c.left) && isNumericExpr(c.right)) {
+                    const neqStatus = checkNumericNeq(state, c, sorts);
+                    if (neqStatus === "unsat") return true;
+                    if (neqStatus === "tautology") continue;
+                    pending.push(c);
+                    continue;
+                }
+                if (!findFirstIte(c)) {
+                    if (addAtomToBranch(state, c, sorts) === "unsat") return true;
+                    continue;
+                }
+                pending.push(c);
+                continue;
+            }
+            if (c.tag === "bool_binop" && c.op === "or") {
+                pending.push(c);
+                continue;
+            }
+            if (addAtomToBranch(state, c, sorts) === "unsat") return true;
+        }
+
+        if (pending.length === 0) {
+            absLeaves++;
+            if (absLeaves > maxLeaves) {
+                aborted = true;
+                return false;
+            }
+            const linIneqs: LinIneq[] = [...state.linBounds.values()].map(e => e.ineq);
+            const fm = runFourierMotzkin(linIneqs, sorts);
+            if (fm.status === "unsat") return true;
+            if (state.hasNonLinear && checkIntervalUnsat(state.atoms, fm.singleVarIneqs)) {
+                return true;
+            }
+            aborted = true;
+            return false;
+        }
+
+        let pickIdx = -1;
+        let pickKind: "ite" | "or" | "neq" = "neq";
+        let bestOrSize = Infinity;
+        for (let i = 0; i < pending.length; i++) {
+            const p = pending[i]!;
+            if ((p.tag === "cmp" || p.tag === "eq" || p.tag === "neq") && findFirstIte(p)) {
+                pickIdx = i;
+                pickKind = "ite";
+                break;
+            }
+            if (p.tag === "bool_binop" && p.op === "or" && p.args.length < bestOrSize) {
+                bestOrSize = p.args.length;
+                pickIdx = i;
+                pickKind = "or";
+            } else if (pickIdx === -1) {
+                pickIdx = i;
+                pickKind = "neq";
+            }
+        }
+
+        const chosen = pending[pickIdx]!;
+        const rest = pending.slice(0, pickIdx).concat(pending.slice(pickIdx + 1));
+
+        if (pickKind === "ite") {
+            const ite = findFirstIte(chosen)!;
+            const thenAtom = replaceFirstIte(chosen, ite, ite.thenExpr);
+            const elseAtom = replaceFirstIte(chosen, ite, ite.elseExpr);
+            if (!proveAllUnsat([toNNF(ite.cond, false), toNNF(thenAtom, false), ...rest], cloneBranchState(state))) {
+                return false;
+            }
+            return proveAllUnsat([toNNF(ite.cond, true), toNNF(elseAtom, false), ...rest], state);
+        }
+
+        if (pickKind === "or") {
+            const orExpr = chosen as Extract<Expr, { tag: "bool_binop" }>;
+            for (let i = 0; i < orExpr.args.length; i++) {
+                const nextState = i === orExpr.args.length - 1 ? state : cloneBranchState(state);
+                if (!proveAllUnsat([orExpr.args[i]!, ...rest], nextState)) return false;
+            }
+            return true;
+        }
+
+        const neqExpr = chosen as Extract<Expr, { tag: "neq" }>;
+        const recheck = checkNumericNeq(state, neqExpr, sorts);
+        if (recheck === "unsat") return true;
+        if (recheck === "tautology") return proveAllUnsat(rest, state);
+
+        if (!proveAllUnsat([{ tag: "cmp", op: "lt", left: neqExpr.left, right: neqExpr.right }, ...rest], cloneBranchState(state))) {
+            return false;
+        }
+        return proveAllUnsat([{ tag: "cmp", op: "gt", left: neqExpr.left, right: neqExpr.right }, ...rest], state);
+    };
+
+    return proveAllUnsat(constraints, createEmptyBranchState()) && !aborted;
+}
+
+/**
  * 100% SOUND over-approximation fast path for sums/combinations of bounded ITEs:
  * Replaces every maximal numeric ITE whose leaves are all finite constants with a
  * fresh variable constrained to `[minLeaf, maxLeaf]`.
@@ -1718,16 +1860,324 @@ function tryBoundedIteRangeUnsat(
     const abstracted = working.map(abstractExpr);
     if (iteVarMap.size === 0) return false;
 
-    let absLeaves = 0;
-    let absSteps = 0;
-    let aborted = false;
+    return proveAllBranchesUnsat([...absBounds, ...abstracted], absSorts);
+}
 
-    const proveAllUnsat = (queue: Expr[], state: BranchState): boolean => {
-        if (aborted) return false;
-        absSteps++;
-        if (absSteps > MAX_ABS_STEPS) {
+// =============================================================================
+// Variable-Partitioned Additive Separability for Sums of Coupled ITEs
+// =============================================================================
+
+const MAX_SEP_ADDENDS = 256;
+const MAX_SEP_COMP_VARS = 3;
+const MAX_SEP_COMP_ITES = 12;
+const MAX_SEP_COMP_LEAVES = 64;
+const MAX_SEP_COMP_STEPS = 512;
+const MAX_SEP_FM_INEQS = 128;
+
+function exprNumericSort(e: Expr): "Int" | "Real" {
+    switch (e.tag) {
+        case "real_const":
+        case "real_var":
+            return "Real";
+        case "binop":
+        case "unop":
+            return e.sort === "Real" ? "Real" : "Int";
+        case "ite":
+            return exprNumericSort(e.thenExpr) === "Real" || exprNumericSort(e.elseExpr) === "Real"
+                ? "Real"
+                : "Int";
+        default:
+            return "Int";
+    }
+}
+
+function isConstNumericExpr(e: Expr): boolean {
+    const l = toLinear(e);
+    return l !== null && l.coeffs.size === 0;
+}
+
+function negateNumericExpr(e: Expr): Expr {
+    if (e.tag === "int_const") return { tag: "int_const", value: -e.value };
+    if (e.tag === "real_const") return { tag: "real_const", value: -e.value };
+    if (e.tag === "unop" && e.op === "neg") return e.operand;
+    return { tag: "unop", op: "neg", operand: e, sort: exprNumericSort(e) };
+}
+
+function countItes(e: Expr): number {
+    switch (e.tag) {
+        case "ite":
+            return 1 + countItes(e.cond) + countItes(e.thenExpr) + countItes(e.elseExpr);
+        case "binop":
+            return countItes(e.left) + countItes(e.right);
+        case "unop":
+            return countItes(e.operand);
+        case "cmp":
+        case "eq":
+        case "neq":
+            return countItes(e.left) + countItes(e.right);
+        case "bool_not":
+            return countItes(e.operand);
+        case "bool_binop": {
+            let n = 0;
+            for (const a of e.args) n += countItes(a);
+            return n;
+        }
+        default:
+            return 0;
+    }
+}
+
+function isAdditiveNode(e: Expr): boolean {
+    return (
+        (e.tag === "binop" && (e.op === "add" || e.op === "sub")) ||
+        (e.tag === "unop" && e.op === "neg")
+    );
+}
+
+/**
+ * Flatten an additive numeric expression across `+`, binary `-`, unary `-`,
+ * and constant scalar distribution `c * (a + b)` into a list of signed addends.
+ * Returns `false` if the addend count exceeds `maxAddends`.
+ */
+function flattenAdditive(
+    e: Expr,
+    sign: 1 | -1,
+    out: Expr[],
+    maxAddends: number = MAX_SEP_ADDENDS,
+): boolean {
+    if (out.length > maxAddends) return false;
+    if (e.tag === "binop" && e.op === "add") {
+        return flattenAdditive(e.left, sign, out, maxAddends) && flattenAdditive(e.right, sign, out, maxAddends);
+    }
+    if (e.tag === "binop" && e.op === "sub") {
+        return flattenAdditive(e.left, sign, out, maxAddends)
+            && flattenAdditive(e.right, (sign === 1 ? -1 : 1), out, maxAddends);
+    }
+    if (e.tag === "unop" && e.op === "neg") {
+        return flattenAdditive(e.operand, (sign === 1 ? -1 : 1), out, maxAddends);
+    }
+    if (e.tag === "binop" && e.op === "mul") {
+        let constFactor: Expr | null = null;
+        let inner: Expr | null = null;
+        if (isConstNumericExpr(e.left) && isAdditiveNode(e.right)) {
+            constFactor = e.left;
+            inner = e.right;
+        } else if (isConstNumericExpr(e.right) && isAdditiveNode(e.left)) {
+            constFactor = e.right;
+            inner = e.left;
+        }
+        if (constFactor && inner) {
+            const innerAddends: Expr[] = [];
+            if (!flattenAdditive(inner, 1, innerAddends, maxAddends - out.length)) {
+                return false;
+            }
+            const signedConst = sign === 1 ? constFactor : negateNumericExpr(constFactor);
+            for (const term of innerAddends) {
+                const sort: Sort = exprNumericSort(signedConst) === "Real" || exprNumericSort(term) === "Real"
+                    ? "Real"
+                    : "Int";
+                out.push({ tag: "binop", op: "mul", left: signedConst, right: term, sort });
+                if (out.length > maxAddends) return false;
+            }
+            return true;
+        }
+    }
+    out.push(sign === 1 ? e : negateNumericExpr(e));
+    return out.length <= maxAddends;
+}
+
+function buildAdditiveSum(terms: Expr[]): Expr {
+    if (terms.length === 0) return INT_ZERO_EXPR;
+    let acc = terms[0]!;
+    for (let i = 1; i < terms.length; i++) {
+        const next = terms[i]!;
+        const sort: Sort = exprNumericSort(acc) === "Real" || exprNumericSort(next) === "Real"
+            ? "Real"
+            : "Int";
+        acc = { tag: "binop", op: "add", left: acc, right: next, sort };
+    }
+    return acc;
+}
+
+/**
+ * Project a linear polytope + defining equality `targetVar == lin` onto
+ * `targetVar` by Fourier-Motzkin elimination of all other variables.
+ * Returns sound rational bounds `{ min, max }` (`null` on an unbounded/aborted side).
+ */
+function boundLinearInPolytope(
+    lin: LinExpr,
+    branchIneqs: LinIneq[],
+    baseSorts: Map<string, Sort>,
+    allInt: boolean,
+): { min: Rat | null; max: Rat | null } {
+    const targetVar = "__sep_proj_v";
+    const localSorts = new Map(baseSorts);
+    localSorts.set(targetVar, allInt ? "Int" : "Real");
+
+    // targetVar - lin <= 0  and  lin - targetVar <= 0
+    const diffPos = linAdd(linVar(targetVar), lin, -1);
+    const diffNeg = linAdd(lin, linVar(targetVar), -1);
+    const initial: LinIneq[] = [
+        ...branchIneqs,
+        { coeffs: diffPos.coeffs, bound: ratNeg(diffPos.constant), strict: false },
+        { coeffs: diffNeg.coeffs, bound: ratNeg(diffNeg.constant), strict: false },
+    ];
+
+    const initMap = new Map<string, { ineq: LinIneq; negKey: string }>();
+    for (const iq of initial) {
+        if (isContradiction(iq)) return { min: null, max: null };
+        if (iq.coeffs.size === 0) continue;
+        const norm = normalizeLinIneq(iq, localSorts);
+        if (insertNormalizedIneq(initMap, norm) === "unsat") {
+            return { min: null, max: null };
+        }
+    }
+
+    let current = [...initMap.values()].map(e => e.ineq);
+
+    while (true) {
+        const varCounts = new Map<string, { pos: number; neg: number }>();
+        for (const iq of current) {
+            for (const [v, c] of iq.coeffs) {
+                if (v === targetVar) continue;
+                const cnt = varCounts.get(v) ?? { pos: 0, neg: 0 };
+                if (c.n > 0n) cnt.pos++;
+                else cnt.neg++;
+                varCounts.set(v, cnt);
+            }
+        }
+        if (varCounts.size === 0) break;
+
+        let bestVar = "";
+        let bestCost = Infinity;
+        for (const [v, cnt] of varCounts) {
+            const cost = cnt.pos * cnt.neg;
+            if (bestVar === "" || cost < bestCost) {
+                bestVar = v;
+                bestCost = cost;
+            }
+        }
+
+        const pos: LinIneq[] = [];
+        const neg: LinIneq[] = [];
+        const nextMap = new Map<string, { ineq: LinIneq; negKey: string }>();
+
+        for (const iq of current) {
+            const c = iq.coeffs.get(bestVar);
+            if (!c) {
+                const norm = normalizeLinIneq(iq, localSorts);
+                if (insertNormalizedIneq(nextMap, norm) === "unsat") {
+                    return { min: null, max: null };
+                }
+            } else if (c.n > 0n) {
+                pos.push(iq);
+            } else {
+                neg.push(iq);
+            }
+        }
+
+        for (const p of pos) {
+            const cp = p.coeffs.get(bestVar)!;
+            for (const n of neg) {
+                const cn = ratNeg(n.coeffs.get(bestVar)!);
+                const coeffs = new Map<string, Rat>();
+                for (const [v, c] of p.coeffs) {
+                    if (v === bestVar) continue;
+                    coeffs.set(v, ratMul(c, cn));
+                }
+                for (const [v, c] of n.coeffs) {
+                    if (v === bestVar) continue;
+                    const prev = coeffs.get(v) ?? RAT_ZERO;
+                    const sum = ratAdd(prev, ratMul(c, cp));
+                    if (sum.n === 0n) coeffs.delete(v);
+                    else coeffs.set(v, sum);
+                }
+                const bound = ratAdd(ratMul(p.bound, cn), ratMul(n.bound, cp));
+                const strict = p.strict || n.strict;
+                const combined: LinIneq = { coeffs, bound, strict };
+                if (isContradiction(combined)) return { min: null, max: null };
+                if (coeffs.size === 0) continue;
+                const norm = normalizeLinIneq(combined, localSorts);
+                if (insertNormalizedIneq(nextMap, norm) === "unsat") {
+                    return { min: null, max: null };
+                }
+                if (nextMap.size > MAX_SEP_FM_INEQS) {
+                    return { min: null, max: null };
+                }
+            }
+        }
+
+        current = [...nextMap.values()].map(e => e.ineq);
+    }
+
+    let min: Rat | null = null;
+    let max: Rat | null = null;
+    for (const iq of current) {
+        if (iq.coeffs.size !== 1) continue;
+        const c = iq.coeffs.get(targetVar);
+        if (!c) continue;
+        const rhs = ratDiv(iq.bound, c);
+        if (c.n > 0n) {
+            const hi = allInt
+                ? mkRat(iq.strict ? (rhs.d === 1n ? rhs.n - 1n : ratFloor(rhs)) : ratFloor(rhs))
+                : rhs;
+            if (max === null || ratCmp(hi, max) < 0) max = hi;
+        } else {
+            const lo = allInt
+                ? mkRat(iq.strict ? (rhs.d === 1n ? rhs.n + 1n : ratCeil(rhs)) : ratCeil(rhs))
+                : rhs;
+            if (min === null || ratCmp(lo, min) > 0) min = lo;
+        }
+    }
+
+    return { min, max };
+}
+
+type ComponentBoundsResult =
+    | { unsat: true }
+    | { unsat: false; min: Rat | null; max: Rat | null; allInt: boolean }
+    | null;
+
+/**
+ * Compute sound lower/upper bounds `[min, max]` for a small variable-isolated
+ * component expression `compExpr` subject to background constraints `bgConstraints`
+ * over the same variables.
+ *
+ * Only excludes branches mathematically proven UNSAT via linear FM or interval
+ * contradiction, guaranteeing `[min, max]` is a 100% sound over-approximation.
+ */
+function computeComponentBounds(
+    compExpr: Expr,
+    bgConstraints: Expr[],
+    sorts: Map<string, Sort>,
+): ComponentBoundsResult {
+    const allInt = exprNumericSort(compExpr) === "Int";
+    let leaves = 0;
+    let steps = 0;
+    let aborted = false;
+    let hasLeaf = false;
+    let min: Rat | null = null;
+    let max: Rat | null = null;
+
+    const mergeLeafBounds = (leafMin: Rat | null, leafMax: Rat | null) => {
+        if (!hasLeaf) {
+            min = leafMin;
+            max = leafMax;
+            hasLeaf = true;
+            return;
+        }
+        if (min === null || leafMin === null) min = null;
+        else if (ratCmp(leafMin, min) < 0) min = leafMin;
+        if (max === null || leafMax === null) max = null;
+        else if (ratCmp(leafMax, max) > 0) max = leafMax;
+    };
+
+    const exploreComp = (curExpr: Expr, queue: Expr[], state: BranchState): void => {
+        if (aborted) return;
+        steps++;
+        if (steps > MAX_SEP_COMP_STEPS) {
             aborted = true;
-            return false;
+            return;
         }
 
         const pending: Expr[] = [];
@@ -1735,7 +2185,7 @@ function tryBoundedIteRangeUnsat(
         for (let wi = 0; wi < work.length; wi++) {
             const c = work[wi]!;
             if (c.tag === "bool_const") {
-                if (!c.value) return true;
+                if (!c.value) return;
                 continue;
             }
             if (c.tag === "bool_binop" && c.op === "and") {
@@ -1743,12 +2193,12 @@ function tryBoundedIteRangeUnsat(
                 continue;
             }
             if (c.tag === "bool_var" || (c.tag === "bool_not" && c.operand.tag === "bool_var")) {
-                if (addAtomToBranch(state, c, absSorts) === "unsat") return true;
+                if (addAtomToBranch(state, c, sorts) === "unsat") return;
                 continue;
             }
             if (c.tag === "cmp" || c.tag === "eq") {
                 if (!findFirstIte(c)) {
-                    if (addAtomToBranch(state, c, absSorts) === "unsat") return true;
+                    if (addAtomToBranch(state, c, sorts) === "unsat") return;
                     continue;
                 }
                 pending.push(c);
@@ -1756,14 +2206,14 @@ function tryBoundedIteRangeUnsat(
             }
             if (c.tag === "neq") {
                 if (!findFirstIte(c) && isNumericExpr(c.left) && isNumericExpr(c.right)) {
-                    const neqStatus = checkNumericNeq(state, c, absSorts);
-                    if (neqStatus === "unsat") return true;
+                    const neqStatus = checkNumericNeq(state, c, sorts);
+                    if (neqStatus === "unsat") return;
                     if (neqStatus === "tautology") continue;
                     pending.push(c);
                     continue;
                 }
                 if (!findFirstIte(c)) {
-                    if (addAtomToBranch(state, c, absSorts) === "unsat") return true;
+                    if (addAtomToBranch(state, c, sorts) === "unsat") return;
                     continue;
                 }
                 pending.push(c);
@@ -1773,23 +2223,55 @@ function tryBoundedIteRangeUnsat(
                 pending.push(c);
                 continue;
             }
-            if (addAtomToBranch(state, c, absSorts) === "unsat") return true;
+            if (addAtomToBranch(state, c, sorts) === "unsat") return;
+        }
+
+        // Split ITEs inside the component expression first
+        const exprIte = findFirstIte(curExpr);
+        if (exprIte) {
+            const thenExpr = replaceFirstIte(curExpr, exprIte, exprIte.thenExpr);
+            const elseExpr = replaceFirstIte(curExpr, exprIte, exprIte.elseExpr);
+            exploreComp(thenExpr, [toNNF(exprIte.cond, false), ...pending], cloneBranchState(state));
+            if (aborted) return;
+            exploreComp(elseExpr, [toNNF(exprIte.cond, true), ...pending], state);
+            return;
+        }
+
+        // Early pruning: if curExpr is a constant already inside [min, max],
+        // remaining branch splits cannot widen the bounds regardless of feasibility.
+        const linCheck = toLinear(curExpr);
+        if (
+            hasLeaf &&
+            linCheck &&
+            linCheck.coeffs.size === 0 &&
+            (min === null || ratCmp(linCheck.constant, min) >= 0) &&
+            (max === null || ratCmp(linCheck.constant, max) <= 0)
+        ) {
+            return;
         }
 
         if (pending.length === 0) {
-            absLeaves++;
-            if (absLeaves > MAX_ABS_LEAVES) {
+            leaves++;
+            if (leaves > MAX_SEP_COMP_LEAVES) {
                 aborted = true;
-                return false;
+                return;
             }
             const linIneqs: LinIneq[] = [...state.linBounds.values()].map(e => e.ineq);
-            const fm = runFourierMotzkin(linIneqs, absSorts);
-            if (fm.status === "unsat") return true;
-            if (state.hasNonLinear && checkIntervalUnsat(state.atoms, fm.singleVarIneqs)) {
-                return true;
+            const fm = runFourierMotzkin(linIneqs, sorts);
+            if (fm.status === "unsat") return;
+            if (state.hasNonLinear && checkIntervalUnsat(state.atoms, fm.singleVarIneqs)) return;
+
+            if (!linCheck) {
+                aborted = true;
+                return;
             }
-            aborted = true;
-            return false;
+            if (linCheck.coeffs.size === 0) {
+                mergeLeafBounds(linCheck.constant, linCheck.constant);
+            } else {
+                const proj = boundLinearInPolytope(linCheck, linIneqs, sorts, allInt);
+                mergeLeafBounds(proj.min, proj.max);
+            }
+            return;
         }
 
         let pickIdx = -1;
@@ -1819,33 +2301,430 @@ function tryBoundedIteRangeUnsat(
             const ite = findFirstIte(chosen)!;
             const thenAtom = replaceFirstIte(chosen, ite, ite.thenExpr);
             const elseAtom = replaceFirstIte(chosen, ite, ite.elseExpr);
-            if (!proveAllUnsat([toNNF(ite.cond, false), toNNF(thenAtom, false), ...rest], cloneBranchState(state))) {
-                return false;
-            }
-            return proveAllUnsat([toNNF(ite.cond, true), toNNF(elseAtom, false), ...rest], state);
+            exploreComp(curExpr, [toNNF(ite.cond, false), toNNF(thenAtom, false), ...rest], cloneBranchState(state));
+            if (aborted) return;
+            exploreComp(curExpr, [toNNF(ite.cond, true), toNNF(elseAtom, false), ...rest], state);
+            return;
         }
 
         if (pickKind === "or") {
             const orExpr = chosen as Extract<Expr, { tag: "bool_binop" }>;
             for (let i = 0; i < orExpr.args.length; i++) {
                 const nextState = i === orExpr.args.length - 1 ? state : cloneBranchState(state);
-                if (!proveAllUnsat([orExpr.args[i]!, ...rest], nextState)) return false;
+                exploreComp(curExpr, [orExpr.args[i]!, ...rest], nextState);
+                if (aborted) return;
             }
-            return true;
+            return;
         }
 
         const neqExpr = chosen as Extract<Expr, { tag: "neq" }>;
-        const recheck = checkNumericNeq(state, neqExpr, absSorts);
-        if (recheck === "unsat") return true;
-        if (recheck === "tautology") return proveAllUnsat(rest, state);
-
-        if (!proveAllUnsat([{ tag: "cmp", op: "lt", left: neqExpr.left, right: neqExpr.right }, ...rest], cloneBranchState(state))) {
-            return false;
+        const recheck = checkNumericNeq(state, neqExpr, sorts);
+        if (recheck === "unsat") return;
+        if (recheck === "tautology") {
+            exploreComp(curExpr, rest, state);
+            return;
         }
-        return proveAllUnsat([{ tag: "cmp", op: "gt", left: neqExpr.left, right: neqExpr.right }, ...rest], state);
+        exploreComp(curExpr, [{ tag: "cmp", op: "lt", left: neqExpr.left, right: neqExpr.right }, ...rest], cloneBranchState(state));
+        if (aborted) return;
+        exploreComp(curExpr, [{ tag: "cmp", op: "gt", left: neqExpr.left, right: neqExpr.right }, ...rest], state);
     };
 
-    return proveAllUnsat([...absBounds, ...abstracted], createEmptyBranchState()) && !aborted;
+    exploreComp(compExpr, bgConstraints, createEmptyBranchState());
+    if (aborted) return null;
+    if (!hasLeaf) return { unsat: true };
+    return { unsat: false, min, max, allInt };
+}
+
+/**
+ * 100% SOUND over-approximation fast path for variable-partitioned separable sums of ITEs:
+ *
+ * When a constraint contains an additive sum of terms across independent variable groups
+ * (e.g. `count_a(p1..p7) + count_b(p1..p7) + count_c(p1..p7) <= 7` where each variable `p_i`
+ * has 3 mutually-exclusive ITEs), partitions the addends into connected components by shared
+ * free variables (via union-find), computes exact sound local bounds `[min_k, max_k]` for each
+ * small component (incorporating any top-level parameter bounds over that component's variables),
+ * replaces each component sum with a bounded fresh variable `s_k`, and checks UNSAT linearly.
+ *
+ * Returns `true` ONLY when proven UNSAT. Returns `false` otherwise so the exact solver runs.
+ */
+function trySeparableIteSumUnsat(
+    working: Expr[],
+    baseSorts: Map<string, Sort>,
+): boolean {
+    // Collect small-variable top-level background constraints (e.g. 0 <= p_i < 4)
+    const topConjuncts: { expr: Expr; vars: Set<string> }[] = [];
+    const stack = [...working].reverse();
+    while (stack.length > 0) {
+        const item = stack.pop()!;
+        if (item.tag === "bool_binop" && item.op === "and") {
+            for (let i = item.args.length - 1; i >= 0; i--) stack.push(item.args[i]!);
+        } else if (item.tag !== "bool_const") {
+            const vars = new Set(collectVariables(item).keys());
+            if (vars.size > 0 && vars.size <= MAX_SEP_COMP_VARS) {
+                topConjuncts.push({ expr: item, vars });
+            }
+        }
+    }
+
+    const sepSorts = new Map(baseSorts);
+    const compVarCache = new Map<string, Expr>();
+    const sepBounds: Expr[] = [];
+    let sepCounter = 0;
+    let provenUnsat = false;
+
+    const getBgForVars = (compVars: Set<string>): Expr[] => {
+        const out: Expr[] = [];
+        for (const tc of topConjuncts) {
+            let subset = true;
+            for (const v of tc.vars) {
+                if (!compVars.has(v)) { subset = false; break; }
+            }
+            if (subset) out.push(tc.expr);
+        }
+        return out;
+    };
+
+    const abstractSeparableSum = (expr: Expr): Expr | null => {
+        if (provenUnsat) return null;
+        const addends: Expr[] = [];
+        if (!flattenAdditive(expr, 1, addends) || addends.length < 2) return null;
+
+        const constAddends: Expr[] = [];
+        const varAddends: { term: Expr; vars: string[] }[] = [];
+        for (const term of addends) {
+            const vars = [...collectVariables(term).keys()];
+            if (vars.length === 0) constAddends.push(term);
+            else varAddends.push({ term, vars });
+        }
+        if (varAddends.length < 2) return null;
+
+        // Union-find over free variable names
+        const parent = new Map<string, string>();
+        const find = (x: string): string => {
+            let cur = x;
+            while (parent.get(cur) !== cur) {
+                const p = parent.get(cur)!;
+                parent.set(cur, parent.get(p)!);
+                cur = p;
+            }
+            return cur;
+        };
+        const union = (a: string, b: string) => {
+            const ra = find(a);
+            const rb = find(b);
+            if (ra !== rb) parent.set(ra, rb);
+        };
+
+        for (const va of varAddends) {
+            const first = va.vars[0]!;
+            if (!parent.has(first)) parent.set(first, first);
+            for (let i = 1; i < va.vars.length; i++) {
+                const v = va.vars[i]!;
+                if (!parent.has(v)) parent.set(v, v);
+                union(first, v);
+            }
+        }
+
+        const compMap = new Map<string, { terms: Expr[]; vars: Set<string>; iteCount: number }>();
+        let totalItes = 0;
+        let maxCompItes = 0;
+
+        for (const va of varAddends) {
+            const root = find(va.vars[0]!);
+            let comp = compMap.get(root);
+            if (!comp) {
+                comp = { terms: [], vars: new Set(), iteCount: 0 };
+                compMap.set(root, comp);
+            }
+            comp.terms.push(va.term);
+            for (const v of va.vars) comp.vars.add(v);
+            const cItes = countItes(va.term);
+            comp.iteCount += cItes;
+            totalItes += cItes;
+            if (comp.iteCount > maxCompItes) maxCompItes = comp.iteCount;
+        }
+
+        // Trigger only when >= 2 independent variable components and coupled/many ITEs
+        if (compMap.size < 2 || totalItes === 0 || (maxCompItes < 2 && totalItes <= 4)) {
+            return null;
+        }
+
+        let abstractedAny = false;
+        const rebuiltTerms: Expr[] = [...constAddends];
+
+        for (const comp of compMap.values()) {
+            if (
+                comp.iteCount === 0 ||
+                comp.vars.size > MAX_SEP_COMP_VARS ||
+                comp.iteCount > MAX_SEP_COMP_ITES
+            ) {
+                rebuiltTerms.push(...comp.terms);
+                continue;
+            }
+
+            const key = comp.terms.map(exprKey).sort().join(" + ");
+            const cached = compVarCache.get(key);
+            if (cached) {
+                rebuiltTerms.push(cached);
+                abstractedAny = true;
+                continue;
+            }
+
+            const compExpr = buildAdditiveSum(comp.terms);
+            const bg = getBgForVars(comp.vars);
+            const bounds = computeComponentBounds(compExpr, bg, baseSorts);
+            if (bounds && bounds.unsat) {
+                provenUnsat = true;
+                return null;
+            }
+            if (bounds && (bounds.min !== null || bounds.max !== null)) {
+                const sName = `__sep_${sepCounter++}`;
+                const sSort: Sort = bounds.allInt ? "Int" : "Real";
+                const sVar: Expr = sSort === "Int"
+                    ? { tag: "int_var", name: sName }
+                    : { tag: "real_var", name: sName };
+                const loBound = bounds.min !== null ? mkRatBoundExpr(sVar, bounds.min, "ge") : null;
+                const hiBound = bounds.max !== null ? mkRatBoundExpr(sVar, bounds.max, "le") : null;
+                if (loBound || hiBound) {
+                    sepSorts.set(sName, sSort);
+                    if (loBound) sepBounds.push(loBound);
+                    if (hiBound) sepBounds.push(hiBound);
+                    compVarCache.set(key, sVar);
+                    rebuiltTerms.push(sVar);
+                    abstractedAny = true;
+                    continue;
+                }
+            }
+
+            rebuiltTerms.push(...comp.terms);
+        }
+
+        if (!abstractedAny) return null;
+        return buildAdditiveSum(rebuiltTerms);
+    };
+
+    const rewriteExpr = (e: Expr): Expr => {
+        if (provenUnsat) return e;
+        switch (e.tag) {
+            case "cmp":
+            case "eq":
+            case "neq": {
+                if (
+                    isNumericExpr(e.left) &&
+                    isNumericExpr(e.right) &&
+                    countItes(e.left) + countItes(e.right) > 0
+                ) {
+                    const diffSort: Sort = exprNumericSort(e.left) === "Real" || exprNumericSort(e.right) === "Real"
+                        ? "Real"
+                        : "Int";
+                    const diff: Expr = { tag: "binop", op: "sub", left: e.left, right: e.right, sort: diffSort };
+                    const absDiff = abstractSeparableSum(diff);
+                    if (absDiff) {
+                        const zero: Expr = diffSort === "Real"
+                            ? { tag: "real_const", value: 0 }
+                            : INT_ZERO_EXPR;
+                        return { ...e, left: absDiff, right: zero };
+                    }
+                }
+                const left = rewriteExpr(e.left);
+                const right = rewriteExpr(e.right);
+                return left === e.left && right === e.right ? e : { ...e, left, right };
+            }
+            case "binop": {
+                if (e.op === "add" || e.op === "sub") {
+                    const abs = abstractSeparableSum(e);
+                    if (abs) return abs;
+                }
+                const left = rewriteExpr(e.left);
+                const right = rewriteExpr(e.right);
+                return left === e.left && right === e.right ? e : { ...e, left, right };
+            }
+            case "unop": {
+                const abs = abstractSeparableSum(e);
+                if (abs) return abs;
+                const operand = rewriteExpr(e.operand);
+                return operand === e.operand ? e : { ...e, operand };
+            }
+            case "bool_not": {
+                const operand = rewriteExpr(e.operand);
+                return operand === e.operand ? e : { ...e, operand };
+            }
+            case "bool_binop": {
+                let changed = false;
+                const args = e.args.map(a => {
+                    const na = rewriteExpr(a);
+                    if (na !== a) changed = true;
+                    return na;
+                });
+                return changed ? { ...e, args } : e;
+            }
+            case "ite": {
+                const cond = rewriteExpr(e.cond);
+                const thenExpr = rewriteExpr(e.thenExpr);
+                const elseExpr = rewriteExpr(e.elseExpr);
+                return cond === e.cond && thenExpr === e.thenExpr && elseExpr === e.elseExpr
+                    ? e
+                    : { ...e, cond, thenExpr, elseExpr };
+            }
+            default:
+                return e;
+        }
+    };
+
+    const abstracted = working.map(rewriteExpr);
+    if (provenUnsat) return true;
+    if (compVarCache.size === 0) return false;
+
+    const combined = [...sepBounds, ...abstracted];
+    if (proveAllBranchesUnsat(combined, sepSorts)) return true;
+    return tryBoundedIteRangeUnsat(combined, sepSorts);
+}
+
+// =============================================================================
+// Sound Nonlinear Arithmetic Over-Approximation (div / mod / nonlinear mul)
+// =============================================================================
+
+const MAX_NL_ABS_LEAVES = 128;
+const MAX_NL_ABS_STEPS = 1024;
+
+function isConstNonZeroIntDivisor(e: Expr): boolean {
+    const l = toLinear(e);
+    return (
+        l !== null &&
+        l.coeffs.size === 0 &&
+        l.constant.d === 1n &&
+        l.constant.n !== 0n &&
+        l.constant.n >= MIN_SAFE_BIG &&
+        l.constant.n <= MAX_SAFE_BIG
+    );
+}
+
+function isConstNonZeroRealDivisor(e: Expr): boolean {
+    const l = toLinear(e);
+    return l !== null && l.coeffs.size === 0 && l.constant.n !== 0n;
+}
+
+/**
+ * 100% SOUND over-approximation fast path for nonlinear arithmetic (`/` with
+ * variable divisor, `%`, or nonlinear `*`):
+ *
+ * Replaces each nonlinear arithmetic sub-term with a fresh unconstrained Int/Real
+ * variable while preserving structural sharing (identical sub-terms map to the
+ * SAME fresh variable via `exprKey`).
+ *
+ * Proves contracts like `clamp((a * 100 + half) / denom, 0, 100) => 0 <= result <= 100`
+ * in < 1ms without Z3. Returns `true` ONLY when the abstracted system is UNSAT
+ * (which mathematically guarantees the original system is UNSAT). Returns `false`
+ * on any feasible/unknown result so the exact/interval/concrete solver runs.
+ */
+function tryNonlinearOverApproxUnsat(
+    working: Expr[],
+    baseSorts: Map<string, Sort>,
+): boolean {
+    const absSorts = new Map(baseSorts);
+    const nlVarMap = new Map<string, Expr>();
+    let nlCounter = 0;
+
+    const getOrCreateNlVar = (rebuilt: Extract<Expr, { tag: "binop" }>): Expr => {
+        const sort: Sort = rebuilt.sort === "Real" ? "Real" : "Int";
+        const key = `${sort}:${exprKey(rebuilt)}`;
+        const existing = nlVarMap.get(key);
+        if (existing) return existing;
+        const name = `__nl_${nlCounter++}`;
+        absSorts.set(name, sort);
+        const v: Expr = sort === "Real"
+            ? { tag: "real_var", name }
+            : { tag: "int_var", name };
+        nlVarMap.set(key, v);
+        return v;
+    };
+
+    const abstractPass = (e: Expr, abstractAllIntDiv: boolean): Expr => {
+        switch (e.tag) {
+            case "binop": {
+                const left = abstractPass(e.left, abstractAllIntDiv);
+                const right = abstractPass(e.right, abstractAllIntDiv);
+                const rebuilt: Extract<Expr, { tag: "binop" }> =
+                    left === e.left && right === e.right ? e : { ...e, left, right };
+
+                if (rebuilt.op === "mod") {
+                    return getOrCreateNlVar(rebuilt);
+                }
+                if (rebuilt.op === "div") {
+                    if (rebuilt.sort === "Real") {
+                        if (!isConstNonZeroRealDivisor(rebuilt.right)) {
+                            return getOrCreateNlVar(rebuilt);
+                        }
+                        return rebuilt;
+                    }
+                    // Int division: keep constant-divisor total Int div for exact linearization on pass 1
+                    if (!abstractAllIntDiv && isConstNonZeroIntDivisor(rebuilt.right) && isTotalIntExpr(rebuilt.left)) {
+                        return rebuilt;
+                    }
+                    return getOrCreateNlVar(rebuilt);
+                }
+                if (rebuilt.op === "mul") {
+                    if (!isConstNumericExpr(rebuilt.left) && !isConstNumericExpr(rebuilt.right)) {
+                        return getOrCreateNlVar(rebuilt);
+                    }
+                    return rebuilt;
+                }
+                return rebuilt;
+            }
+            case "unop": {
+                const operand = abstractPass(e.operand, abstractAllIntDiv);
+                return operand === e.operand ? e : { ...e, operand };
+            }
+            case "cmp":
+            case "eq":
+            case "neq": {
+                const left = abstractPass(e.left, abstractAllIntDiv);
+                const right = abstractPass(e.right, abstractAllIntDiv);
+                return left === e.left && right === e.right ? e : { ...e, left, right };
+            }
+            case "bool_not": {
+                const operand = abstractPass(e.operand, abstractAllIntDiv);
+                return operand === e.operand ? e : { ...e, operand };
+            }
+            case "bool_binop": {
+                let changed = false;
+                const args = e.args.map(a => {
+                    const na = abstractPass(a, abstractAllIntDiv);
+                    if (na !== a) changed = true;
+                    return na;
+                });
+                return changed ? { ...e, args } : e;
+            }
+            case "ite": {
+                const cond = abstractPass(e.cond, abstractAllIntDiv);
+                const thenExpr = abstractPass(e.thenExpr, abstractAllIntDiv);
+                const elseExpr = abstractPass(e.elseExpr, abstractAllIntDiv);
+                return cond === e.cond && thenExpr === e.thenExpr && elseExpr === e.elseExpr
+                    ? e
+                    : { ...e, cond, thenExpr, elseExpr };
+            }
+            default:
+                return e;
+        }
+    };
+
+    // Pass 1: abstract nonlinear div/mod/mul bottom-up (preserving newly-total const Int divs)
+    let absWorking = working.map(c => abstractPass(c, false));
+    if (nlVarMap.size === 0) return false;
+
+    // Linearize any constant-divisor Int divisions that became total after pass 1
+    absWorking = rewriteConstIntDiv(absWorking, absSorts);
+
+    // Pass 2: abstract any remaining unrewritten Int div (e.g. divisor 0 or overflow)
+    absWorking = absWorking.map(c => toNNF(abstractPass(c, true), false));
+
+    if (proveAllBranchesUnsat(absWorking, absSorts, MAX_NL_ABS_LEAVES, MAX_NL_ABS_STEPS)) {
+        return true;
+    }
+    if (tryBoundedIteRangeUnsat(absWorking, absSorts)) {
+        return true;
+    }
+    return trySeparableIteSumUnsat(absWorking, absSorts);
 }
 
 // =============================================================================
@@ -2002,6 +2881,18 @@ export class SoundBuiltinSolver implements SmtSolver {
         // Step 1c: Fast 100%-sound bounded-ITE range-abstraction UNSAT check (avoids DNF explosion
         // on sums of independent multi-branch constant-leaf helper ITEs)
         if (tryBoundedIteRangeUnsat(working, sorts)) {
+            return { status: "unsat" };
+        }
+
+        // Step 1d: Fast 100%-sound variable-partitioned additive separability UNSAT check
+        // (groups coupled ITEs per independent variable component and bounds each component)
+        if (trySeparableIteSumUnsat(working, sorts)) {
+            return { status: "unsat" };
+        }
+
+        // Step 1e: Fast 100%-sound nonlinear arithmetic over-approximation UNSAT check
+        // (abstracts variable-divisor div/mod/nonlinear mul to shared fresh variables)
+        if (tryNonlinearOverApproxUnsat(working, sorts)) {
             return { status: "unsat" };
         }
 
