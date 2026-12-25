@@ -225,8 +225,8 @@ beforeAll(async () => {
 // =============================================================================
 
 describe("Zero-import and Stage 2 single-function extraction invariants", () => {
-    it("exports all 4 generators in WASM_NATIVE_REGEX_GENERATORS map", () => {
-        expect(WASM_NATIVE_REGEX_GENERATORS.size).toBe(4);
+    it("exports all 7 generators in WASM_NATIVE_REGEX_GENERATORS map", () => {
+        expect(WASM_NATIVE_REGEX_GENERATORS.size).toBe(7);
         expect(WASM_NATIVE_REGEX_GENERATORS.get("regexTest")).toBe(generateRegexTest);
         expect(WASM_NATIVE_REGEX_GENERATORS.get("regexMatch")).toBe(generateRegexMatch);
         expect(WASM_NATIVE_REGEX_GENERATORS.get("regexCaptures")).toBe(generateRegexCaptures);

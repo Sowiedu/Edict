@@ -5,7 +5,14 @@
 // with zero mutation. Pure JS (Node-free) so it runs in Node, browser, and QuickJS.
 
 import type { BuiltinDef } from "../builtin-types.js";
-import { INT_TYPE, FLOAT_TYPE, STRING_TYPE } from "../../ast/type-constants.js";
+import { INT_TYPE, FLOAT_TYPE, STRING_TYPE, BYTES_TYPE } from "../../ast/type-constants.js";
+import {
+    generateBytesLength,
+    generateStringToBytes,
+    generateBytesToString,
+    generateBytesAppend,
+    generateBytesSlice,
+} from "../../codegen/wasm-runtime-builtins.js";
 import {
     readString,
     writeStringResult,
@@ -298,5 +305,31 @@ export const BYTES_BUILTINS: BuiltinDef[] = [
                 return pushBytesNode(ctx.state, { kind: "leaf", data, len: data.length });
             },
         },
+    },
+    // ── First-class `Bytes` (`Uint8Array`) zero-import WASM primitives ──────
+    {
+        name: "bytes_length",
+        type: { kind: "fn_type", params: [BYTES_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: { kind: "wasm", generator: generateBytesLength },
+    },
+    {
+        name: "string_to_bytes",
+        type: { kind: "fn_type", params: [STRING_TYPE], effects: ["pure"], returnType: BYTES_TYPE },
+        impl: { kind: "wasm", generator: generateStringToBytes },
+    },
+    {
+        name: "bytes_to_string",
+        type: { kind: "fn_type", params: [BYTES_TYPE], effects: ["pure"], returnType: STRING_TYPE },
+        impl: { kind: "wasm", generator: generateBytesToString },
+    },
+    {
+        name: "bytes_append",
+        type: { kind: "fn_type", params: [BYTES_TYPE, BYTES_TYPE], effects: ["pure"], returnType: BYTES_TYPE },
+        impl: { kind: "wasm", generator: generateBytesAppend },
+    },
+    {
+        name: "bytes_slice",
+        type: { kind: "fn_type", params: [BYTES_TYPE, INT_TYPE, INT_TYPE], effects: ["pure"], returnType: BYTES_TYPE },
+        impl: { kind: "wasm", generator: generateBytesSlice },
     },
 ];

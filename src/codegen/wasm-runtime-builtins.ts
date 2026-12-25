@@ -7843,7 +7843,7 @@ function emitCopyBytesWordAndTail(
  * Shared generator for immutable `[len: i32][bytes...]` buffer cloning
  * (`bytes_from_string` and `bytes_to_string`).
  */
-function generateBytesCloneImpl(mod: binaryen.Module, fnName: "bytes_from_string" | "bytes_to_string", prefix: string): void {
+function generateBytesCloneImpl(mod: binaryen.Module, fnName: string, prefix: string): void {
     const i32 = binaryen.i32;
     const inPtr = 0, len = 1, resPtr = 2, dst = 3, src = 4, i = 5;
 
@@ -7897,11 +7897,14 @@ export function generateBytesToString(mod: binaryen.Module): void {
 }
 
 /**
- * bytes_concat(aPtr: i32, bPtr: i32) -> i32 (Bytes)
- * Allocates `[lenA + lenB][bytesA...][bytesB...]`, copying bytes with a
- * 4-byte word loop + tail byte loop (zero host imports).
+ * string_to_bytes(sPtr: i32) -> i32 (Bytes)
+ * Allocates a fresh immutable `[len: i32][utf8 bytes...]` `Bytes` buffer copy of `sPtr`.
  */
-export function generateBytesConcat(mod: binaryen.Module): void {
+export function generateStringToBytes(mod: binaryen.Module): void {
+    generateBytesCloneImpl(mod, "string_to_bytes", "__stb");
+}
+
+function generateBytesConcatImpl(mod: binaryen.Module, fnName: string): void {
     const i32 = binaryen.i32;
     const aPtr = 0, bPtr = 1;
     const lenA = 2, lenB = 3, totalLen = 4, resPtr = 5, dst = 6, src = 7, i = 8;
@@ -7928,12 +7931,29 @@ export function generateBytesConcat(mod: binaryen.Module): void {
     ], i32);
 
     mod.addFunction(
-        "bytes_concat",
+        fnName,
         binaryen.createType([i32, i32]),
         i32,
         [i32, i32, i32, i32, i32, i32, i32],
         body,
     );
+}
+
+/**
+ * bytes_concat(aPtr: i32, bPtr: i32) -> i32 (Bytes)
+ * Allocates `[lenA + lenB][bytesA...][bytesB...]`, copying bytes with a
+ * 4-byte word loop + tail byte loop (zero host imports).
+ */
+export function generateBytesConcat(mod: binaryen.Module): void {
+    generateBytesConcatImpl(mod, "bytes_concat");
+}
+
+/**
+ * bytes_append(aPtr: i32, bPtr: i32) -> i32 (Bytes)
+ * Concatenates two immutable `Bytes` buffers (`[len: i32][raw bytes...]`), zero host imports.
+ */
+export function generateBytesAppend(mod: binaryen.Module): void {
+    generateBytesConcatImpl(mod, "bytes_append");
 }
 
 /**
@@ -8186,5 +8206,17 @@ export const WASM_NATIVE_BYTES_GENERATORS: ReadonlyMap<string, (mod: binaryen.Mo
     ["bytes_from_string", generateBytesFromString],
     ["bytes_to_string", generateBytesToString],
     ["bytes_concat", generateBytesConcat],
+    ["bytes_slice", generateBytesSlice],
+]);
+
+/**
+ * Registered public pure-WASM `Bytes`-type builtins (non-colliding with
+ * legacy Int-handle rope builtins) for Stage 2 auto-extraction.
+ */
+export const WASM_NATIVE_BYTES_PUBLIC_GENERATORS: ReadonlyMap<string, (mod: binaryen.Module) => void> = new Map([
+    ["bytes_length", generateBytesLength],
+    ["string_to_bytes", generateStringToBytes],
+    ["bytes_to_string", generateBytesToString],
+    ["bytes_append", generateBytesAppend],
     ["bytes_slice", generateBytesSlice],
 ]);

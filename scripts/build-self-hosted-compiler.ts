@@ -66,13 +66,18 @@ import {
     WASM_NATIVE_ROUND4_GENERATORS,
     WASM_NATIVE_ROUND5_GENERATORS,
     WASM_NATIVE_ROUND6_GENERATORS,
+    WASM_NATIVE_CRYPTO_HELPERS,
+    WASM_NATIVE_CRYPTO_DEPS,
+    WASM_NATIVE_BYTES_PUBLIC_GENERATORS,
 } from "../src/codegen/wasm-runtime-builtins.js";
 import {
     WASM_NATIVE_JSON_GENERATORS,
     WASM_NATIVE_JSON_BUILDER_GENERATORS,
 } from "../src/codegen/wasm-json-builtins.js";
 import {
+    WASM_NATIVE_REGEX_HELPERS,
     WASM_NATIVE_REGEX_GENERATORS,
+    WASM_NATIVE_REGEX_DEPS,
 } from "../src/codegen/wasm-regex-builtins.js";
 import { CHECKER_DEFINITIONS } from "./self-hosted-checker.js";
 
@@ -904,7 +909,19 @@ const FN_SCAN_ADD_BUILTIN = fnDef("scan_add_builtin", [["res", TScanRes], ["name
                         let_("h2", TInt, if_(bin("==", id("name"), lit("array_push")), [call("map_set", id("h1"), lit("__array_push_cow"), lit(1))], [
                             if_(bin("==", id("name"), lit("array_set")), [call("map_set", id("h1"), lit("__array_set_cow"), lit(1))], [
                                 if_(bin("==", id("name"), lit("array_pop")), [call("map_set", id("h1"), lit("__array_pop_cow"), lit(1))], [
-                                    if_(bin("==", id("name"), lit("string_concat")), [call("map_set", id("h1"), lit("__string_concat_cow"), lit(1))], [id("h1")]),
+                                    if_(bin("==", id("name"), lit("string_concat")), [call("map_set", id("h1"), lit("__string_concat_cow"), lit(1))], [
+                                        if_(bin("==", id("name"), lit("sha256")), [call("map_set", id("h1"), lit("__sha256_raw"), lit(1))], [
+                                            if_(bin("==", id("name"), lit("md5")), [call("map_set", id("h1"), lit("__md5_raw"), lit(1))], [
+                                                if_(bin("or", bin("==", id("name"), lit("hmac")), bin("==", id("name"), lit("hmac_hex_key"))), [
+                                                    call("map_set", call("map_set", call("map_set", id("h1"), lit("__sha256_raw"), lit(1)), lit("__md5_raw"), lit(1)), lit("__hmac_core"), lit(1)),
+                                                ], [
+                                                    if_(call("string_startsWith", id("name"), lit("regex")), [
+                                                        call("map_set", call("map_set", id("h1"), lit("__regex_compile"), lit(1)), lit("__regex_exec_compiled"), lit(1)),
+                                                    ], [id("h1")]),
+                                                ]),
+                                            ]),
+                                        ]),
+                                    ]),
                                 ]),
                             ]),
                         ])),
@@ -3245,39 +3262,74 @@ function extractSingleBodyBytes(wasm: Uint8Array): Uint8Array {
     throw new Error("Code section not found in COW helper module");
 }
 
+interface SentinelDepImport {
+    name: string;
+    params: binaryen.Type[];
+    ret: binaryen.Type;
+}
+
+function encode2ByteLeb(n: number): [number, number] {
+    return [(n & 0x7f) | 0x80, n >>> 7];
+}
+
 function buildWasmHelperEmitterCore(
     fnName: string,
     genFn: (mod: binaryen.Module) => void,
     needsAlloc: boolean | "auto" = true,
-): { fnDef: FunctionDef; needsAlloc: boolean } {
-    const compileWithAllocAt = (allocIdx: number): Uint8Array => {
+    depImports: readonly SentinelDepImport[] = [],
+): { fnDef: FunctionDef; needsAlloc: boolean; usedDeps: string[] } {
+    const allCallees: SentinelDepImport[] = [
+        { name: "__alloc", params: [binaryen.i32], ret: binaryen.i32 },
+        ...depImports,
+    ];
+    const compileWithBase = (baseIdx: number): Uint8Array => {
         const m = new binaryen.Module();
         m.setMemory(1, 256, "memory");
         // Stage 2 global layout: global 0 = __heap_start (immut), global 1 = __heap_ptr (mut)
         m.addGlobal("__heap_start", binaryen.i32, false, m.i32.const(1024));
         m.addGlobal("__heap_ptr", binaryen.i32, true, m.i32.const(1024));
-        for (let i = 0; i < allocIdx; i++) {
+        for (let i = 0; i < baseIdx; i++) {
             m.addFunctionImport(`__pad_${i}`, "p", `p${i}`, binaryen.none, binaryen.none);
         }
-        m.addFunctionImport("__alloc", "p", "__alloc", binaryen.createType([binaryen.i32]), binaryen.i32);
+        for (const dep of allCallees) {
+            m.addFunctionImport(
+                dep.name,
+                "p",
+                dep.name,
+                dep.params.length > 0 ? binaryen.createType(dep.params) : binaryen.none,
+                dep.ret,
+            );
+        }
         genFn(m);
         return extractSingleBodyBytes(m.emitBinary());
     };
-    const bA = compileWithAllocAt(200); // 200 = [0xC8, 0x01]
-    const bB = compileWithAllocAt(300); // 300 = [0xAC, 0x02]
+    const bA = compileWithBase(200);
+    const bB = compileWithBase(300);
     if (bA.length !== bB.length) throw new Error(`${fnName}: sentinel body length mismatch`);
 
+    const sentinels = allCallees.map((dep, k) => ({
+        name: dep.name,
+        a: encode2ByteLeb(200 + k),
+        b: encode2ByteLeb(300 + k),
+    }));
+
     const chunks: string[] = [];
+    const patchCallees: string[] = [];
     let start = 0;
     let i = 0;
     while (i < bA.length) {
-        if (
-            i + 2 < bA.length
-            && bA[i] === 0x10 && bA[i + 1] === 0xC8 && bA[i + 2] === 0x01
-            && bB[i] === 0x10 && bB[i + 1] === 0xAC && bB[i + 2] === 0x02
-        ) {
-            // Include the 0x10 (call) opcode in the chunk right before allocIdx LEB128
+        let matchedName: string | null = null;
+        if (i + 2 < bA.length && bA[i] === 0x10 && bB[i] === 0x10) {
+            for (const s of sentinels) {
+                if (bA[i + 1] === s.a[0] && bA[i + 2] === s.a[1] && bB[i + 1] === s.b[0] && bB[i + 2] === s.b[1]) {
+                    matchedName = s.name;
+                    break;
+                }
+            }
+        }
+        if (matchedName !== null) {
             chunks.push(Buffer.from(bA.subarray(start, i + 1)).toString("base64"));
+            patchCallees.push(matchedName);
             i += 3;
             start = i;
         } else {
@@ -3287,21 +3339,41 @@ function buildWasmHelperEmitterCore(
     }
     chunks.push(Buffer.from(bA.subarray(start)).toString("base64"));
 
-    const actualNeedsAlloc = needsAlloc === "auto" ? chunks.length > 1 : needsAlloc;
-    if (needsAlloc === true && chunks.length < 2) {
+    const allocSites = patchCallees.filter(n => n === "__alloc").length;
+    const actualNeedsAlloc = needsAlloc === "auto" ? allocSites > 0 : needsAlloc;
+    if (needsAlloc === true && allocSites === 0) {
         throw new Error(`${fnName}: expected at least 1 __alloc call site, found 0`);
     }
-    if (needsAlloc === false && chunks.length > 1) {
-        throw new Error(`${fnName}: unexpected __alloc call sites (${chunks.length - 1})`);
+    if (needsAlloc === false && allocSites > 0) {
+        throw new Error(`${fnName}: unexpected __alloc call sites (${allocSites})`);
     }
+
+    const usedDeps: string[] = [];
+    for (const dep of depImports) {
+        if (patchCallees.includes(dep.name)) {
+            usedDeps.push(dep.name);
+        }
+    }
+
+    const paramNameFor = (callee: string): string =>
+        callee === "__alloc" ? "allocIdx" : `dep_${callee}`;
+
+    const fnParams: [string, TypeExpr][] = [];
+    if (actualNeedsAlloc) fnParams.push(["allocIdx", TInt]);
+    for (const depName of usedDeps) fnParams.push([paramNameFor(depName), TInt]);
 
     let expr: Expression = call("bytes_from_base64", lit(chunks[0]!));
     for (let k = 1; k < chunks.length; k++) {
-        expr = call("bytes_concat", call("encode_u32", expr, id("allocIdx")), call("bytes_from_base64", lit(chunks[k]!)));
+        expr = call(
+            "bytes_concat",
+            call("encode_u32", expr, id(paramNameFor(patchCallees[k - 1]!))),
+            call("bytes_from_base64", lit(chunks[k]!)),
+        );
     }
     return {
-        fnDef: fnDef(fnName, actualNeedsAlloc ? [["allocIdx", TInt]] : [], TInt, [call("wrap_func_body", expr)]),
+        fnDef: fnDef(fnName, fnParams, TInt, [call("wrap_func_body", expr)]),
         needsAlloc: actualNeedsAlloc,
+        usedDeps,
     };
 }
 
@@ -3316,32 +3388,82 @@ interface Round3Stage2Spec {
     retWasm: number;
     retEdict: string;
     needsAlloc: boolean;
+    usedDeps: string[];
     fnDef: FunctionDef;
 }
 
-const ROUND3_STAGE2_SPECS: Round3Stage2Spec[] = Object.entries({
-    ...WASM_NATIVE_ROUND3_GENERATORS,
-    ...WASM_NATIVE_ROUND4_GENERATORS,
-    ...WASM_NATIVE_ROUND5_GENERATORS,
-    ...Object.fromEntries(WASM_NATIVE_ROUND6_GENERATORS),
-    ...WASM_NATIVE_JSON_GENERATORS,
-    ...WASM_NATIVE_JSON_BUILDER_GENERATORS,
-    ...Object.fromEntries(WASM_NATIVE_REGEX_GENERATORS),
-}).map(([name, genFn]) => {
-    const meta = DERIVED_BUILTINS.find(b => b.name === name);
-    if (!meta) throw new Error(`Round 3 Stage 2 builtin '${name}' not found in ALL_BUILTINS`);
+const INTERNAL_HELPER_SIGS: Record<string, { wasmParams: string; retWasm: number; retEdict: string; params: binaryen.Type[]; ret: binaryen.Type; deps: string[] }> = {
+    __sha256_raw: { wasmParams: "iii", retWasm: 0x7F, retEdict: "Int", params: [binaryen.i32, binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: [] },
+    __md5_raw: { wasmParams: "iii", retWasm: 0x7F, retEdict: "Int", params: [binaryen.i32, binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: [] },
+    __hmac_core: { wasmParams: "iiii", retWasm: 0x7F, retEdict: "String", params: [binaryen.i32, binaryen.i32, binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: ["__sha256_raw", "__md5_raw"] },
+    __regex_compile: { wasmParams: "i", retWasm: 0x7F, retEdict: "Int", params: [binaryen.i32], ret: binaryen.i32, deps: [] },
+    __regex_exec_compiled: { wasmParams: "iii", retWasm: 0x7F, retEdict: "Int", params: [binaryen.i32, binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: [] },
+};
+
+const INTERNAL_HELPER_SPECS: Round3Stage2Spec[] = [
+    ...WASM_NATIVE_CRYPTO_HELPERS.entries(),
+    ...WASM_NATIVE_REGEX_HELPERS.entries(),
+].map(([name, genFn]) => {
+    const sig = INTERNAL_HELPER_SIGS[name];
+    if (!sig) throw new Error(`Missing INTERNAL_HELPER_SIGS entry for '${name}'`);
     const emitFnName = `emit_r3_${name}`;
-    const built = buildWasmHelperEmitterCore(emitFnName, genFn, "auto");
+    const depImports: SentinelDepImport[] = sig.deps.map(d => ({
+        name: d,
+        params: INTERNAL_HELPER_SIGS[d]!.params,
+        ret: INTERNAL_HELPER_SIGS[d]!.ret,
+    }));
+    const built = buildWasmHelperEmitterCore(emitFnName, genFn, "auto", depImports);
     return {
         name,
         emitFnName,
-        wasmParams: meta.params.replace(/s/g, "i"),
-        retWasm: meta.retWasm,
-        retEdict: meta.retEdict,
+        wasmParams: sig.wasmParams,
+        retWasm: sig.retWasm,
+        retEdict: sig.retEdict,
         needsAlloc: built.needsAlloc,
+        usedDeps: built.usedDeps,
         fnDef: built.fnDef,
     };
 });
+
+const ALL_DEP_MAP = new Map<string, readonly string[]>([
+    ...WASM_NATIVE_CRYPTO_DEPS.entries(),
+    ...WASM_NATIVE_REGEX_DEPS.entries(),
+]);
+
+const ROUND3_STAGE2_SPECS: Round3Stage2Spec[] = [
+    ...INTERNAL_HELPER_SPECS,
+    ...Object.entries({
+        ...WASM_NATIVE_ROUND3_GENERATORS,
+        ...WASM_NATIVE_ROUND4_GENERATORS,
+        ...WASM_NATIVE_ROUND5_GENERATORS,
+        ...Object.fromEntries(WASM_NATIVE_ROUND6_GENERATORS),
+        ...Object.fromEntries(WASM_NATIVE_BYTES_PUBLIC_GENERATORS),
+        ...WASM_NATIVE_JSON_GENERATORS,
+        ...WASM_NATIVE_JSON_BUILDER_GENERATORS,
+        ...Object.fromEntries(WASM_NATIVE_REGEX_GENERATORS),
+    }).map(([name, genFn]) => {
+        const meta = DERIVED_BUILTINS.find(b => b.name === name);
+        if (!meta) throw new Error(`Round 3 Stage 2 builtin '${name}' not found in ALL_BUILTINS`);
+        const emitFnName = `emit_r3_${name}`;
+        const depNames = ALL_DEP_MAP.get(name) ?? [];
+        const depImports: SentinelDepImport[] = depNames.map(d => ({
+            name: d,
+            params: INTERNAL_HELPER_SIGS[d]!.params,
+            ret: INTERNAL_HELPER_SIGS[d]!.ret,
+        }));
+        const built = buildWasmHelperEmitterCore(emitFnName, genFn, "auto", depImports);
+        return {
+            name,
+            emitFnName,
+            wasmParams: meta.params.replace(/s/g, "i"),
+            retWasm: meta.retWasm,
+            retEdict: meta.retEdict,
+            needsAlloc: built.needsAlloc,
+            usedDeps: built.usedDeps,
+            fnDef: built.fnDef,
+        };
+    }),
+];
 
 const FN_EMIT_ARR_PUSH_COW = buildWasmHelperEmitter("emit_arr_push_cow", generateArrayPushCowHelper);
 const FN_EMIT_ARR_SET_COW = buildWasmHelperEmitter("emit_arr_set_cow", generateArraySetCowHelper);
@@ -6171,7 +6293,7 @@ const FN_ADD_HOF_FN_TYPES = fnDef("add_hof_fn_types", [["b", TInt], ["hofs", TIn
     id(`bR3_${ROUND3_STAGE2_SPECS.length - 1}`),
 ]);
 
-const FN_EMIT_HOF_BODIES = fnDef("emit_hof_bodies", [["b", TInt], ["hofs", TInt], ["allocIdx", TInt], ["cb1Type", TInt], ["cb2Type", TInt], ["cb2F64Type", TInt], ["cb2I64Type", TInt]], TInt, [
+const FN_EMIT_HOF_BODIES = fnDef("emit_hof_bodies", [["b", TInt], ["hofs", TInt], ["allocIdx", TInt], ["fnIdxMap", TInt], ["cb1Type", TInt], ["cb2Type", TInt], ["cb2F64Type", TInt], ["cb2I64Type", TInt]], TInt, [
     let_("b01", TInt, if_(call("map_has", id("hofs"), lit("array_length")), [call("bytes_concat", id("b"), call("emit_arr_len"))], [id("b")])),
     let_("b02", TInt, if_(call("map_has", id("hofs"), lit("array_isEmpty")), [call("bytes_concat", id("b01"), call("emit_arr_empty"))], [id("b01")])),
     let_("b03", TInt, if_(call("map_has", id("hofs"), lit("array_get")), [call("bytes_concat", id("b02"), call("emit_arr_get"))], [id("b02")])),
@@ -6237,17 +6359,22 @@ const FN_EMIT_HOF_BODIES = fnDef("emit_hof_bodies", [["b", TInt], ["hofs", TInt]
     let_("bL10", TInt, if_(call("map_has", id("hofs"), lit("array_reverse_i64")), [call("bytes_concat", id("bL09"), call("emit_arr_reverse_i64", id("allocIdx")))], [id("bL09")])),
     let_("bL11", TInt, if_(call("map_has", id("hofs"), lit("array_contains_i64")), [call("bytes_concat", id("bL10"), call("emit_arr_contains_i64"))], [id("bL10")])),
     let_("bL12", TInt, if_(call("map_has", id("hofs"), lit("array_sortBy_i64")), [call("bytes_concat", id("bL11"), call("emit_arr_sortby_i64", id("allocIdx"), id("cb2I64Type")))], [id("bL11")])),
-    ...ROUND3_STAGE2_SPECS.map((spec, idx) =>
-        let_(
+    ...ROUND3_STAGE2_SPECS.map((spec, idx) => {
+        const emitArgs: Expression[] = [];
+        if (spec.needsAlloc) emitArgs.push(id("allocIdx"));
+        for (const depName of spec.usedDeps) {
+            emitArgs.push(call("map_get", id("fnIdxMap"), lit(depName), lit(0)));
+        }
+        return let_(
             `bR3_${idx}`,
             TInt,
             if_(
                 call("map_has", id("hofs"), lit(spec.name)),
-                [call("bytes_concat", id(idx === 0 ? "bL12" : `bR3_${idx - 1}`), spec.needsAlloc ? call(spec.emitFnName, id("allocIdx")) : call(spec.emitFnName))],
+                [call("bytes_concat", id(idx === 0 ? "bL12" : `bR3_${idx - 1}`), call(spec.emitFnName, ...emitArgs))],
                 [id(idx === 0 ? "bL12" : `bR3_${idx - 1}`)],
             ),
-        ),
-    ),
+        );
+    }),
     id(`bR3_${ROUND3_STAGE2_SPECS.length - 1}`),
 ]);
 
@@ -6769,7 +6896,7 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                                     let_("cs1", TInt, call("bytes_concat", id("cs0"), call("emit_alloc_body"))),
                                                     let_("cs2", TInt, call("bytes_concat", id("cs1"), call("emit_string_eq_body"))),
                                                     let_("cs3", TInt, call("bytes_concat", id("cs2"), call("emit_heap_helpers"))),
-                                                    let_("cs4", TInt, call("emit_hof_bodies", id("cs3"), acc(id("scan2"), "hofs"), acc(id("ctx6"), "allocFnIdx"), id("cb1Type"), id("cb2Type"), id("cb2F64Type"), id("cb2I64Type"))),
+                                                    let_("cs4", TInt, call("emit_hof_bodies", id("cs3"), acc(id("scan2"), "hofs"), acc(id("ctx6"), "allocFnIdx"), acc(id("ctx6"), "fnIdx"), id("cb1Type"), id("cb2Type"), id("cb2F64Type"), id("cb2I64Type"))),
                                                     let_("cs5", TInt, call("bytes_concat", id("cs4"), acc(id("lamBodies"), "wasmBytes"))),
                                                     let_("cs6", TInt, call("build_tramp_bodies", id("cs5"), id("defMap"), id("ctx6"), lit(0), id("dlen"))),
                                                     let_("abiCanon", TStr, call("abi_build_canon", id("defMap"), id("ctx6"), id("dlen"), call("map_new"), lit("v2|"))),

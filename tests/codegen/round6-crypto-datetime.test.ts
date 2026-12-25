@@ -190,10 +190,10 @@ describe("Round 6 registry, zero WASM imports, and Stage 2 extraction contract",
         expect(WebAssembly.Module.imports(h.wasmModule).length).toBe(0);
     });
 
-    it("hmac_hex_key and datetime_parse_iso satisfy Stage 2 __alloc-only extraction contract", () => {
-        for (const [name, gen] of [
-            ["hmac_hex_key", generateHmacHexKey],
-            ["datetime_parse_iso", generateDatetimeParseIso],
+    it("hmac_hex_key and datetime_parse_iso satisfy Stage 2 sentinel extraction contract", () => {
+        for (const [name, gen, withHmacHelper] of [
+            ["hmac_hex_key", (m: binaryen.Module) => generateHmacHexKey(m, true), true],
+            ["datetime_parse_iso", generateDatetimeParseIso, false],
         ] as const) {
             const compileAt = (allocIdx: number): Uint8Array => {
                 const m = new binaryen.Module();
@@ -204,13 +204,26 @@ describe("Round 6 registry, zero WASM imports, and Stage 2 extraction contract",
                     m.addFunctionImport(`__pad_${i}`, "p", `p${i}`, binaryen.none, binaryen.none);
                 }
                 m.addFunctionImport("__alloc", "p", "__alloc", binaryen.createType([binaryen.i32]), binaryen.i32);
+                if (withHmacHelper) {
+                    m.addFunctionImport(
+                        "__hmac_core",
+                        "p",
+                        "__hmac_core",
+                        binaryen.createType([binaryen.i32, binaryen.i32, binaryen.i32, binaryen.i32]),
+                        binaryen.i32,
+                    );
+                }
                 gen(m);
                 const wasm = m.emitBinary();
                 if (allocIdx === 0) {
                     const compiled = new WebAssembly.Module(wasm as BufferSource);
-                    expect(WebAssembly.Module.imports(compiled), `${name} imports`).toEqual([
-                        { module: "p", name: "__alloc", kind: "function" },
-                    ]);
+                    const expectedImports = withHmacHelper
+                        ? [
+                            { module: "p", name: "__alloc", kind: "function" },
+                            { module: "p", name: "__hmac_core", kind: "function" },
+                        ]
+                        : [{ module: "p", name: "__alloc", kind: "function" }];
+                    expect(WebAssembly.Module.imports(compiled), `${name} imports`).toEqual(expectedImports);
                 }
                 return extractSingleBodyBytes(wasm);
             };
@@ -229,8 +242,15 @@ describe("Round 6 registry, zero WASM imports, and Stage 2 extraction contract",
                 ) {
                     allocSites++;
                     i += 3;
+                } else if (
+                    withHmacHelper
+                    && i + 2 < bA.length
+                    && bA[i] === 0x10 && bA[i + 1] === 0xC9 && bA[i + 2] === 0x01
+                    && bB[i] === 0x10 && bB[i + 1] === 0xAD && bB[i + 2] === 0x02
+                ) {
+                    i += 3;
                 } else {
-                    expect(bA[i], `${name} unexpected non-__alloc diff at byte ${i}`).toBe(bB[i]);
+                    expect(bA[i], `${name} unexpected non-sentinel diff at byte ${i}`).toBe(bB[i]);
                     i++;
                 }
             }
