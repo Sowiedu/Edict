@@ -37,6 +37,7 @@ import {
     resolveParamType,
     translateExpr,
     translateExprList,
+    translateRecordBodyConstraints,
     type LetBindingInput,
     type TranslationContext,
 } from "./translate.js";
@@ -139,16 +140,23 @@ export async function contractVerify(
     type UncachedWork = { fn: FunctionDef; hash: string; phase: "post" | "callsite" };
     const uncachedWork: UncachedWork[] = [];
 
-    // Include enum variant signatures and record invariants in cache keys so
-    // type/invariant edits invalidate cached proofs
+    // Include enum variant signatures, record field schemas, and record invariants in cache keys so
+    // type/schema/invariant edits invalidate cached proofs
     const enumDefs = module.definitions.filter((d): d is EnumDef => d.kind === "enum");
-    const recordDefsWithInv = module.definitions.filter(
-        (d): d is RecordDef => d.kind === "record" && d.invariants !== undefined && d.invariants.length > 0,
+    const recordDefs = module.definitions.filter((d): d is RecordDef => d.kind === "record");
+    const recordDefsWithInv = recordDefs.filter(
+        r => r.invariants !== undefined && r.invariants.length > 0,
     );
     const enumKeySuffix =
         (enumDefs.length > 0
             ? ":enums:" + enumDefs
                 .map(e => `${e.name}(${e.variants.map(v => `${v.name}:${v.fields.length}`).join(",")})`)
+                .sort()
+                .join("|")
+            : "") +
+        (recordDefs.length > 0
+            ? ":recs:" + recordDefs
+                .map(r => `${r.name}(${r.fields.map(f => `${f.name}:${JSON.stringify(f.type)}:${JSON.stringify(f.defaultValue ?? null)}`).join(",")})`)
                 .sort()
                 .join("|")
             : "") +
@@ -537,6 +545,7 @@ interface PreparedFunctionVerification {
     postconds: Contract[];
     translatedPres: any[];
     resultBinding: any | null;
+    recordResultConstraints: any[];
     cachedBodyExpr: any | null;
     bodyBlockedByUnsupported: boolean;
     bodyUnsupportedParams: string[];
@@ -673,6 +682,9 @@ function isUnsupportedReturnType(fn: FunctionDef, module: EdictModule): boolean 
         return ret.name !== "Int" && ret.name !== "Int64" && ret.name !== "Float" && ret.name !== "Bool";
     }
     if (ret.kind === "named") {
+        if (findRecordDef(module, ret.name)) {
+            return false;
+        }
         const enumDef = findEnumDef(module, ret.name);
         return (
             !enumDef ||
@@ -788,6 +800,7 @@ function prepareFunctionVerification(
             postconds,
             translatedPres: [],
             resultBinding: null,
+            recordResultConstraints: [],
             cachedBodyExpr: null,
             bodyBlockedByUnsupported: false,
             bodyUnsupportedParams: [],
@@ -795,10 +808,29 @@ function prepareFunctionVerification(
         };
     }
 
-    // Translate body to bind `result` (supports multi-expression bodies)
+    // Translate body to bind `result` (supports multi-expression bodies and RecordDef returns)
     const firstContract = fn.contracts[0]!;
     tctx.inContractPredicate = false;
-    const cachedBodyExpr = translateExprList(tctx, fn.body, firstContract.id, fn.name);
+    const resolvedRet = resolveParamType(fn.returnType, module);
+    const retRecord = resolvedRet?.kind === "named" ? findRecordDef(module, resolvedRet.name) : undefined;
+
+    let cachedBodyExpr: any | null = null;
+    let recordResultConstraints: any[] = [];
+    if (retRecord) {
+        const recConstraints = translateRecordBodyConstraints(
+            tctx,
+            fn.body,
+            retRecord,
+            firstContract.id,
+            fn.name,
+        );
+        if (recConstraints) {
+            recordResultConstraints = recConstraints;
+        }
+    } else {
+        cachedBodyExpr = translateExprList(tctx, fn.body, firstContract.id, fn.name);
+    }
+
     const bodyUnsupportedErrors = tctx.errors
         .map(e => e.unsupportedParam)
         .filter((p): p is string => p !== undefined);
@@ -806,6 +838,7 @@ function prepareFunctionVerification(
     const bodyUnsupportedParams = [...new Set([...bodyUnsupportedErrors, ...bodyRefsUnsupported])];
     const bodyBlockedByUnsupported =
         cachedBodyExpr === null &&
+        recordResultConstraints.length === 0 &&
         (bodyUnsupportedParams.length > 0 || isUnsupportedReturnType(fn, module));
 
     if (cachedBodyExpr !== null) {
@@ -821,7 +854,6 @@ function prepareFunctionVerification(
         if (resultVar !== null) {
             tctx.variables.set("result", resultVar);
             // If returnType resolves to an EnumDef, tag `result` for match in postconditions
-            const resolvedRet = resolveParamType(fn.returnType, module);
             if (resolvedRet?.kind === "named") {
                 const retEnum = findEnumDef(module, resolvedRet.name);
                 if (retEnum) {
@@ -856,6 +888,7 @@ function prepareFunctionVerification(
                     postconds,
                     translatedPres,
                     resultBinding: null,
+                    recordResultConstraints: [],
                     cachedBodyExpr,
                     bodyBlockedByUnsupported,
                     bodyUnsupportedParams,
@@ -872,6 +905,7 @@ function prepareFunctionVerification(
                 postconds,
                 translatedPres,
                 resultBinding: null,
+                recordResultConstraints: [],
                 cachedBodyExpr,
                 bodyBlockedByUnsupported,
                 bodyUnsupportedParams,
@@ -892,6 +926,7 @@ function prepareFunctionVerification(
         postconds,
         translatedPres,
         resultBinding,
+        recordResultConstraints,
         cachedBodyExpr,
         bodyBlockedByUnsupported,
         bodyUnsupportedParams,
@@ -965,7 +1000,7 @@ export async function verifyFunction(
     const prep = prepareFunctionVerification(ctx, fn, module, errors, diagnostics);
     if (prep.done) return { errors, diagnostics };
 
-    const { tctx, postconds, translatedPres, resultBinding } = prep;
+    const { tctx, postconds, translatedPres, resultBinding, recordResultConstraints } = prep;
 
     // Verify each postcondition
     const baseParamConstraintLen = tctx.paramConstraints?.length ?? 0;
@@ -1002,6 +1037,9 @@ export async function verifyFunction(
         // Assert result binding if available
         if (resultBinding !== null) {
             solver.add(resultBinding);
+        }
+        for (const rc of recordResultConstraints) {
+            solver.add(rc);
         }
 
         // Assert negation of postcondition (must be Bool sort)
@@ -1665,7 +1703,7 @@ function verifyFunctionSync(
     const prep = prepareFunctionVerification(ctx, fn, module, errors, diagnostics);
     if (prep.done) return { errors, diagnostics };
 
-    const { tctx, postconds, translatedPres, resultBinding } = prep;
+    const { tctx, postconds, translatedPres, resultBinding, recordResultConstraints } = prep;
 
     const baseParamConstraintLen = tctx.paramConstraints?.length ?? 0;
     for (const post of postconds) {
@@ -1690,6 +1728,7 @@ function verifyFunctionSync(
         }
         for (const pre of translatedPres) solver.add(pre);
         if (resultBinding !== null) solver.add(resultBinding);
+        for (const rc of recordResultConstraints) solver.add(rc);
 
         try {
             solver.add(ctx.Not(z3Post));
