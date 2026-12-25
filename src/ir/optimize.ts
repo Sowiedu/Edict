@@ -141,6 +141,13 @@ function mayHaveSideEffects(expr: IRExpr): boolean {
             // Lambda refs with captures allocate closure pairs on the heap
             return (expr.captures?.length ?? 0) > 0;
         case "ir_binop":
+            if (
+                (expr.op === "/" || expr.op === "%") &&
+                !(expr.resolvedOperandType.kind === "basic" && expr.resolvedOperandType.name === "Float")
+            ) {
+                // Integer division/modulo can trap (division by zero or INT_MIN / -1)
+                return true;
+            }
             return mayHaveSideEffects(expr.left) || mayHaveSideEffects(expr.right);
         case "ir_unop":
             return mayHaveSideEffects(expr.operand);
@@ -412,28 +419,37 @@ function foldBinop(
     // ── Numeric arithmetic ──
     if (typeof lv === "number" && typeof rv === "number") {
         const isInt = resolvedOperandType.kind === "basic" && resolvedOperandType.name === "Int";
+        const isFloat = resolvedOperandType.kind === "basic" && resolvedOperandType.name === "Float";
+        // Do not fold Int64 or other numeric types with JS float64 arithmetic
+        if (!isInt && !isFloat) return undefined;
 
         switch (op) {
             case "+": return mkLiteral(sourceId, resolvedType, isInt ? wrap32(lv + rv) : lv + rv);
             case "-": return mkLiteral(sourceId, resolvedType, isInt ? wrap32(lv - rv) : lv - rv);
-            case "*": return mkLiteral(sourceId, resolvedType, isInt ? wrap32(lv * rv) : lv * rv);
+            case "*": return mkLiteral(sourceId, resolvedType, isInt ? Math.imul(lv, rv) : lv * rv);
             case "/":
-                // Don't fold division by zero — let WASM trap at runtime
+                // Don't fold division by zero or INT32_MIN / -1 — let WASM trap at runtime
                 if (rv === 0) return undefined;
-                return mkLiteral(sourceId, resolvedType, isInt ? (lv / rv) | 0 : lv / rv);
+                if (isInt) {
+                    const l32 = wrap32(lv);
+                    const r32 = wrap32(rv);
+                    if (r32 === 0 || (l32 === -2147483648 && r32 === -1)) return undefined;
+                    return mkLiteral(sourceId, resolvedType, Math.trunc(l32 / r32) | 0);
+                }
+                return mkLiteral(sourceId, resolvedType, lv / rv);
             case "%":
                 if (rv === 0) return undefined;
                 // Don't fold float modulo — Edict doesn't support it, codegen must emit error
                 if (!isInt) return undefined;
-                return mkLiteral(sourceId, resolvedType, wrap32(lv % rv));
+                return mkLiteral(sourceId, resolvedType, wrap32(wrap32(lv) % wrap32(rv)));
 
             // Comparisons
-            case "==": return mkLiteral(sourceId, resolvedType, lv === rv);
-            case "!=": return mkLiteral(sourceId, resolvedType, lv !== rv);
-            case "<":  return mkLiteral(sourceId, resolvedType, lv < rv);
-            case ">":  return mkLiteral(sourceId, resolvedType, lv > rv);
-            case "<=": return mkLiteral(sourceId, resolvedType, lv <= rv);
-            case ">=": return mkLiteral(sourceId, resolvedType, lv >= rv);
+            case "==": return mkLiteral(sourceId, resolvedType, isInt ? wrap32(lv) === wrap32(rv) : lv === rv);
+            case "!=": return mkLiteral(sourceId, resolvedType, isInt ? wrap32(lv) !== wrap32(rv) : lv !== rv);
+            case "<":  return mkLiteral(sourceId, resolvedType, isInt ? wrap32(lv) < wrap32(rv) : lv < rv);
+            case ">":  return mkLiteral(sourceId, resolvedType, isInt ? wrap32(lv) > wrap32(rv) : lv > rv);
+            case "<=": return mkLiteral(sourceId, resolvedType, isInt ? wrap32(lv) <= wrap32(rv) : lv <= rv);
+            case ">=": return mkLiteral(sourceId, resolvedType, isInt ? wrap32(lv) >= wrap32(rv) : lv >= rv);
         }
     }
 
@@ -478,6 +494,8 @@ function foldUnop(
 
     if (op === "-" && typeof v === "number") {
         const isInt = resolvedType.kind === "basic" && resolvedType.name === "Int";
+        const isFloat = resolvedType.kind === "basic" && resolvedType.name === "Float";
+        if (!isInt && !isFloat) return undefined;
         return mkLiteral(sourceId, resolvedType, isInt ? wrap32(-v) : -v);
     }
 
@@ -517,9 +535,11 @@ function tryIdentityFold(
     if (expr.op === "*") {
         if (isLiteralOne(right)) return left;
         if (isLiteralOne(left)) return right;
-        // x * 0 → 0, 0 * x → 0
-        if (isLiteralZero(right)) return right;
-        if (isLiteralZero(left)) return left;
+        // x * 0 → 0, 0 * x → 0 (Int only, and only when the dropped operand cannot trap or have side effects)
+        if (isIntOp) {
+            if (isLiteralZero(right) && !mayHaveSideEffects(left)) return right;
+            if (isLiteralZero(left) && !mayHaveSideEffects(right)) return left;
+        }
     }
 
     return undefined;

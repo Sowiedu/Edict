@@ -1120,3 +1120,59 @@ describe("IR Optimize — DCE node count reduction", () => {
         expect(after).toBeLessThan(before);
     });
 });
+
+// =============================================================================
+// Soundness — Exact i32 arithmetic & Trap Preservation
+// =============================================================================
+
+describe("IR Optimize — soundness & trap preservation", () => {
+    it("should fold 2147483647 * 2147483647 to 1 using exact 32-bit Math.imul", () => {
+        const ir = mkModule([mkFn("main", [binop("*", lit(2147483647), lit(2147483647))])]);
+        const result = optimize(ir);
+        const expr = result.functions[0]!.body[0]!;
+        expect(expr.kind).toBe("ir_literal");
+        expect((expr as IRLiteral).value).toBe(1);
+    });
+
+    it("should NOT fold INT32_MIN / -1 (must trap at runtime)", () => {
+        const ir = mkModule([mkFn("main", [binop("/", lit(-2147483648), lit(-1))])]);
+        const result = optimize(ir);
+        expect(result.functions[0]!.body[0]!.kind).toBe("ir_binop");
+    });
+
+    it("should NOT fold (1 / a) * 0 or 0 * (1 / a) to 0 (preserves div-by-zero trap)", () => {
+        const ir1 = mkModule([mkFn("main", [binop("*", binop("/", lit(1), ident("a")), lit(0))])]);
+        expect(optimize(ir1).functions[0]!.body[0]!.kind).toBe("ir_binop");
+
+        const ir2 = mkModule([mkFn("main", [binop("*", lit(0), binop("/", lit(1), ident("a")))])]);
+        expect(optimize(ir2).functions[0]!.body[0]!.kind).toBe("ir_binop");
+    });
+
+    it("should NOT fold float x * 0.0 → 0.0 (preserves NaN, Infinity, -0.0)", () => {
+        const ir = mkModule([mkFn("main", [binop("*", ident("x", FLOAT), lit(0, FLOAT), FLOAT, FLOAT)], FLOAT)]);
+        expect(optimize(ir).functions[0]!.body[0]!.kind).toBe("ir_binop");
+    });
+
+    it("should NOT eliminate unused let bindings with trapping integer division or modulo", () => {
+        const irDiv = mkModule([mkFn("main", [
+            mkLet("c", binop("/", lit(1), ident("a"))),
+            lit(5),
+        ])]);
+        expect(optimize(irDiv).functions[0]!.body).toHaveLength(2);
+
+        const irMod = mkModule([mkFn("main", [
+            mkLet("c", binop("%", lit(1), ident("a"))),
+            lit(5),
+        ])]);
+        expect(optimize(irMod).functions[0]!.body).toHaveLength(2);
+    });
+
+    it("should NOT mis-fold Int64 binary or unary operations using JS float64 arithmetic", () => {
+        const I64: TypeExpr = { kind: "basic", name: "Int64" };
+        const irBin = mkModule([mkFn("main", [binop("*", lit(100000000, I64), lit(100000000, I64), I64, I64)], I64)]);
+        expect(optimize(irBin).functions[0]!.body[0]!.kind).toBe("ir_binop");
+
+        const irUn = mkModule([mkFn("main", [unop("-", lit(42, I64), I64)], I64)]);
+        expect(optimize(irUn).functions[0]!.body[0]!.kind).toBe("ir_unop");
+    });
+});
