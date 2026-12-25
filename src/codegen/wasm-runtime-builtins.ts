@@ -931,3 +931,556 @@ export function generateStringLength(mod: binaryen.Module): void {
         body,
     );
 }
+
+/**
+ * intToString(n: i32) -> i32
+ * Converts a signed 32-bit integer to its decimal ASCII string [len:i32][bytes...].
+ * Uses negative-domain division/remainder so INT32_MIN (-2147483648) never overflows.
+ */
+export function generateIntToString(mod: binaryen.Module): void {
+    // Params: n=0
+    // Locals: isNeg=1, v=2, resPtr=3, pos=4, len=5
+    const n = 0, isNeg = 1, v = 2, resPtr = 3, pos = 4, len = 5;
+    const i32 = binaryen.i32;
+
+    const body = mod.block(null, [
+        mod.local.set(isNeg, mod.i32.lt_s(mod.local.get(n, i32), mod.i32.const(0))),
+        // Convert to non-positive domain: all i32 values (including INT32_MIN) fit without overflow
+        mod.local.set(
+            v,
+            mod.if(
+                mod.i32.gt_s(mod.local.get(n, i32), mod.i32.const(0)),
+                mod.i32.sub(mod.i32.const(0), mod.local.get(n, i32)),
+                mod.local.get(n, i32),
+            ),
+        ),
+        // Max output is 4-byte length + 11 bytes ("-2147483648") = 15 bytes <= 16 bytes
+        mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(16)], i32)),
+        mod.local.set(pos, mod.i32.const(16)),
+        mod.loop("__its_loop", mod.block(null, [
+            mod.local.set(pos, mod.i32.sub(mod.local.get(pos, i32), mod.i32.const(1))),
+            mod.i32.store8(
+                0, 0,
+                mod.i32.add(mod.local.get(resPtr, i32), mod.local.get(pos, i32)),
+                mod.i32.sub(
+                    mod.i32.const(48),
+                    mod.i32.rem_s(mod.local.get(v, i32), mod.i32.const(10)),
+                ),
+            ),
+            mod.local.set(v, mod.i32.div_s(mod.local.get(v, i32), mod.i32.const(10))),
+            mod.br("__its_loop", mod.i32.ne(mod.local.get(v, i32), mod.i32.const(0))),
+        ], binaryen.none)),
+        mod.if(
+            mod.local.get(isNeg, i32),
+            mod.block(null, [
+                mod.local.set(pos, mod.i32.sub(mod.local.get(pos, i32), mod.i32.const(1))),
+                mod.i32.store8(
+                    0, 0,
+                    mod.i32.add(mod.local.get(resPtr, i32), mod.local.get(pos, i32)),
+                    mod.i32.const(45), // '-'
+                ),
+            ], binaryen.none),
+        ),
+        mod.local.set(len, mod.i32.sub(mod.i32.const(16), mod.local.get(pos, i32))),
+        mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.local.get(len, i32)),
+        mod.mem.copy(
+            mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(4)),
+            mod.i32.add(mod.local.get(resPtr, i32), mod.local.get(pos, i32)),
+            mod.local.get(len, i32),
+        ),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction(
+        "intToString",
+        binaryen.createType([i32]),
+        i32,
+        [i32, i32, i32, i32, i32],
+        body,
+    );
+}
+
+/**
+ * string_charCodeAt(sPtr: i32, idx: i32) -> i32
+ * Returns the UTF-16 code unit at index `idx` (matching JS String.prototype.charCodeAt),
+ * or -1 if `idx < 0` or `idx >= str.length`. Uses 4-byte SWAR ASCII fast-skip
+ * with exact UTF-8 decoding (including surrogate pairs for 4-byte codepoints).
+ */
+export function generateStringCharCodeAt(mod: binaryen.Module): void {
+    // Params: sPtr=0, idx=1
+    // Locals: byteLen=2, i=3, chars=4, b0=5, cp=6, res=7
+    const sPtr = 0, idx = 1, byteLen = 2, i = 3, chars = 4, b0 = 5, cp = 6, res = 7;
+    const i32 = binaryen.i32;
+    const ASCII_MASK = -2139062144; // 0x80808080 as signed i32
+
+    const addrAtI = () => mod.i32.add(mod.local.get(sPtr, i32), mod.local.get(i, i32));
+
+    const asciiFastSkip = mod.block("__cca_ascii_done", [
+        mod.loop("__cca_ascii_loop", mod.block(null, [
+            mod.br(
+                "__cca_ascii_done",
+                mod.i32.gt_s(mod.i32.add(mod.local.get(i, i32), mod.i32.const(4)), mod.local.get(byteLen, i32)),
+            ),
+            mod.br(
+                "__cca_ascii_done",
+                mod.i32.gt_s(mod.i32.add(mod.local.get(chars, i32), mod.i32.const(4)), mod.local.get(idx, i32)),
+            ),
+            mod.br(
+                "__cca_ascii_done",
+                mod.i32.and(mod.i32.load(4, 0, addrAtI()), mod.i32.const(ASCII_MASK)),
+            ),
+            mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(4))),
+            mod.local.set(chars, mod.i32.add(mod.local.get(chars, i32), mod.i32.const(4))),
+            mod.br("__cca_ascii_loop"),
+        ], binaryen.none)),
+    ], binaryen.none);
+
+    const utf8Loop = mod.if(
+        mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(byteLen, i32)),
+        mod.loop("__cca_loop", mod.block(null, [
+            mod.local.set(b0, mod.i32.load8_u(4, 0, addrAtI())),
+            mod.if(
+                mod.i32.lt_s(mod.local.get(b0, i32), mod.i32.const(0x80)),
+                // 1-byte ASCII
+                mod.block(null, [
+                    mod.if(
+                        mod.i32.eq(mod.local.get(chars, i32), mod.local.get(idx, i32)),
+                        mod.block(null, [
+                            mod.local.set(res, mod.local.get(b0, i32)),
+                            mod.br("__cca_done"),
+                        ], binaryen.none),
+                    ),
+                    mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
+                    mod.local.set(chars, mod.i32.add(mod.local.get(chars, i32), mod.i32.const(1))),
+                ], binaryen.none),
+                mod.if(
+                    mod.i32.lt_s(mod.local.get(b0, i32), mod.i32.const(0xC0)),
+                    // Unexpected continuation byte: skip safely
+                    mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
+                    mod.if(
+                        mod.i32.lt_s(mod.local.get(b0, i32), mod.i32.const(0xE0)),
+                        // 2-byte UTF-8 (BMP: 1 UTF-16 code unit)
+                        mod.block(null, [
+                            mod.if(
+                                mod.i32.and(
+                                    mod.i32.eq(mod.local.get(chars, i32), mod.local.get(idx, i32)),
+                                    mod.i32.lt_s(mod.i32.add(mod.local.get(i, i32), mod.i32.const(1)), mod.local.get(byteLen, i32)),
+                                ),
+                                mod.block(null, [
+                                    mod.local.set(
+                                        res,
+                                        mod.i32.or(
+                                            mod.i32.shl(mod.i32.and(mod.local.get(b0, i32), mod.i32.const(0x1F)), mod.i32.const(6)),
+                                            mod.i32.and(mod.i32.load8_u(5, 0, addrAtI()), mod.i32.const(0x3F)),
+                                        ),
+                                    ),
+                                    mod.br("__cca_done"),
+                                ], binaryen.none),
+                            ),
+                            mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(2))),
+                            mod.local.set(chars, mod.i32.add(mod.local.get(chars, i32), mod.i32.const(1))),
+                        ], binaryen.none),
+                        mod.if(
+                            mod.i32.lt_s(mod.local.get(b0, i32), mod.i32.const(0xF0)),
+                            // 3-byte UTF-8 (BMP: 1 UTF-16 code unit)
+                            mod.block(null, [
+                                mod.if(
+                                    mod.i32.and(
+                                        mod.i32.eq(mod.local.get(chars, i32), mod.local.get(idx, i32)),
+                                        mod.i32.lt_s(mod.i32.add(mod.local.get(i, i32), mod.i32.const(2)), mod.local.get(byteLen, i32)),
+                                    ),
+                                    mod.block(null, [
+                                        mod.local.set(
+                                            res,
+                                            mod.i32.or(
+                                                mod.i32.or(
+                                                    mod.i32.shl(mod.i32.and(mod.local.get(b0, i32), mod.i32.const(0x0F)), mod.i32.const(12)),
+                                                    mod.i32.shl(mod.i32.and(mod.i32.load8_u(5, 0, addrAtI()), mod.i32.const(0x3F)), mod.i32.const(6)),
+                                                ),
+                                                mod.i32.and(mod.i32.load8_u(6, 0, addrAtI()), mod.i32.const(0x3F)),
+                                            ),
+                                        ),
+                                        mod.br("__cca_done"),
+                                    ], binaryen.none),
+                                ),
+                                mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(3))),
+                                mod.local.set(chars, mod.i32.add(mod.local.get(chars, i32), mod.i32.const(1))),
+                            ], binaryen.none),
+                            // 4-byte UTF-8 (Supplementary plane: 2 UTF-16 surrogate code units)
+                            mod.block(null, [
+                                mod.if(
+                                    mod.i32.and(
+                                        mod.i32.le_s(mod.local.get(idx, i32), mod.i32.add(mod.local.get(chars, i32), mod.i32.const(1))),
+                                        mod.i32.lt_s(mod.i32.add(mod.local.get(i, i32), mod.i32.const(3)), mod.local.get(byteLen, i32)),
+                                    ),
+                                    mod.block(null, [
+                                        mod.local.set(
+                                            cp,
+                                            mod.i32.sub(
+                                                mod.i32.or(
+                                                    mod.i32.or(
+                                                        mod.i32.shl(mod.i32.and(mod.local.get(b0, i32), mod.i32.const(0x07)), mod.i32.const(18)),
+                                                        mod.i32.shl(mod.i32.and(mod.i32.load8_u(5, 0, addrAtI()), mod.i32.const(0x3F)), mod.i32.const(12)),
+                                                    ),
+                                                    mod.i32.or(
+                                                        mod.i32.shl(mod.i32.and(mod.i32.load8_u(6, 0, addrAtI()), mod.i32.const(0x3F)), mod.i32.const(6)),
+                                                        mod.i32.and(mod.i32.load8_u(7, 0, addrAtI()), mod.i32.const(0x3F)),
+                                                    ),
+                                                ),
+                                                mod.i32.const(0x10000),
+                                            ),
+                                        ),
+                                        mod.if(
+                                            mod.i32.eq(mod.local.get(chars, i32), mod.local.get(idx, i32)),
+                                            mod.local.set(
+                                                res,
+                                                mod.i32.or(mod.i32.const(0xD800), mod.i32.shr_u(mod.local.get(cp, i32), mod.i32.const(10))),
+                                            ),
+                                            mod.local.set(
+                                                res,
+                                                mod.i32.or(mod.i32.const(0xDC00), mod.i32.and(mod.local.get(cp, i32), mod.i32.const(0x3FF))),
+                                            ),
+                                        ),
+                                        mod.br("__cca_done"),
+                                    ], binaryen.none),
+                                ),
+                                mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(4))),
+                                mod.local.set(chars, mod.i32.add(mod.local.get(chars, i32), mod.i32.const(2))),
+                            ], binaryen.none),
+                        ),
+                    ),
+                ),
+            ),
+            mod.br("__cca_loop", mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(byteLen, i32))),
+        ], binaryen.none)),
+    );
+
+    const body = mod.block(null, [
+        mod.local.set(res, mod.i32.const(-1)),
+        mod.block("__cca_done", [
+            mod.br("__cca_done", mod.i32.lt_s(mod.local.get(idx, i32), mod.i32.const(0))),
+            mod.local.set(byteLen, mod.i32.load(0, 0, mod.local.get(sPtr, i32))),
+            mod.local.set(i, mod.i32.const(0)),
+            mod.local.set(chars, mod.i32.const(0)),
+            asciiFastSkip,
+            utf8Loop,
+        ], binaryen.none),
+        mod.local.get(res, i32),
+    ], i32);
+
+    mod.addFunction(
+        "string_charCodeAt",
+        binaryen.createType([i32, i32]),
+        i32,
+        [i32, i32, i32, i32, i32, i32],
+        body,
+    );
+}
+
+/**
+ * substring(sPtr: i32, start: i32, end: i32) -> i32
+ * Exact JS String.prototype.substring(start, end) semantics on UTF-8 strings:
+ * - Negative indices clamped to 0, > length clamped to length
+ * - Swaps start/end when start > end (matching JS str.substring)
+ * - Operates in UTF-16 code units (ASCII SWAR fast path + exact UTF-8 decode,
+ *   replacing lone surrogates from split 4-byte codepoints with U+FFFD to match TextEncoder)
+ * - Always allocates result via __alloc as [len:i32][utf8 bytes...]
+ */
+export function generateSubstring(mod: binaryen.Module): void {
+    // Params: sPtr=0, start=1, end=2
+    // Locals:
+    //   from=3, to=4, tmp=5, byteLen=6, i=7, chars=8, b=9,
+    //   stepBytes=10, stepChars=11, startByte=12, endByte=13,
+    //   leadFFFD=14, trailFFFD=15, copyLen=16, outLen=17, resPtr=18, dst=19
+    const sPtr = 0, start = 1, end = 2;
+    const from = 3, to = 4, tmp = 5, byteLen = 6, i = 7, chars = 8, b = 9;
+    const stepBytes = 10, stepChars = 11, startByte = 12, endByte = 13;
+    const leadFFFD = 14, trailFFFD = 15, copyLen = 16, outLen = 17, resPtr = 18, dst = 19;
+    const i32 = binaryen.i32;
+    const ASCII_MASK = -2139062144; // 0x80808080 as signed i32
+
+    const addrAtI = () => mod.i32.add(mod.local.get(sPtr, i32), mod.local.get(i, i32));
+
+    const returnEmpty = (): binaryen.ExpressionRef => mod.block(null, [
+        mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(4)], i32)),
+        mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(0)),
+        mod.br("__sub_done"),
+    ], binaryen.none);
+
+    const decodeUtf8Step = (): binaryen.ExpressionRef => mod.block(null, [
+        mod.local.set(b, mod.i32.load8_u(4, 0, addrAtI())),
+        mod.if(
+            mod.i32.lt_s(mod.local.get(b, i32), mod.i32.const(0x80)),
+            mod.block(null, [
+                mod.local.set(stepBytes, mod.i32.const(1)),
+                mod.local.set(stepChars, mod.i32.const(1)),
+            ], binaryen.none),
+            mod.if(
+                mod.i32.ge_s(mod.local.get(b, i32), mod.i32.const(0xF0)),
+                mod.block(null, [
+                    mod.local.set(stepBytes, mod.i32.const(4)),
+                    mod.local.set(stepChars, mod.i32.const(2)),
+                ], binaryen.none),
+                mod.if(
+                    mod.i32.ge_s(mod.local.get(b, i32), mod.i32.const(0xE0)),
+                    mod.block(null, [
+                        mod.local.set(stepBytes, mod.i32.const(3)),
+                        mod.local.set(stepChars, mod.i32.const(1)),
+                    ], binaryen.none),
+                    mod.if(
+                        mod.i32.ge_s(mod.local.get(b, i32), mod.i32.const(0xC0)),
+                        mod.block(null, [
+                            mod.local.set(stepBytes, mod.i32.const(2)),
+                            mod.local.set(stepChars, mod.i32.const(1)),
+                        ], binaryen.none),
+                        mod.block(null, [
+                            mod.local.set(stepBytes, mod.i32.const(1)),
+                            mod.local.set(stepChars, mod.i32.const(0)),
+                        ], binaryen.none),
+                    ),
+                ),
+            ),
+        ),
+    ], binaryen.none);
+
+    const advanceI = (): binaryen.ExpressionRef => mod.block(null, [
+        mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.local.get(stepBytes, i32))),
+        mod.if(
+            mod.i32.gt_s(mod.local.get(i, i32), mod.local.get(byteLen, i32)),
+            mod.local.set(i, mod.local.get(byteLen, i32)),
+        ),
+    ], binaryen.none);
+
+    const makeAsciiSkip = (doneLabel: string, loopLabel: string, targetLocal: number): binaryen.ExpressionRef =>
+        mod.block(doneLabel, [
+            mod.loop(loopLabel, mod.block(null, [
+                mod.br(
+                    doneLabel,
+                    mod.i32.gt_s(mod.i32.add(mod.local.get(i, i32), mod.i32.const(4)), mod.local.get(byteLen, i32)),
+                ),
+                mod.br(
+                    doneLabel,
+                    mod.i32.gt_s(mod.i32.add(mod.local.get(chars, i32), mod.i32.const(4)), mod.local.get(targetLocal, i32)),
+                ),
+                mod.br(
+                    doneLabel,
+                    mod.i32.and(mod.i32.load(4, 0, addrAtI()), mod.i32.const(ASCII_MASK)),
+                ),
+                mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(4))),
+                mod.local.set(chars, mod.i32.add(mod.local.get(chars, i32), mod.i32.const(4))),
+                mod.br(loopLabel),
+            ], binaryen.none)),
+        ], binaryen.none);
+
+    const findStart = mod.if(
+        mod.i32.eqz(mod.local.get(from, i32)),
+        mod.local.set(startByte, mod.i32.const(0)),
+        mod.block(null, [
+            makeAsciiSkip("__sub_s_ascii_done", "__sub_s_ascii_loop", from),
+            mod.block("__sub_s_done", [
+                mod.if(
+                    mod.i32.and(
+                        mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(byteLen, i32)),
+                        mod.i32.lt_s(mod.local.get(chars, i32), mod.local.get(from, i32)),
+                    ),
+                    mod.loop("__sub_s_loop", mod.block(null, [
+                        decodeUtf8Step(),
+                        mod.if(
+                            mod.i32.gt_s(
+                                mod.i32.add(mod.local.get(chars, i32), mod.local.get(stepChars, i32)),
+                                mod.local.get(from, i32),
+                            ),
+                            mod.block(null, [
+                                mod.local.set(leadFFFD, mod.i32.const(1)),
+                                advanceI(),
+                                mod.local.set(chars, mod.i32.add(mod.local.get(chars, i32), mod.local.get(stepChars, i32))),
+                                mod.local.set(startByte, mod.local.get(i, i32)),
+                                mod.br("__sub_s_done"),
+                            ], binaryen.none),
+                        ),
+                        advanceI(),
+                        mod.local.set(chars, mod.i32.add(mod.local.get(chars, i32), mod.local.get(stepChars, i32))),
+                        mod.br(
+                            "__sub_s_loop",
+                            mod.i32.and(
+                                mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(byteLen, i32)),
+                                mod.i32.lt_s(mod.local.get(chars, i32), mod.local.get(from, i32)),
+                            ),
+                        ),
+                    ], binaryen.none)),
+                ),
+            ], binaryen.none),
+            mod.if(
+                mod.i32.eq(mod.local.get(startByte, i32), mod.i32.const(-1)),
+                mod.if(
+                    mod.i32.eq(mod.local.get(chars, i32), mod.local.get(from, i32)),
+                    mod.local.set(startByte, mod.local.get(i, i32)),
+                    returnEmpty(),
+                ),
+            ),
+        ], binaryen.none),
+    );
+
+    const findEnd = mod.if(
+        mod.i32.ge_s(mod.local.get(chars, i32), mod.local.get(to, i32)),
+        mod.local.set(endByte, mod.local.get(startByte, i32)),
+        mod.block(null, [
+            makeAsciiSkip("__sub_e_ascii_done", "__sub_e_ascii_loop", to),
+            mod.block("__sub_e_done", [
+                mod.if(
+                    mod.i32.and(
+                        mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(byteLen, i32)),
+                        mod.i32.lt_s(mod.local.get(chars, i32), mod.local.get(to, i32)),
+                    ),
+                    mod.loop("__sub_e_loop", mod.block(null, [
+                        decodeUtf8Step(),
+                        mod.if(
+                            mod.i32.gt_s(
+                                mod.i32.add(mod.local.get(chars, i32), mod.local.get(stepChars, i32)),
+                                mod.local.get(to, i32),
+                            ),
+                            mod.block(null, [
+                                mod.local.set(trailFFFD, mod.i32.const(1)),
+                                mod.local.set(endByte, mod.local.get(i, i32)),
+                                mod.br("__sub_e_done"),
+                            ], binaryen.none),
+                        ),
+                        advanceI(),
+                        mod.local.set(chars, mod.i32.add(mod.local.get(chars, i32), mod.local.get(stepChars, i32))),
+                        mod.br(
+                            "__sub_e_loop",
+                            mod.i32.and(
+                                mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(byteLen, i32)),
+                                mod.i32.lt_s(mod.local.get(chars, i32), mod.local.get(to, i32)),
+                            ),
+                        ),
+                    ], binaryen.none)),
+                ),
+            ], binaryen.none),
+            mod.if(
+                mod.i32.eqz(mod.local.get(trailFFFD, i32)),
+                mod.local.set(endByte, mod.local.get(i, i32)),
+            ),
+        ], binaryen.none),
+    );
+
+    const body = mod.block(null, [
+        mod.block("__sub_done", [
+            // Clamp negative start/end to 0
+            mod.local.set(
+                from,
+                mod.if(
+                    mod.i32.lt_s(mod.local.get(start, i32), mod.i32.const(0)),
+                    mod.i32.const(0),
+                    mod.local.get(start, i32),
+                ),
+            ),
+            mod.local.set(
+                to,
+                mod.if(
+                    mod.i32.lt_s(mod.local.get(end, i32), mod.i32.const(0)),
+                    mod.i32.const(0),
+                    mod.local.get(end, i32),
+                ),
+            ),
+            // Swap if from > to (matching JS String.prototype.substring)
+            mod.if(
+                mod.i32.gt_s(mod.local.get(from, i32), mod.local.get(to, i32)),
+                mod.block(null, [
+                    mod.local.set(tmp, mod.local.get(from, i32)),
+                    mod.local.set(from, mod.local.get(to, i32)),
+                    mod.local.set(to, mod.local.get(tmp, i32)),
+                ], binaryen.none),
+            ),
+            mod.local.set(byteLen, mod.i32.load(0, 0, mod.local.get(sPtr, i32))),
+            mod.if(
+                mod.i32.or(
+                    mod.i32.eq(mod.local.get(from, i32), mod.local.get(to, i32)),
+                    mod.i32.le_s(mod.local.get(byteLen, i32), mod.i32.const(0)),
+                ),
+                returnEmpty(),
+            ),
+            mod.local.set(i, mod.i32.const(0)),
+            mod.local.set(chars, mod.i32.const(0)),
+            mod.local.set(startByte, mod.i32.const(-1)),
+            mod.local.set(leadFFFD, mod.i32.const(0)),
+            mod.local.set(trailFFFD, mod.i32.const(0)),
+            findStart,
+            mod.if(
+                mod.i32.and(
+                    mod.i32.ge_s(mod.local.get(startByte, i32), mod.local.get(byteLen, i32)),
+                    mod.i32.eqz(mod.local.get(leadFFFD, i32)),
+                ),
+                returnEmpty(),
+            ),
+            findEnd,
+            mod.local.set(copyLen, mod.i32.sub(mod.local.get(endByte, i32), mod.local.get(startByte, i32))),
+            mod.if(
+                mod.i32.lt_s(mod.local.get(copyLen, i32), mod.i32.const(0)),
+                mod.local.set(copyLen, mod.i32.const(0)),
+            ),
+            mod.local.set(
+                outLen,
+                mod.i32.add(
+                    mod.local.get(copyLen, i32),
+                    mod.i32.mul(
+                        mod.i32.add(mod.local.get(leadFFFD, i32), mod.local.get(trailFFFD, i32)),
+                        mod.i32.const(3),
+                    ),
+                ),
+            ),
+            mod.local.set(resPtr, mod.call("__alloc", [mod.i32.add(mod.i32.const(4), mod.local.get(outLen, i32))], i32)),
+            mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.local.get(outLen, i32)),
+            mod.local.set(dst, mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(4))),
+            mod.if(
+                mod.local.get(leadFFFD, i32),
+                mod.block(null, [
+                    mod.i32.store8(0, 0, mod.local.get(dst, i32), mod.i32.const(0xEF)),
+                    mod.i32.store8(1, 0, mod.local.get(dst, i32), mod.i32.const(0xBF)),
+                    mod.i32.store8(2, 0, mod.local.get(dst, i32), mod.i32.const(0xBD)),
+                    mod.local.set(dst, mod.i32.add(mod.local.get(dst, i32), mod.i32.const(3))),
+                ], binaryen.none),
+            ),
+            mod.if(
+                mod.i32.gt_s(mod.local.get(copyLen, i32), mod.i32.const(0)),
+                mod.block(null, [
+                    mod.mem.copy(
+                        mod.local.get(dst, i32),
+                        mod.i32.add(mod.i32.add(mod.local.get(sPtr, i32), mod.i32.const(4)), mod.local.get(startByte, i32)),
+                        mod.local.get(copyLen, i32),
+                    ),
+                    mod.local.set(dst, mod.i32.add(mod.local.get(dst, i32), mod.local.get(copyLen, i32))),
+                ], binaryen.none),
+            ),
+            mod.if(
+                mod.local.get(trailFFFD, i32),
+                mod.block(null, [
+                    mod.i32.store8(0, 0, mod.local.get(dst, i32), mod.i32.const(0xEF)),
+                    mod.i32.store8(1, 0, mod.local.get(dst, i32), mod.i32.const(0xBF)),
+                    mod.i32.store8(2, 0, mod.local.get(dst, i32), mod.i32.const(0xBD)),
+                ], binaryen.none),
+            ),
+        ], binaryen.none),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction(
+        "substring",
+        binaryen.createType([i32, i32, i32]),
+        i32,
+        [i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32],
+        body,
+    );
+}
+
+/**
+ * Registry of all WASM-native string runtime builtin generators exported by this module.
+ * Useful for wiring into src/builtins/domains/* and Stage 2 extraction.
+ */
+export const WASM_NATIVE_STRING_GENERATORS: Readonly<Record<string, (mod: binaryen.Module) => void>> = {
+    string_length: generateStringLength,
+    string_concat: generateStringConcat,
+    substring: generateSubstring,
+    intToString: generateIntToString,
+    string_charCodeAt: generateStringCharCodeAt,
+};
