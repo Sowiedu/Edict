@@ -98,6 +98,7 @@ export const KEY_MAP: Record<string, string> = {
     n: "name",
     v: "value",
     ps: "params",
+    pn: "paramNames",
     as: "args",
     b: "body",
     fx: "effects",

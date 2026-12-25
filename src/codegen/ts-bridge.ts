@@ -1588,6 +1588,7 @@ function emitCreateAsyncBridge(
             lines.push(`    const ${fnVar} = __promising(${rawVar});`);
         }
         lines.push(`    const __autoResetHeap = options?.autoResetHeap ?? ${defaultAutoResetHeap};`);
+        lines.push(`    let __inFlight = 0;`);
     }
 
     lines.push(`    const __heapReset = typeof __exports.__heap_reset === "function"`);
@@ -1612,6 +1613,7 @@ function emitCreateAsyncBridge(
         const retTs = isVoid ? "void" : typeToTs(retType, index);
 
         lines.push(`        async ${formatPropKey(fn.name)}(${paramsDecl}): Promise<${retTs}> {`);
+        lines.push(`            __inFlight++;`);
         lines.push(`            try {`);
         const callArgs: string[] = [];
         for (let i = 0; i < fn.params.length; i++) {
@@ -1627,7 +1629,8 @@ function emitCreateAsyncBridge(
             lines.push(`                return ${emitDecodeWasmValue("__raw", retType, index)};`);
         }
         lines.push(`            } finally {`);
-        lines.push(`                if (__autoResetHeap && __heapReset) {`);
+        lines.push(`                __inFlight--;`);
+        lines.push(`                if (__inFlight === 0 && __autoResetHeap && __heapReset) {`);
         lines.push(`                    __heapReset();`);
         lines.push(`                }`);
         lines.push(`            }`);

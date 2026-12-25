@@ -702,6 +702,8 @@ export const VALID_BASIC_TYPE_NAMES = [
     "Float",
     "String",
     "Bool",
+    "Void",
+    "Bytes",
 ] as const;
 
 export const ALL_VALID_KINDS = [

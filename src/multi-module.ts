@@ -45,6 +45,8 @@ import { migrateToLatest, CURRENT_SCHEMA_VERSION } from "./migration/migrate.js"
 export interface MultiModuleOptions {
     /** Optional list of external module names whose imports are preserved even when untyped. */
     externalModules?: string[];
+    /** Optional name for the merged virtual module (defaults to `"merged"`). */
+    moduleName?: string;
 }
 
 export interface MultiModuleCompileOptions extends CompileOptions, MultiModuleOptions {}
@@ -197,7 +199,12 @@ export async function checkMultiModule(
     const moduleOrder = sortResult.order!;
 
     // --- Step 4: Merge modules into a single virtual module ---
-    const mergeResult = mergeModules(expandedModules, moduleNames, moduleOrder);
+    const mergeResult = mergeModules(
+        expandedModules,
+        moduleNames,
+        moduleOrder,
+        options?.moduleName ?? "merged",
+    );
     if (mergeResult.errors.length > 0) {
         return { ok: false, errors: mergeResult.errors, moduleOrder };
     }
@@ -241,7 +248,12 @@ export async function compileMultiModule(
 ): Promise<MultiModuleCompileResult> {
     const checkResult = await checkMultiModule(
         modules,
-        options?.externalModules ? { externalModules: options.externalModules } : undefined,
+        options?.externalModules !== undefined || options?.moduleName !== undefined
+            ? {
+                ...(options.externalModules !== undefined ? { externalModules: options.externalModules } : {}),
+                ...(options.moduleName !== undefined ? { moduleName: options.moduleName } : {}),
+            }
+            : undefined,
     );
     if (!checkResult.ok || !checkResult.mergedModule) {
         return {
@@ -1163,6 +1175,7 @@ function mergeModules(
     modules: EdictModule[],
     internalModules: Set<string>,
     order: string[],
+    moduleName: string = "merged",
 ): { mergedModule: EdictModule; errors: StructuredError[] } {
     const moduleByName = new Map<string, EdictModule>();
     for (const mod of modules) {
@@ -1322,7 +1335,7 @@ function mergeModules(
     const merged: EdictModule = {
         kind: "module",
         id: "mod-merged-001",
-        name: "merged",
+        name: moduleName,
         schemaVersion: CURRENT_SCHEMA_VERSION,
         imports: [...mergedExternalImports.values()],
         definitions: allDefinitions,
