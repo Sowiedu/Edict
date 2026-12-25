@@ -9,14 +9,26 @@ import { buildCorpus } from "../../benchmarks/error-recovery/corpus.js";
 
 const COMPILER_PATH = resolve(process.cwd(), "bootstrap/compiler.edict.json");
 
-async function runCompilerWasm(compilerWasm: Uint8Array, sourceJson: string) {
+async function runCompilerWasm(
+    compilerWasm: Uint8Array,
+    sourceJson: string,
+    entry: "main" | "compile_checked" = "main",
+) {
     const dir = mkdtempSync(join(tmpdir(), "edict-selfhost-"));
     try {
         writeFileSync(join(dir, "input.edict.json"), sourceJson, "utf8");
-        return await runDirect(compilerWasm, "main", { sandboxDir: dir });
+        return await runDirect(compilerWasm, entry, { sandboxDir: dir });
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
+}
+
+function hasAnyContracts(astJson: string): boolean {
+    const parsed = JSON.parse(astJson);
+    const mods = Array.isArray(parsed) ? parsed : [parsed];
+    return mods.some((m: { definitions?: { kind: string; contracts?: unknown[] }[] }) =>
+        (m.definitions ?? []).some(d => d.kind === "fn" && Array.isArray(d.contracts) && d.contracts.length > 0),
+    );
 }
 
 describe("True Self-Hosting Bootstrap (Edict compiling Edict)", () => {
@@ -58,7 +70,17 @@ describe("True Self-Hosting Bootstrap (Edict compiling Edict)", () => {
 
         for (const f of files) {
             const src = readFileSync(join(examplesDir, f), "utf8");
-            const compRes = await runCompilerWasm(stage2, src);
+            if (hasAnyContracts(src)) {
+                // Stage 2 rejects contracted modules on `main` (either disproving with contract_failure or failing closed)
+                const fullRes = await runCompilerWasm(stage2, src, "main");
+                expect(fullRes.returnValue, `${f}: expected fail-closed`).toBe(1);
+                expect(
+                    ["contract_verification_unsupported", "contract_failure"],
+                    `${f}: ${fullRes.output}`,
+                ).toContain(JSON.parse(fullRes.output).error);
+            }
+            const entry = hasAnyContracts(src) ? "compile_checked" : "main";
+            const compRes = await runCompilerWasm(stage2, src, entry);
             expect(compRes.exitCode, `${f}: ${compRes.output}`).toBe(0);
             expect(compRes.returnValue, `${f}: ${compRes.output}`).toBe(0);
             const wasm = new Uint8Array(Buffer.from(compRes.output, "base64"));
@@ -83,7 +105,7 @@ describe("True Self-Hosting Bootstrap (Edict compiling Edict)", () => {
 
         for (const c of cases) {
             const src = readFileSync(resolve(process.cwd(), c.file), "utf8");
-            const compRes = await runCompilerWasm(stage2, src);
+            const compRes = await runCompilerWasm(stage2, src, hasAnyContracts(src) ? "compile_checked" : "main");
             expect(compRes.exitCode).toBe(0);
             expect(compRes.returnValue).toBe(0);
             const wasm2 = new Uint8Array(Buffer.from(compRes.output, "base64"));
@@ -106,7 +128,7 @@ describe("True Self-Hosting Bootstrap (Edict compiling Edict)", () => {
 
         // Also verify multi-module array compilation + execution
         const multiSrc = readFileSync(resolve(process.cwd(), "examples/multi-module.edict.json"), "utf8");
-        const multiComp = await runCompilerWasm(stage2, multiSrc);
+        const multiComp = await runCompilerWasm(stage2, multiSrc, hasAnyContracts(multiSrc) ? "compile_checked" : "main");
         expect(multiComp.returnValue).toBe(0);
         const multiExec = await runDirect(new Uint8Array(Buffer.from(multiComp.output, "base64")), "main");
         expect(multiExec.exitCode).toBe(0);
