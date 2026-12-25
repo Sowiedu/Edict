@@ -12,7 +12,22 @@ import {
     generateBytesToString,
     generateBytesAppend,
     generateBytesSlice,
+    generateBytesEmpty,
+    generateBytesByteAt,
+    generateBytesFromArray,
+    generateBytesToArray,
+    generateBytesToHex,
+    generateBytesFromHex,
+    generateBytesEncodeBase64,
+    generateBytesDecodeBase64,
+    generateBytesReadU16Le,
+    generateBytesReadU32Le,
 } from "../../codegen/wasm-runtime-builtins.js";
+import type { TypeExpr } from "../../ast/types.js";
+
+const ARRAY_INT_TYPE: TypeExpr = { kind: "array", element: INT_TYPE };
+const OPTION_BYTES_TYPE: TypeExpr = { kind: "option", inner: BYTES_TYPE };
+const OPTION_INT_TYPE: TypeExpr = { kind: "option", inner: INT_TYPE };
 import {
     readString,
     writeStringResult,
@@ -331,5 +346,55 @@ export const BYTES_BUILTINS: BuiltinDef[] = [
         name: "bytes_slice",
         type: { kind: "fn_type", params: [BYTES_TYPE, INT_TYPE, INT_TYPE], effects: ["pure"], returnType: BYTES_TYPE },
         impl: { kind: "wasm", generator: generateBytesSlice },
+    },
+    {
+        name: "bytes_empty",
+        type: { kind: "fn_type", params: [], effects: ["pure"], returnType: BYTES_TYPE },
+        impl: { kind: "wasm", generator: generateBytesEmpty },
+    },
+    {
+        name: "bytes_byte_at",
+        type: { kind: "fn_type", params: [BYTES_TYPE, INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: { kind: "wasm", generator: generateBytesByteAt },
+    },
+    {
+        name: "bytes_from_array",
+        type: { kind: "fn_type", params: [ARRAY_INT_TYPE], effects: ["pure"], returnType: BYTES_TYPE },
+        impl: { kind: "wasm", generator: generateBytesFromArray },
+    },
+    {
+        name: "bytes_to_array",
+        type: { kind: "fn_type", params: [BYTES_TYPE], effects: ["pure"], returnType: ARRAY_INT_TYPE },
+        impl: { kind: "wasm", generator: generateBytesToArray },
+    },
+    {
+        name: "bytes_to_hex",
+        type: { kind: "fn_type", params: [BYTES_TYPE], effects: ["pure"], returnType: STRING_TYPE },
+        impl: { kind: "wasm", generator: generateBytesToHex },
+    },
+    {
+        name: "bytes_from_hex",
+        type: { kind: "fn_type", params: [STRING_TYPE], effects: ["pure"], returnType: OPTION_BYTES_TYPE },
+        impl: { kind: "wasm", generator: generateBytesFromHex },
+    },
+    {
+        name: "bytes_encode_base64",
+        type: { kind: "fn_type", params: [BYTES_TYPE], effects: ["pure"], returnType: STRING_TYPE },
+        impl: { kind: "wasm", generator: generateBytesEncodeBase64 },
+    },
+    {
+        name: "bytes_decode_base64",
+        type: { kind: "fn_type", params: [STRING_TYPE], effects: ["pure"], returnType: OPTION_BYTES_TYPE },
+        impl: { kind: "wasm", generator: generateBytesDecodeBase64 },
+    },
+    {
+        name: "bytes_read_u16_le",
+        type: { kind: "fn_type", params: [BYTES_TYPE, INT_TYPE], effects: ["pure"], returnType: OPTION_INT_TYPE },
+        impl: { kind: "wasm", generator: generateBytesReadU16Le },
+    },
+    {
+        name: "bytes_read_u32_le",
+        type: { kind: "fn_type", params: [BYTES_TYPE, INT_TYPE], effects: ["pure"], returnType: OPTION_INT_TYPE },
+        impl: { kind: "wasm", generator: generateBytesReadU32Le },
     },
 ];
