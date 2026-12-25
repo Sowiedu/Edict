@@ -1,5 +1,33 @@
 # Changelog
 
+## [1.27.0](https://github.com/Sowiedu/Edict/compare/v1.26.0...v1.27.0) (2026-12-25)
+
+
+### Features
+
+* **bootstrap:** fail closed on Stage 2 contracts, add clean ABI, multi-export, __alloc, and WASM strings ([ea74875](https://github.com/Sowiedu/Edict/commit/ea7487580b683b3a44e64fdda55c5f4989ea4a33))
+* **bootstrap:** Stage 2 fail-closed contract soundness, clean ABI trampolines, multi-export, and WASM-native strings ([4325ff8](https://github.com/Sowiedu/Edict/commit/4325ff8554ba5cbf1470b6a45e5465c9fd7de344))
+* **codegen,compact:** add zero-dep TS bridge generator and deterministic auto-IDs ([ef984a5](https://github.com/Sowiedu/Edict/commit/ef984a537081a2a09fd61f6310854b86bbe44205))
+* **codegen,compact:** add zero-dependency TS bridge generator and compact AST auto-ID assignment ([d60c32e](https://github.com/Sowiedu/Edict/commit/d60c32ed4774fc1b91e0899a4371607e3b432902))
+* **codegen:** add proof-guided bounds-check elimination for array_get ([3de28aa](https://github.com/Sowiedu/Edict/commit/3de28aa04f1cfe674351cd6d63f8700f52f61b9b))
+* **codegen:** add WASM-native substring, intToString, and string_charCodeAt generators ([0283df6](https://github.com/Sowiedu/Edict/commit/0283df61e4b5f5db9a923990409506ade119f597))
+* **codegen:** add WASM-native substring, intToString, and string_charCodeAt generators ([abac1b9](https://github.com/Sowiedu/Edict/commit/abac1b9161ee32cb580af126be1a4823a126e5a5))
+* **codegen:** clean __env-free WASM export ABI, multi-export, and __alloc export ([941fcc9](https://github.com/Sowiedu/Edict/commit/941fcc9f07b4ca67befe529c9237cfa82fc88d7c))
+* **codegen:** clean WASM export ABI, multi-function exports, and __alloc export ([33f8cf2](https://github.com/Sowiedu/Edict/commit/33f8cf29d874e27cba8c37df43e4d6eabb14e873))
+* **codegen:** wire WASM-native string builtins and tree-shake unused host imports ([c7fb3fd](https://github.com/Sowiedu/Edict/commit/c7fb3fdf3121f2f9636da0f57ec5a2e3bbfd8fe0))
+* **contracts,codegen:** add automatic proof-guided array bounds-check and div-zero erasure ([a8a025f](https://github.com/Sowiedu/Edict/commit/a8a025fb1068bee7bb56afc41198c7187e2af390))
+* **contracts,lint:** add automatic termination proofs, record invariants, vacuous-contract lint, and fix approval-gates example ([00c7475](https://github.com/Sowiedu/Edict/commit/00c747527ff06954f62265323d76b8fc45d47792))
+* **contracts,lint:** add static termination proofs, record invariants, vacuous-contract lint, and fix approval-gates example ([135a6f3](https://github.com/Sowiedu/Edict/commit/135a6f38963e0b2064d3f8e468977cd1d96bc84b))
+* **contracts:** add cryptographic VerificationVerdict trust certificate ([3e7f6b4](https://github.com/Sowiedu/Edict/commit/3e7f6b4c192fe79d45ce33e2bfacbf335f50d312))
+* **contracts:** add tamper-evident verification verdict and trust certificate ([866760d](https://github.com/Sowiedu/Edict/commit/866760d1b2986f3b38664b4d5c33ff804f73da68))
+* **pipeline:** wire verification verdict, termination proofs, record invariants, bounds-check erasure, and Stage 2 compact ASTs ([23c32e7](https://github.com/Sowiedu/Edict/commit/23c32e71aed2341eca486a66dbdcd2efc3a2a47a))
+
+
+### Bug Fixes
+
+* **contracts,lint:** fix negative contract coverage, add partial param Z3 modeling, and gate missing_contract lint ([fa6207e](https://github.com/Sowiedu/Edict/commit/fa6207e09869bd13e02b8d78d54110f54d797286))
+* **contracts,lint:** fix negative contract coverage, add partial Z3/enum/string-len modeling, and silence unverifiable missing_contract lint ([fe1d49f](https://github.com/Sowiedu/Edict/commit/fe1d49f5719a047344c2f94b9e480afe0ece139c))
+
 ## [1.26.0](https://github.com/Sowiedu/Edict/compare/v1.25.0...v1.26.0) (2026-12-25)
 
 
