@@ -10,6 +10,15 @@ import {
     generateStringLength,
     generateSubstring,
     generateStringCharCodeAt,
+    generateStringTrim,
+    generateToUpperCase,
+    generateToLowerCase,
+    generateStringStartsWith,
+    generateStringEndsWith,
+    generateStringContains,
+    generateStringIndexOf,
+    generateStringContainsCi,
+    generateStringGlobMatch,
 } from "../../codegen/wasm-runtime-builtins.js";
 
 export const STRING_BUILTINS: BuiltinDef[] = [
@@ -31,83 +40,47 @@ export const STRING_BUILTINS: BuiltinDef[] = [
     {
         name: "string_indexOf",
         type: { kind: "fn_type", params: [STRING_TYPE, STRING_TYPE], effects: ["pure"], returnType: INT_TYPE },
-        impl: {
-            kind: "host",
-            factory: (ctx: HostContext) => (hayPtr: number, needlePtr: number): number => {
-                const haystack = readString(ctx.state, hayPtr, ctx.decoder);
-                const needle = readString(ctx.state, needlePtr, ctx.decoder);
-                return haystack.indexOf(needle);
-            },
-        },
+        impl: { kind: "wasm", generator: generateStringIndexOf },
     },
     {
         name: "toUpperCase",
         type: { kind: "fn_type", params: [STRING_TYPE], effects: ["pure"], returnType: STRING_TYPE },
-        impl: {
-            kind: "host",
-            factory: (ctx: HostContext) => (ptr: number): number => {
-                const str = readString(ctx.state, ptr, ctx.decoder);
-                return writeStringResult(ctx.state, str.toUpperCase(), ctx.encoder);
-            },
-        },
+        impl: { kind: "wasm", generator: generateToUpperCase },
     },
     {
         name: "toLowerCase",
         type: { kind: "fn_type", params: [STRING_TYPE], effects: ["pure"], returnType: STRING_TYPE },
-        impl: {
-            kind: "host",
-            factory: (ctx: HostContext) => (ptr: number): number => {
-                const str = readString(ctx.state, ptr, ctx.decoder);
-                return writeStringResult(ctx.state, str.toLowerCase(), ctx.encoder);
-            },
-        },
+        impl: { kind: "wasm", generator: generateToLowerCase },
     },
     {
         name: "string_trim",
         type: { kind: "fn_type", params: [STRING_TYPE], effects: ["pure"], returnType: STRING_TYPE },
-        impl: {
-            kind: "host",
-            factory: (ctx: HostContext) => (ptr: number): number => {
-                const str = readString(ctx.state, ptr, ctx.decoder);
-                return writeStringResult(ctx.state, str.trim(), ctx.encoder);
-            },
-        },
+        impl: { kind: "wasm", generator: generateStringTrim },
     },
     {
         name: "string_startsWith",
         type: { kind: "fn_type", params: [STRING_TYPE, STRING_TYPE], effects: ["pure"], returnType: BOOL_TYPE },
-        impl: {
-            kind: "host",
-            factory: (ctx: HostContext) => (strPtr: number, prefixPtr: number): number => {
-                const str = readString(ctx.state, strPtr, ctx.decoder);
-                const prefix = readString(ctx.state, prefixPtr, ctx.decoder);
-                return str.startsWith(prefix) ? 1 : 0;
-            },
-        },
+        impl: { kind: "wasm", generator: generateStringStartsWith },
     },
     {
         name: "string_endsWith",
         type: { kind: "fn_type", params: [STRING_TYPE, STRING_TYPE], effects: ["pure"], returnType: BOOL_TYPE },
-        impl: {
-            kind: "host",
-            factory: (ctx: HostContext) => (strPtr: number, suffixPtr: number): number => {
-                const str = readString(ctx.state, strPtr, ctx.decoder);
-                const suffix = readString(ctx.state, suffixPtr, ctx.decoder);
-                return str.endsWith(suffix) ? 1 : 0;
-            },
-        },
+        impl: { kind: "wasm", generator: generateStringEndsWith },
     },
     {
         name: "string_contains",
         type: { kind: "fn_type", params: [STRING_TYPE, STRING_TYPE], effects: ["pure"], returnType: BOOL_TYPE },
-        impl: {
-            kind: "host",
-            factory: (ctx: HostContext) => (hayPtr: number, needlePtr: number): number => {
-                const haystack = readString(ctx.state, hayPtr, ctx.decoder);
-                const needle = readString(ctx.state, needlePtr, ctx.decoder);
-                return haystack.includes(needle) ? 1 : 0;
-            },
-        },
+        impl: { kind: "wasm", generator: generateStringContains },
+    },
+    {
+        name: "string_contains_ci",
+        type: { kind: "fn_type", params: [STRING_TYPE, STRING_TYPE], effects: ["pure"], returnType: BOOL_TYPE },
+        impl: { kind: "wasm", generator: generateStringContainsCi },
+    },
+    {
+        name: "string_glob_match",
+        type: { kind: "fn_type", params: [STRING_TYPE, STRING_TYPE], effects: ["pure"], returnType: BOOL_TYPE },
+        impl: { kind: "wasm", generator: generateStringGlobMatch },
     },
     {
         name: "string_repeat",

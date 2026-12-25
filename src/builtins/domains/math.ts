@@ -4,22 +4,30 @@
 
 import type { BuiltinDef } from "../builtin-types.js";
 import { INT_TYPE, FLOAT_TYPE } from "../../ast/type-constants.js";
+import {
+    generateMathAbs,
+    generateMathMin,
+    generateMathMax,
+    generateMathFloor,
+    generateMathCeil,
+    generateMathRound,
+} from "../../codegen/wasm-runtime-builtins.js";
 
 export const MATH_BUILTINS: BuiltinDef[] = [
     {
         name: "abs",
         type: { kind: "fn_type", params: [INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
-        impl: { kind: "host", factory: () => (x: number): number => Math.abs(x) },
+        impl: { kind: "wasm", generator: generateMathAbs },
     },
     {
         name: "min",
         type: { kind: "fn_type", params: [INT_TYPE, INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
-        impl: { kind: "host", factory: () => (a: number, b: number): number => Math.min(a, b) },
+        impl: { kind: "wasm", generator: generateMathMin },
     },
     {
         name: "max",
         type: { kind: "fn_type", params: [INT_TYPE, INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
-        impl: { kind: "host", factory: () => (a: number, b: number): number => Math.max(a, b) },
+        impl: { kind: "wasm", generator: generateMathMax },
     },
     {
         name: "pow",
@@ -34,16 +42,16 @@ export const MATH_BUILTINS: BuiltinDef[] = [
     {
         name: "floor",
         type: { kind: "fn_type", params: [FLOAT_TYPE], effects: ["pure"], returnType: INT_TYPE },
-        impl: { kind: "host", factory: () => (x: number): number => (Math.floor(x) | 0) },
+        impl: { kind: "wasm", generator: generateMathFloor },
     },
     {
         name: "ceil",
         type: { kind: "fn_type", params: [FLOAT_TYPE], effects: ["pure"], returnType: INT_TYPE },
-        impl: { kind: "host", factory: () => (x: number): number => (Math.ceil(x) | 0) },
+        impl: { kind: "wasm", generator: generateMathCeil },
     },
     {
         name: "round",
         type: { kind: "fn_type", params: [FLOAT_TYPE], effects: ["pure"], returnType: INT_TYPE },
-        impl: { kind: "host", factory: () => (x: number): number => (Math.round(x) | 0) },
+        impl: { kind: "wasm", generator: generateMathRound },
     },
 ];
