@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.29.0](https://github.com/Sowiedu/Edict/compare/v1.28.0...v1.29.0) (2026-12-25)
+
+
+### Features
+
+* **codegen,builtins:** move Round 3 pure builtins to zero-import WASM-native generators (p3-5, p3-8 b/c/d) ([47b2ad0](https://github.com/Sowiedu/Edict/commit/47b2ad0ad2ccc1ba423fa684ea7d4f910db3e0c4))
+* **codegen,ir,bridge:** add zero-import 64-bit scalar arrays and fix Int64 record/tuple/enum codegen (p3-3, p3-4) ([88c3ac5](https://github.com/Sowiedu/Edict/commit/88c3ac59a0f96fa0ba3c469bcbcc7f46792d6243))
+* **stage2,codegen,multi-module:** wire Round 3 WASM builtins, fix encoder stack overflow, export compileMultiModule ([cd7d33d](https://github.com/Sowiedu/Edict/commit/cd7d33db17341df56358c3a2e40586ddbc467a97))
+
+
+### Bug Fixes
+
+* **contracts:** typed record fields, mixed (Int,String) coverage, and Tier-1 SMT upgrades (p3-2, p3-6, p3-7) ([7e4483f](https://github.com/Sowiedu/Edict/commit/7e4483f373d6cc8c5b1b7be447b1fc0a28c43938))
+* **stage2,multi-module:** float coercion, 64-bit arrays, array_get type prop, and pure linking (p3-1, p3-3, p3-4, p3-8a) ([0318a2b](https://github.com/Sowiedu/Edict/commit/0318a2bc42b526b548fe7851468dad12c15583af))
+
+
+### Performance Improvements
+
+* **hooks:** use fast vitest list in update-doc-stats.sh and scope example regex ([f2dc93a](https://github.com/Sowiedu/Edict/commit/f2dc93abf5407361467b43d8188ed90429c0eb02)), refs [#262](https://github.com/Sowiedu/Edict/issues/262)
+
 ## [1.28.0](https://github.com/Sowiedu/Edict/compare/v1.27.0...v1.28.0) (2026-12-25)
 
 
