@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.24.1](https://github.com/Sowiedu/Edict/compare/v1.24.0...v1.24.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **pkg:** normalize bin path and repository url in package.json ([993ccd4](https://github.com/Sowiedu/Edict/commit/993ccd4a6dc82192b73b544fbc63e6f4cae4422e))
+
 ## [1.24.0](https://github.com/Sowiedu/Edict/compare/v1.23.3...v1.24.0) (2026-12-25)
 
 
