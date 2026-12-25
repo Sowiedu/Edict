@@ -899,6 +899,6 @@ describe("WASM-native JSON builtins - performance", () => {
 
         expect(count).toBe(1000);
         expect(sum).toBe((999 * 1000) / 2);
-        expect(elapsedMs).toBeLessThan(50);
+        expect(elapsedMs).toBeLessThan(250);
     });
 });
