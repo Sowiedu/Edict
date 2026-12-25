@@ -228,12 +228,47 @@ export const BYTES_BUILTINS: BuiltinDef[] = [
         },
     },
     {
+        name: "bytes_from_i64_leb",
+        type: { kind: "fn_type", params: [STRING_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: {
+            kind: "host",
+            factory: (ctx: HostContext) => (ptr: number): number => {
+                const s = readString(ctx.state, ptr, ctx.decoder).trim();
+                let v = 0n;
+                try {
+                    // Handle integer or float-like numeric strings (e.g. "1000000000000")
+                    const dot = s.indexOf(".");
+                    v = BigInt(dot >= 0 ? s.slice(0, dot) : s);
+                } catch {
+                    v = 0n;
+                }
+                const out: number[] = [];
+                while (true) {
+                    const byte = Number(v & 0x7Fn);
+                    v >>= 7n;
+                    const signBit = (byte & 0x40) !== 0;
+                    if ((v === 0n && !signBit) || (v === -1n && signBit)) {
+                        out.push(byte);
+                        break;
+                    }
+                    out.push(byte | 0x80);
+                }
+                const data = new Uint8Array(out);
+                return pushBytesNode(ctx.state, { kind: "leaf", data, len: data.length });
+            },
+        },
+    },
+    {
         name: "bytes_to_base64",
         type: { kind: "fn_type", params: [INT_TYPE], effects: ["pure"], returnType: STRING_TYPE },
         impl: {
             kind: "host",
             factory: (ctx: HostContext) => (handle: number): number => {
                 const flat = flattenBytes(getBytesNode(ctx.state, handle));
+                if (ctx.state.rawBytesOut) {
+                    ctx.state.outputBytes = flat;
+                    return writeStringResult(ctx.state, "", ctx.encoder);
+                }
                 return writeStringResult(ctx.state, uint8ToBase64(flat), ctx.encoder);
             },
         },

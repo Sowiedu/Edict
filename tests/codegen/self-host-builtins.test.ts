@@ -372,6 +372,10 @@ describe("Persistent Bytes & Bitwise Builtins", () => {
         expect(host.bytes_get!(fBytes, 7)).toBe(0x3F);
 
         // Bitwise + string char helpers edge cases
+        expect(host.bit_and!(0xAB, 0x0F)).toBe(0x0B);
+        expect(host.bit_or!(0xA0, 0x0B)).toBe(0xAB);
+        expect(host.bit_shl!(1, 4)).toBe(16);
+        expect(host.bit_ushr!(-1, 24)).toBe(255);
         expect(host.bit_xor!(0b1100, 0b1010)).toBe(0b0110);
         expect(host.bit_not!(0)).toBe(-1);
         expect(host.bit_shr!(-8, 1)).toBe(-4);

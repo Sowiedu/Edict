@@ -30,8 +30,20 @@ export interface RuntimeState {
     bytesNodes?: unknown[];
     /** Per-execution cache: WASM string ptr → decoded JS string (strings are immutable). */
     strReadCache?: Map<number, string>;
+    /** Fast flat-array cache for static data-segment strings (ptr < heapStart). */
+    staticStrCache?: (string | undefined)[];
+    /** Per-execution cache: WASM string ptr → 32-bit FNV-1a hash (paired with strReadCache). */
+    strHashCache?: Map<number, number>;
     /** Per-execution intern table: short JS string → WASM string ptr (avoids duplicate heap allocations). */
     strWriteCache?: Map<string, number>;
+    /** Cached __get_heap_start() constant (never changes after WASM instantiation). */
+    heapStart?: number;
+    /** Optional pre-parsed JS AST object for zero-overhead in-process json_parse(). */
+    preloadedAst?: unknown;
+    /** When true, bytes_to_base64 stores the raw Uint8Array in outputBytes and returns "". */
+    rawBytesOut?: boolean;
+    /** Raw binary output captured when rawBytesOut is true. */
+    outputBytes?: Uint8Array;
     /** Cached linear-memory views (invalidated automatically when memory.grow detaches buffer). */
     memBuf?: ArrayBuffer;
     memU8?: Uint8Array;
@@ -85,6 +97,10 @@ function getMemoryViews(state: RuntimeState): { buf: ArrayBuffer; u8: Uint8Array
         state.memBuf = buf;
         state.memU8 = new Uint8Array(buf);
         state.memDV = new DataView(buf);
+        if (state.heapStart === undefined) {
+            const getHeapStart = state.instance?.exports.__get_heap_start as (() => number) | undefined;
+            state.heapStart = getHeapStart ? getHeapStart() : 0;
+        }
     }
     return { buf, u8: state.memU8!, dv: state.memDV! };
 }
@@ -152,6 +168,7 @@ export function resetHeap(state: RuntimeState): void {
         heapReset();
     }
     state.strReadCache?.clear();
+    state.strHashCache?.clear();
     state.strWriteCache?.clear();
 }
 
@@ -188,24 +205,49 @@ export function withTemporaryHeap<T>(state: RuntimeState, fn: () => T): T {
 
 const MAX_INTERN_STR_LEN = 48;
 
+/** Fast 32-bit FNV-1a hash for string keys. */
+export function hashStringFnv1a(str: string): number {
+    let h = 0x811C9DC5;
+    for (let i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 0x01000193);
+    }
+    return h >>> 0;
+}
+
 /**
  * Read a length-prefixed string from WASM memory.
  * Memory format: [len:i32][data:bytes] at the given pointer.
  * Returns the decoded JS string (cached per execution since Edict strings are immutable).
  */
 export function readString(state: RuntimeState, ptr: number, decoder: TextDecoder): string {
+    const heapStart = state.heapStart;
+    // Ultra-fast path: static interned string (ptr < heapStart) in flat array —
+    // zero Map hash, zero DataView access, zero WASM export calls.
+    if (heapStart !== undefined && ptr >= 0 && ptr < heapStart) {
+        const sc = state.staticStrCache;
+        if (sc) {
+            const cached = sc[ptr];
+            if (cached !== undefined) return cached;
+        }
+    }
+
     const { buf, u8, dv } = getMemoryViews(state);
+    const hs = state.heapStart ?? 0;
     // Growable COW heap strings (tagged with STRING_MAGIC at ptr - 8) may be extended in place
     // when uniquely owned — never return a stale cached decode for them.
-    const getHeapStart = state.instance?.exports.__get_heap_start as (() => number) | undefined;
-    const heapStart = getHeapStart ? getHeapStart() : 0;
-    const isGrowable = ptr >= heapStart + 8 && dv.getInt32(ptr - 8, true) === STRING_MAGIC;
+    const isGrowable = ptr >= hs + 8 && dv.getInt32(ptr - 8, true) === STRING_MAGIC;
 
     if (!isGrowable) {
-        const cache = state.strReadCache;
-        if (cache) {
-            const cached = cache.get(ptr);
+        if (ptr >= 0 && ptr < hs) {
+            const cached = state.staticStrCache?.[ptr];
             if (cached !== undefined) return cached;
+        } else {
+            const cache = state.strReadCache;
+            if (cache) {
+                const cached = cache.get(ptr);
+                if (cached !== undefined) return cached;
+            }
         }
     }
     const len = dv.getInt32(ptr, true); // little-endian
@@ -230,10 +272,43 @@ export function readString(state: RuntimeState, ptr: number, decoder: TextDecode
         str = decoder.decode(new Uint8Array(buf, start, len));
     }
     if (!isGrowable) {
-        if (!state.strReadCache) state.strReadCache = new Map();
-        state.strReadCache.set(ptr, str);
+        if (ptr >= 0 && ptr < hs) {
+            if (!state.staticStrCache) state.staticStrCache = [];
+            state.staticStrCache[ptr] = str;
+        } else {
+            if (!state.strReadCache) state.strReadCache = new Map();
+            state.strReadCache.set(ptr, str);
+        }
     }
     return str;
+}
+
+/**
+ * Read a string from WASM memory together with its cached 32-bit FNV-1a hash.
+ * Eliminates repeated hashing of interned/cached map keys across lookups.
+ */
+export function readStringWithHash(
+    state: RuntimeState,
+    ptr: number,
+    decoder: TextDecoder,
+): { str: string; hash: number } {
+    const str = readString(state, ptr, decoder);
+    const hs = state.heapStart ?? 0;
+    const isGrowable = ptr >= hs + 8 && state.memDV !== undefined && state.memDV.getInt32(ptr - 8, true) === STRING_MAGIC;
+    if (!isGrowable) {
+        let hcache = state.strHashCache;
+        if (hcache) {
+            const h = hcache.get(ptr);
+            if (h !== undefined) return { str, hash: h };
+        } else {
+            hcache = new Map();
+            state.strHashCache = hcache;
+        }
+        const hash = hashStringFnv1a(str);
+        hcache.set(ptr, hash);
+        return { str, hash };
+    }
+    return { str, hash: hashStringFnv1a(str) };
 }
 
 /**

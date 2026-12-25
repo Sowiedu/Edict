@@ -32,6 +32,9 @@ function pushJsonNode(state: RuntimeState, value: unknown): number {
     return store.length - 1;
 }
 
+/** Sentinel passed to json_parse() when RuntimeState.preloadedAst is already in memory. */
+export const PRELOADED_AST_SENTINEL = "\0__EDICT_PRELOADED_AST__";
+
 const NOT_FOUND = Symbol("not_found");
 
 function getJsonValue(state: RuntimeState, handle: number): unknown {
@@ -50,6 +53,10 @@ export const JSON_BUILTINS: BuiltinDef[] = [
             kind: "host",
             factory: (ctx: HostContext) => (ptr: number): number => {
                 const str = readString(ctx.state, ptr, ctx.decoder);
+                if (str === PRELOADED_AST_SENTINEL && ctx.state.preloadedAst !== undefined) {
+                    const handle = pushJsonNode(ctx.state, ctx.state.preloadedAst);
+                    return writeResultValue(ctx.state, 0, handle);
+                }
                 try {
                     JSON.parse(str);
                     // Valid JSON — return Ok(strPtr) with original string
@@ -70,6 +77,10 @@ export const JSON_BUILTINS: BuiltinDef[] = [
             kind: "host",
             factory: (ctx: HostContext) => (ptr: number): number => {
                 const str = readString(ctx.state, ptr, ctx.decoder);
+                if (str === PRELOADED_AST_SENTINEL && ctx.state.preloadedAst !== undefined) {
+                    const handle = pushJsonNode(ctx.state, ctx.state.preloadedAst);
+                    return writeResultValue(ctx.state, 0, handle);
+                }
                 try {
                     const parsed = JSON.parse(str);
                     return writeStringResult(ctx.state, JSON.stringify(parsed), ctx.encoder);
@@ -88,6 +99,10 @@ export const JSON_BUILTINS: BuiltinDef[] = [
             kind: "host",
             factory: (ctx: HostContext) => (ptr: number): number => {
                 const str = readString(ctx.state, ptr, ctx.decoder);
+                if (str === PRELOADED_AST_SENTINEL && ctx.state.preloadedAst !== undefined) {
+                    const handle = pushJsonNode(ctx.state, ctx.state.preloadedAst);
+                    return writeResultValue(ctx.state, 0, handle);
+                }
                 try {
                     const parsed = JSON.parse(str);
                     const handle = pushJsonNode(ctx.state, parsed);
@@ -232,6 +247,23 @@ export const JSON_BUILTINS: BuiltinDef[] = [
                 const obj = v as Record<string, unknown>;
                 if (!Object.hasOwn(obj, key)) return -1;
                 return pushJsonNode(ctx.state, obj[key]);
+            },
+        },
+    },
+    {
+        name: "json_field_str",
+        type: { kind: "fn_type", params: [INT_TYPE, STRING_TYPE], effects: ["pure"], returnType: STRING_TYPE },
+        impl: {
+            kind: "host",
+            factory: (ctx: HostContext) => (handle: number, keyPtr: number): number => {
+                const v = getJsonValue(ctx.state, handle);
+                if (v === NOT_FOUND || v === null || typeof v !== "object" || Array.isArray(v)) {
+                    return writeStringResult(ctx.state, "", ctx.encoder);
+                }
+                const key = readString(ctx.state, keyPtr, ctx.decoder);
+                const obj = v as Record<string, unknown>;
+                const fv = Object.hasOwn(obj, key) ? obj[key] : undefined;
+                return writeStringResult(ctx.state, typeof fv === "string" ? fv : "", ctx.encoder);
             },
         },
     },

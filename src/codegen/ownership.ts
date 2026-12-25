@@ -189,38 +189,6 @@ export function isCowConsumingUpdate(expr: IRExpr, paramName: string): boolean {
 }
 
 /**
- * Return true if `expr` produces a freshly allocated, unaliased growable Array or String.
- */
-export function isFreshCowValue(expr: IRExpr): boolean {
-    if (expr.kind === "ir_array") return true;
-    if (expr.kind === "ir_call" && expr.callKind === "builtin" && expr.fn.kind === "ir_ident") {
-        switch (expr.fn.name) {
-            case "array_push":
-            case "array_set":
-            case "array_pop":
-            case "array_concat":
-            case "array_slice":
-            case "array_reverse":
-            case "array_map":
-            case "array_filter":
-            case "array_sort":
-                return true;
-            default:
-                return false;
-        }
-    }
-    if (
-        expr.kind === "ir_binop"
-        && expr.op === "+"
-        && expr.resolvedOperandType.kind === "basic"
-        && expr.resolvedOperandType.name === "String"
-    ) {
-        return true;
-    }
-    return false;
-}
-
-/**
  * Check that `expr` ONLY accesses `paramName` through pure read-only builtins
  * (never escapes, aliases, stores, or passes to host functions that might cache it).
  */

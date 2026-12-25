@@ -172,6 +172,17 @@ export function compileIRCall(
 
             const args = expr.args.map(compileArg);
 
+            // Inline 32-bit bitwise builtins as single WASM instructions (zero host call)
+            if (!isUserFn) {
+                if (fnName === "bit_and" && args.length === 2) return mod.i32.and(args[0]!, args[1]!);
+                if (fnName === "bit_or" && args.length === 2) return mod.i32.or(args[0]!, args[1]!);
+                if (fnName === "bit_xor" && args.length === 2) return mod.i32.xor(args[0]!, args[1]!);
+                if (fnName === "bit_not" && args.length === 1) return mod.i32.xor(args[0]!, mod.i32.const(-1));
+                if (fnName === "bit_shl" && args.length === 2) return mod.i32.shl(args[0]!, args[1]!);
+                if (fnName === "bit_shr" && args.length === 2) return mod.i32.shr_s(args[0]!, args[1]!);
+                if (fnName === "bit_ushr" && args.length === 2) return mod.i32.shr_u(args[0]!, args[1]!);
+            }
+
             // Prepend dummy __env = 0 for user-defined functions (not builtins)
             const callArgs = isUserFn ? [mod.i32.const(0), ...args] : args;
             return mod.call(fnName, callArgs, returnType);

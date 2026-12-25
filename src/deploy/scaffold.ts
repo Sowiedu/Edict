@@ -401,6 +401,13 @@ export default {
                 jsonNodes.push(v[k]);
                 return jsonNodes.length - 1;
             },
+            json_field_str: (h, kPtr) => {
+                const v = jsonNodes[h];
+                if (!v || typeof v !== "object" || Array.isArray(v)) return writeString(wasmExports, "");
+                const k = readString(wasmExports.memory, kPtr);
+                const fv = Object.hasOwn(v, k) ? v[k] : undefined;
+                return writeString(wasmExports, typeof fv === "string" ? fv : "");
+            },
             json_keys: (h) => {
                 const v = jsonNodes[h];
                 if (!v || typeof v !== "object" || Array.isArray(v)) return writeArray(wasmExports, []);
@@ -455,6 +462,25 @@ export default {
                 const buf = new ArrayBuffer(8);
                 new DataView(buf).setFloat64(0, val, true);
                 bytesNodes.push({ kind: "leaf", data: new Uint8Array(buf), len: 8 });
+                return bytesNodes.length - 1;
+            },
+            bytes_from_i64_leb: (ptr) => {
+                const s = readString(wasmExports.memory, ptr).trim();
+                let v = 0n;
+                try {
+                    const dot = s.indexOf(".");
+                    v = BigInt(dot >= 0 ? s.slice(0, dot) : s);
+                } catch { v = 0n; }
+                const out = [];
+                while (true) {
+                    const byte = Number(v & 0x7Fn);
+                    v >>= 7n;
+                    const signBit = (byte & 0x40) !== 0;
+                    if ((v === 0n && !signBit) || (v === -1n && signBit)) { out.push(byte); break; }
+                    out.push(byte | 0x80);
+                }
+                const data = new Uint8Array(out);
+                bytesNodes.push({ kind: "leaf", data, len: data.length });
                 return bytesNodes.length - 1;
             },
             bytes_to_base64: (h) => {
