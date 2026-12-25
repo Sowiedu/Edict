@@ -5,6 +5,8 @@
 // Unsupported expression kinds return null and push a TranslationError.
 
 import type { Expression, Param, EdictModule, FunctionDef, EnumDef, TypeDef, TypeExpr } from "../ast/nodes.js";
+import { walkExpression } from "../ast/walk.js";
+import { BUILTIN_FUNCTIONS } from "../builtins/builtin-meta.js";
 import type { SolverContext } from "./solver-context.js";
 
 export interface TranslationContext {
@@ -19,14 +21,18 @@ export interface TranslationContext {
     callDepth?: number;
     /** Functions currently being inlined to prevent recursion */
     visitedFunctions?: Set<string>;
-    /** Implicit solver constraints from parameter types (enum tag bounds, string_length >= 0) */
+    /** Implicit solver constraints from parameter types (enum tag bounds, string_length >= 0, array_length >= 0) */
     paramConstraints?: any[];
     /** String-typed parameters (length modeled via __str_len_<name> >= 0) */
     stringParams?: Set<string>;
-    /** Uninterpreted parameters whose types cannot be modeled directly (Record, Array, etc.) */
+    /** Array-typed parameters (length modeled via __arr_len_<name> >= 0) */
+    arrayParams?: Set<string>;
+    /** Uninterpreted parameters whose types cannot be modeled directly (Record, payload Enum, etc.) */
     unsupportedParams?: Set<string>;
     /** EnumDef lookup by variable name for enum-typed parameters and let bindings */
     enumVarTypes?: Map<string, EnumDef>;
+    /** Monotonic counter for fresh SSA names of abstracted unmodeled let bindings */
+    letCounter?: number;
 }
 
 export interface TranslationError {
@@ -89,12 +95,14 @@ export function resolveParamType(
 
 /**
  * Create Z3 variables for each function parameter based on Param.type.
- * - Scalar params (Int, Float, Bool) always get Z3 variables.
- * - Enum params (named resolving to an EnumDef in tctx.module) get a bounded Int
+ * - Scalar params (Int, Int64, Float, Bool) always get Z3 variables.
+ * - Enum params (named resolving to a unit EnumDef in tctx.module) get a bounded Int
  *   variable (0 <= v < variants.length) with bounds added to tctx.paramConstraints.
  * - String params get a non-negative Int variable `__str_len_<name> >= 0` for
  *   `string_length(s)` while leaving raw string operations unmodeled.
- * - Other unsupported params (Record, Array, etc.) are left uninterpreted and
+ * - Array params get a non-negative Int variable `__arr_len_<name> >= 0` for
+ *   `array_length(a)` while leaving raw element operations unmodeled.
+ * - Other unsupported params (Record, payload Enum, etc.) are left uninterpreted and
  *   recorded in tctx.unsupportedParams rather than aborting other params.
  *
  * Returns true iff every parameter is fully modeled as a scalar or unit enum.
@@ -108,6 +116,7 @@ export function createParamVariables(
 
     if (!tctx.paramConstraints) tctx.paramConstraints = [];
     if (!tctx.stringParams) tctx.stringParams = new Set();
+    if (!tctx.arrayParams) tctx.arrayParams = new Set();
     if (!tctx.unsupportedParams) tctx.unsupportedParams = new Set();
     if (!tctx.enumVarTypes) tctx.enumVarTypes = new Map();
 
@@ -122,6 +131,7 @@ export function createParamVariables(
         if (resolvedType.kind === "basic") {
             switch (resolvedType.name) {
                 case "Int":
+                case "Int64":
                     tctx.variables.set(p.name, ctx.Int.const(p.name));
                     break;
                 case "Float":
@@ -142,6 +152,12 @@ export function createParamVariables(
                     tctx.unsupportedParams.add(p.name);
                     allSupported = false;
             }
+        } else if (resolvedType.kind === "array") {
+            const lenVar = ctx.Int.const(`__arr_len_${p.name}`);
+            tctx.variables.set(`__arr_len_${p.name}`, lenVar);
+            tctx.paramConstraints.push(lenVar.ge(ctx.Int.val(0)));
+            tctx.arrayParams.add(p.name);
+            allSupported = false;
         } else if (resolvedType.kind === "named") {
             const enumDef = findEnumDef(tctx.module, resolvedType.name);
             const isUnitEnum =
@@ -185,7 +201,7 @@ export function translateExpr(
 ): any | null {
     switch (expr.kind) {
         case "literal":
-            return translateLiteral(tctx, expr.value, contractId, functionName);
+            return translateLiteral(tctx, expr.value, contractId, functionName, expr.type);
 
         case "ident":
             return translateIdent(tctx, expr.name, contractId, functionName);
@@ -236,17 +252,50 @@ function translateLiteral(
     value: number | string | boolean,
     contractId: string,
     functionName: string,
+    declaredType?: TypeExpr,
 ): any | null {
     const { ctx } = tctx;
+    const resolvedType = resolveParamType(declaredType, tctx.module);
 
     if (typeof value === "boolean") {
         return ctx.Bool.val(value);
     }
     if (typeof value === "number") {
+        if (resolvedType?.kind === "basic" && resolvedType.name === "Float") {
+            return ctx.Real.val(value);
+        }
+        if (resolvedType?.kind === "basic" && resolvedType.name === "Int64") {
+            if (Number.isSafeInteger(value)) {
+                return ctx.Int.val(value);
+            }
+            if (Number.isInteger(value) && ctx.ForAll !== undefined) {
+                return (ctx.Int.val as (v: number | string) => any)(Math.trunc(value).toString());
+            }
+            tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "literal:int64_overflow" });
+            return null;
+        }
         if (Number.isInteger(value)) {
             return ctx.Int.val(value);
         }
         return ctx.Real.val(value);
+    }
+    if (typeof value === "string" && resolvedType?.kind === "basic" && resolvedType.name === "Int64") {
+        const trimmed = value.trim();
+        if (/^-?\d+$/.test(trimmed)) {
+            const big = BigInt(trimmed);
+            if (big >= BigInt(Number.MIN_SAFE_INTEGER) && big <= BigInt(Number.MAX_SAFE_INTEGER)) {
+                return ctx.Int.val(Number(big));
+            }
+            // Arbitrary-precision integer string: Z3 supports decimal strings directly;
+            // Tier 1 built-in solver falls back to Tier 2 Z3 via untranslated error.
+            if (ctx.ForAll !== undefined) {
+                return (ctx.Int.val as (v: number | string) => any)(trimmed);
+            }
+            tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "literal:int64_large" });
+            return null;
+        }
+        tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "literal:int64_invalid" });
+        return null;
     }
     // string literals not supported in Z3
     tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "literal:string" });
@@ -266,9 +315,11 @@ function translateIdent(
     const v = tctx.variables.get(name);
     if (v !== undefined) return v;
 
-    // Track whether this missing identifier is an unsupported/string parameter
+    // Track whether this missing identifier is an unsupported/string/array parameter
     const isUnsupportedParam =
-        tctx.unsupportedParams?.has(name) || tctx.stringParams?.has(name);
+        tctx.unsupportedParams?.has(name) ||
+        tctx.stringParams?.has(name) ||
+        tctx.arrayParams?.has(name);
     tctx.errors.push({
         contractId,
         functionName,
@@ -374,19 +425,319 @@ function translateAccess(
 }
 
 // ---------------------------------------------------------------------------
-// Expression list (shared helper for multi-expression walking)
+// Expression list & Let-binding helpers (shared across verify & record-invariants)
 // ---------------------------------------------------------------------------
 
-function bindLetVariable(
+export interface LetBindingInput {
+    name: string;
+    type?: TypeExpr;
+    value: Expression;
+}
+
+function isUnitEnumDef(enumDef: EnumDef | undefined): enumDef is EnumDef {
+    return (
+        enumDef !== undefined &&
+        enumDef.variants.length > 0 &&
+        enumDef.variants.every(v => v.fields.length === 0)
+    );
+}
+
+/**
+ * Best-effort static type inference for an unmodeled `let` initializer when
+ * `letExpr.type` is omitted. Only returns concrete Edict types directly derivable
+ * from the AST or module/builtin signatures.
+ */
+function inferFallbackLetType(
+    expr: Expression,
+    module: EdictModule | undefined,
+): TypeExpr | undefined {
+    switch (expr.kind) {
+        case "literal":
+            if (expr.type) return expr.type;
+            if (typeof expr.value === "boolean") return { kind: "basic", name: "Bool" };
+            if (typeof expr.value === "string") return { kind: "basic", name: "String" };
+            if (typeof expr.value === "number") {
+                return Number.isInteger(expr.value)
+                    ? { kind: "basic", name: "Int" }
+                    : { kind: "basic", name: "Float" };
+            }
+            return undefined;
+        case "binop":
+            if (
+                expr.op === "==" ||
+                expr.op === "!=" ||
+                expr.op === "<" ||
+                expr.op === ">" ||
+                expr.op === "<=" ||
+                expr.op === ">=" ||
+                expr.op === "and" ||
+                expr.op === "or" ||
+                expr.op === "implies"
+            ) {
+                return { kind: "basic", name: "Bool" };
+            }
+            return undefined;
+        case "unop":
+            return expr.op === "not" ? { kind: "basic", name: "Bool" } : undefined;
+        case "enum_constructor":
+            return { kind: "named", name: expr.enumName };
+        case "call": {
+            if (expr.fn.kind !== "ident") return undefined;
+            const fnName = expr.fn.name;
+            if (module) {
+                const fnDef = module.definitions.find(
+                    (d): d is FunctionDef => d.kind === "fn" && d.name === fnName,
+                );
+                if (fnDef?.returnType) return fnDef.returnType;
+            }
+            const builtin = BUILTIN_FUNCTIONS.get(fnName);
+            if (builtin && builtin.type.returnType.kind !== "type_var") {
+                return builtin.type.returnType;
+            }
+            return undefined;
+        }
+        case "if": {
+            const thenLast = expr.then[expr.then.length - 1];
+            const t = thenLast ? inferFallbackLetType(thenLast, module) : undefined;
+            if (t) return t;
+            const elseLast = expr.else?.[expr.else.length - 1];
+            return elseLast ? inferFallbackLetType(elseLast, module) : undefined;
+        }
+        case "block": {
+            const last = expr.body[expr.body.length - 1];
+            return last ? inferFallbackLetType(last, module) : undefined;
+        }
+        case "match": {
+            for (const arm of expr.arms) {
+                const last = arm.body[arm.body.length - 1];
+                const t = last ? inferFallbackLetType(last, module) : undefined;
+                if (t) return t;
+            }
+            return undefined;
+        }
+        default:
+            return undefined;
+    }
+}
+
+/**
+ * Check whether `startFn` can transitively call `targetFn` within `module`.
+ * Used to guard modular callee postcondition assumptions against direct or
+ * mutual circular self-proofs.
+ */
+function calleeCanReach(
+    module: EdictModule,
+    startFn: string,
+    targetFn: string,
+): boolean {
+    if (startFn === targetFn) return true;
+    const fnMap = new Map<string, FunctionDef>();
+    for (const def of module.definitions) {
+        if (def.kind === "fn") fnMap.set(def.name, def);
+    }
+
+    const visited = new Set<string>([startFn]);
+    const queue: string[] = [startFn];
+
+    while (queue.length > 0) {
+        const curName = queue.shift()!;
+        const fnDef = fnMap.get(curName);
+        if (!fnDef) continue;
+
+        let reached = false;
+        for (const expr of fnDef.body) {
+            walkExpression(expr, {
+                enter(node) {
+                    if (node.kind === "call" && node.fn.kind === "ident") {
+                        const next = node.fn.name;
+                        if (next === targetFn) {
+                            reached = true;
+                            return false;
+                        }
+                        if (!visited.has(next) && fnMap.has(next)) {
+                            visited.add(next);
+                            queue.push(next);
+                        }
+                    }
+                },
+            });
+            if (reached) return true;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * Sound modular contract reasoning: when a `let` binding calls a user function
+ * whose body could not be inlined (e.g., string operations, non-pure, recursion
+ * depth), translate the callee's preconditions and postconditions in terms of
+ * the caller's translated arguments and `result = freshVar`, and assert
+ * `calleePres => calleePost` (or `calleePost` when there are no preconditions).
+ */
+function assertCalleePostconditions(
+    callerTctx: TranslationContext,
+    callExpr: Expression & { kind: "call" },
+    freshVar: any,
+    freshEnumDef: EnumDef | undefined,
+    contractId: string,
+    enclosingFnName: string,
+    constraintsTarget: any[],
+): void {
+    const module = callerTctx.module;
+    if (!module || callExpr.fn.kind !== "ident") return;
+
+    const calleeName = callExpr.fn.name;
+    // Prevent direct or mutual circular postcondition self-assumption
+    if (
+        calleeName === enclosingFnName ||
+        callerTctx.visitedFunctions?.has(calleeName) ||
+        calleeCanReach(module, calleeName, enclosingFnName)
+    ) {
+        return;
+    }
+
+    const calleeDef = module.definitions.find(
+        (d): d is FunctionDef => d.kind === "fn" && d.name === calleeName,
+    );
+    if (!calleeDef || calleeDef.params.length !== callExpr.args.length) return;
+
+    const calleePosts = calleeDef.contracts.filter(c => c.kind === "post" && c.condition);
+    if (calleePosts.length === 0) return;
+
+    const { ctx } = callerTctx;
+    const calleeVars = new Map<string, any>();
+    const calleeEnumTypes = new Map<string, EnumDef>();
+    const calleeStringParams = new Set<string>();
+    const calleeArrayParams = new Set<string>();
+    const calleeUnsupportedParams = new Set<string>();
+
+    const savedErrLen = callerTctx.errors.length;
+    for (let i = 0; i < calleeDef.params.length; i++) {
+        const param = calleeDef.params[i]!;
+        const arg = callExpr.args[i]!;
+        const resolvedParamType = resolveParamType(param.type, module);
+
+        if (resolvedParamType?.kind === "basic" && resolvedParamType.name === "String") {
+            calleeStringParams.add(param.name);
+            if (arg.kind === "literal" && typeof arg.value === "string") {
+                calleeVars.set(`__str_len_${param.name}`, ctx.Int.val(arg.value.length));
+            } else if (arg.kind === "ident" && callerTctx.variables.has(`__str_len_${arg.name}`)) {
+                calleeVars.set(`__str_len_${param.name}`, callerTctx.variables.get(`__str_len_${arg.name}`));
+            }
+            continue;
+        }
+
+        if (resolvedParamType?.kind === "array") {
+            calleeArrayParams.add(param.name);
+            if (arg.kind === "array") {
+                calleeVars.set(`__arr_len_${param.name}`, ctx.Int.val(arg.elements.length));
+            } else if (arg.kind === "ident" && callerTctx.variables.has(`__arr_len_${arg.name}`)) {
+                calleeVars.set(`__arr_len_${param.name}`, callerTctx.variables.get(`__arr_len_${arg.name}`));
+            }
+            continue;
+        }
+
+        const z3Arg = translateExpr(callerTctx, arg, contractId, enclosingFnName);
+        callerTctx.errors.length = savedErrLen;
+        if (z3Arg !== null) {
+            calleeVars.set(param.name, z3Arg);
+            if (resolvedParamType?.kind === "named") {
+                const enumDef = findEnumDef(module, resolvedParamType.name);
+                if (isUnitEnumDef(enumDef)) calleeEnumTypes.set(param.name, enumDef);
+            }
+        } else {
+            calleeUnsupportedParams.add(param.name);
+        }
+    }
+
+    calleeVars.set("result", freshVar);
+    if (freshEnumDef) calleeEnumTypes.set("result", freshEnumDef);
+
+    const calleeTctx: TranslationContext = {
+        ctx,
+        variables: calleeVars,
+        errors: [],
+        module,
+        callDepth: (callerTctx.callDepth ?? 0) + 1,
+        visitedFunctions: new Set([...(callerTctx.visitedFunctions ?? []), calleeName]),
+        paramConstraints: constraintsTarget,
+        stringParams: calleeStringParams,
+        arrayParams: calleeArrayParams,
+        unsupportedParams: calleeUnsupportedParams,
+        enumVarTypes: calleeEnumTypes,
+        letCounter: callerTctx.letCounter ?? 0,
+    };
+
+    // Translate all callee preconditions; if any precondition cannot be translated,
+    // skip postcondition assumption soundly rather than assuming an unguarded post.
+    const calleePres = calleeDef.contracts.filter(c => c.kind === "pre" && c.condition);
+    const z3Pres: any[] = [];
+    for (const pre of calleePres) {
+        const z3Pre = translateExpr(calleeTctx, pre.condition!, pre.id, calleeName);
+        calleeTctx.errors = [];
+        if (z3Pre === null || z3Pre.sort?.name?.() !== "Bool") {
+            callerTctx.letCounter = calleeTctx.letCounter;
+            return;
+        }
+        z3Pres.push(z3Pre);
+    }
+
+    const preConj =
+        z3Pres.length === 0
+            ? null
+            : z3Pres.length === 1
+                ? z3Pres[0]
+                : ctx.And(...z3Pres);
+
+    for (const post of calleePosts) {
+        const z3Post = translateExpr(calleeTctx, post.condition!, post.id, calleeName);
+        calleeTctx.errors = [];
+        if (z3Post !== null && z3Post.sort?.name?.() === "Bool") {
+            constraintsTarget.push(preConj !== null ? ctx.Implies(preConj, z3Post) : z3Post);
+        }
+    }
+
+    callerTctx.letCounter = calleeTctx.letCounter;
+}
+
+/**
+ * Apply a `let` binding to `tctx`:
+ * - Tracks `__str_len_<name>` for string literals/aliases and `__arr_len_<name>` for arrays.
+ * - Translates the initializer directly when possible.
+ * - When direct translation returns `null` (e.g., string comparison or unmodeled callee),
+ *   abstracts scalar / unit-enum bindings as a fresh uninterpreted SMT constant of the
+ *   resolved type (with enum tag bounds or non-negative length invariants), and asserts
+ *   translatable callee postconditions when the initializer is a user function call.
+ */
+export function applyLetBinding(
     tctx: TranslationContext,
-    name: string,
-    valueExpr: Expression,
+    lb: LetBindingInput,
     contractId: string,
     functionName: string,
+    outConstraints?: any[],
 ): void {
+    const { ctx } = tctx;
+    const constraintsTarget = outConstraints ?? (tctx.paramConstraints ??= []);
+    const { name, value: valueExpr } = lb;
+
+    // Check for Int64 string-encoded literal before treating string literals as String
+    const litResolvedType =
+        valueExpr.kind === "literal"
+            ? resolveParamType(valueExpr.type ?? lb.type, tctx.module)
+            : undefined;
+    const isInt64StringLit =
+        valueExpr.kind === "literal" &&
+        typeof valueExpr.value === "string" &&
+        litResolvedType?.kind === "basic" &&
+        litResolvedType.name === "Int64";
+
     // Preserve string length for let-bound string literals or string params
-    if (valueExpr.kind === "literal" && typeof valueExpr.value === "string") {
-        tctx.variables.set(`__str_len_${name}`, tctx.ctx.Int.val(valueExpr.value.length));
+    if (valueExpr.kind === "literal" && typeof valueExpr.value === "string" && !isInt64StringLit) {
+        tctx.variables.set(`__str_len_${name}`, ctx.Int.val(valueExpr.value.length));
+        tctx.variables.delete(name);
+        tctx.variables.delete(`__arr_len_${name}`);
+        tctx.enumVarTypes?.delete(name);
         return;
     }
     if (
@@ -395,22 +746,160 @@ function bindLetVariable(
         tctx.variables.has(`__str_len_${valueExpr.name}`)
     ) {
         tctx.variables.set(`__str_len_${name}`, tctx.variables.get(`__str_len_${valueExpr.name}`));
+        tctx.variables.delete(name);
+        tctx.variables.delete(`__arr_len_${name}`);
+        tctx.enumVarTypes?.delete(name);
         return;
     }
 
-    const val = translateExpr(tctx, valueExpr, contractId, functionName);
+    // Preserve array length for let-bound array literals or array params
+    if (valueExpr.kind === "array") {
+        tctx.variables.set(`__arr_len_${name}`, ctx.Int.val(valueExpr.elements.length));
+        tctx.variables.delete(name);
+        tctx.variables.delete(`__str_len_${name}`);
+        tctx.enumVarTypes?.delete(name);
+        return;
+    }
+    if (
+        valueExpr.kind === "ident" &&
+        !tctx.variables.has(valueExpr.name) &&
+        tctx.variables.has(`__arr_len_${valueExpr.name}`)
+    ) {
+        tctx.variables.set(`__arr_len_${name}`, tctx.variables.get(`__arr_len_${valueExpr.name}`));
+        tctx.variables.delete(name);
+        tctx.variables.delete(`__str_len_${name}`);
+        tctx.enumVarTypes?.delete(name);
+        return;
+    }
+
+    // Translate initializer (propagating let-level Int64 type onto untyped string-encoded literals)
+    const prevErrLen = tctx.errors.length;
+    const val = isInt64StringLit
+        ? translateLiteral(tctx, (valueExpr as Expression & { kind: "literal" }).value, contractId, functionName, litResolvedType)
+        : translateExpr(tctx, valueExpr, contractId, functionName);
+
     if (val !== null) {
         tctx.variables.set(name, val);
+        tctx.variables.delete(`__str_len_${name}`);
+        tctx.variables.delete(`__arr_len_${name}`);
         if (valueExpr.kind === "enum_constructor") {
             const enumDef = findEnumDef(tctx.module, valueExpr.enumName);
-            if (enumDef) {
+            if (isUnitEnumDef(enumDef)) {
                 if (!tctx.enumVarTypes) tctx.enumVarTypes = new Map();
                 tctx.enumVarTypes.set(name, enumDef);
             }
         } else if (valueExpr.kind === "ident" && tctx.enumVarTypes?.has(valueExpr.name)) {
             tctx.enumVarTypes.set(name, tctx.enumVarTypes.get(valueExpr.name)!);
+        } else {
+            const resolvedLetType = resolveParamType(lb.type, tctx.module);
+            if (resolvedLetType?.kind === "named") {
+                const enumDef = findEnumDef(tctx.module, resolvedLetType.name);
+                if (isUnitEnumDef(enumDef)) {
+                    if (!tctx.enumVarTypes) tctx.enumVarTypes = new Map();
+                    tctx.enumVarTypes.set(name, enumDef);
+                } else {
+                    tctx.enumVarTypes?.delete(name);
+                }
+            } else {
+                tctx.enumVarTypes?.delete(name);
+            }
+        }
+        return;
+    }
+
+    // Fallback: abstract unmodeled scalar / unit-enum / length-tracked let bindings
+    const rawType = lb.type ?? inferFallbackLetType(valueExpr, tctx.module);
+    const resolvedType = resolveParamType(rawType, tctx.module);
+
+    const seq = tctx.letCounter ?? 0;
+    tctx.letCounter = seq + 1;
+    const freshName = `__let_${name}_${seq}`;
+
+    let freshVar: any | null = null;
+    let freshEnumDef: EnumDef | undefined;
+    let abstracted = false;
+
+    if (resolvedType?.kind === "basic") {
+        switch (resolvedType.name) {
+            case "Bool":
+                freshVar = ctx.Bool.const(freshName);
+                abstracted = true;
+                break;
+            case "Int":
+            case "Int64":
+                freshVar = ctx.Int.const(freshName);
+                abstracted = true;
+                break;
+            case "Float":
+                freshVar = ctx.Real.const(freshName);
+                abstracted = true;
+                break;
+            case "String": {
+                const lenVar = ctx.Int.const(`__str_len_${freshName}`);
+                tctx.variables.set(`__str_len_${name}`, lenVar);
+                tctx.variables.delete(name);
+                tctx.variables.delete(`__arr_len_${name}`);
+                tctx.enumVarTypes?.delete(name);
+                constraintsTarget.push(lenVar.ge(ctx.Int.val(0)));
+                tctx.errors.length = prevErrLen;
+                return;
+            }
+        }
+    } else if (resolvedType?.kind === "array") {
+        const lenVar = ctx.Int.const(`__arr_len_${freshName}`);
+        tctx.variables.set(`__arr_len_${name}`, lenVar);
+        tctx.variables.delete(name);
+        tctx.variables.delete(`__str_len_${name}`);
+        tctx.enumVarTypes?.delete(name);
+        constraintsTarget.push(lenVar.ge(ctx.Int.val(0)));
+        tctx.errors.length = prevErrLen;
+        return;
+    } else if (resolvedType?.kind === "named") {
+        const enumDef = findEnumDef(tctx.module, resolvedType.name);
+        if (isUnitEnumDef(enumDef)) {
+            freshVar = ctx.Int.const(freshName);
+            freshEnumDef = enumDef;
+            constraintsTarget.push(
+                freshVar.ge(ctx.Int.val(0)),
+                freshVar.lt(ctx.Int.val(enumDef.variants.length)),
+            );
+            abstracted = true;
         }
     }
+
+    if (abstracted && freshVar !== null) {
+        // Evaluate callee postconditions BEFORE binding `name` so self-shadowing
+        // (`let x = f(x)`) reads the prior binding of `x` in the call arguments.
+        if (valueExpr.kind === "call") {
+            assertCalleePostconditions(
+                tctx,
+                valueExpr,
+                freshVar,
+                freshEnumDef,
+                contractId,
+                functionName,
+                constraintsTarget,
+            );
+        }
+
+        tctx.variables.set(name, freshVar);
+        tctx.variables.delete(`__str_len_${name}`);
+        tctx.variables.delete(`__arr_len_${name}`);
+        if (freshEnumDef) {
+            if (!tctx.enumVarTypes) tctx.enumVarTypes = new Map();
+            tctx.enumVarTypes.set(name, freshEnumDef);
+        } else {
+            tctx.enumVarTypes?.delete(name);
+        }
+        tctx.errors.length = prevErrLen;
+        return;
+    }
+
+    // Unmodeled composite type (Record, Option, Result, payload Enum, unknown)
+    tctx.variables.delete(name);
+    tctx.variables.delete(`__str_len_${name}`);
+    tctx.variables.delete(`__arr_len_${name}`);
+    tctx.enumVarTypes?.delete(name);
 }
 
 /**
@@ -428,7 +917,7 @@ export function translateExprList(
     for (let i = 0; i < exprs.length - 1; i++) {
         const e = exprs[i]!;
         if (e.kind === "let") {
-            bindLetVariable(tctx, e.name, e.value, contractId, functionName);
+            applyLetBinding(tctx, { name: e.name, type: e.type, value: e.value }, contractId, functionName);
         }
         // Non-let intermediates ignored (pure, no side effects)
     }
@@ -479,7 +968,7 @@ function translateLet(
     contractId: string,
     functionName: string,
 ): any | null {
-    bindLetVariable(tctx, expr.name, expr.value, contractId, functionName);
+    applyLetBinding(tctx, { name: expr.name, type: expr.type, value: expr.value }, contractId, functionName);
     // let is not a value-producing expression
     return null;
 }
@@ -733,6 +1222,44 @@ function translateCall(
         return null;
     }
 
+    // Built-in array_length(a): return __arr_len_<a> or array literal element count
+    if (calleeName === "array_length") {
+        if (expr.args.length !== 1) {
+            tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "call:arity:array_length" });
+            return null;
+        }
+        const arg = expr.args[0]!;
+        if (arg.kind === "array") {
+            return tctx.ctx.Int.val(arg.elements.length);
+        }
+        if (arg.kind === "ident") {
+            const lenVar = tctx.variables.get(`__arr_len_${arg.name}`);
+            if (lenVar !== undefined) {
+                return lenVar;
+            }
+            if (tctx.unsupportedParams?.has(arg.name)) {
+                tctx.errors.push({
+                    contractId,
+                    functionName,
+                    unsupportedNodeKind: `ident:${arg.name}`,
+                    unsupportedParam: arg.name,
+                });
+                return null;
+            }
+        }
+        tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "call:array_length:unsupported_arg" });
+        return null;
+    }
+
+    // Built-in intToInt64(x): lossless mathematical integer widening (identity in SMT Int)
+    if (calleeName === "intToInt64") {
+        if (expr.args.length !== 1) {
+            tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "call:arity:intToInt64" });
+            return null;
+        }
+        return translateExpr(tctx, expr.args[0]!, contractId, functionName);
+    }
+
     // Need module context for function lookup
     if (!tctx.module) {
         tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "call:no_module" });
@@ -783,14 +1310,16 @@ function translateCall(
     const savedVars = new Map(tctx.variables);
     const savedEnumTypes = tctx.enumVarTypes ? new Map(tctx.enumVarTypes) : undefined;
     const savedStringParams = tctx.stringParams ? new Set(tctx.stringParams) : undefined;
+    const savedArrayParams = tctx.arrayParams ? new Set(tctx.arrayParams) : undefined;
     const savedUnsupportedParams = tctx.unsupportedParams ? new Set(tctx.unsupportedParams) : undefined;
 
     const nextVars = new Map<string, any>();
     const nextEnumTypes = new Map<string, EnumDef>();
     const nextStringParams = new Set<string>();
+    const nextArrayParams = new Set<string>();
     const nextUnsupportedParams = new Set<string>();
 
-    // Translate and bind callee params (supporting String length, Enum, and partial params)
+    // Translate and bind callee params (supporting String/Array length, Enum, and partial params)
     for (let i = 0; i < calleeDef.params.length; i++) {
         const param = calleeDef.params[i]!;
         const arg = expr.args[i]!;
@@ -802,6 +1331,16 @@ function translateCall(
                 nextVars.set(`__str_len_${param.name}`, tctx.ctx.Int.val(arg.value.length));
             } else if (arg.kind === "ident" && savedVars.has(`__str_len_${arg.name}`)) {
                 nextVars.set(`__str_len_${param.name}`, savedVars.get(`__str_len_${arg.name}`));
+            }
+            continue;
+        }
+
+        if (resolvedType?.kind === "array") {
+            nextArrayParams.add(param.name);
+            if (arg.kind === "array") {
+                nextVars.set(`__arr_len_${param.name}`, tctx.ctx.Int.val(arg.elements.length));
+            } else if (arg.kind === "ident" && savedVars.has(`__arr_len_${arg.name}`)) {
+                nextVars.set(`__arr_len_${param.name}`, savedVars.get(`__arr_len_${arg.name}`));
             }
             continue;
         }
@@ -819,7 +1358,10 @@ function translateCall(
                 resolvedType?.kind === "named" ? findEnumDef(tctx.module, resolvedType.name) : undefined;
             const isScalarOrEnum =
                 (resolvedType?.kind === "basic" &&
-                    (resolvedType.name === "Int" || resolvedType.name === "Float" || resolvedType.name === "Bool")) ||
+                    (resolvedType.name === "Int" ||
+                        resolvedType.name === "Int64" ||
+                        resolvedType.name === "Float" ||
+                        resolvedType.name === "Bool")) ||
                 (enumDefForParam !== undefined &&
                     enumDefForParam.variants.length > 0 &&
                     enumDefForParam.variants.every(v => v.fields.length === 0));
@@ -835,6 +1377,7 @@ function translateCall(
     tctx.variables = nextVars;
     tctx.enumVarTypes = nextEnumTypes;
     tctx.stringParams = nextStringParams;
+    tctx.arrayParams = nextArrayParams;
     tctx.unsupportedParams = nextUnsupportedParams;
 
     // Set recursion guard state
@@ -851,6 +1394,7 @@ function translateCall(
     tctx.variables = savedVars;
     tctx.enumVarTypes = savedEnumTypes;
     tctx.stringParams = savedStringParams;
+    tctx.arrayParams = savedArrayParams;
     tctx.unsupportedParams = savedUnsupportedParams;
     tctx.callDepth = savedDepth;
     tctx.visitedFunctions = savedVisited;

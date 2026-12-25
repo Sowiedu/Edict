@@ -39,11 +39,13 @@ import { createSoundBuiltinSolver } from "./solver/sound-solver.js";
 import { getZ3 } from "./z3-context.js";
 import { CONTRACT_SOLVER_TIMEOUT_MS, type SmtModel, type SolverContext } from "./solver-context.js";
 import {
+    applyLetBinding,
     createParamVariables,
     findEnumDef,
     findUniqueEnumForVariant,
     resolveParamType,
     translateExpr,
+    type LetBindingInput,
     type TranslationContext,
     type TranslationError,
 } from "./translate.js";
@@ -64,7 +66,7 @@ interface RecordConstructionSite {
     enclosingFn: FunctionDef | null;
     enclosingName: string;
     pathConditions: PathCondition[];
-    letBindings: { name: string; value: Expression }[];
+    letBindings: LetBindingInput[];
     lambdaParams: Param[];
 }
 
@@ -107,14 +109,14 @@ function collectRecordSitesFromExprs(
     function walkList(
         list: Expression[],
         conditions: PathCondition[],
-        letBindings: { name: string; value: Expression }[],
+        letBindings: LetBindingInput[],
         lambdaParams: Param[],
     ): void {
         const currentLets = [...letBindings];
         for (const expr of list) {
             walk(expr, conditions, currentLets, lambdaParams);
             if (expr.kind === "let") {
-                currentLets.push({ name: expr.name, value: expr.value });
+                currentLets.push({ name: expr.name, type: expr.type, value: expr.value });
             }
         }
     }
@@ -122,7 +124,7 @@ function collectRecordSitesFromExprs(
     function walk(
         expr: Expression,
         conditions: PathCondition[],
-        letBindings: { name: string; value: Expression }[],
+        letBindings: LetBindingInput[],
         lambdaParams: Param[],
     ): void {
         switch (expr.kind) {
@@ -290,54 +292,16 @@ function collectRecordSitesFromExprs(
     walkList(exprs, [], [], []);
 }
 
-function applyLetBinding(
-    tctx: TranslationContext,
-    lb: { name: string; value: Expression },
-    enclosingName: string,
-    module: EdictModule,
-): void {
-    const { ctx } = tctx;
-    if (lb.value.kind === "literal" && typeof lb.value.value === "string") {
-        tctx.variables.set(`__str_len_${lb.name}`, ctx.Int.val(lb.value.value.length));
-        tctx.variables.delete(lb.name);
-        return;
-    }
-    if (
-        lb.value.kind === "ident" &&
-        !tctx.variables.has(lb.value.name) &&
-        tctx.variables.has(`__str_len_${lb.value.name}`)
-    ) {
-        tctx.variables.set(`__str_len_${lb.name}`, tctx.variables.get(`__str_len_${lb.value.name}`));
-        tctx.variables.delete(lb.name);
-        return;
-    }
-    const val = translateExpr(tctx, lb.value, "record_invariant", enclosingName);
-    tctx.errors = [];
-    if (val !== null) {
-        tctx.variables.set(lb.name, val);
-        if (lb.value.kind === "enum_constructor") {
-            const enumDef = findEnumDef(module, lb.value.enumName);
-            if (enumDef) {
-                if (!tctx.enumVarTypes) tctx.enumVarTypes = new Map();
-                tctx.enumVarTypes.set(lb.name, enumDef);
-            }
-        } else if (lb.value.kind === "ident" && tctx.enumVarTypes?.has(lb.value.name)) {
-            tctx.enumVarTypes.set(lb.name, tctx.enumVarTypes.get(lb.value.name)!);
-        }
-    } else {
-        tctx.variables.delete(lb.name);
-        tctx.enumVarTypes?.delete(lb.name);
-    }
-}
-
 function extractRecordCounterexample(
     model: SmtModel,
     recDef: RecordDef,
     fieldZ3Exprs: Map<string, any>,
     fieldStrLens: Map<string, any>,
+    fieldArrLens: Map<string, any>,
     params: Param[],
     baseParamVars: Map<string, any>,
     baseStringParams: Set<string>,
+    baseArrayParams: Set<string>,
 ): Record<string, unknown> {
     const counterexample: Record<string, unknown> = {};
 
@@ -357,6 +321,15 @@ function extractRecordCounterexample(
                     counterexample[`string_length(${field.name})`] = model.eval(lenExpr, true).toString();
                 } catch {
                     counterexample[`string_length(${field.name})`] = "?";
+                }
+            } else {
+                const arrLenExpr = fieldArrLens.get(field.name);
+                if (arrLenExpr !== undefined) {
+                    try {
+                        counterexample[`array_length(${field.name})`] = model.eval(arrLenExpr, true).toString();
+                    } catch {
+                        counterexample[`array_length(${field.name})`] = "?";
+                    }
                 }
             }
         }
@@ -379,6 +352,15 @@ function extractRecordCounterexample(
                     counterexample[`string_length(${p.name})`] = model.eval(lenVar, true).toString();
                 } catch {
                     counterexample[`string_length(${p.name})`] = "?";
+                }
+            }
+        } else if (baseArrayParams.has(p.name)) {
+            const lenVar = baseParamVars.get(`__arr_len_${p.name}`);
+            if (lenVar !== undefined) {
+                try {
+                    counterexample[`array_length(${p.name})`] = model.eval(lenVar, true).toString();
+                } catch {
+                    counterexample[`array_length(${p.name})`] = "?";
                 }
             }
         }
@@ -412,12 +394,21 @@ async function checkSingleInvariant(
 
     // Enclosing facts: implicit param constraints + function preconditions + branch guards
     const enclosingFacts: any[] = [...(enclosingTctx.paramConstraints ?? [])];
+    let syncedParamConstraints = enclosingTctx.paramConstraints?.length ?? 0;
+    const syncNewParamConstraints = (): void => {
+        const pcs = enclosingTctx.paramConstraints ?? [];
+        while (syncedParamConstraints < pcs.length) {
+            enclosingFacts.push(pcs[syncedParamConstraints]!);
+            syncedParamConstraints++;
+        }
+    };
 
     if (site.enclosingFn) {
         for (const c of site.enclosingFn.contracts) {
             if (c.kind === "pre" && c.condition) {
                 const z3Pre = translateExpr(enclosingTctx, c.condition, c.id, site.enclosingName);
                 enclosingTctx.errors = [];
+                syncNewParamConstraints();
                 if (z3Pre !== null) {
                     enclosingFacts.push(z3Pre);
                 }
@@ -427,22 +418,40 @@ async function checkSingleInvariant(
 
     const baseParamVars = new Map(enclosingTctx.variables);
     const baseStringParams = new Set(enclosingTctx.stringParams ?? []);
+    const baseArrayParams = new Set(enclosingTctx.arrayParams ?? []);
 
     // Apply enclosing let bindings and path conditions in exact lexical order
     let appliedLets = 0;
     for (const pc of site.pathConditions) {
         while (appliedLets < pc.letCount) {
-            applyLetBinding(enclosingTctx, site.letBindings[appliedLets]!, site.enclosingName, module);
+            applyLetBinding(
+                enclosingTctx,
+                site.letBindings[appliedLets]!,
+                "record_invariant",
+                site.enclosingName,
+                enclosingFacts,
+            );
+            enclosingTctx.errors = [];
+            syncNewParamConstraints();
             appliedLets++;
         }
         const z3Cond = translateExpr(enclosingTctx, pc.expr, inv.id, site.enclosingName);
         enclosingTctx.errors = [];
+        syncNewParamConstraints();
         if (z3Cond !== null) {
             enclosingFacts.push(z3Cond);
         }
     }
     while (appliedLets < site.letBindings.length) {
-        applyLetBinding(enclosingTctx, site.letBindings[appliedLets]!, site.enclosingName, module);
+        applyLetBinding(
+            enclosingTctx,
+            site.letBindings[appliedLets]!,
+            "record_invariant",
+            site.enclosingName,
+            enclosingFacts,
+        );
+        enclosingTctx.errors = [];
+        syncNewParamConstraints();
         appliedLets++;
     }
 
@@ -450,9 +459,11 @@ async function checkSingleInvariant(
     const invVars = new Map<string, any>();
     const invEnumTypes = new Map<string, EnumDef>();
     const invStringParams = new Set<string>();
+    const invArrayParams = new Set<string>();
     const invUnsupportedParams = new Set<string>();
     const fieldZ3Exprs = new Map<string, any>();
     const fieldStrLens = new Map<string, any>();
+    const fieldArrLens = new Map<string, any>();
 
     for (const fieldDef of site.recDef.fields) {
         const init = site.recExpr.fields.find(f => f.name === fieldDef.name)?.value ?? fieldDef.defaultValue;
@@ -476,8 +487,23 @@ async function checkSingleInvariant(
             continue;
         }
 
+        if (resolvedFieldType?.kind === "array") {
+            invArrayParams.add(fieldDef.name);
+            if (init.kind === "array") {
+                const lenVal = ctx.Int.val(init.elements.length);
+                invVars.set(`__arr_len_${fieldDef.name}`, lenVal);
+                fieldArrLens.set(fieldDef.name, lenVal);
+            } else if (init.kind === "ident" && enclosingTctx.variables.has(`__arr_len_${init.name}`)) {
+                const lenVal = enclosingTctx.variables.get(`__arr_len_${init.name}`);
+                invVars.set(`__arr_len_${fieldDef.name}`, lenVal);
+                fieldArrLens.set(fieldDef.name, lenVal);
+            }
+            continue;
+        }
+
         const z3FieldVal = translateExpr(enclosingTctx, init, inv.id, site.enclosingName);
         enclosingTctx.errors = [];
+        syncNewParamConstraints();
         if (z3FieldVal !== null) {
             invVars.set(fieldDef.name, z3FieldVal);
             fieldZ3Exprs.set(fieldDef.name, z3FieldVal);
@@ -498,6 +524,7 @@ async function checkSingleInvariant(
         module,
         enumVarTypes: invEnumTypes,
         stringParams: invStringParams,
+        arrayParams: invArrayParams,
         unsupportedParams: invUnsupportedParams,
     };
 
@@ -532,9 +559,11 @@ async function checkSingleInvariant(
             site.recDef,
             fieldZ3Exprs,
             fieldStrLens,
+            fieldArrLens,
             allParams,
             baseParamVars,
             baseStringParams,
+            baseArrayParams,
         );
         return { status: "sat", counterexample };
     }
@@ -600,7 +629,11 @@ export async function verifyRecordInvariants(module: EdictModule): Promise<Struc
                 outcome = await checkSingleInvariant(z3Ctx, false, site, inv, module);
             } else {
                 outcome = await checkSingleInvariant(soundCtx, true, site, inv, module);
-                if (outcome.status === "unknown") {
+                if (
+                    outcome.status === "unknown" ||
+                    (outcome.status === "untranslated" &&
+                        outcome.errors.some(e => e.unsupportedNodeKind === "literal:int64_large"))
+                ) {
                     if (!z3Ctx) z3Ctx = await getZ3();
                     outcome = await checkSingleInvariant(z3Ctx, false, site, inv, module);
                 }
