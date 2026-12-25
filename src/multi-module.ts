@@ -7,8 +7,11 @@
 import type { EdictModule, Import, Definition } from "./ast/nodes.js";
 import type { StructuredError, AnalysisDiagnostic, VerificationCoverage } from "./errors/structured-errors.js";
 import type { TypedModuleInfo } from "./checker/check.js";
+import type { VerificationVerdict } from "./contracts/verdict.js";
+import type { AbiManifest } from "./codegen/ts-bridge.js";
 import { validateNormalized } from "./validator/validate.js";
 import { check } from "./check.js";
+import { compile, type CompileOptions } from "./codegen/codegen.js";
 import {
     circularImport,
     unresolvedModule,
@@ -16,10 +19,10 @@ import {
 } from "./errors/structured-errors.js";
 
 import { expandCompact } from "./compact/expand.js";
-import { migrateToLatest } from "./migration/migrate.js";
+import { migrateToLatest, CURRENT_SCHEMA_VERSION } from "./migration/migrate.js";
 
 // =============================================================================
-// Result type
+// Result types
 // =============================================================================
 
 export interface MultiModuleCheckResult {
@@ -33,8 +36,35 @@ export interface MultiModuleCheckResult {
     diagnostics?: AnalysisDiagnostic[];
     /** Summary of what was verified vs. skipped */
     coverage?: VerificationCoverage;
+    /** Node IDs of array_get calls statically proven in-bounds (only present when ok === true) */
+    provenSafeNodes?: ReadonlySet<string>;
+    /** Tamper-evident verification verdict & trust certificate (only present when ok === true) */
+    verdict?: VerificationVerdict;
     /** Topological order of module names */
     moduleOrder?: string[];
+}
+
+export interface MultiModuleCompileResult {
+    ok: boolean;
+    /** Compiled WASM binary (only present when ok === true) */
+    wasm?: Uint8Array;
+    /** Versioned ABI manifest for the linked module (only present when ok === true) */
+    abiManifest?: AbiManifest;
+    /** The merged virtual module (present when checking succeeded) */
+    mergedModule?: EdictModule;
+    /** Side-table of inferred types (present when checking succeeded) */
+    typeInfo?: TypedModuleInfo;
+    /** Tamper-evident verification verdict & trust certificate */
+    verdict?: VerificationVerdict;
+    /** Summary of what was verified vs. skipped */
+    coverage?: VerificationCoverage;
+    /** INFO-level diagnostics */
+    diagnostics?: AnalysisDiagnostic[];
+    /** Node IDs of array_get calls statically proven in-bounds */
+    provenSafeNodes?: ReadonlySet<string>;
+    /** Topological order of module names */
+    moduleOrder?: string[];
+    errors: StructuredError[];
 }
 
 // =============================================================================
@@ -149,7 +179,70 @@ export async function checkMultiModule(
         typeInfo: checkResult.typeInfo,
         diagnostics: checkResult.diagnostics,
         coverage: checkResult.coverage,
+        provenSafeNodes: checkResult.provenSafeNodes,
+        verdict: checkResult.verdict,
         moduleOrder,
+    };
+}
+
+/**
+ * Multi-module pure linking pipeline: validate → resolve & merge → verify (Z3 + verdict) → compile to ONE WASM binary.
+ *
+ * Links all provided modules into a single virtual module (stripping resolved internal
+ * imports and deduplicating shared type/record/enum definitions), verifies contracts and
+ * computes a SHA-256 verification verdict on the merged module, and compiles it to a
+ * single WASM binary (zero host imports for pure modules) with `__abi_hash` and full
+ * `generateTsBridge(mergedModule)` compatibility.
+ *
+ * @param modules Array of EdictModule ASTs to link and compile together
+ * @param options Optional compiler settings (defaults to Stage 2 self-hosted backend)
+ * @returns Linked WASM binary, merged module, verdict, coverage, diagnostics, and module order, or structured errors
+ */
+export async function compileMultiModule(
+    modules: unknown[],
+    options?: CompileOptions,
+): Promise<MultiModuleCompileResult> {
+    const checkResult = await checkMultiModule(modules);
+    if (!checkResult.ok || !checkResult.mergedModule) {
+        return {
+            ok: false,
+            errors: checkResult.errors,
+            moduleOrder: checkResult.moduleOrder,
+            diagnostics: checkResult.diagnostics,
+        };
+    }
+
+    const compileResult = compile(checkResult.mergedModule, {
+        typeInfo: checkResult.typeInfo,
+        ...options,
+    });
+
+    if (!compileResult.ok) {
+        return {
+            ok: false,
+            errors: compileResult.errors,
+            mergedModule: checkResult.mergedModule,
+            typeInfo: checkResult.typeInfo,
+            verdict: checkResult.verdict,
+            coverage: checkResult.coverage,
+            diagnostics: checkResult.diagnostics,
+            provenSafeNodes: checkResult.provenSafeNodes,
+            moduleOrder: checkResult.moduleOrder,
+        };
+    }
+
+    return {
+        ok: true,
+        wasm: compileResult.wasm,
+        abiManifest: compileResult.abiManifest,
+        mergedModule: checkResult.mergedModule,
+        typeInfo: checkResult.typeInfo,
+        verdict: checkResult.verdict,
+        coverage: checkResult.coverage,
+        diagnostics: checkResult.diagnostics,
+        provenSafeNodes: checkResult.provenSafeNodes,
+        moduleOrder: checkResult.moduleOrder,
+        errors: [],
     };
 }
 
@@ -223,10 +316,66 @@ function topologicalSort(
 // =============================================================================
 
 /**
+ * Strip `id` fields recursively to produce a canonical structural key for
+ * comparing shared `record`, `enum`, and `type` definitions across modules.
+ */
+function canonicalDefKey(value: unknown): string {
+    if (value === null || typeof value !== "object") {
+        return JSON.stringify(value);
+    }
+    if (Array.isArray(value)) {
+        return `[${value.map(canonicalDefKey).join(",")}]`;
+    }
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj).filter(k => k !== "id").sort();
+    return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalDefKey(obj[k])}`).join(",")}}`;
+}
+
+/**
+ * Clone a definition while disambiguating any node `id` that already appeared
+ * in an earlier module (intra-module duplicate IDs were already checked in Step 1).
+ */
+function disambiguateCrossModuleIds<T>(
+    node: T,
+    modPrefix: string,
+    seenIds: Set<string>,
+    modAddedIds: Set<string>,
+): T {
+    if (node === null || typeof node !== "object") {
+        return node;
+    }
+    if (Array.isArray(node)) {
+        return node.map(item => disambiguateCrossModuleIds(item, modPrefix, seenIds, modAddedIds)) as unknown as T;
+    }
+    const obj = node as Record<string, unknown>;
+    const copy: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj)) {
+        if (k === "id" && typeof v === "string") {
+            let finalId = v;
+            if (seenIds.has(finalId)) {
+                let candidate = `${modPrefix}__${v}`;
+                let n = 1;
+                while (seenIds.has(candidate) || modAddedIds.has(candidate)) {
+                    candidate = `${modPrefix}__${v}_${++n}`;
+                }
+                finalId = candidate;
+            }
+            modAddedIds.add(finalId);
+            copy[k] = finalId;
+        } else {
+            copy[k] = disambiguateCrossModuleIds(v, modPrefix, seenIds, modAddedIds);
+        }
+    }
+    return copy as T;
+}
+
+/**
  * Merge multiple modules into a single virtual module.
- * - Concatenates all definitions (topological order)
+ * - Concatenates definitions in topological order, preserving `export: true` flags
+ * - Deduplicates structurally identical shared `record` / `enum` / `type` definitions
+ * - Disambiguates colliding cross-module node IDs (e.g. from independent compact expansion)
  * - Removes cross-module imports (they become internal references)
- * - Preserves external imports (deduped by module+name)
+ * - Preserves external imports (deduped by module+name) and merges capabilities
  */
 function mergeModules(
     modules: EdictModule[],
@@ -239,16 +388,37 @@ function mergeModules(
     }
 
     const allDefinitions: Definition[] = [];
+    const seenTypeDefs = new Map<string, string>(); // "kind:name" -> canonical structural key
+    const seenIds = new Set<string>(["mod-merged-001"]);
     const externalImportKey = (mod: string, name: string) => `${mod}::${name}`;
     const seenExternalImports = new Set<string>();
     const mergedExternalImports = new Map<string, Import>();
+    const mergedCapabilities = new Set<string>();
 
     // Process modules in topological order
     for (const name of order) {
         const mod = moduleByName.get(name)!;
+        const modAddedIds = new Set<string>();
 
-        // Collect definitions
-        allDefinitions.push(...mod.definitions);
+        if (mod.capabilities) {
+            for (const cap of mod.capabilities) {
+                mergedCapabilities.add(cap);
+            }
+        }
+
+        // Collect definitions (deduplicating structurally identical shared type/record/enum defs)
+        for (const def of mod.definitions) {
+            if (def.kind === "record" || def.kind === "enum" || def.kind === "type") {
+                const key = `${def.kind}:${def.name}`;
+                const canon = canonicalDefKey(def);
+                const prevCanon = seenTypeDefs.get(key);
+                if (prevCanon !== undefined && prevCanon === canon) {
+                    continue;
+                }
+                seenTypeDefs.set(key, canon);
+            }
+            allDefinitions.push(disambiguateCrossModuleIds(def, name, seenIds, modAddedIds));
+        }
 
         // Collect external imports (not referencing modules in this set)
         for (const imp of mod.imports) {
@@ -266,9 +436,14 @@ function mergeModules(
                                 existing.types[importName] = imp.types[importName];
                             }
                         } else {
+                            let impId = imp.id;
+                            if (seenIds.has(impId) || modAddedIds.has(impId)) {
+                                impId = `${name}__${imp.id}`;
+                            }
+                            modAddedIds.add(impId);
                             const newImp: Import = {
                                 kind: "import",
-                                id: imp.id,
+                                id: impId,
                                 module: imp.module,
                                 names: [importName],
                             };
@@ -281,15 +456,26 @@ function mergeModules(
                 }
             }
         }
+
+        for (const id of modAddedIds) {
+            seenIds.add(id);
+        }
     }
 
-    return {
+    const merged: EdictModule = {
         kind: "module",
         id: "mod-merged-001",
         name: "merged",
+        schemaVersion: CURRENT_SCHEMA_VERSION,
         imports: [...mergedExternalImports.values()],
         definitions: allDefinitions,
     };
+
+    if (mergedCapabilities.size > 0) {
+        merged.capabilities = [...mergedCapabilities];
+    }
+
+    return merged;
 }
 
 // =============================================================================
