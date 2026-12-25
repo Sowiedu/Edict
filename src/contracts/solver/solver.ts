@@ -14,6 +14,7 @@
 // This is sound (SAT is always correct) and complete for small domains.
 // For larger domains, we use heuristic narrowing from constraint bounds.
 
+import type { SmtModel, SmtSolver } from "../solver-context.js";
 import {
     type Expr,
     type Sort,
@@ -37,7 +38,7 @@ export interface SolverResult {
     model?: Map<string, number | boolean>;
 }
 
-export class BuiltinSolver {
+export class BuiltinSolver implements SmtSolver {
     private constraints: Expr[] = [];
     private timeoutIterations = DEFAULT_TIMEOUT_ITERATIONS;
     private iterations = 0;
@@ -312,7 +313,7 @@ export class BuiltinSolver {
 // Model
 // ---------------------------------------------------------------------------
 
-export class BuiltinModel {
+export class BuiltinModel implements SmtModel {
     constructor(private readonly values: Map<string, number | boolean>) {}
 
     eval(expr: any, _completion: boolean): any {

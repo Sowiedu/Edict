@@ -796,7 +796,7 @@ function toNNF(expr: Expr, negated: boolean = false): Expr {
 }
 
 /** Find the first `ite` sub-expression inside a numeric expression. */
-function findFirstIte(expr: Expr): { cond: Expr; thenExpr: Expr; elseExpr: Expr } | null {
+function findFirstIte(expr: Expr): Extract<Expr, { tag: "ite" }> | null {
     switch (expr.tag) {
         case "ite": return expr;
         case "binop": return findFirstIte(expr.left) ?? findFirstIte(expr.right);
@@ -876,8 +876,8 @@ function splitToDNF(constraints: Expr[]): Expr[][] | null {
         if (atom.tag === "cmp" || atom.tag === "eq" || atom.tag === "neq") {
             const ite = findFirstIte(atom);
             if (ite) {
-                const thenAtom = replaceFirstIte(atom, ite as Expr, ite.thenExpr);
-                const elseAtom = replaceFirstIte(atom, ite as Expr, ite.elseExpr);
+                const thenAtom = replaceFirstIte(atom, ite, ite.thenExpr);
+                const elseAtom = replaceFirstIte(atom, ite, ite.elseExpr);
                 const desugared = toNNF({
                     tag: "bool_binop",
                     op: "or",
@@ -1029,8 +1029,8 @@ function evalExact(expr: Expr, env: Map<string, ExactVal>): ExactVal | null {
             // implies
             const a = evalExact(expr.args[0]!, env);
             const b = evalExact(expr.args[1]!, env);
-            if (a === null || b === null) return null;
-            return !a || (b as boolean);
+            if (typeof a !== "boolean" || typeof b !== "boolean") return null;
+            return !a || b;
         }
         case "ite": {
             const c = evalExact(expr.cond, env);
@@ -1407,11 +1407,10 @@ export class SoundBuiltinSolver implements SmtSolver {
 }
 
 /**
- * Create a 100% sound built-in SolverContext (Tier 1 before Z3).
- * Handles QF-LRA, QF-LIA, ITE, and sign/interval non-linear contracts in < 1ms.
- * Returns "unknown" for anything outside its exact proof power so Z3 can decide it.
+ * Build a SolverContext backed by any built-in SmtSolver implementation.
+ * Shared factory used by both SoundBuiltinSolver and legacy BuiltinSolver.
  */
-export function createSoundBuiltinSolver(): SolverContext {
+export function createBuiltinSolverContext(SolverCtor: { new(): SmtSolver }): SolverContext {
     return {
         Int: {
             const(name: string) { return wrapExpr({ tag: "int_var", name }, "Int"); },
@@ -1461,6 +1460,15 @@ export function createSoundBuiltinSolver(): SolverContext {
                 thenSort,
             );
         },
-        Solver: SoundBuiltinSolver as any,
+        Solver: SolverCtor,
     };
+}
+
+/**
+ * Create a 100% sound built-in SolverContext (Tier 1 before Z3).
+ * Handles QF-LRA, QF-LIA, ITE, and sign/interval non-linear contracts in < 1ms.
+ * Returns "unknown" for anything outside its exact proof power so Z3 can decide it.
+ */
+export function createSoundBuiltinSolver(): SolverContext {
+    return createBuiltinSolverContext(SoundBuiltinSolver);
 }

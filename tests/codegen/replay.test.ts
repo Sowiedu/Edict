@@ -3,6 +3,8 @@ import { compile } from "../../src/codegen/codegen.js";
 import { runDirect } from "../../src/codegen/runner.js";
 import type { EdictModule, FunctionDef, Expression } from "../../src/ast/nodes.js";
 import type { ReplayToken } from "../../src/codegen/replay-types.js";
+import type { EdictHostAdapter } from "../../src/codegen/host-adapter.js";
+import { NodeHostAdapter } from "../../src/codegen/node-host-adapter.js";
 
 // ---------------------------------------------------------------------------
 // Helpers (same as runner.test.ts)
@@ -42,13 +44,17 @@ function mkModule(
     };
 }
 
-async function compileAndRunModule(mod: EdictModule, opts?: { record?: boolean; replayToken?: ReplayToken }) {
+async function compileAndRunModule(
+    mod: EdictModule,
+    opts?: { record?: boolean; replayToken?: ReplayToken; adapter?: EdictHostAdapter },
+) {
     const compiled = compile(mod);
     expect(compiled.ok).toBe(true);
     if (!compiled.ok) throw new Error(compiled.errors.join(", "));
     return runDirect(compiled.wasm, "main", {
         record: opts?.record,
         replayToken: opts?.replayToken,
+        adapter: opts?.adapter,
     });
 }
 
@@ -227,5 +233,194 @@ describe("replay — nondeterministic builtin recording", () => {
 
         expect(replayResult.exitCode).toBe(0);
         expect(replayResult.returnValue).toBe(recordResult.returnValue);
+    });
+});
+
+describe("BUG-6: record/replay for env, args, randomUuid, and now", () => {
+    it("env is recorded once (no double-recording) and replays cleanly after JSON round-trip", async () => {
+        const mod = mkModule([
+            mkFn(
+                "main",
+                [
+                    {
+                        kind: "call", id: "c-print",
+                        fn: { kind: "ident", id: "i-print", name: "print" },
+                        args: [{
+                            kind: "call", id: "c-env",
+                            fn: { kind: "ident", id: "i-env", name: "env" },
+                            args: [mkLiteral("EDICT_TEST_VAR", "l-key")],
+                        }],
+                    },
+                    mkLiteral(0, "l-ret"),
+                ],
+                { effects: ["io", "reads"] },
+            ),
+        ]);
+
+        const baseAdapter = new NodeHostAdapter();
+        let currentEnvValue = "recorded-secret-value";
+        const customAdapter: EdictHostAdapter = {
+            sha256: d => baseAdapter.sha256(d),
+            md5: d => baseAdapter.md5(d),
+            hmac: (a, k, d) => baseAdapter.hmac(a, k, d),
+            fetch: (u, m, b) => baseAdapter.fetch(u, m, b),
+            readFile: p => baseAdapter.readFile(p),
+            writeFile: (p, c) => baseAdapter.writeFile(p, c),
+            env: name => (name === "EDICT_TEST_VAR" ? currentEnvValue : ""),
+            args: () => baseAdapter.args(),
+            exit: c => baseAdapter.exit(c),
+        };
+
+        const recordResult = await compileAndRunModule(mod, { record: true, adapter: customAdapter });
+        expect(recordResult.exitCode).toBe(0);
+        expect(recordResult.output).toBe("recorded-secret-value");
+        expect(recordResult.replayToken).toBeDefined();
+
+        // Must be recorded ONCE, not double-recorded
+        const envEntries = recordResult.replayToken!.responses.filter(e => e.kind === "env");
+        expect(envEntries).toHaveLength(1);
+        expect(envEntries[0]!.result).toBe("recorded-secret-value");
+
+        // JSON round-trip and mutate live env value before replay
+        const roundTripped = JSON.parse(JSON.stringify(recordResult.replayToken)) as ReplayToken;
+        currentEnvValue = "mutated-live-value";
+
+        const replayResult = await compileAndRunModule(mod, { replayToken: roundTripped });
+        expect(replayResult.exitCode).toBe(0);
+        expect(replayResult.output).toBe("recorded-secret-value");
+    });
+
+    it("args is recorded once and replays cleanly after JSON round-trip", async () => {
+        const mod = mkModule([
+            mkFn(
+                "main",
+                [
+                    {
+                        kind: "call", id: "c-print",
+                        fn: { kind: "ident", id: "i-print", name: "print" },
+                        args: [{
+                            kind: "call", id: "c-args",
+                            fn: { kind: "ident", id: "i-args", name: "args" },
+                            args: [],
+                        }],
+                    },
+                    mkLiteral(0, "l-ret"),
+                ],
+                { effects: ["io", "reads"] },
+            ),
+        ]);
+
+        const baseAdapter = new NodeHostAdapter();
+        const customAdapter: EdictHostAdapter = {
+            sha256: d => baseAdapter.sha256(d),
+            md5: d => baseAdapter.md5(d),
+            hmac: (a, k, d) => baseAdapter.hmac(a, k, d),
+            fetch: (u, m, b) => baseAdapter.fetch(u, m, b),
+            readFile: p => baseAdapter.readFile(p),
+            writeFile: (p, c) => baseAdapter.writeFile(p, c),
+            env: n => baseAdapter.env(n),
+            args: () => ["--flag", "alpha"],
+            exit: c => baseAdapter.exit(c),
+        };
+
+        const recordResult = await compileAndRunModule(mod, { record: true, adapter: customAdapter });
+        expect(recordResult.exitCode).toBe(0);
+        expect(recordResult.output).toBe(JSON.stringify(["--flag", "alpha"]));
+
+        const argsEntries = recordResult.replayToken!.responses.filter(e => e.kind === "args");
+        expect(argsEntries).toHaveLength(1);
+        expect(argsEntries[0]!.result).toEqual(["--flag", "alpha"]);
+
+        const roundTripped = JSON.parse(JSON.stringify(recordResult.replayToken)) as ReplayToken;
+        const replayResult = await compileAndRunModule(mod, { replayToken: roundTripped });
+        expect(replayResult.exitCode).toBe(0);
+        expect(replayResult.output).toBe(JSON.stringify(["--flag", "alpha"]));
+    });
+
+    it("randomUuid records the UUID string (not a heap ptr) and writes it into WASM memory on replay", async () => {
+        const mod = mkModule([
+            mkFn(
+                "main",
+                [
+                    {
+                        kind: "call", id: "c-print",
+                        fn: { kind: "ident", id: "i-print", name: "print" },
+                        args: [{
+                            kind: "call", id: "c-uuid",
+                            fn: { kind: "ident", id: "i-uuid", name: "randomUuid" },
+                            args: [],
+                        }],
+                    },
+                    mkLiteral(0, "l-ret"),
+                ],
+                { effects: ["io", "reads"] },
+            ),
+        ]);
+
+        const recordResult = await compileAndRunModule(mod, { record: true });
+        expect(recordResult.exitCode).toBe(0);
+        expect(recordResult.output).toMatch(/^[0-9a-f-]{36}$/i);
+
+        const uuidEntry = recordResult.replayToken!.responses.find(e => e.kind === "randomUuid");
+        expect(uuidEntry).toBeDefined();
+        expect(typeof uuidEntry!.result).toBe("string");
+        expect(uuidEntry!.result).toBe(recordResult.output);
+
+        // Replay with JSON round-tripped token in a brand new WASM instance
+        const roundTripped = JSON.parse(JSON.stringify(recordResult.replayToken)) as ReplayToken;
+        const replayResult = await compileAndRunModule(mod, { replayToken: roundTripped });
+        expect(replayResult.exitCode).toBe(0);
+        expect(replayResult.output).toBe(recordResult.output);
+
+        // Also replay with a synthetic token to prove WASM heap is written from string, not stale ptr
+        const syntheticToken: ReplayToken = {
+            responses: [{ kind: "randomUuid", args: [], result: "12345678-1234-4123-8123-123456789abc" }],
+            recordedAt: new Date().toISOString(),
+        };
+        const syntheticReplay = await compileAndRunModule(mod, { replayToken: syntheticToken });
+        expect(syntheticReplay.exitCode).toBe(0);
+        expect(syntheticReplay.output).toBe("12345678-1234-4123-8123-123456789abc");
+    });
+
+    it("now() serializes BigInt timestamp safely for JSON.stringify and replays identical Int64", async () => {
+        const mod = mkModule([
+            mkFn(
+                "main",
+                [
+                    {
+                        kind: "call", id: "c-print",
+                        fn: { kind: "ident", id: "i-print", name: "print" },
+                        args: [{
+                            kind: "call", id: "c-i64s",
+                            fn: { kind: "ident", id: "i-i64s", name: "int64ToString" },
+                            args: [{
+                                kind: "call", id: "c-now",
+                                fn: { kind: "ident", id: "i-now", name: "now" },
+                                args: [],
+                            }],
+                        }],
+                    },
+                    mkLiteral(0, "l-ret"),
+                ],
+                { effects: ["io", "reads"] },
+            ),
+        ]);
+
+        const recordResult = await compileAndRunModule(mod, { record: true });
+        expect(recordResult.exitCode).toBe(0);
+        expect(recordResult.output).toMatch(/^\d+$/);
+        expect(recordResult.replayToken).toBeDefined();
+
+        // Must NOT throw TypeError: Do not know how to serialize a BigInt
+        const serialized = JSON.stringify(recordResult.replayToken);
+        const deserialized = JSON.parse(serialized) as ReplayToken;
+
+        const nowEntry = deserialized.responses.find(e => e.kind === "now");
+        expect(nowEntry).toBeDefined();
+        expect(nowEntry!.result).toBe(recordResult.output);
+
+        const replayResult = await compileAndRunModule(mod, { replayToken: deserialized });
+        expect(replayResult.exitCode).toBe(0);
+        expect(replayResult.output).toBe(recordResult.output);
     });
 });

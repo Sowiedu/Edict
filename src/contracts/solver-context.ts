@@ -13,6 +13,9 @@
 // The SolverContext is the factory boundary — what goes IN (names, numbers)
 // and what comes OUT (solver results) are typed. Expressions in between are opaque.
 
+/** Default per-query SMT solver timeout in milliseconds. */
+export const CONTRACT_SOLVER_TIMEOUT_MS = 5000;
+
 // ---------------------------------------------------------------------------
 // Sort factories
 // ---------------------------------------------------------------------------

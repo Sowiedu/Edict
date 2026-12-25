@@ -161,7 +161,7 @@ export async function runBrowserDirect(
  * If execution exceeds the timeout, the worker is terminated.
  *
  * **Limitation**: The Worker sandbox includes only basic host functions:
- * print, string ops, int/float_to_string, panic, exit, random_int, time_now.
+ * print, println, string ops, int/float/boolToString, math, bitwise, panic, exit, randomInt, now.
  * Programs using crypto, HTTP, file IO, or other domain builtins should use
  * `runBrowserDirect()` instead, which has the full host import set via
  * `createHostImports()`.
@@ -235,11 +235,19 @@ export async function runBrowser(
                     },
                     println: (ptr) => {
                         const str = readString(wasmExports.memory, ptr);
-                        outputParts.push(str + "\n");
+                        outputParts.push(str + "\\n");
                         return ptr;
                     },
-                    int_to_string: (n) => writeString(wasmExports, String(n)),
-                    float_to_string: (n) => writeString(wasmExports, String(n)),
+                    toString: (ptr) => ptr,
+                    intToString: (n) => writeString(wasmExports, String(n)),
+                    floatToString: (n) => writeString(wasmExports, String(n)),
+                    boolToString: (b) => writeString(wasmExports, b ? "true" : "false"),
+                    floatToInt: (n) => Math.trunc(n) | 0,
+                    intToFloat: (n) => n,
+                    intToInt64: (x) => BigInt(x),
+                    int64ToInt: (x) => Number(BigInt.asIntN(32, x)),
+                    int64ToFloat: (x) => Number(x),
+                    int64ToString: (x) => writeString(wasmExports, x.toString()),
                     string_length: (ptr) => {
                         const buf = wasmExports.memory.buffer;
                         return new DataView(buf).getInt32(ptr, true);
@@ -254,13 +262,65 @@ export async function runBrowser(
                         const b = readString(wasmExports.memory, bPtr);
                         return a === b ? 1 : 0;
                     },
+                    string_replace: (sPtr, fromPtr, toPtr) => {
+                        const s = readString(wasmExports.memory, sPtr);
+                        const from = readString(wasmExports.memory, fromPtr);
+                        const to = readString(wasmExports.memory, toPtr);
+                        return writeString(wasmExports, s.split(from).join(to));
+                    },
+                    string_contains: (sPtr, subPtr) => {
+                        return readString(wasmExports.memory, sPtr).includes(readString(wasmExports.memory, subPtr)) ? 1 : 0;
+                    },
+                    substring: (sPtr, start, end) => {
+                        return writeString(wasmExports, readString(wasmExports.memory, sPtr).substring(start, end));
+                    },
+                    string_indexOf: (sPtr, subPtr) => {
+                        return readString(wasmExports.memory, sPtr).indexOf(readString(wasmExports.memory, subPtr));
+                    },
+                    toUpperCase: (sPtr) => writeString(wasmExports, readString(wasmExports.memory, sPtr).toUpperCase()),
+                    toLowerCase: (sPtr) => writeString(wasmExports, readString(wasmExports.memory, sPtr).toLowerCase()),
+                    string_trim: (sPtr) => writeString(wasmExports, readString(wasmExports.memory, sPtr).trim()),
+                    string_startsWith: (sPtr, prefPtr) => {
+                        return readString(wasmExports.memory, sPtr).startsWith(readString(wasmExports.memory, prefPtr)) ? 1 : 0;
+                    },
+                    string_endsWith: (sPtr, sufPtr) => {
+                        return readString(wasmExports.memory, sPtr).endsWith(readString(wasmExports.memory, sufPtr)) ? 1 : 0;
+                    },
+                    string_repeat: (sPtr, n) => writeString(wasmExports, readString(wasmExports.memory, sPtr).repeat(n)),
+                    string_fromCharCode: (code) => writeString(wasmExports, String.fromCharCode(code)),
+                    abs: (x) => Math.abs(x),
+                    min: (a, b) => Math.min(a, b),
+                    max: (a, b) => Math.max(a, b),
+                    pow: (base, exp) => Math.pow(base, exp) | 0,
+                    sqrt: (x) => Math.sqrt(x),
+                    floor: (x) => Math.floor(x) | 0,
+                    ceil: (x) => Math.ceil(x) | 0,
+                    round: (x) => Math.round(x) | 0,
+                    bit_and: (a, b) => (a & b) | 0,
+                    bit_or: (a, b) => (a | b) | 0,
+                    bit_xor: (a, b) => (a ^ b) | 0,
+                    bit_not: (a) => (~a) | 0,
+                    bit_shl: (a, n) => (a << n) | 0,
+                    bit_shr: (a, n) => (a >> n) | 0,
+                    bit_ushr: (a, n) => (a >>> n) | 0,
                     panic: (ptr) => {
                         const msg = readString(wasmExports.memory, ptr);
                         throw new Error("edict_panic: " + msg);
                     },
                     exit: (code) => { throw new Error("edict_exit:" + code); },
-                    random_int: (min, max) => Math.floor(Math.random() * (max - min + 1)) + min,
-                    time_now: () => Date.now(),
+                    randomInt: (min, max) => Math.floor(Math.random() * (max - min + 1)) + min,
+                    randomFloat: () => Math.random(),
+                    randomUuid: () => writeString(
+                        wasmExports,
+                        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+                            ? crypto.randomUUID()
+                            : "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+                                const r = (Math.random() * 16) | 0;
+                                return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
+                            }),
+                    ),
+                    now: () => BigInt(Date.now()),
+                    diffMs: (a, b) => a - b,
                 };
 
                 try {

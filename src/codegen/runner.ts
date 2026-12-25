@@ -9,7 +9,7 @@
 //   runDirect() → synchronous execution (used by worker and tests)
 
 import { Worker } from "node:worker_threads";
-import { createHostImports } from "../builtins/registry.js";
+import { ADAPTER_RECORDED_KINDS, createHostImports } from "../builtins/registry.js";
 import type { ReplayLog } from "../builtins/registry.js";
 import { type RuntimeState, EdictOomError, getHeapUsage } from "../builtins/host-helpers.js";
 import type { EdictHostAdapter } from "./host-adapter.js";
@@ -257,9 +257,9 @@ export async function runDirect(
         const adapterReplayEntries: ReplayEntry[] = [];
         const builtinReplayEntries: ReplayEntry[] = [];
         for (const entry of limits.replayToken.responses) {
-            // Adapter methods are: fetch, readFile, writeFile, env, args, sha256, md5, hmac
-            // Builtin entries come from nondeterministic domain builtins
-            if (["fetch", "readFile", "writeFile", "env", "args", "sha256", "md5", "hmac", "exit"].includes(entry.kind)) {
+            // Adapter methods are recorded/replayed at the EdictHostAdapter boundary;
+            // remaining entries come from non-adapter nondeterministic domain builtins.
+            if (ADAPTER_RECORDED_KINDS.has(entry.kind)) {
                 adapterReplayEntries.push(entry);
             } else {
                 builtinReplayEntries.push(entry);

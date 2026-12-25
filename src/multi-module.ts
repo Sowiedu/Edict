@@ -7,7 +7,7 @@
 import type { EdictModule, Import, Definition } from "./ast/nodes.js";
 import type { StructuredError, AnalysisDiagnostic, VerificationCoverage } from "./errors/structured-errors.js";
 import type { TypedModuleInfo } from "./checker/check.js";
-import { validate } from "./validator/validate.js";
+import { validateNormalized } from "./validator/validate.js";
 import { check } from "./check.js";
 import {
     circularImport,
@@ -68,9 +68,9 @@ export async function checkMultiModule(
         return { ok: false, errors };
     }
 
-    // --- Step 1: Validate each module independently ---
+    // --- Step 1: Validate each module independently (already expanded & migrated in Step 0) ---
     for (const mod of expandedModules) {
-        const result = validate(mod);
+        const result = validateNormalized(mod);
         if (!result.ok) {
             errors.push(...result.errors);
         }
