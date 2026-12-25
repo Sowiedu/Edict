@@ -5181,6 +5181,748 @@ export function generateMapValues(mod: binaryen.Module): void {
     generateMapCollect(mod, "map_values", 12);
 }
 
+// =============================================================================
+// Round 4: Zero-Import Numeric Parsing & 64-Bit Float Rounding/Conversion
+// =============================================================================
+
+/** Emit i32 predicate testing ASCII whitespace: ' ' (32), '\t' (9), '\n' (10), '\r' (13). */
+function emitIsAsciiWhitespace(
+    mod: binaryen.Module,
+    chExpr: binaryen.ExpressionRef,
+): binaryen.ExpressionRef {
+    return mod.i32.or(
+        mod.i32.or(
+            mod.i32.eq(chExpr, mod.i32.const(32)),
+            mod.i32.eq(chExpr, mod.i32.const(9)),
+        ),
+        mod.i32.or(
+            mod.i32.eq(chExpr, mod.i32.const(10)),
+            mod.i32.eq(chExpr, mod.i32.const(13)),
+        ),
+    );
+}
+
+/**
+ * Trim leading and trailing ASCII whitespace (` `, `\t`, `\r`, `\n`) on string
+ * `[len:i32][bytes...]` at `sPtrLocal`, populating `[startLocal, endLocal)`.
+ */
+function emitTrimAsciiWhitespace(
+    mod: binaryen.Module,
+    sPtrLocal: number,
+    lenLocal: number,
+    startLocal: number,
+    endLocal: number,
+    chLocal: number,
+    prefix: string,
+): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    return mod.block(null, [
+        mod.local.set(lenLocal, mod.i32.load(0, 0, mod.local.get(sPtrLocal, i32))),
+        mod.local.set(startLocal, mod.i32.const(0)),
+        mod.local.set(endLocal, mod.local.get(lenLocal, i32)),
+        mod.block(`${prefix}_ltrim_done`, [
+            mod.loop(`${prefix}_ltrim_loop`, mod.block(null, [
+                mod.br(`${prefix}_ltrim_done`, mod.i32.ge_s(mod.local.get(startLocal, i32), mod.local.get(endLocal, i32))),
+                mod.local.set(
+                    chLocal,
+                    mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(sPtrLocal, i32), mod.local.get(startLocal, i32))),
+                ),
+                mod.br(`${prefix}_ltrim_done`, mod.i32.eqz(emitIsAsciiWhitespace(mod, mod.local.get(chLocal, i32)))),
+                mod.local.set(startLocal, mod.i32.add(mod.local.get(startLocal, i32), mod.i32.const(1))),
+                mod.br(`${prefix}_ltrim_loop`),
+            ], binaryen.none)),
+        ], binaryen.none),
+        mod.block(`${prefix}_rtrim_done`, [
+            mod.loop(`${prefix}_rtrim_loop`, mod.block(null, [
+                mod.br(`${prefix}_rtrim_done`, mod.i32.le_s(mod.local.get(endLocal, i32), mod.local.get(startLocal, i32))),
+                mod.local.set(
+                    chLocal,
+                    mod.i32.load8_u(
+                        4, 0,
+                        mod.i32.add(
+                            mod.local.get(sPtrLocal, i32),
+                            mod.i32.sub(mod.local.get(endLocal, i32), mod.i32.const(1)),
+                        ),
+                    ),
+                ),
+                mod.br(`${prefix}_rtrim_done`, mod.i32.eqz(emitIsAsciiWhitespace(mod, mod.local.get(chLocal, i32)))),
+                mod.local.set(endLocal, mod.i32.sub(mod.local.get(endLocal, i32), mod.i32.const(1))),
+                mod.br(`${prefix}_rtrim_loop`),
+            ], binaryen.none)),
+        ], binaryen.none),
+    ], binaryen.none);
+}
+
+/**
+ * stringToInt(s: i32) -> i32 (Option<Int>)
+ * Parses a trimmed optional-sign decimal integer in [-2147483648, 2147483647].
+ * Returns Some(v) ([tag=1, i32 at +8], 16B) on success or None ([tag=0], 8B) on invalid/overflow.
+ */
+export function generateStringToInt(mod: binaryen.Module): void {
+    // Params: sPtr=0 (i32)
+    // Locals: len=1, start=2, end=3, pos=4, ch=5, digit=6, neg=7, ok=8, resPtr=9 (i32), acc=10 (i64)
+    const sPtr = 0;
+    const len = 1, start = 2, end = 3, pos = 4, ch = 5, digit = 6, neg = 7, ok = 8, resPtr = 9;
+    const acc = 10;
+    const i32 = binaryen.i32;
+    const i64 = binaryen.i64;
+
+    const body = mod.block(null, [
+        mod.local.set(ok, mod.i32.const(0)),
+        mod.local.set(acc, i64Const(mod, 0n)),
+        emitTrimAsciiWhitespace(mod, sPtr, len, start, end, ch, "__sti"),
+        mod.block("__sti_parse", [
+            mod.br("__sti_parse", mod.i32.ge_s(mod.local.get(start, i32), mod.local.get(end, i32))),
+            mod.local.set(pos, mod.local.get(start, i32)),
+            mod.local.set(neg, mod.i32.const(0)),
+            mod.local.set(
+                ch,
+                mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(sPtr, i32), mod.local.get(pos, i32))),
+            ),
+            mod.if(
+                mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(45)), // '-'
+                mod.block(null, [
+                    mod.local.set(neg, mod.i32.const(1)),
+                    mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                ], binaryen.none),
+                mod.if(
+                    mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(43)), // '+'
+                    mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                ),
+            ),
+            // Require at least one digit
+            mod.br("__sti_parse", mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(end, i32))),
+            mod.loop("__sti_loop", mod.block(null, [
+                mod.local.set(
+                    digit,
+                    mod.i32.sub(
+                        mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(sPtr, i32), mod.local.get(pos, i32))),
+                        mod.i32.const(48),
+                    ),
+                ),
+                mod.br("__sti_parse", mod.i32.gt_u(mod.local.get(digit, i32), mod.i32.const(9))),
+                mod.local.set(
+                    acc,
+                    mod.i64.add(
+                        mod.i64.mul(mod.local.get(acc, i64), i64Const(mod, 10n)),
+                        mod.i64.extend_s.i32(mod.local.get(digit, i32)),
+                    ),
+                ),
+                // Exact 32-bit signed range check before any i64 overflow is possible
+                mod.br(
+                    "__sti_parse",
+                    mod.if(
+                        mod.local.get(neg, i32),
+                        mod.i64.gt_s(mod.local.get(acc, i64), i64Const(mod, 2147483648n)),
+                        mod.i64.gt_s(mod.local.get(acc, i64), i64Const(mod, 2147483647n)),
+                    ),
+                ),
+                mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                mod.br("__sti_loop", mod.i32.lt_s(mod.local.get(pos, i32), mod.local.get(end, i32))),
+            ], binaryen.none)),
+            mod.if(
+                mod.local.get(neg, i32),
+                mod.local.set(acc, mod.i64.sub(i64Const(mod, 0n), mod.local.get(acc, i64))),
+            ),
+            mod.local.set(ok, mod.i32.const(1)),
+        ], binaryen.none),
+        mod.if(
+            mod.local.get(ok, i32),
+            mod.block(null, [
+                mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(16)], i32)),
+                mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(1)),
+                mod.i32.store(8, 0, mod.local.get(resPtr, i32), mod.i32.wrap.i64(mod.local.get(acc, i64))),
+            ], binaryen.none),
+            mod.block(null, [
+                mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(8)], i32)),
+                mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(0)),
+            ], binaryen.none),
+        ),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction(
+        "stringToInt",
+        binaryen.createType([i32]),
+        i32,
+        [i32, i32, i32, i32, i32, i32, i32, i32, i32, i64],
+        body,
+    );
+}
+
+/**
+ * stringToInt64(s: i32) -> i32 (Option<Int64>)
+ * Parses a trimmed optional-sign decimal integer in [-9223372036854775808, 9223372036854775807]
+ * using negative-domain i64 accumulation to avoid signed overflow at INT64_MIN.
+ * Returns Some(v) ([tag=1, i64 at +8], 16B) on success or None ([tag=0], 8B) on invalid/overflow.
+ */
+export function generateStringToInt64(mod: binaryen.Module): void {
+    // Params: sPtr=0 (i32)
+    // Locals: len=1, start=2, end=3, pos=4, ch=5, digit=6, neg=7, ok=8, resPtr=9 (i32),
+    //         acc=10, limit=11, digit64=12 (i64)
+    const sPtr = 0;
+    const len = 1, start = 2, end = 3, pos = 4, ch = 5, digit = 6, neg = 7, ok = 8, resPtr = 9;
+    const acc = 10, limit = 11, digit64 = 12;
+    const i32 = binaryen.i32;
+    const i64 = binaryen.i64;
+
+    const body = mod.block(null, [
+        mod.local.set(ok, mod.i32.const(0)),
+        mod.local.set(acc, i64Const(mod, 0n)),
+        emitTrimAsciiWhitespace(mod, sPtr, len, start, end, ch, "__sti64"),
+        mod.block("__sti64_parse", [
+            mod.br("__sti64_parse", mod.i32.ge_s(mod.local.get(start, i32), mod.local.get(end, i32))),
+            mod.local.set(pos, mod.local.get(start, i32)),
+            mod.local.set(neg, mod.i32.const(0)),
+            mod.local.set(
+                ch,
+                mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(sPtr, i32), mod.local.get(pos, i32))),
+            ),
+            mod.if(
+                mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(45)), // '-'
+                mod.block(null, [
+                    mod.local.set(neg, mod.i32.const(1)),
+                    mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                ], binaryen.none),
+                mod.if(
+                    mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(43)), // '+'
+                    mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                ),
+            ),
+            mod.br("__sti64_parse", mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(end, i32))),
+            // Negative-domain bound: INT64_MIN for negative, -INT64_MAX for positive
+            mod.local.set(
+                limit,
+                mod.if(
+                    mod.local.get(neg, i32),
+                    i64Const(mod, -9223372036854775808n),
+                    i64Const(mod, -9223372036854775807n),
+                ),
+            ),
+            mod.loop("__sti64_loop", mod.block(null, [
+                mod.local.set(
+                    digit,
+                    mod.i32.sub(
+                        mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(sPtr, i32), mod.local.get(pos, i32))),
+                        mod.i32.const(48),
+                    ),
+                ),
+                mod.br("__sti64_parse", mod.i32.gt_u(mod.local.get(digit, i32), mod.i32.const(9))),
+                // Pre-multiply overflow guard: acc < INT64_MIN / 10 (-922337203685477580)
+                mod.br("__sti64_parse", mod.i64.lt_s(mod.local.get(acc, i64), i64Const(mod, -922337203685477580n))),
+                mod.local.set(acc, mod.i64.mul(mod.local.get(acc, i64), i64Const(mod, 10n))),
+                mod.local.set(digit64, mod.i64.extend_s.i32(mod.local.get(digit, i32))),
+                // Pre-subtract overflow guard: acc - digit < limit  <=>  acc < limit + digit
+                mod.br(
+                    "__sti64_parse",
+                    mod.i64.lt_s(
+                        mod.local.get(acc, i64),
+                        mod.i64.add(mod.local.get(limit, i64), mod.local.get(digit64, i64)),
+                    ),
+                ),
+                mod.local.set(acc, mod.i64.sub(mod.local.get(acc, i64), mod.local.get(digit64, i64))),
+                mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                mod.br("__sti64_loop", mod.i32.lt_s(mod.local.get(pos, i32), mod.local.get(end, i32))),
+            ], binaryen.none)),
+            mod.if(
+                mod.i32.eqz(mod.local.get(neg, i32)),
+                mod.local.set(acc, mod.i64.sub(i64Const(mod, 0n), mod.local.get(acc, i64))),
+            ),
+            mod.local.set(ok, mod.i32.const(1)),
+        ], binaryen.none),
+        mod.if(
+            mod.local.get(ok, i32),
+            mod.block(null, [
+                mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(16)], i32)),
+                mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(1)),
+                mod.i64.store(8, 0, mod.local.get(resPtr, i32), mod.local.get(acc, i64)),
+            ], binaryen.none),
+            mod.block(null, [
+                mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(8)], i32)),
+                mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(0)),
+            ], binaryen.none),
+        ),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction(
+        "stringToInt64",
+        binaryen.createType([i32]),
+        i32,
+        [i32, i32, i32, i32, i32, i32, i32, i32, i32, i64, i64, i64],
+        body,
+    );
+}
+
+/**
+ * stringToFloat(s: i32) -> i32 (Option<Float>)
+ * Parses trimmed decimal and scientific-notation floating-point numbers
+ * (digits, digits.digits, .digits, digits., optional e/E[+-]digits).
+ * Rejects empty/malformed strings and overflow to ±Infinity/NaN.
+ * Returns Some(v) ([tag=1, f64 at +8], 16B) on success or None ([tag=0], 8B) on failure.
+ */
+export function generateStringToFloat(mod: binaryen.Module): void {
+    // Params: sPtr=0 (i32)
+    // Locals:
+    //   1..16 (i32): len, start, end, pos, ch, digit, neg, hasDigit,
+    //                sigDigits, decExp, expNeg, expVal, expHasDigit, ok, resPtr, p
+    //   17    (i64): mant
+    //   18..19(f64): val, scale
+    const sPtr = 0;
+    const len = 1, start = 2, end = 3, pos = 4, ch = 5, digit = 6, neg = 7, hasDigit = 8;
+    const sigDigits = 9, decExp = 10, expNeg = 11, expVal = 12, expHasDigit = 13, ok = 14, resPtr = 15, p = 16;
+    const mant = 17;
+    const val = 18, scale = 19;
+    const i32 = binaryen.i32;
+    const i64 = binaryen.i64;
+    const f64 = binaryen.f64;
+
+    // Exact IEEE-754 power-of-10 factors avoid cumulative squaring error (e.g. 1e308 exact)
+    const pow10Factors: readonly [number, number][] = [
+        [1, 1e1],
+        [2, 1e2],
+        [4, 1e4],
+        [8, 1e8],
+        [16, 1e16],
+        [32, 1e32],
+        [64, 1e64],
+        [128, 1e128],
+        [256, 1e256],
+    ];
+    const emitPow10 = (expExpr: binaryen.ExpressionRef): binaryen.ExpressionRef => mod.block(null, [
+        mod.local.set(scale, mod.f64.const(1.0)),
+        mod.local.set(p, expExpr),
+        ...pow10Factors.map(([bit, factor]) =>
+            mod.if(
+                mod.i32.and(mod.local.get(p, i32), mod.i32.const(bit)),
+                mod.local.set(scale, mod.f64.mul(mod.local.get(scale, f64), mod.f64.const(factor))),
+            ),
+        ),
+    ], binaryen.none);
+
+    const body = mod.block(null, [
+        mod.local.set(ok, mod.i32.const(0)),
+        mod.local.set(val, mod.f64.const(0.0)),
+        emitTrimAsciiWhitespace(mod, sPtr, len, start, end, ch, "__stf"),
+        mod.block("__stf_parse", [
+            mod.br("__stf_parse", mod.i32.ge_s(mod.local.get(start, i32), mod.local.get(end, i32))),
+            mod.local.set(pos, mod.local.get(start, i32)),
+            mod.local.set(neg, mod.i32.const(0)),
+            mod.local.set(
+                ch,
+                mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(sPtr, i32), mod.local.get(pos, i32))),
+            ),
+            mod.if(
+                mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(45)), // '-'
+                mod.block(null, [
+                    mod.local.set(neg, mod.i32.const(1)),
+                    mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                ], binaryen.none),
+                mod.if(
+                    mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(43)), // '+'
+                    mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                ),
+            ),
+            mod.br("__stf_parse", mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(end, i32))),
+
+            mod.local.set(hasDigit, mod.i32.const(0)),
+            mod.local.set(sigDigits, mod.i32.const(0)),
+            mod.local.set(decExp, mod.i32.const(0)),
+            mod.local.set(mant, i64Const(mod, 0n)),
+
+            // Integer part digits
+            mod.block("__stf_int_done", [
+                mod.loop("__stf_int_loop", mod.block(null, [
+                    mod.br("__stf_int_done", mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(end, i32))),
+                    mod.local.set(
+                        digit,
+                        mod.i32.sub(
+                            mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(sPtr, i32), mod.local.get(pos, i32))),
+                            mod.i32.const(48),
+                        ),
+                    ),
+                    mod.br("__stf_int_done", mod.i32.gt_u(mod.local.get(digit, i32), mod.i32.const(9))),
+                    mod.local.set(hasDigit, mod.i32.const(1)),
+                    mod.if(
+                        mod.i32.lt_s(mod.local.get(sigDigits, i32), mod.i32.const(18)),
+                        mod.if(
+                            mod.i32.or(
+                                mod.i32.gt_s(mod.local.get(sigDigits, i32), mod.i32.const(0)),
+                                mod.i32.ne(mod.local.get(digit, i32), mod.i32.const(0)),
+                            ),
+                            mod.block(null, [
+                                mod.local.set(
+                                    mant,
+                                    mod.i64.add(
+                                        mod.i64.mul(mod.local.get(mant, i64), i64Const(mod, 10n)),
+                                        mod.i64.extend_s.i32(mod.local.get(digit, i32)),
+                                    ),
+                                ),
+                                mod.local.set(sigDigits, mod.i32.add(mod.local.get(sigDigits, i32), mod.i32.const(1))),
+                            ], binaryen.none),
+                        ),
+                        mod.block(null, [
+                            mod.if(
+                                mod.i32.eq(mod.local.get(sigDigits, i32), mod.i32.const(18)),
+                                mod.block(null, [
+                                    mod.if(
+                                        mod.i32.ge_s(mod.local.get(digit, i32), mod.i32.const(5)),
+                                        mod.local.set(mant, mod.i64.add(mod.local.get(mant, i64), i64Const(mod, 1n))),
+                                    ),
+                                    mod.local.set(sigDigits, mod.i32.const(19)),
+                                ], binaryen.none),
+                            ),
+                            mod.if(
+                                mod.i32.lt_s(mod.local.get(decExp, i32), mod.i32.const(1000000)),
+                                mod.local.set(decExp, mod.i32.add(mod.local.get(decExp, i32), mod.i32.const(1))),
+                            ),
+                        ], binaryen.none),
+                    ),
+                    mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                    mod.br("__stf_int_loop"),
+                ], binaryen.none)),
+            ], binaryen.none),
+
+            // Optional fractional part: '.' followed by 0+ digits
+            mod.if(
+                mod.i32.lt_s(mod.local.get(pos, i32), mod.local.get(end, i32)),
+                mod.if(
+                    mod.i32.eq(
+                        mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(sPtr, i32), mod.local.get(pos, i32))),
+                        mod.i32.const(46), // '.'
+                    ),
+                    mod.block(null, [
+                        mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                        mod.block("__stf_frac_done", [
+                            mod.loop("__stf_frac_loop", mod.block(null, [
+                                mod.br("__stf_frac_done", mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(end, i32))),
+                                mod.local.set(
+                                    digit,
+                                    mod.i32.sub(
+                                        mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(sPtr, i32), mod.local.get(pos, i32))),
+                                        mod.i32.const(48),
+                                    ),
+                                ),
+                                mod.br("__stf_frac_done", mod.i32.gt_u(mod.local.get(digit, i32), mod.i32.const(9))),
+                                mod.local.set(hasDigit, mod.i32.const(1)),
+                                mod.if(
+                                    mod.i32.lt_s(mod.local.get(sigDigits, i32), mod.i32.const(18)),
+                                    mod.block(null, [
+                                        mod.if(
+                                            mod.i32.or(
+                                                mod.i32.gt_s(mod.local.get(sigDigits, i32), mod.i32.const(0)),
+                                                mod.i32.ne(mod.local.get(digit, i32), mod.i32.const(0)),
+                                            ),
+                                            mod.block(null, [
+                                                mod.local.set(
+                                                    mant,
+                                                    mod.i64.add(
+                                                        mod.i64.mul(mod.local.get(mant, i64), i64Const(mod, 10n)),
+                                                        mod.i64.extend_s.i32(mod.local.get(digit, i32)),
+                                                    ),
+                                                ),
+                                                mod.local.set(sigDigits, mod.i32.add(mod.local.get(sigDigits, i32), mod.i32.const(1))),
+                                            ], binaryen.none),
+                                        ),
+                                        mod.if(
+                                            mod.i32.gt_s(mod.local.get(decExp, i32), mod.i32.const(-1000000)),
+                                            mod.local.set(decExp, mod.i32.sub(mod.local.get(decExp, i32), mod.i32.const(1))),
+                                        ),
+                                    ], binaryen.none),
+                                    mod.if(
+                                        mod.i32.eq(mod.local.get(sigDigits, i32), mod.i32.const(18)),
+                                        mod.block(null, [
+                                            mod.if(
+                                                mod.i32.ge_s(mod.local.get(digit, i32), mod.i32.const(5)),
+                                                mod.local.set(mant, mod.i64.add(mod.local.get(mant, i64), i64Const(mod, 1n))),
+                                            ),
+                                            mod.local.set(sigDigits, mod.i32.const(19)),
+                                        ], binaryen.none),
+                                    ),
+                                ),
+                                mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                                mod.br("__stf_frac_loop"),
+                            ], binaryen.none)),
+                        ], binaryen.none),
+                    ], binaryen.none),
+                ),
+            ),
+
+            // Must have at least one digit in integer or fractional part
+            mod.br("__stf_parse", mod.i32.eqz(mod.local.get(hasDigit, i32))),
+
+            // Optional scientific exponent: ('e' | 'E') ['+' | '-'] digits+
+            mod.if(
+                mod.i32.lt_s(mod.local.get(pos, i32), mod.local.get(end, i32)),
+                mod.block(null, [
+                    mod.local.set(
+                        ch,
+                        mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(sPtr, i32), mod.local.get(pos, i32))),
+                    ),
+                    mod.if(
+                        mod.i32.or(
+                            mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(101)), // 'e'
+                            mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(69)),  // 'E'
+                        ),
+                        mod.block(null, [
+                            mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                            mod.local.set(expNeg, mod.i32.const(0)),
+                            mod.if(
+                                mod.i32.lt_s(mod.local.get(pos, i32), mod.local.get(end, i32)),
+                                mod.block(null, [
+                                    mod.local.set(
+                                        ch,
+                                        mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(sPtr, i32), mod.local.get(pos, i32))),
+                                    ),
+                                    mod.if(
+                                        mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(45)), // '-'
+                                        mod.block(null, [
+                                            mod.local.set(expNeg, mod.i32.const(1)),
+                                            mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                                        ], binaryen.none),
+                                        mod.if(
+                                            mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(43)), // '+'
+                                            mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                                        ),
+                                    ),
+                                ], binaryen.none),
+                            ),
+                            mod.local.set(expHasDigit, mod.i32.const(0)),
+                            mod.local.set(expVal, mod.i32.const(0)),
+                            mod.block("__stf_exp_done", [
+                                mod.loop("__stf_exp_loop", mod.block(null, [
+                                    mod.br("__stf_exp_done", mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(end, i32))),
+                                    mod.local.set(
+                                        digit,
+                                        mod.i32.sub(
+                                            mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(sPtr, i32), mod.local.get(pos, i32))),
+                                            mod.i32.const(48),
+                                        ),
+                                    ),
+                                    mod.br("__stf_exp_done", mod.i32.gt_u(mod.local.get(digit, i32), mod.i32.const(9))),
+                                    mod.local.set(expHasDigit, mod.i32.const(1)),
+                                    mod.if(
+                                        mod.i32.lt_s(mod.local.get(expVal, i32), mod.i32.const(100000)),
+                                        mod.local.set(
+                                            expVal,
+                                            mod.i32.add(
+                                                mod.i32.mul(mod.local.get(expVal, i32), mod.i32.const(10)),
+                                                mod.local.get(digit, i32),
+                                            ),
+                                        ),
+                                    ),
+                                    mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                                    mod.br("__stf_exp_loop"),
+                                ], binaryen.none)),
+                            ], binaryen.none),
+                            mod.br("__stf_parse", mod.i32.eqz(mod.local.get(expHasDigit, i32))),
+                            mod.local.set(
+                                decExp,
+                                mod.if(
+                                    mod.local.get(expNeg, i32),
+                                    mod.i32.sub(mod.local.get(decExp, i32), mod.local.get(expVal, i32)),
+                                    mod.i32.add(mod.local.get(decExp, i32), mod.local.get(expVal, i32)),
+                                ),
+                            ),
+                        ], binaryen.none),
+                    ),
+                ], binaryen.none),
+            ),
+
+            // Reject any trailing unparsed characters
+            mod.br("__stf_parse", mod.i32.ne(mod.local.get(pos, i32), mod.local.get(end, i32))),
+
+            // Zero mantissa: exact signed zero regardless of exponent
+            mod.if(
+                mod.i64.eqz(mod.local.get(mant, i64)),
+                mod.block(null, [
+                    mod.local.set(
+                        val,
+                        mod.if(
+                            mod.local.get(neg, i32),
+                            mod.f64.neg(mod.f64.const(0.0)),
+                            mod.f64.const(0.0),
+                        ),
+                    ),
+                    mod.local.set(ok, mod.i32.const(1)),
+                    mod.br("__stf_parse"),
+                ], binaryen.none),
+            ),
+
+            // Scale mantissa by 10^decExp using exact division for negative exponents
+            mod.local.set(val, mod.f64.convert_s.i64(mod.local.get(mant, i64))),
+            mod.if(
+                mod.i32.gt_s(mod.local.get(decExp, i32), mod.i32.const(0)),
+                mod.block(null, [
+                    mod.br("__stf_parse", mod.i32.gt_s(mod.local.get(decExp, i32), mod.i32.const(308))),
+                    emitPow10(mod.local.get(decExp, i32)),
+                    mod.local.set(val, mod.f64.mul(mod.local.get(val, f64), mod.local.get(scale, f64))),
+                ], binaryen.none),
+                mod.if(
+                    mod.i32.lt_s(mod.local.get(decExp, i32), mod.i32.const(0)),
+                    mod.block(null, [
+                        mod.block("__stf_under_done", [
+                            mod.loop("__stf_under_loop", mod.block(null, [
+                                mod.br(
+                                    "__stf_under_done",
+                                    mod.i32.or(
+                                        mod.i32.ge_s(mod.local.get(decExp, i32), mod.i32.const(-300)),
+                                        mod.f64.eq(mod.local.get(val, f64), mod.f64.const(0.0)),
+                                    ),
+                                ),
+                                mod.local.set(val, mod.f64.div(mod.local.get(val, f64), mod.f64.const(1e300))),
+                                mod.local.set(decExp, mod.i32.add(mod.local.get(decExp, i32), mod.i32.const(300))),
+                                mod.br("__stf_under_loop"),
+                            ], binaryen.none)),
+                        ], binaryen.none),
+                        mod.if(
+                            mod.i32.and(
+                                mod.i32.lt_s(mod.local.get(decExp, i32), mod.i32.const(0)),
+                                mod.f64.ne(mod.local.get(val, f64), mod.f64.const(0.0)),
+                            ),
+                            mod.block(null, [
+                                emitPow10(mod.i32.sub(mod.i32.const(0), mod.local.get(decExp, i32))),
+                                mod.local.set(val, mod.f64.div(mod.local.get(val, f64), mod.local.get(scale, f64))),
+                            ], binaryen.none),
+                        ),
+                    ], binaryen.none),
+                ),
+            ),
+
+            mod.if(
+                mod.local.get(neg, i32),
+                mod.local.set(val, mod.f64.neg(mod.local.get(val, f64))),
+            ),
+            // Reject overflow to ±Infinity or NaN
+            mod.br(
+                "__stf_parse",
+                mod.f64.ne(mod.f64.sub(mod.local.get(val, f64), mod.local.get(val, f64)), mod.f64.const(0.0)),
+            ),
+            mod.local.set(ok, mod.i32.const(1)),
+        ], binaryen.none),
+        mod.if(
+            mod.local.get(ok, i32),
+            mod.block(null, [
+                mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(16)], i32)),
+                mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(1)),
+                mod.f64.store(8, 0, mod.local.get(resPtr, i32), mod.local.get(val, f64)),
+            ], binaryen.none),
+            mod.block(null, [
+                mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(8)], i32)),
+                mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(0)),
+            ], binaryen.none),
+        ),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction(
+        "stringToFloat",
+        binaryen.createType([i32]),
+        i32,
+        [
+            i32, i32, i32, i32, i32, i32, i32, i32, // 1..8
+            i32, i32, i32, i32, i32, i32, i32, i32, // 9..16
+            i64,                                    // 17
+            f64, f64,                               // 18..19
+        ],
+        body,
+    );
+}
+
+/**
+ * floatToInt64(x: f64) -> i64
+ * Single-opcode saturating truncation toward zero (NaN -> 0n, out-of-range saturates without trapping).
+ */
+export function generateFloatToInt64(mod: binaryen.Module): void {
+    mod.addFunction(
+        "floatToInt64",
+        binaryen.createType([binaryen.f64]),
+        binaryen.i64,
+        [],
+        mod.i64.trunc_s_sat.f64(mod.local.get(0, binaryen.f64)),
+    );
+}
+
+/**
+ * roundFloat(x: f64) -> f64
+ * Exact ECMA-262 Math.round(x) parity in full 64-bit IEEE-754 precision:
+ * half-toward-+Infinity, preserves NaN/±Infinity/-0.0, exact for |x| >= 2^52 and 0.5 - 2^-54.
+ */
+export function generateRoundFloat(mod: binaryen.Module): void {
+    // Params: x=0 (f64); Locals: fl=1 (f64), res=2 (f64)
+    const x = 0, fl = 1, res = 2;
+    const f64 = binaryen.f64;
+
+    const body = mod.block(null, [
+        mod.local.set(res, mod.local.get(x, f64)),
+        mod.block("__rf_done", [
+            // NaN or ±Infinity -> return x unchanged
+            mod.br(
+                "__rf_done",
+                mod.f64.ne(mod.f64.sub(mod.local.get(x, f64), mod.local.get(x, f64)), mod.f64.const(0.0)),
+            ),
+            mod.local.set(fl, mod.f64.floor(mod.local.get(x, f64))),
+            // Already an integer (includes ±0.0 and all |x| >= 2^52) -> return x unchanged
+            mod.br("__rf_done", mod.f64.eq(mod.local.get(fl, f64), mod.local.get(x, f64))),
+            mod.if(
+                mod.f64.ge(
+                    mod.f64.sub(mod.local.get(x, f64), mod.local.get(fl, f64)),
+                    mod.f64.const(0.5),
+                ),
+                mod.block(null, [
+                    mod.local.set(res, mod.f64.add(mod.local.get(fl, f64), mod.f64.const(1.0))),
+                    // Preserve -0.0 when rounding negative values in [-0.5, 0) up to zero
+                    mod.if(
+                        mod.i32.and(
+                            mod.f64.eq(mod.local.get(res, f64), mod.f64.const(0.0)),
+                            mod.f64.lt(mod.local.get(x, f64), mod.f64.const(0.0)),
+                        ),
+                        mod.local.set(res, mod.f64.neg(mod.f64.const(0.0))),
+                    ),
+                ], binaryen.none),
+                mod.local.set(res, mod.local.get(fl, f64)),
+            ),
+        ], binaryen.none),
+        mod.local.get(res, f64),
+    ], f64);
+
+    mod.addFunction(
+        "roundFloat",
+        binaryen.createType([f64]),
+        f64,
+        [f64, f64],
+        body,
+    );
+}
+
+/**
+ * floorFloat(x: f64) -> f64
+ * Single-opcode IEEE-754 64-bit floor returning f64.
+ */
+export function generateFloorFloat(mod: binaryen.Module): void {
+    mod.addFunction(
+        "floorFloat",
+        binaryen.createType([binaryen.f64]),
+        binaryen.f64,
+        [],
+        mod.f64.floor(mod.local.get(0, binaryen.f64)),
+    );
+}
+
+/**
+ * ceilFloat(x: f64) -> f64
+ * Single-opcode IEEE-754 64-bit ceil returning f64.
+ */
+export function generateCeilFloat(mod: binaryen.Module): void {
+    mod.addFunction(
+        "ceilFloat",
+        binaryen.createType([binaryen.f64]),
+        binaryen.f64,
+        [],
+        mod.f64.ceil(mod.local.get(0, binaryen.f64)),
+    );
+}
+
 /**
  * Registry of all WASM-native string runtime builtin generators exported by this module.
  * Useful for wiring into src/builtins/domains/* and Stage 2 extraction.
@@ -5221,6 +5963,9 @@ export const WASM_NATIVE_MATH_GENERATORS: Readonly<Record<string, (mod: binaryen
     floor: generateMathFloor,
     ceil: generateMathCeil,
     round: generateMathRound,
+    floorFloat: generateFloorFloat,
+    ceilFloat: generateCeilFloat,
+    roundFloat: generateRoundFloat,
 };
 
 /**
@@ -5291,4 +6036,20 @@ export const WASM_NATIVE_ROUND3_GENERATORS: Readonly<Record<string, (mod: binary
     map_keys: generateMapKeys,
     map_delete: generateMapDelete,
     map_values: generateMapValues,
+};
+
+/**
+ * Combined registry of all Round 4 WASM-native builtin generators (p4-3):
+ * zero-import numeric string parsing (`stringToInt`, `stringToInt64`, `stringToFloat`),
+ * saturating 64-bit float-to-int cast (`floatToInt64`), and 64-bit float rounding
+ * (`roundFloat`, `floorFloat`, `ceilFloat`) for Stage 2 extraction.
+ */
+export const WASM_NATIVE_ROUND4_GENERATORS: Readonly<Record<string, (mod: binaryen.Module) => void>> = {
+    stringToInt: generateStringToInt,
+    stringToInt64: generateStringToInt64,
+    stringToFloat: generateStringToFloat,
+    floatToInt64: generateFloatToInt64,
+    roundFloat: generateRoundFloat,
+    floorFloat: generateFloorFloat,
+    ceilFloat: generateCeilFloat,
 };
