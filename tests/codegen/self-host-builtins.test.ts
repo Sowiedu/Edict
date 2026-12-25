@@ -210,65 +210,9 @@ describe("Persistent Bytes & Bitwise Builtins", () => {
         const dec = new TextDecoder();
         const mkStr = (s: string) => writeStringResult(state, s, enc);
         const rdStr = (p: number) => readString(state, p, dec);
-        const rdArrLen = (p: number) => new DataView((instance.exports.memory as WebAssembly.Memory).buffer).getInt32(p, true);
 
-        // JSON edge cases: all kinds, invalid handles, invalid JSON, non-object/non-array/OOB
-        const badRes = host.json_parse!(mkStr("{bad"));
-        expect(host.isErr!(badRes)).toBe(1);
-        const okRes = host.json_parse!(mkStr('{"n":null,"t":true,"f":false,"i":7,"fl":1.5,"s":"hi","a":[1],"o":{"x":2}}'));
-        expect(host.isOk!(okRes)).toBe(1);
-        const root = host.unwrapOk!(okRes);
-
-        expect(rdStr(host.json_kind!(-1))).toBe("invalid");
-        expect(rdStr(host.json_kind!(root))).toBe("object");
-        expect(rdStr(host.json_kind!(host.json_field!(root, mkStr("n"))))).toBe("null");
-        expect(rdStr(host.json_kind!(host.json_field!(root, mkStr("t"))))).toBe("bool");
-        expect(rdStr(host.json_kind!(host.json_field!(root, mkStr("i"))))).toBe("number");
-        expect(rdStr(host.json_kind!(host.json_field!(root, mkStr("s"))))).toBe("string");
-        expect(rdStr(host.json_kind!(host.json_field!(root, mkStr("a"))))).toBe("array");
-
-        const hNull = host.json_field!(root, mkStr("n"));
-        const hTrue = host.json_field!(root, mkStr("t"));
-        const hFalse = host.json_field!(root, mkStr("f"));
-        const hInt = host.json_field!(root, mkStr("i"));
-        const hFloat = host.json_field!(root, mkStr("fl"));
-        const hStr = host.json_field!(root, mkStr("s"));
-        const hArr = host.json_field!(root, mkStr("a"));
-
-        expect(host.json_bool!(hTrue)).toBe(1);
-        expect(host.json_bool!(hFalse)).toBe(0);
-        expect(host.json_bool!(hStr)).toBe(0);
-        expect(host.json_int!(hInt)).toBe(7);
-        expect(host.json_int!(hStr)).toBe(0);
-        expect(host.json_float!(hFloat)).toBe(1.5);
-        expect(host.json_float!(hStr)).toBe(0);
-        expect(host.json_is_int!(hInt)).toBe(1);
-        expect(host.json_is_int!(hFloat)).toBe(0);
-        expect(host.json_is_int!(hStr)).toBe(0);
-        expect(rdStr(host.json_str!(hStr))).toBe("hi");
-        expect(rdStr(host.json_str!(hInt))).toBe("");
-        expect(host.json_len!(root)).toBe(8);
-        expect(host.json_len!(hArr)).toBe(1);
-        expect(host.json_len!(hNull)).toBe(0);
-        expect(host.json_len!(hInt)).toBe(0);
-        expect(host.json_len!(-1)).toBe(0);
-        expect(host.json_at!(hArr, -1)).toBe(-1);
-        expect(host.json_at!(hArr, 99)).toBe(-1);
-        expect(host.json_at!(root, 0)).toBe(-1);
-        expect(host.json_has!(root, mkStr("n"))).toBe(1);
-        expect(host.json_has!(root, mkStr("missing"))).toBe(0);
-        expect(host.json_has!(root, mkStr("constructor"))).toBe(0);
-        expect(host.json_has!(hArr, mkStr("0"))).toBe(0);
-        expect(host.json_has!(-1, mkStr("x"))).toBe(0);
-        expect(host.json_field!(root, mkStr("missing"))).toBe(-1);
-        expect(host.json_field!(hArr, mkStr("0"))).toBe(-1);
-        expect(host.json_field!(-1, mkStr("x"))).toBe(-1);
-        expect(rdArrLen(host.json_keys!(root))).toBe(8);
-        expect(rdArrLen(host.json_keys!(hArr))).toBe(0);
-        expect(rdArrLen(host.json_keys!(-1))).toBe(0);
-
-        // Note: map_*, bit_*, and string_fromCharCode moved to zero-import WASM-native builtins
-        // (tested end-to-end in round3-wasm-builtins.test.ts, map-builtins.test.ts, bitwise-builtins.test.ts).
+        // Note: json_*, map_*, bit_*, and string_fromCharCode moved to zero-import WASM-native builtins
+        // (tested end-to-end in round4-wasm-json.test.ts, round3-wasm-builtins.test.ts, map-builtins.test.ts, bitwise-builtins.test.ts).
 
         // Bytes edge cases: empty concat, get in/out of bounds, f64, base64 0/1/2/3 byte padding roundtrips
         const empty = host.bytes_new!();

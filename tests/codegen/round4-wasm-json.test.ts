@@ -581,7 +581,7 @@ describe("WASM-native JSON builtins - native & interpreter parity", () => {
             "true false",
             "[1, 2",
             '{"a": 1',
-            "[".repeat(260) + "0" + "]".repeat(260), // exceeds MAX_JSON_DEPTH (256)
+            "[".repeat(2050) + "0" + "]".repeat(2050), // exceeds MAX_JSON_DEPTH (2048)
         ];
 
         for (const bad of invalidCases) {

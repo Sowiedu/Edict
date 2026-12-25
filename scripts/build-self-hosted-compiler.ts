@@ -62,7 +62,9 @@ import {
     generateMathCeil,
     generateMathRound,
     WASM_NATIVE_ROUND3_GENERATORS,
+    WASM_NATIVE_ROUND4_GENERATORS,
 } from "../src/codegen/wasm-runtime-builtins.js";
+import { WASM_NATIVE_JSON_GENERATORS } from "../src/codegen/wasm-json-builtins.js";
 import { CHECKER_DEFINITIONS } from "./self-hosted-checker.js";
 
 // =============================================================================
@@ -3123,7 +3125,11 @@ interface Round3Stage2Spec {
     fnDef: FunctionDef;
 }
 
-const ROUND3_STAGE2_SPECS: Round3Stage2Spec[] = Object.entries(WASM_NATIVE_ROUND3_GENERATORS).map(([name, genFn]) => {
+const ROUND3_STAGE2_SPECS: Round3Stage2Spec[] = Object.entries({
+    ...WASM_NATIVE_ROUND3_GENERATORS,
+    ...WASM_NATIVE_ROUND4_GENERATORS,
+    ...WASM_NATIVE_JSON_GENERATORS,
+}).map(([name, genFn]) => {
     const meta = DERIVED_BUILTINS.find(b => b.name === name);
     if (!meta) throw new Error(`Round 3 Stage 2 builtin '${name}' not found in ALL_BUILTINS`);
     const emitFnName = `emit_r3_${name}`;

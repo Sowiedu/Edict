@@ -944,6 +944,25 @@ function inferPattern(
             }
 
             const resolvedTarget = resolveType(targetType, rootEnv);
+            if (resolvedTarget.kind === "option") {
+                const payloadType = pattern.name === "Some" ? resolvedTarget.inner : UNKNOWN_TYPE;
+                for (let i = 0; i < pattern.fields.length; i++) {
+                    inferPattern(pattern.fields[i]!, i === 0 ? payloadType : UNKNOWN_TYPE, armEnv, rootEnv, errors);
+                }
+                break;
+            }
+            if (resolvedTarget.kind === "result") {
+                const payloadType =
+                    pattern.name === "Ok"
+                        ? resolvedTarget.ok
+                        : pattern.name === "Err"
+                            ? resolvedTarget.err
+                            : UNKNOWN_TYPE;
+                for (let i = 0; i < pattern.fields.length; i++) {
+                    inferPattern(pattern.fields[i]!, i === 0 ? payloadType : UNKNOWN_TYPE, armEnv, rootEnv, errors);
+                }
+                break;
+            }
             if (resolvedTarget.kind !== "named") {
                 // Can't destructure non-named types
                 for (const sub of pattern.fields) {

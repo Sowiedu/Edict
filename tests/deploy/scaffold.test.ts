@@ -62,7 +62,7 @@ describe("generateWorkerScaffold: worker.js", () => {
         const content = file!.content as string;
 
         const hostNames = getHostBuiltinNames();
-        expect(hostNames.length).toBeGreaterThan(50); // sanity check — there are ~70 host builtins
+        expect(hostNames.length).toBeGreaterThan(20); // sanity check — remaining IO/host builtins
 
         for (const name of hostNames) {
             // Each host builtin should appear as a property in the hostFunctions object

@@ -19,7 +19,6 @@ import type { EdictHostAdapter } from "./host-adapter.js";
 import type { RuntimeState } from "../builtins/host-helpers.js";
 import { createHostImports } from "../builtins/registry.js";
 import { isBuiltin } from "../builtins/builtin-meta.js";
-import { PRELOADED_AST_SENTINEL } from "../builtins/domains/json.js";
 import { expandCompact } from "../compact/expand.js";
 import { contractVerifySync } from "../contracts/verify.js";
 import { createSoundBuiltinSolver } from "../contracts/solver/sound-solver.js";
@@ -46,10 +45,6 @@ declare const WebAssembly: {
 };
 
 let cachedModule: WebAssembly.Module | null | undefined = undefined;
-
-const MEMORY_COMPILER_ADAPTER = {
-    readFile: () => ({ ok: true as const, data: PRELOADED_AST_SENTINEL }),
-} as unknown as EdictHostAdapter;
 
 function loadCompilerModule(): WebAssembly.Module | null {
     if (cachedModule !== undefined) return cachedModule;
@@ -109,14 +104,17 @@ function runSelfHostedExportNormalized(
     normalizedAst: unknown,
     exportName: "compile_checked" | "main",
 ): CompileResult {
+    const serializedAst = JSON.stringify(normalizedAst);
     const state: RuntimeState = {
         outputParts: [],
         instance: null,
-        preloadedAst: normalizedAst,
         rawBytesOut: true,
     };
 
-    const imports = createHostImports(state, MEMORY_COMPILER_ADAPTER);
+    const adapter = {
+        readFile: () => ({ ok: true as const, data: serializedAst }),
+    } as unknown as EdictHostAdapter;
+    const imports = createHostImports(state, adapter);
     const instance = new WebAssembly.Instance(mod, imports);
     state.instance = instance;
 

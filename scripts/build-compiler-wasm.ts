@@ -10,19 +10,17 @@ import { resolve, dirname } from "node:path";
 import { check } from "../src/check.js";
 import { compile } from "../src/codegen/codegen.js";
 import { createHostImports } from "../src/builtins/registry.js";
-import { PRELOADED_AST_SENTINEL } from "../src/builtins/domains/json.js";
 import type { EdictHostAdapter } from "../src/codegen/host-adapter.js";
 import type { RuntimeState } from "../src/builtins/host-helpers.js";
 
-function runStageSync(mod: WebAssembly.Module, ast: unknown): Uint8Array {
+function runStageSync(mod: WebAssembly.Module, astJson: string): Uint8Array {
     const state: RuntimeState = {
         outputParts: [],
         instance: null,
-        preloadedAst: ast,
         rawBytesOut: true,
     };
     const memAdapter = {
-        readFile: () => ({ ok: true as const, data: PRELOADED_AST_SENTINEL }),
+        readFile: () => ({ ok: true as const, data: astJson }),
     } as unknown as EdictHostAdapter;
     const imports = createHostImports(state, memAdapter);
     const instance = new WebAssembly.Instance(mod, imports);
@@ -37,7 +35,8 @@ function runStageSync(mod: WebAssembly.Module, ast: unknown): Uint8Array {
 async function main(): Promise<void> {
     const srcPath = resolve(process.cwd(), "bootstrap/compiler.edict.json");
     const outPath = resolve(process.cwd(), "dist/compiler.wasm");
-    const ast = JSON.parse(readFileSync(srcPath, "utf8"));
+    const astJson = readFileSync(srcPath, "utf8");
+    const ast = JSON.parse(astJson);
 
     // Stage 0 -> Stage 1 (explicitly using TypeScript backend)
     const ck = await check(ast);
@@ -51,9 +50,9 @@ async function main(): Promise<void> {
 
     // Stage 1 -> Stage 2 -> Stage 3 fixed point
     const mod1 = new WebAssembly.Module(st1.wasm);
-    const st2 = runStageSync(mod1, ast);
+    const st2 = runStageSync(mod1, astJson);
     const mod2 = new WebAssembly.Module(st2);
-    const st3 = runStageSync(mod2, ast);
+    const st3 = runStageSync(mod2, astJson);
 
     if (Buffer.compare(st2, st3) !== 0) {
         throw new Error(`Bootstrap fixed-point failed: Stage 2 (${st2.length}B) !== Stage 3 (${st3.length}B)`);

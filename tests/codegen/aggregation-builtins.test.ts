@@ -624,43 +624,21 @@ describe("E2E Stripe Weekly-MRR & Plan-Grouping Aggregation in pure Edict", () =
 // ---------------------------------------------------------------------------
 
 describe("BUG-2, BUG-7, and Q12 regression guards", () => {
-    it("BUG-2: jsonParse and jsonStringify do not hijack PRELOADED_AST_SENTINEL when preloadedAst is set", async () => {
-        const mod = new Module();
-        mod.setMemory(1, 4, "memory", []);
-        mod.addGlobal("__heap_ptr", i32, true, mod.i32.const(64));
-        mod.addFunction("__get_heap_ptr", 0x40, i32, [], mod.global.get("__heap_ptr", i32));
-        mod.addFunctionExport("__get_heap_ptr", "__get_heap_ptr");
-        mod.addFunction("__set_heap_ptr", createType([i32]), 0x40, [], mod.global.set("__heap_ptr", mod.local.get(0, i32)));
-        mod.addFunctionExport("__set_heap_ptr", "__set_heap_ptr");
-
-        const state: RuntimeState = {
-            outputParts: [],
-            instance: null,
-            preloadedAst: { kind: "module", name: "secret" },
-        };
-        const host = createHostImports(state).host as Record<string, (...args: number[]) => number>;
-        const { instance } = await WebAssembly.instantiate(mod.emitBinary());
-        state.instance = instance;
-
-        const enc = new TextEncoder();
-        const dec = new TextDecoder();
-        const sentinelPtr = writeStringResult(state, PRELOADED_AST_SENTINEL, enc);
-
-        // jsonParse on sentinel MUST return Err (not Ok(handle=0) corrupting string pointer!)
-        const parseResPtr = host.jsonParse!(sentinelPtr);
-        expect(host.isErr!(parseResPtr)).toBe(1);
-        const errMsg = readString(state, host.unwrapErr!(parseResPtr), dec);
-        expect(errMsg.length).toBeGreaterThan(0);
-
-        // jsonStringify on sentinel MUST return a valid String pointer (not a Result struct pointer!)
-        const strPtr = host.jsonStringify!(sentinelPtr);
-        expect(readString(state, strPtr, dec)).toBe(PRELOADED_AST_SENTINEL);
-
-        // Meanwhile json_parse MUST still use preloadedAst
-        const handleResPtr = host.json_parse!(sentinelPtr);
-        expect(host.isOk!(handleResPtr)).toBe(1);
-        const handle = host.unwrapOk!(handleResPtr);
-        expect(readString(state, host.json_field_str!(handle, writeStringResult(state, "name", enc)), dec)).toBe("secret");
+    it("BUG-2: jsonParse and jsonStringify treat non-JSON strings safely in pure WASM (no sentinel hijacking)", async () => {
+        const res = await runMain([
+            letBind("jp", call("jsonParse", [lit(PRELOADED_AST_SENTINEL)]), T_RES_STR_STR),
+            letBind("js", call("jsonStringify", [lit(PRELOADED_AST_SENTINEL)]), T_STR),
+            letBind("parsed", call("json_parse", [lit('{"name":"secret"}')]), T_RES_INT_STR),
+            letBind("handle", call("unwrapOkOr", [ident("parsed"), lit(-1)]), T_INT),
+            call("print", [call("boolToString", [call("isErr", [ident("jp")])])]),
+            call("print", [lit("|")]),
+            call("print", [call("boolToString", [binop("==", ident("js"), lit(PRELOADED_AST_SENTINEL))])]),
+            call("print", [lit("|")]),
+            call("print", [call("json_field_str", [ident("handle"), lit("name")])]),
+            lit(0),
+        ], ["io"]);
+        expect(res.exitCode).toBe(0);
+        expect(res.output).toBe("true|true|secret");
     });
 
     it("BUG-7 + Q13: generated Cloudflare Worker executes jsonParse, regexMatch, regexReplace, httpGet, and new aggregation builtins cleanly", async () => {

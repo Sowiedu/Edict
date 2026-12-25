@@ -39,7 +39,7 @@ export const JSON_TAG_ARRAY = 4;
 /** JSON DOM node tag for objects. */
 export const JSON_TAG_OBJECT = 5;
 
-const MAX_JSON_DEPTH = 256;
+const MAX_JSON_DEPTH = 2048;
 const INITIAL_STACK_CAP = 32;
 const INITIAL_CONTAINER_CAP = 4;
 const MAX_FINITE_F64 = 1.7976931348623157e+308;
