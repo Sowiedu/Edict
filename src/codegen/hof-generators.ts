@@ -328,16 +328,17 @@ export function generateArrayFind(mod: binaryen.Module): void {
 }
 
 /**
- * Generate array_sort(arrPtr: i32, closurePtr: i32) → i32
+ * Shared WASM-native stable insertion sort generator for `array_sort` and `array_sortBy`.
  *
- * Copies the input array to a new heap allocation, then sorts in-place
- * using insertion sort. The comparator closure returns:
- *   negative if a < b, 0 if a == b, positive if a > b (C qsort convention).
+ * Allocates a fresh copy via `__alloc` so the input array is never mutated, then
+ * performs a deterministic stable insertion sort invoking `cmp(a, b)` via
+ * `call_indirect` through the closure pair `[tableIdx, envPtr]` and shifting
+ * elements only when `cmp(result[j], key) > 0` (C qsort convention: <0 if a<b,
+ * 0 if a==b, >0 if a>b). Zero host imports.
  */
-export function generateArraySort(mod: binaryen.Module): void {
+function generateArraySortImpl(mod: binaryen.Module, funcName: string): void {
     // Params: arrPtr=0, closurePtr=1
-    // Locals: length=2, tableIdx=3, envPtr=4, resultPtr=5,
-    //         i=6, j=7, key=8, cmpResult=9
+    // Locals: length=2, tableIdx=3, envPtr=4, resultPtr=5, i=6, j=7, key=8
     const paramType = binaryen.createType([binaryen.i32, binaryen.i32]);
     const vars = [
         binaryen.i32, // length
@@ -347,7 +348,6 @@ export function generateArraySort(mod: binaryen.Module): void {
         binaryen.i32, // i (outer loop)
         binaryen.i32, // j (inner loop)
         binaryen.i32, // key
-        binaryen.i32, // cmpResult
     ];
 
     const arrPtr = 0, closurePtr = 1, length = 2, tableIdx = 3, envPtr = 4,
@@ -401,7 +401,7 @@ export function generateArraySort(mod: binaryen.Module): void {
             ], binaryen.none)),
         ),
 
-        // Insertion sort: for i = 1 to length-1
+        // Stable insertion sort: for i = 1 to length-1
         mod.if(
             mod.i32.gt_s(mod.local.get(length, binaryen.i32), mod.i32.const(1)),
             mod.block(null, [
@@ -418,7 +418,7 @@ export function generateArraySort(mod: binaryen.Module): void {
                             // if j < 0, break
                             mod.br("shift_break", mod.i32.lt_s(mod.local.get(j, binaryen.i32), mod.i32.const(0))),
                             // cmp = compare(result[j], key)
-                            // if cmp <= 0, break
+                            // if cmp <= 0, break (strictly > 0 preserves stability)
                             mod.br("shift_break", mod.i32.le_s(
                                 mod.call_indirect(
                                     "__fn_table",
@@ -474,5 +474,28 @@ export function generateArraySort(mod: binaryen.Module): void {
         mod.local.get(resultPtr, binaryen.i32),
     ], binaryen.i32);
 
-    mod.addFunction("array_sort", paramType, binaryen.i32, vars, body);
+    mod.addFunction(funcName, paramType, binaryen.i32, vars, body);
+}
+
+/**
+ * Generate array_sort(arrPtr: i32, closurePtr: i32) → i32
+ *
+ * Copies the input array to a new heap allocation, then sorts in-place
+ * using stable insertion sort. The comparator closure returns:
+ *   negative if a < b, 0 if a == b, positive if a > b (C qsort convention).
+ */
+export function generateArraySort(mod: binaryen.Module): void {
+    generateArraySortImpl(mod, "array_sort");
+}
+
+/**
+ * Generate array_sortBy(arrPtr: i32, closurePtr: i32) → i32
+ *
+ * Allocates a fresh copy of `arrPtr` via `__alloc` and performs a deterministic
+ * stable insertion sort using `closurePtr(a, b) -> Int` (swaps when `cmp > 0`).
+ * Works uniformly for `Array<Int>`, `Array<Record>`, and any i32-represented `Array<T>`
+ * with zero host imports.
+ */
+export function generateArraySortBy(mod: binaryen.Module): void {
+    generateArraySortImpl(mod, "array_sortBy");
 }

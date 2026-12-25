@@ -257,9 +257,9 @@ describe("Stage 2 Pass 4 Contract Soundness (P0 fail-closed)", () => {
         }
     });
 
-    it("fails closed with contract_verification_unsupported on unproved/passing symbolic contracts instead of silently passing", () => {
+    it("proves linear symbolic contracts via Tier 1 SMT, catches symbolic bugs, and fails closed on unprovable contracts", async () => {
         const h = mkHelpers();
-        // Valid multi-param contract: Stage 2 cannot formally prove it -> must fail closed!
+        // Valid multi-param linear contract: Stage 2 + Tier 1 SMT soundly proves & compiles it
         const validContracted = h.mod(
             h.fn(
                 "safe_add",
@@ -280,17 +280,13 @@ describe("Stage 2 Pass 4 Contract Soundness (P0 fail-closed)", () => {
 
         const res = checkAndCompileWithSelfHosted(validContracted);
         expect(res).not.toBeNull();
-        expect(res!.ok).toBe(false);
-        if (!res!.ok) {
-            expect(res!.errors[0]).toEqual({
-                error: "contract_verification_unsupported",
-                nodeId: "fn-safe-add",
-                functionName: "safe_add",
-                message: "Stage 2 self-hosted checker cannot formally prove symbolic contracts; run check() + compile() for full SMT/Z3 verification",
-            });
+        expect(res!.ok).toBe(true);
+        if (res!.ok) {
+            const inst = await WebAssembly.instantiate(new WebAssembly.Module(res!.wasm as BufferSource), {});
+            expect((inst.exports.main as () => number)()).toBe(7);
         }
 
-        // Hidden bug only triggered at x == 4242 (outside concrete samples) -> STILL fails closed, NEVER ok: true!
+        // Hidden bug only triggered at x == 4242 (outside concrete samples) -> caught symbolically with contract_failure!
         const h2 = mkHelpers();
         const hiddenBug = h2.mod(
             h2.fn(
@@ -309,7 +305,42 @@ describe("Stage 2 Pass 4 Contract Soundness (P0 fail-closed)", () => {
         expect(res2).not.toBeNull();
         expect(res2!.ok).toBe(false);
         if (!res2!.ok) {
-            expect(res2!.errors[0]!.error).toBe("contract_verification_unsupported");
+            expect(res2!.errors[0]!.error).toBe("contract_failure");
+        }
+
+        // Hard nonlinear contract (x*x - 2*x*y + y*y >= 0): Tier 1 SMT returns unknown -> MUST fail closed!
+        const h3 = mkHelpers();
+        const unprovableInTier1 = h3.mod(
+            h3.fn(
+                "diff_sq",
+                [["x", INT], ["y", INT]],
+                INT,
+                [
+                    h3.bin(
+                        "+",
+                        h3.bin(
+                            "-",
+                            h3.bin("*", h3.id("x"), h3.id("x")),
+                            h3.bin("*", h3.bin("*", h3.lit(2), h3.id("x")), h3.id("y")),
+                        ),
+                        h3.bin("*", h3.id("y"), h3.id("y")),
+                    ),
+                ],
+                {
+                    id: "fn-diff-sq",
+                    contracts: [h3.post(h3.bin(">=", h3.id("result"), h3.lit(0)))],
+                },
+            ),
+            h3.fn("main", [], INT, [h3.call("diff_sq", h3.lit(3), h3.lit(2))]),
+        );
+        const res3 = checkAndCompileWithSelfHosted(unprovableInTier1);
+        expect(res3).not.toBeNull();
+        expect(res3!.ok).toBe(false);
+        if (!res3!.ok) {
+            expect(res3!.errors[0]!.error).toBe("contract_verification_unsupported");
+            const err3 = res3!.errors[0] as unknown as Record<string, unknown>;
+            expect(err3.functionName).toBe("diff_sq");
+            expect(String(err3.message)).toContain("Tier 1 SMT could not prove symbolic contracts");
         }
     });
 
@@ -337,11 +368,8 @@ describe("Stage 2 Pass 4 Contract Soundness (P0 fail-closed)", () => {
 
         const res = checkAndCompileWithSelfHosted(guarded);
         expect(res).not.toBeNull();
-        expect(res!.ok).toBe(false);
-        if (!res!.ok) {
-            // Must fail closed as unsupported, NOT false-positive precondition_not_met
-            expect(res!.errors[0]!.error).toBe("contract_verification_unsupported");
-        }
+        // Guarded callsite is soundly proven by Tier 1 SMT (NOT false-positive precondition_not_met)
+        expect(res!.ok).toBe(true);
     });
 
     it("validates optional boolean export field on fn definitions in Pass 0", () => {

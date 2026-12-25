@@ -16,7 +16,7 @@ import {
     generateArrayContains,
     generateArrayReverse,
 } from "../../codegen/wasm-runtime-builtins.js";
-import { generateArrayMap, generateArrayFilter, generateArrayReduce, generateArrayFind, generateArraySort } from "../../codegen/hof-generators.js";
+import { generateArrayMap, generateArrayFilter, generateArrayReduce, generateArrayFind, generateArraySort, generateArraySortBy } from "../../codegen/hof-generators.js";
 
 // ── WASM-native core array builtins (zero JS boundary crossings) ────────────
 
@@ -141,6 +141,19 @@ const HOF_WASM_ARRAY_BUILTINS: BuiltinDef[] = [
             returnType: ARRAY_T_TYPE,
         },
         impl: { kind: "wasm", generator: generateArraySort },
+    },
+    {
+        name: "array_sortBy",
+        type: {
+            kind: "fn_type",
+            params: [
+                ARRAY_T_TYPE,
+                { kind: "fn_type", params: [T_TYPE, T_TYPE], effects: [], returnType: INT_TYPE },
+            ],
+            effects: ["pure"],
+            returnType: ARRAY_T_TYPE,
+        },
+        impl: { kind: "wasm", generator: generateArraySortBy },
     },
 ];
 
