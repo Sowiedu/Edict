@@ -11,6 +11,7 @@ import type {
     Expression,
     RecordDef,
     EnumDef,
+    TypeDef,
     ConstDef,
     Import,
 } from "../ast/nodes.js";
@@ -18,6 +19,7 @@ import type { TypeExpr, FunctionType } from "../ast/types.js";
 import type { TypedModuleInfo } from "../checker/check.js";
 import { BUILTIN_FUNCTIONS } from "../builtins/builtins.js";
 import { walkExpression } from "../ast/walk.js";
+import { unifyTypeVars, substituteTypeVars, containsTypeVars } from "../checker/unify.js";
 
 import type {
     IRModule,
@@ -77,6 +79,8 @@ interface LoweringContext {
     readonly recordDefs: Map<string, RecordDef>;
     /** Enum definitions by name */
     readonly enumDefs: Map<string, EnumDef>;
+    /** Type alias definitions by name */
+    readonly typeDefs: Map<string, TypeDef>;
 
     /** Lifted lambda functions accumulate here during lowering */
     liftedLambdas: IRFunction[];
@@ -114,6 +118,7 @@ export function lowerModule(module: EdictModule, typeInfo: TypedModuleInfo): IRM
     const constDefs = new Map<string, ConstDef>();
     const recordDefs = new Map<string, RecordDef>();
     const enumDefs = new Map<string, EnumDef>();
+    const typeDefs = new Map<string, TypeDef>();
     const importTypes = new Map<string, TypeExpr>();
 
     for (const def of module.definitions) {
@@ -131,6 +136,9 @@ export function lowerModule(module: EdictModule, typeInfo: TypedModuleInfo): IRM
                 break;
             case "enum":
                 enumDefs.set(def.name, def);
+                break;
+            case "type":
+                typeDefs.set(def.name, def);
                 break;
         }
     }
@@ -156,6 +164,7 @@ export function lowerModule(module: EdictModule, typeInfo: TypedModuleInfo): IRM
         importTypes,
         recordDefs,
         enumDefs,
+        typeDefs,
         liftedLambdas: [],
         lambdaCounter: 0,
     };
@@ -180,8 +189,8 @@ export function lowerModule(module: EdictModule, typeInfo: TypedModuleInfo): IRM
     }
 
     // Lower record and enum definitions
-    const records = lowerRecordDefs(module);
-    const enums = lowerEnumDefs(module);
+    const records = lowerRecordDefs(module, ctx);
+    const enums = lowerEnumDefs(module, ctx);
 
     // Append lifted lambdas to the functions list
     functions.push(...ctx.liftedLambdas);
@@ -246,7 +255,8 @@ function lowerFunction(fn: FunctionDef, ctx: LoweringContext): IRFunction {
     const irParams: IRParam[] = [];
 
     for (const p of fn.params) {
-        const resolvedType = ctx.typeInfo.inferredLambdaParamTypes.get(p.id) ?? p.type ?? UNKNOWN_TYPE;
+        const rawType = ctx.typeInfo.inferredLambdaParamTypes.get(p.id) ?? p.type ?? UNKNOWN_TYPE;
+        const resolvedType = resolveTypeAlias(rawType, ctx);
         params.set(p.name, resolvedType);
         irParams.push({
             sourceId: p.id,
@@ -263,10 +273,12 @@ function lowerFunction(fn: FunctionDef, ctx: LoweringContext): IRFunction {
 
     const body = lowerExprList(fn.body, ctx, scope);
 
-    const resolvedReturnType = fn.returnType
+    const rawReturnType = fn.returnType
         ?? ctx.typeInfo.inferredReturnTypes.get(fn.id)
+        ?? (body.length > 0 ? body[body.length - 1]!.resolvedType : undefined)
         ?? resolveExprListType(fn.body, ctx, scope)
         ?? UNKNOWN_TYPE;
+    const resolvedReturnType = resolveTypeAlias(rawReturnType, ctx);
 
     return {
         sourceId: fn.id,
@@ -296,7 +308,7 @@ function lowerConstant(def: ConstDef, ctx: LoweringContext): IRConstant {
     return {
         sourceId: def.id,
         name: def.name,
-        resolvedType: def.type,
+        resolvedType: resolveTypeAlias(def.type, ctx),
         value: lowerExpr(def.value, ctx, scope),
     };
 }
@@ -307,6 +319,7 @@ function lowerConstant(def: ConstDef, ctx: LoweringContext): IRConstant {
 
 function lowerRecordDefs(
     module: EdictModule,
+    ctx: LoweringContext,
 ): IRRecordDef[] {
     const result: IRRecordDef[] = [];
     for (const def of module.definitions) {
@@ -315,7 +328,7 @@ function lowerRecordDefs(
                 name: def.name,
                 fields: def.fields.map(f => ({
                     name: f.name,
-                    resolvedType: f.type,
+                    resolvedType: resolveTypeAlias(f.type, ctx),
                     hasDefault: !!f.defaultValue,
                 })),
             });
@@ -326,6 +339,7 @@ function lowerRecordDefs(
 
 function lowerEnumDefs(
     module: EdictModule,
+    ctx: LoweringContext,
 ): IREnumDef[] {
     const result: IREnumDef[] = [];
     for (const def of module.definitions) {
@@ -337,7 +351,7 @@ function lowerEnumDefs(
                     tag,
                     fields: v.fields.map(f => ({
                         name: f.name,
-                        resolvedType: f.type,
+                        resolvedType: resolveTypeAlias(f.type, ctx),
                         hasDefault: !!f.defaultValue,
                     })),
                 })),
@@ -361,12 +375,9 @@ function lowerExprList(
         const lowered = lowerExpr(expr, ctx, scope);
         if (lowered) {
             result.push(lowered);
-            // Track let bindings in scope
-            if (expr.kind === "let") {
-                const letType = expr.type
-                    ?? ctx.typeInfo.inferredLetTypes.get(expr.id)
-                    ?? resolveExprType(expr.value, ctx, scope);
-                scope.locals.set(expr.name, letType);
+            // Track let bindings in scope using the already-resolved IRLet boundType
+            if (lowered.kind === "ir_let") {
+                scope.locals.set(lowered.name, lowered.boundType);
             }
         }
     }
@@ -543,8 +554,8 @@ function lowerCall(
     // Classify the call
     const callKind = classifyCallKind(expr, ctx, scope);
 
-    // Resolve return type
-    const resolvedType = resolveCallReturnType(expr, ctx, scope);
+    // Resolve return type (unifying polymorphic builtin signatures with lowered args)
+    const resolvedType = resolveCallReturnType(expr, ctx, scope, args);
 
     // Find string param indices
     const stringParamIndices = findStringParamIndices(expr, ctx);
@@ -583,8 +594,12 @@ function lowerIf(
         ? lowerExprList(expr.else, ctx, childScope(scope))
         : [];
 
-    // Resolve the type of the if expression
-    const resolvedType = resolveExprType(expr, ctx, scope);
+    // Resolve the type of the if expression from the lowered then-branch
+    let resolvedType: TypeExpr = UNKNOWN_TYPE;
+    if (thenBody.length > 0) {
+        const thenType = thenBody[thenBody.length - 1]!.resolvedType;
+        resolvedType = expr.else ? thenType : { kind: "option", inner: thenType };
+    }
 
     return {
         kind: "ir_if",
@@ -601,11 +616,21 @@ function lowerLet(
     ctx: LoweringContext,
     scope: FunctionScope,
 ): IRExpr {
-    const value = lowerExpr(expr.value, ctx, scope);
+    let value = lowerExpr(expr.value, ctx, scope);
 
-    const boundType = expr.type
+    const rawBoundType = expr.type
         ?? ctx.typeInfo.inferredLetTypes.get(expr.id)
         ?? value.resolvedType;
+    const boundType = resolveTypeAlias(rawBoundType, ctx);
+
+    // Propagate expected array element type onto empty array literals (`let xs: Array<Float> = []`)
+    if (
+        value.kind === "ir_array"
+        && value.elements.length === 0
+        && unwrapRuntimeType(boundType, ctx).kind === "array"
+    ) {
+        value = { ...value, resolvedType: boundType };
+    }
 
     return {
         kind: "ir_let",
@@ -645,7 +670,7 @@ function lowerMatch(
     const target = lowerExpr(expr.target, ctx, scope);
 
     // Resolve target type name for codegen layout lookup
-    const targetTypeName = resolveTypeName(target.resolvedType);
+    const targetTypeName = resolveTypeName(target.resolvedType, ctx);
 
     const arms: IRMatchArm[] = expr.arms.map(arm => {
         const armScope = childScope(scope);
@@ -681,9 +706,18 @@ function lowerArray(
 ): IRExpr {
     const elements = expr.elements.map(e => lowerExpr(e, ctx, scope));
 
-    const elementType = elements.length > 0
+    let elementType: TypeExpr = elements.length > 0
         ? elements[0]!.resolvedType
         : UNKNOWN_TYPE;
+    // If the first element is an Int literal in a mixed Float array (e.g. [0, 1.5]), prefer Float
+    if (
+        elements.length > 1
+        && elementType.kind === "basic"
+        && elementType.name === "Int"
+        && elements.some(e => e.resolvedType.kind === "basic" && e.resolvedType.name === "Float")
+    ) {
+        elementType = FLOAT_TYPE;
+    }
 
     return {
         kind: "ir_array",
@@ -803,7 +837,7 @@ function lowerAccess(
     scope: FunctionScope,
 ): IRExpr {
     const target = lowerExpr(expr.target, ctx, scope);
-    const targetTypeName = resolveTypeName(target.resolvedType);
+    const targetTypeName = resolveTypeName(target.resolvedType, ctx);
 
     // Resolve the type of the field being accessed
     const resolvedType = resolveAccessType(expr.field, target.resolvedType, ctx);
@@ -829,9 +863,10 @@ function lowerLambda(
     const lambdaParams = new Map<string, TypeExpr>();
     const irParams: IRParam[] = [];
     for (const p of expr.params) {
-        const resolvedType = ctx.typeInfo.inferredLambdaParamTypes.get(p.id)
+        const rawType = ctx.typeInfo.inferredLambdaParamTypes.get(p.id)
             ?? p.type
             ?? UNKNOWN_TYPE;
+        const resolvedType = resolveTypeAlias(rawType, ctx);
         lambdaParams.set(p.name, resolvedType);
         irParams.push({
             sourceId: p.id,
@@ -1059,37 +1094,138 @@ function resolveExprListType(
     return resolveExprType(exprs[exprs.length - 1]!, ctx, scope);
 }
 
+/** Unwrap module `type` aliases (leaving record/enum named types intact). */
+function resolveTypeAlias(
+    type: TypeExpr,
+    ctx: LoweringContext,
+    seen: Set<string> = new Set(),
+): TypeExpr {
+    if (type.kind === "named") {
+        const alias = ctx.typeDefs.get(type.name);
+        if (alias && !seen.has(type.name)) {
+            const next = new Set(seen);
+            next.add(type.name);
+            return resolveTypeAlias(alias.definition, ctx, next);
+        }
+    }
+    if (type.kind === "array") {
+        const elem = resolveTypeAlias(type.element, ctx, seen);
+        return elem === type.element ? type : { kind: "array", element: elem };
+    }
+    if (type.kind === "option") {
+        const inner = resolveTypeAlias(type.inner, ctx, seen);
+        return inner === type.inner ? type : { kind: "option", inner };
+    }
+    if (type.kind === "result") {
+        const ok = resolveTypeAlias(type.ok, ctx, seen);
+        const err = resolveTypeAlias(type.err, ctx, seen);
+        return (ok === type.ok && err === type.err) ? type : { kind: "result", ok, err };
+    }
+    if (type.kind === "tuple") {
+        const elements = type.elements.map(e => resolveTypeAlias(e, ctx, seen));
+        return elements.every((e, i) => e === type.elements[i]) ? type : { kind: "tuple", elements };
+    }
+    return type;
+}
+
+/** Unwrap zero-cost type wrappers (`refined`, `confidence`, `provenance`, `fresh`) and type aliases. */
+function unwrapRuntimeType(
+    type: TypeExpr,
+    ctx: LoweringContext,
+    seen: Set<string> = new Set(),
+): TypeExpr {
+    let cur = type;
+    while (true) {
+        if (
+            cur.kind === "refined"
+            || cur.kind === "confidence"
+            || cur.kind === "provenance"
+            || cur.kind === "fresh"
+        ) {
+            cur = cur.base;
+            continue;
+        }
+        if (cur.kind === "named") {
+            const alias = ctx.typeDefs.get(cur.name);
+            if (alias && !seen.has(cur.name)) {
+                seen = new Set(seen);
+                seen.add(cur.name);
+                cur = alias.definition;
+                continue;
+            }
+        }
+        return cur;
+    }
+}
+
 /** Resolve the return type of a call expression. */
 function resolveCallReturnType(
     expr: Expression & { kind: "call" },
     ctx: LoweringContext,
     scope: FunctionScope,
+    loweredArgs?: IRExpr[],
 ): TypeExpr {
     if (expr.fn.kind === "ident") {
         const name = expr.fn.name;
 
-        // Builtin
+        // Builtin: unify type variables (e.g. Array<T> -> T) with concrete argument types
         const builtin = ctx.builtinNames.get(name);
-        if (builtin) return builtin.type.returnType;
+        if (builtin) {
+            const retType = builtin.type.returnType;
+            if (containsTypeVars(retType)) {
+                const rawArgTypes = loweredArgs
+                    ? loweredArgs.map(a => unwrapRuntimeType(a.resolvedType, ctx))
+                    : expr.args.map(a => unwrapRuntimeType(resolveExprType(a, ctx, scope), ctx));
+
+                // Prefer non-empty-array arguments first during unification so an empty
+                // array literal (`[]` defaulting to Int) does not shadow a concrete element
+                // type from another argument (e.g. `array_push([], 3.14)`).
+                const primaryParams: TypeExpr[] = [];
+                const primaryArgs: TypeExpr[] = [];
+                const fallbackParams: TypeExpr[] = [];
+                const fallbackArgs: TypeExpr[] = [];
+                const count = Math.min(builtin.type.params.length, rawArgTypes.length);
+                for (let i = 0; i < count; i++) {
+                    const astArg = expr.args[i];
+                    const isEmptyArrayLit = astArg?.kind === "array" && astArg.elements.length === 0;
+                    if (isEmptyArrayLit) {
+                        fallbackParams.push(builtin.type.params[i]!);
+                        fallbackArgs.push(rawArgTypes[i]!);
+                    } else {
+                        primaryParams.push(builtin.type.params[i]!);
+                        primaryArgs.push(rawArgTypes[i]!);
+                    }
+                }
+                const bindings = unifyTypeVars(
+                    [...primaryParams, ...fallbackParams],
+                    [...primaryArgs, ...fallbackArgs],
+                );
+                if (bindings.size > 0) {
+                    return resolveTypeAlias(substituteTypeVars(retType, bindings), ctx);
+                }
+            }
+            return retType;
+        }
 
         // User function
         const fnDef = ctx.fnDefs.get(name);
         if (fnDef) {
-            return fnDef.returnType
+            const ret = fnDef.returnType
                 ?? ctx.typeInfo.inferredReturnTypes.get(fnDef.id)
                 ?? UNKNOWN_TYPE;
+            return resolveTypeAlias(ret, ctx);
         }
 
         // Import
         const importType = ctx.importTypes.get(name);
         if (importType && importType.kind === "fn_type") {
-            return importType.returnType;
+            return resolveTypeAlias(importType.returnType, ctx);
         }
 
         // Check if it's a local variable with fn_type
-        const identType = resolveIdentType(name, ctx, scope);
+        const identType = unwrapRuntimeType(resolveIdentType(name, ctx, scope), ctx);
         if (identType.kind === "fn_type") {
-            return identType.returnType;
+            return resolveTypeAlias(identType.returnType, ctx);
         }
     }
 
@@ -1102,20 +1238,22 @@ function resolveAccessType(
     targetType: TypeExpr,
     ctx: LoweringContext,
 ): TypeExpr {
+    const unwrapped = unwrapRuntimeType(targetType, ctx);
+
     // Named type → look up record definition
-    if (targetType.kind === "named") {
-        const recordDef = ctx.recordDefs.get(targetType.name);
+    if (unwrapped.kind === "named") {
+        const recordDef = ctx.recordDefs.get(unwrapped.name);
         if (recordDef) {
             const fieldDef = recordDef.fields.find(f => f.name === field);
-            if (fieldDef) return fieldDef.type;
+            if (fieldDef) return resolveTypeAlias(fieldDef.type, ctx);
         }
     }
 
     // Tuple → look up by index
-    if (targetType.kind === "tuple") {
+    if (unwrapped.kind === "tuple") {
         const idx = parseInt(field, 10);
-        if (!isNaN(idx) && idx >= 0 && idx < targetType.elements.length) {
-            return targetType.elements[idx]!;
+        if (!isNaN(idx) && idx >= 0 && idx < unwrapped.elements.length) {
+            return resolveTypeAlias(unwrapped.elements[idx]!, ctx);
         }
     }
 
@@ -1123,12 +1261,18 @@ function resolveAccessType(
 }
 
 /** Map a TypeExpr to a type name string (for layout lookup in codegen). */
-function resolveTypeName(type: TypeExpr): string | undefined {
-    switch (type.kind) {
-        case "named": return type.name;
+function resolveTypeName(type: TypeExpr, ctx?: LoweringContext): string | undefined {
+    const unwrapped = ctx ? unwrapRuntimeType(type, ctx) : type;
+    switch (unwrapped.kind) {
+        case "named": return unwrapped.name;
         case "option": return "Option";
         case "result": return "Result";
         case "tuple": return "__tuple";
+        case "refined":
+        case "confidence":
+        case "provenance":
+        case "fresh":
+            return resolveTypeName(unwrapped.base, ctx);
         default: return undefined;
     }
 }
@@ -1310,16 +1454,33 @@ function bindPatternVars(
     scope: FunctionScope,
     ctx: LoweringContext,
 ): void {
+    const unwrapped = unwrapRuntimeType(targetType, ctx);
     switch (pattern.kind) {
         case "binding":
-            scope.locals.set(pattern.name, targetType);
+            scope.locals.set(pattern.name, resolveTypeAlias(targetType, ctx));
             break;
         case "wildcard":
         case "literal_pattern":
             break;
         case "constructor": {
+            // Built-in Option<T>: Some(value) / None
+            if (unwrapped.kind === "option") {
+                if (pattern.name === "Some" && pattern.fields.length > 0) {
+                    bindPatternVars(pattern.fields[0]!, unwrapped.inner, scope, ctx);
+                }
+                return;
+            }
+            // Built-in Result<T, E>: Ok(value) / Err(error)
+            if (unwrapped.kind === "result") {
+                if (pattern.name === "Ok" && pattern.fields.length > 0) {
+                    bindPatternVars(pattern.fields[0]!, unwrapped.ok, scope, ctx);
+                } else if (pattern.name === "Err" && pattern.fields.length > 0) {
+                    bindPatternVars(pattern.fields[0]!, unwrapped.err, scope, ctx);
+                }
+                return;
+            }
             // Look up variant field types from enum definition
-            const enumName = resolveTypeName(targetType);
+            const enumName = resolveTypeName(unwrapped, ctx);
             if (enumName) {
                 const enumDef = ctx.enumDefs.get(enumName);
                 if (enumDef) {
@@ -1327,7 +1488,7 @@ function bindPatternVars(
                     if (variant) {
                         for (let i = 0; i < pattern.fields.length; i++) {
                             const fieldType = i < variant.fields.length
-                                ? variant.fields[i]!.type
+                                ? resolveTypeAlias(variant.fields[i]!.type, ctx)
                                 : UNKNOWN_TYPE;
                             bindPatternVars(pattern.fields[i]!, fieldType, scope, ctx);
                         }

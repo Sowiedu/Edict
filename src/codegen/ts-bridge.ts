@@ -13,8 +13,10 @@
 // - Option:   None = tag 0 (8B), Some(v) = tag 1 with value at offset 8 (16B).
 // - Result:   Ok(v) = tag 0 with value at offset 8 (16B),
 //             Err(e) = tag 1 with error at offset 8 (16B).
-// - Arrays:   growable layout [ARRAY_MAGIC: i32][cap: i32][len: i32][elem0: i32]...
-//             where the array pointer points to [len: i32].
+// - Arrays:   growable layout [ARRAY_MAGIC: i32][cap: i32][len: i32][elem0]...
+//             where the array pointer points to [len: i32]. Elements are 4-byte
+//             i32 slots for i32-represented types, or 8-byte f64/i64 slots for
+//             Array<Float> and Array<Int64> (totalSize = 12 + cap * 8).
 // - Tuples:   elements at elementIndex * 8 bytes (i32 / i64 / f64 little-endian).
 // - Exports:  'main' (if present) plus any FunctionDef with `export: true`,
 //             invoked with clean __env-free WASM export signatures.
@@ -490,9 +492,26 @@ function emitDecodeWasmValue(
             }
             return rawExpr;
         case "array": {
-            const elemDecode = slotWasmKind(rt.element, index) === "i64"
-                ? `BigInt(__elem)`
-                : emitDecodeWasmValue("__elem", rt.element, index);
+            const elemKind = slotWasmKind(rt.element, index);
+            if (elemKind === "f64") {
+                return `((__arrPtr: number): ${typeToTs(rt, index)} => { `
+                    + `const { dv: __dv } = __getViews(); `
+                    + `const __len = __dv.getInt32(__arrPtr, true); `
+                    + `const __out: ${typeToTs(rt, index)} = []; `
+                    + `for (let __i = 0; __i < __len; __i++) { `
+                    + `__out.push(__dv.getFloat64(__arrPtr + 4 + __i * 8, true)); `
+                    + `} return __out; })(${rawExpr})`;
+            }
+            if (elemKind === "i64") {
+                return `((__arrPtr: number): ${typeToTs(rt, index)} => { `
+                    + `const { dv: __dv } = __getViews(); `
+                    + `const __len = __dv.getInt32(__arrPtr, true); `
+                    + `const __out: ${typeToTs(rt, index)} = []; `
+                    + `for (let __i = 0; __i < __len; __i++) { `
+                    + `__out.push(__dv.getBigInt64(__arrPtr + 4 + __i * 8, true)); `
+                    + `} return __out; })(${rawExpr})`;
+            }
+            const elemDecode = emitDecodeWasmValue("__elem", rt.element, index);
             return `((__arrPtr: number): ${typeToTs(rt, index)} => { `
                 + `const { dv: __dv } = __getViews(); `
                 + `const __len = __dv.getInt32(__arrPtr, true); `
@@ -583,9 +602,32 @@ function emitEncodeWasmValue(
             }
             return `(${valExpr} | 0)`;
         case "array": {
-            const elemEncode = slotWasmKind(rt.element, index) === "i64"
-                ? `(Number(__el) | 0)`
-                : emitEncodeWasmValue("__el", rt.element, index);
+            const elemKind = slotWasmKind(rt.element, index);
+            if (elemKind === "f64") {
+                return `((__items: ${typeToTs(rt, index)}): number => { `
+                    + `const __base = __alloc(12 + __items.length * 8); `
+                    + `const { dv: __dv } = __getViews(); `
+                    + `__dv.setInt32(__base, ${ARRAY_MAGIC}, true); `
+                    + `__dv.setInt32(__base + 4, __items.length, true); `
+                    + `const __ptr = __base + 8; `
+                    + `__dv.setInt32(__ptr, __items.length, true); `
+                    + `for (let __i = 0; __i < __items.length; __i++) { `
+                    + `__dv.setFloat64(__ptr + 4 + __i * 8, __items[__i] ?? 0, true); `
+                    + `} return __ptr; })(${valExpr})`;
+            }
+            if (elemKind === "i64") {
+                return `((__items: ${typeToTs(rt, index)}): number => { `
+                    + `const __base = __alloc(12 + __items.length * 8); `
+                    + `const { dv: __dv } = __getViews(); `
+                    + `__dv.setInt32(__base, ${ARRAY_MAGIC}, true); `
+                    + `__dv.setInt32(__base + 4, __items.length, true); `
+                    + `const __ptr = __base + 8; `
+                    + `__dv.setInt32(__ptr, __items.length, true); `
+                    + `for (let __i = 0; __i < __items.length; __i++) { `
+                    + `__dv.setBigInt64(__ptr + 4 + __i * 8, __items[__i] ?? 0n, true); `
+                    + `} return __ptr; })(${valExpr})`;
+            }
+            const elemEncode = emitEncodeWasmValue("__el", rt.element, index);
             return `((__items: ${typeToTs(rt, index)}): number => { `
                 + `const __rawElems = __items.map((__el) => ${elemEncode}); `
                 + `const __base = __alloc(12 + __rawElems.length * 4); `

@@ -23,6 +23,7 @@ import { wasmValidationError } from "../errors/structured-errors.js";
 import { allocClosurePair } from "./closures.js";
 import { compileIRExpr, irExprWasmType } from "./compile-ir-expr.js";
 import { isCowConsumingUpdate } from "./ownership.js";
+import { i64Load, i64Store, resolveArrayBuiltinCall } from "./wasm-array64-builtins.js";
 
 
 // =============================================================================
@@ -60,7 +61,11 @@ export function compileIRCall(
 
             const isUserFn = expr.callKind === "direct" && cc.fnTableIndices.has(fnName);
             const sig = fnSigs.get(fnName);
-            const returnType = sig ? sig.returnType : edictTypeToWasm(expr.resolvedType);
+            const arrCall = !isUserFn ? resolveArrayBuiltinCall(expr) : undefined;
+            const callTargetName = arrCall ? arrCall.targetName : fnName;
+            const returnType = arrCall
+                ? arrCall.returnType
+                : (sig ? sig.returnType : edictTypeToWasm(expr.resolvedType));
 
             const compileArg = (a: typeof expr.args[number], i: number): binaryen.ExpressionRef => {
                 let compiled = compileIRExpr(a, cc, ctx);
@@ -71,9 +76,11 @@ export function compileIRCall(
                     compiled = mod.call(coercionFn, [compiled], binaryen.i32);
                 }
 
-                // Coerce i32→f64 if function expects f64 but arg is i32
+                // Coerce i32→f64 if function expects f64 (or 64-bit Float array builtin value arg)
                 const paramIdx = isUserFn ? i + 1 : i;
-                if (sig?.paramTypes && sig.paramTypes[paramIdx] === binaryen.f64) {
+                const expectsF64 = (sig?.paramTypes && sig.paramTypes[paramIdx] === binaryen.f64)
+                    || arrCall?.f64ValueArgIndex === i;
+                if (expectsF64) {
                     const argType = irExprWasmType(a);
                     if (argType === binaryen.i32) {
                         return mod.f64.convert_s.i32(compiled);
@@ -105,21 +112,30 @@ export function compileIRCall(
                         const ownedFlag = mod.local.get(ownedInfo.ownedLocalIdx, binaryen.i32);
                         if (argExpr.kind === "ir_call" && argExpr.fn.kind === "ir_ident") {
                             const target = compileIRExpr(argExpr.args[0]!, cc, ctx);
+                            const cowArrCall = resolveArrayBuiltinCall(argExpr);
                             if (argExpr.fn.name === "array_push") {
-                                compiledArg = mod.call("__array_push_cow", [
+                                let valExpr = compileIRExpr(argExpr.args[1]!, cc, ctx);
+                                if (cowArrCall?.f64ValueArgIndex === 1 && irExprWasmType(argExpr.args[1]!) === binaryen.i32) {
+                                    valExpr = mod.f64.convert_s.i32(valExpr);
+                                }
+                                compiledArg = mod.call(cowArrCall?.cowName ?? "__array_push_cow", [
                                     target,
-                                    compileIRExpr(argExpr.args[1]!, cc, ctx),
+                                    valExpr,
                                     ownedFlag,
                                 ], binaryen.i32);
                             } else if (argExpr.fn.name === "array_set") {
-                                compiledArg = mod.call("__array_set_cow", [
+                                let valExpr = compileIRExpr(argExpr.args[2]!, cc, ctx);
+                                if (cowArrCall?.f64ValueArgIndex === 2 && irExprWasmType(argExpr.args[2]!) === binaryen.i32) {
+                                    valExpr = mod.f64.convert_s.i32(valExpr);
+                                }
+                                compiledArg = mod.call(cowArrCall?.cowName ?? "__array_set_cow", [
                                     target,
                                     compileIRExpr(argExpr.args[1]!, cc, ctx),
-                                    compileIRExpr(argExpr.args[2]!, cc, ctx),
+                                    valExpr,
                                     ownedFlag,
                                 ], binaryen.i32);
                             } else if (argExpr.fn.name === "array_pop") {
-                                compiledArg = mod.call("__array_pop_cow", [
+                                compiledArg = mod.call(cowArrCall?.cowName ?? "__array_pop_cow", [
                                     target,
                                     ownedFlag,
                                 ], binaryen.i32);
@@ -182,12 +198,27 @@ export function compileIRCall(
                 if (fnName === "bit_shr" && args.length === 2) return mod.i32.shr_s(args[0]!, args[1]!);
                 if (fnName === "bit_ushr" && args.length === 2) return mod.i32.shr_u(args[0]!, args[1]!);
                 // Proof-guided bounds-check elimination: inline proven-safe array_get
-                // as a direct unchecked i32.load (zero function call, zero bounds branch)
+                // as a direct unchecked load (zero function call, zero bounds branch)
                 if (
                     fnName === "array_get"
                     && args.length === 2
                     && cc.provenSafeNodes?.has(expr.sourceId)
                 ) {
+                    if (arrCall?.elemKind === "f64") {
+                        return mod.f64.load(
+                            4,
+                            0,
+                            mod.i32.add(args[0]!, mod.i32.shl(args[1]!, mod.i32.const(3))),
+                        );
+                    }
+                    if (arrCall?.elemKind === "i64") {
+                        return i64Load(
+                            mod,
+                            4,
+                            0,
+                            mod.i32.add(args[0]!, mod.i32.shl(args[1]!, mod.i32.const(3))),
+                        );
+                    }
                     return mod.i32.load(
                         4,
                         0,
@@ -198,7 +229,7 @@ export function compileIRCall(
 
             // Prepend dummy __env = 0 for user-defined functions (not builtins)
             const callArgs = isUserFn ? [mod.i32.const(0), ...args] : args;
-            return mod.call(fnName, callArgs, returnType);
+            return mod.call(callTargetName, callArgs, returnType);
         }
 
         case "indirect": {
@@ -291,6 +322,13 @@ export function compileIRLambdaRef(
             if (wasmType === binaryen.f64) {
                 envStores.push(
                     mod.f64.store(offset, 0,
+                        mod.local.get(envPtrLocal, binaryen.i32),
+                        capturedValue,
+                    ),
+                );
+            } else if (wasmType === binaryen.i64) {
+                envStores.push(
+                    i64Store(mod, offset, 0,
                         mod.local.get(envPtrLocal, binaryen.i32),
                         capturedValue,
                     ),

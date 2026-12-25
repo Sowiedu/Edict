@@ -31,6 +31,11 @@ import {
 import { inferImportSignatures } from "./imports.js";
 import { compileIRExpr } from "./compile-ir-expr.js";
 import { findUniqueTcoParams } from "./ownership.js";
+import {
+    i64Load,
+    generateWasmArray64Builtins,
+    resolveArrayBuiltinCall,
+} from "./wasm-array64-builtins.js";
 import { compileWithSelfHosted } from "./self-hosted-compiler.js";
 import { buildAbiManifest } from "./ts-bridge.js";
 import { lowerModule } from "../ir/lower.js";
@@ -332,6 +337,8 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
 
         // Generate referenced WASM-native builtins (arrays, strings, HOFs, COW helpers)
         generateWasmBuiltins(mod, usedBuiltins);
+        // Generate referenced 64-bit scalar array WASM-native builtins (Float / Int64)
+        generateWasmArray64Builtins(mod, usedBuiltins);
 
         // Build function table for indirect calls (call_indirect)
         mod.addTable("__fn_table", tableFunctions.length, tableFunctions.length);
@@ -474,7 +481,9 @@ function compileFunctionFromIR(
             if (envParam) {
                 const load = wasmType === binaryen.f64
                     ? mod.f64.load(offset, 0, mod.local.get(envParam.index, binaryen.i32))
-                    : mod.i32.load(offset, 0, mod.local.get(envParam.index, binaryen.i32));
+                    : wasmType === binaryen.i64
+                        ? i64Load(mod, offset, 0, mod.local.get(envParam.index, binaryen.i32))
+                        : mod.i32.load(offset, 0, mod.local.get(envParam.index, binaryen.i32));
                 closureEnvLoads.push(mod.local.set(localIdx, load));
             }
             offset += 8;
@@ -844,12 +853,13 @@ function collectUsedWasmBuiltins(
                     const isInlinedArrayGet = expr.fn.name === "array_get"
                         && expr.args.length === 2
                         && Boolean(provenSafeNodes?.has(expr.sourceId));
+                    const arrCall = resolveArrayBuiltinCall(expr);
                     if (!isInlinedArrayGet) {
-                        used.add(expr.fn.name);
+                        used.add(arrCall ? arrCall.targetName : expr.fn.name);
                     }
-                    if (expr.fn.name === "array_push") used.add("__array_push_cow");
-                    if (expr.fn.name === "array_set") used.add("__array_set_cow");
-                    if (expr.fn.name === "array_pop") used.add("__array_pop_cow");
+                    if (arrCall?.cowName) {
+                        used.add(arrCall.cowName);
+                    }
                     if (expr.fn.name === "string_concat") used.add("__string_concat_cow");
                 }
                 for (const c of Object.values(expr.argCoercions)) {
