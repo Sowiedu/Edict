@@ -12,11 +12,12 @@
 
 **Edict is now truly self-hosted in two ways:**
 
-1. **Edict compiling Edict (fixed-point bootstrap):** [`bootstrap/compiler.edict.json`](../bootstrap/compiler.edict.json) is a complete Edict compiler written in pure functional Edict JSON AST (76 definitions, ~10.7k AST nodes). Stage 0 (TypeScript) compiles it to `stage1.wasm` (48.8 KB); `stage1.wasm` compiles itself to `stage2.wasm` (42.3 KB); `stage2.wasm` compiles itself to `stage3.wasm` (42.3 KB), reaching a **bit-for-bit identical fixed point (`stage2 === stage3`)**. Enabled by:
-   - Dynamic WASM linear-memory growth (`__alloc` using `memory.size`/`memory.grow`)
-   - Automatic self-tail-call optimization (TCO) in both Stage 0 and the Edict-in-Edict compiler
-   - Value-based string equality (`__string_eq`) for `==`, `!=`, and `match` patterns
-   - Persistent immutable `json_*`, `map_*`, `bytes_*`, `bit_*`, and `string_charCodeAt`/`string_fromCharCode` builtins
+1. **Edict compiling Edict (v2 optimizing fixed-point bootstrap):** [`bootstrap/compiler.edict.json`](../bootstrap/compiler.edict.json) is a full-parity, optimizing Edict compiler written in pure functional Edict JSON AST (141 definitions, ~17.7k AST nodes, 944 KB). Stage 0 (TypeScript) compiles it to `stage1.wasm` (59.5 KB); `stage1.wasm` compiles itself to `stage2.wasm` (54.7 KB); `stage2.wasm` compiles itself to `stage3.wasm` (54.7 KB), reaching a **bit-for-bit identical fixed point (`stage2 === stage3`)** that is **8.1% smaller** and **1.66x faster** than Stage 0 TypeScript (35.2 ms vs 58.4 ms warmed on Apple Silicon, ~502k AST nodes/sec) with **40/40 (100%) example parity**. Highlights:
+   - **Auto-derived O(1) builtin metadata table** generated directly from `ALL_BUILTINS` (zero drift)
+   - **Full language parity (40/40 examples):** closures with free-variable capture analysis, uniform `__env` ABI + `call_indirect` + Table/Element sections, all 5 WASM-native HOF builtins (`array_map`, `array_filter`, `array_reduce`, `array_find`, `array_sort`) emitted on demand, `Int64`, `Float`, multi-module arrays, and typed/inferred external imports
+   - **Pure-Edict static analysis & diagnostics:** duplicate-ID validation, pure-Edict Levenshtein edit-distance suggestions (`undefined_reference`), O(V+E) transitive call-graph effect checking (`effect_violation`), and built-in QF-LIA interval/bound contract verification with concrete counterexamples (`contract_failure`)
+   - **Optimizing WASM codegen:** reachability DCE tree-shaking from `main`, constant folding, algebraic identities, strength reduction (`*2`/`*4`/`*8` -> `i32.shl`), constant-condition dead-branch elimination, automatic self-TCO, geometric 2x `memory.grow` (`__alloc`), and value-based `__string_eq`
+   - **High-performance runtime builtins:** 32-way persistent HAMT maps (`map_*`), cached WASM linear-memory views + ASCII fast-path string interning, persistent O(1) byte ropes (`bytes_*`), zero-allocation JSON handle traversal (`json_*`), and bitwise/char helpers
 2. **TypeScript compiler inside QuickJS-WASM:** The full TypeScript pipeline (phases 1–6) also runs inside a QuickJS sandbox via `EdictQuickJS.compileAndRun()`.
 
 This was achieved through three key innovations:

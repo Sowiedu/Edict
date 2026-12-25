@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll } from "vitest";
-import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
+import { readFileSync, readdirSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { check } from "../../src/check.js";
@@ -38,21 +38,46 @@ describe("True Self-Hosting Bootstrap (Edict compiling Edict)", () => {
         stage2 = new Uint8Array(Buffer.from(s2Res.output, "base64"));
     }, 30_000);
 
-    it("reaches a bit-for-bit fixed point (Stage 2 === Stage 3)", async () => {
+    it("reaches a bit-for-bit fixed point (Stage 2 === Stage 3) and shrinks binary vs Stage 0", async () => {
         const s3Res = await runCompilerWasm(stage2, compilerJson);
         expect(s3Res.exitCode).toBe(0);
         expect(s3Res.returnValue).toBe(0);
         const stage3 = new Uint8Array(Buffer.from(s3Res.output, "base64"));
         expect(stage2.length).toBeGreaterThan(20_000);
+        expect(stage2.length).toBeLessThan(stage1.length);
         expect(Buffer.compare(stage2, stage3)).toBe(0);
     }, 30_000);
 
-    it("Stage 2 compiles and executes example programs", async () => {
+    it("Stage 2 compiles and WebAssembly-validates all 40 compilable example programs", async () => {
+        const examplesDir = resolve(process.cwd(), "examples");
+        const files = readdirSync(examplesDir)
+            .filter(f => f.endsWith(".edict.json") && f !== "tool-calls.edict.json")
+            .sort();
+        expect(files.length).toBe(40);
+
+        for (const f of files) {
+            const src = readFileSync(join(examplesDir, f), "utf8");
+            const compRes = await runCompilerWasm(stage2, src);
+            expect(compRes.exitCode, `${f}: ${compRes.output}`).toBe(0);
+            expect(compRes.returnValue, `${f}: ${compRes.output}`).toBe(0);
+            const wasm = new Uint8Array(Buffer.from(compRes.output, "base64"));
+            await expect(WebAssembly.compile(wasm), `${f} invalid WASM`).resolves.toBeDefined();
+        }
+    }, 60_000);
+
+    it("Stage 2 matches Stage 0 execution across core, closure, HOF, Int64, and multi-module examples", async () => {
         const cases: { file: string; out?: string; ret?: number }[] = [
             { file: "examples/hello.edict.json", out: "Hello, World!", ret: 0 },
             { file: "examples/arithmetic.edict.json", ret: 7 },
             { file: "examples/fibonacci.edict.json", ret: 55 },
             { file: "examples/constants.edict.json", ret: 85 },
+            { file: "examples/closures.edict.json" },
+            { file: "examples/higher-order-functions.edict.json" },
+            { file: "examples/effect-polymorphism.edict.json" },
+            { file: "examples/int64.edict.json" },
+            { file: "examples/records.edict.json" },
+            { file: "examples/enums.edict.json" },
+            { file: "examples/math.edict.json" },
         ];
 
         for (const c of cases) {
@@ -60,34 +85,57 @@ describe("True Self-Hosting Bootstrap (Edict compiling Edict)", () => {
             const compRes = await runCompilerWasm(stage2, src);
             expect(compRes.exitCode).toBe(0);
             expect(compRes.returnValue).toBe(0);
-            const wasm = new Uint8Array(Buffer.from(compRes.output, "base64"));
-            const execRes = await runDirect(wasm, "main");
-            expect(execRes.exitCode).toBe(0);
-            if (c.out !== undefined) expect(execRes.output).toBe(c.out);
-            if (c.ret !== undefined) expect(execRes.returnValue).toBe(c.ret);
-        }
-    });
+            const wasm2 = new Uint8Array(Buffer.from(compRes.output, "base64"));
+            const exec2 = await runDirect(wasm2, "main");
+            expect(exec2.exitCode, c.file).toBe(0);
+            if (c.out !== undefined) expect(exec2.output, c.file).toBe(c.out);
+            if (c.ret !== undefined) expect(exec2.returnValue, c.file).toBe(c.ret);
 
-    it("Stage 2 compiles records, enums, match, and deep tail recursion", async () => {
-        const program = {
+            // Cross-check parity directly against Stage 0 TypeScript compiler
+            const ck0 = await check(JSON.parse(src));
+            expect(ck0.ok, c.file).toBe(true);
+            const c0 = compile(ck0.module!, { typeInfo: ck0.typeInfo });
+            expect(c0.ok, c.file).toBe(true);
+            if (c0.ok) {
+                const exec0 = await runDirect(c0.wasm, "main");
+                expect(exec2.returnValue, `${c.file} returnValue`).toBe(exec0.returnValue);
+                expect(exec2.output, `${c.file} output`).toBe(exec0.output);
+            }
+        }
+
+        // Also verify multi-module array compilation + execution
+        const multiSrc = readFileSync(resolve(process.cwd(), "examples/multi-module.edict.json"), "utf8");
+        const multiComp = await runCompilerWasm(stage2, multiSrc);
+        expect(multiComp.returnValue).toBe(0);
+        const multiExec = await runDirect(new Uint8Array(Buffer.from(multiComp.output, "base64")), "main");
+        expect(multiExec.exitCode).toBe(0);
+    }, 30_000);
+
+    it("Stage 2 optimizes constant folding, dead branches, DCE tree-shaking, and deep self-TCO", async () => {
+        const makeProg = (includeDead: boolean) => ({
             kind: "module",
-            id: "mod-s2-rich",
-            name: "s2_rich",
+            id: "mod-opt",
+            name: "opt_test",
             imports: [],
             definitions: [
-                {
-                    kind: "enum",
-                    id: "enum-op",
-                    name: "Op",
-                    variants: [
-                        { kind: "variant", id: "v-add", name: "Add", fields: [{ kind: "field", id: "f-a", name: "n", type: { kind: "basic", name: "Int" } }] },
-                        { kind: "variant", id: "v-zero", name: "Zero", fields: [] },
-                    ],
-                },
+                ...(includeDead ? [{
+                    kind: "fn",
+                    id: "fn-dead",
+                    name: "dead_helper",
+                    params: [{ kind: "param", id: "p-d", name: "x", type: { kind: "basic", name: "Int" } }],
+                    effects: ["pure"],
+                    returnType: { kind: "basic", name: "Int" },
+                    contracts: [],
+                    body: [{
+                        kind: "binop", id: "b-dead", op: "+",
+                        left: { kind: "ident", id: "i-dx", name: "x" },
+                        right: { kind: "literal", id: "l-dead", value: 123456 },
+                    }],
+                }] : []),
                 {
                     kind: "fn",
-                    id: "fn-loop",
-                    name: "loop_sum",
+                    id: "fn-sum",
+                    name: "sum_to",
                     params: [
                         { kind: "param", id: "p-n", name: "n", type: { kind: "basic", name: "Int" } },
                         { kind: "param", id: "p-acc", name: "acc", type: { kind: "basic", name: "Int" } },
@@ -96,13 +144,12 @@ describe("True Self-Hosting Bootstrap (Edict compiling Edict)", () => {
                     returnType: { kind: "basic", name: "Int" },
                     contracts: [],
                     body: [{
-                        kind: "if",
-                        id: "if-1",
+                        kind: "if", id: "if-tco",
                         condition: { kind: "binop", id: "b-le", op: "<=", left: { kind: "ident", id: "i-n1", name: "n" }, right: { kind: "literal", id: "l-0", value: 0 } },
                         then: [{ kind: "ident", id: "i-acc1", name: "acc" }],
                         else: [{
                             kind: "call", id: "c-rec",
-                            fn: { kind: "ident", id: "i-ls", name: "loop_sum" },
+                            fn: { kind: "ident", id: "i-self", name: "sum_to" },
                             args: [
                                 { kind: "binop", id: "b-sub", op: "-", left: { kind: "ident", id: "i-n2", name: "n" }, right: { kind: "literal", id: "l-1", value: 1 } },
                                 { kind: "binop", id: "b-add", op: "+", left: { kind: "ident", id: "i-acc2", name: "acc" }, right: { kind: "literal", id: "l-inc", value: 1 } },
@@ -118,49 +165,36 @@ describe("True Self-Hosting Bootstrap (Edict compiling Edict)", () => {
                     effects: ["pure"],
                     returnType: { kind: "basic", name: "Int" },
                     contracts: [],
-                    body: [
-                        {
-                            kind: "let", id: "let-op", name: "op",
-                            type: { kind: "named", name: "Op" },
-                            value: {
-                                kind: "enum_constructor", id: "ec-1", enumName: "Op", variant: "Add",
-                                fields: [{ kind: "field_init", name: "n", value: { kind: "literal", id: "l-50000", value: 50000 } }],
-                            },
-                        },
-                        {
-                            kind: "match", id: "m-1",
-                            target: { kind: "ident", id: "i-op", name: "op" },
-                            arms: [
-                                {
-                                    kind: "arm", id: "a-1",
-                                    pattern: { kind: "constructor", name: "Add", fields: [{ kind: "binding", name: "v" }] },
-                                    body: [{
-                                        kind: "call", id: "c-go",
-                                        fn: { kind: "ident", id: "i-go", name: "loop_sum" },
-                                        args: [{ kind: "ident", id: "i-v", name: "v" }, { kind: "literal", id: "l-z", value: 0 }],
-                                    }],
-                                },
-                                {
-                                    kind: "arm", id: "a-2",
-                                    pattern: { kind: "constructor", name: "Zero", fields: [] },
-                                    body: [{ kind: "literal", id: "l-zz", value: 0 }],
-                                },
-                            ],
-                        },
-                    ],
+                    body: [{
+                        kind: "if", id: "if-const",
+                        condition: { kind: "literal", id: "l-true", value: true },
+                        then: [{
+                            kind: "binop", id: "b-tot", op: "+",
+                            left: { kind: "call", id: "c-sum", fn: { kind: "ident", id: "i-sum", name: "sum_to" }, args: [{ kind: "literal", id: "l-100k", value: 100000 }, { kind: "literal", id: "l-z", value: 0 }] },
+                            right: { kind: "binop", id: "b-cf", op: "*", left: { kind: "literal", id: "l-a", value: 6 }, right: { kind: "literal", id: "l-b", value: 7 } },
+                        }],
+                        else: [{ kind: "literal", id: "l-dead-branch", value: -999 }],
+                    }],
                 },
             ],
-        };
+        });
 
-        const compRes = await runCompilerWasm(stage2, JSON.stringify(program));
-        expect(compRes.returnValue).toBe(0);
-        const wasm = new Uint8Array(Buffer.from(compRes.output, "base64"));
-        const execRes = await runDirect(wasm, "main");
+        const withDead = await runCompilerWasm(stage2, JSON.stringify(makeProg(true)));
+        const withoutDead = await runCompilerWasm(stage2, JSON.stringify(makeProg(false)));
+        expect(withDead.returnValue).toBe(0);
+        expect(withoutDead.returnValue).toBe(0);
+
+        const wasmWithDead = new Uint8Array(Buffer.from(withDead.output, "base64"));
+        const wasmWithoutDead = new Uint8Array(Buffer.from(withoutDead.output, "base64"));
+        // DCE tree-shaking completely strips unreachable `dead_helper`, producing identical binaries!
+        expect(Buffer.compare(wasmWithDead, wasmWithoutDead)).toBe(0);
+
+        const execRes = await runDirect(wasmWithDead, "main");
         expect(execRes.exitCode).toBe(0);
-        expect(execRes.returnValue).toBe(50000);
+        expect(execRes.returnValue).toBe(100042);
     });
 
-    it("Stage 2 returns structured JSON errors for invalid JSON, duplicate IDs, and undefined refs", async () => {
+    it("Stage 2 reports structured diagnostics: invalid JSON, duplicate ID, Levenshtein candidates, transitive effects, and QF-LIA contract counterexamples", async () => {
         const badJson = await runCompilerWasm(stage2, "{ not valid json");
         expect(badJson.returnValue).toBe(1);
         expect(JSON.parse(badJson.output).error).toBe("invalid_json");
@@ -176,15 +210,83 @@ describe("True Self-Hosting Bootstrap (Edict compiling Edict)", () => {
         expect(dupId.returnValue).toBe(1);
         expect(JSON.parse(dupId.output)).toEqual({ error: "duplicate_id", nodeId: "dup-1" });
 
+        // Levenshtein suggestions for undefined reference
         const undefRef = await runCompilerWasm(stage2, JSON.stringify({
             kind: "module", id: "mod-u", name: "u", imports: [],
             definitions: [{
-                kind: "fn", id: "fn-u", name: "main", params: [], effects: ["pure"],
+                kind: "fn", id: "fn-u", name: "main", params: [], effects: ["io"],
                 returnType: { kind: "basic", name: "Int" }, contracts: [],
-                body: [{ kind: "ident", id: "id-u", name: "missing_var" }],
+                body: [
+                    { kind: "call", id: "c-ok", fn: { kind: "ident", id: "i-ok", name: "print" }, args: [{ kind: "literal", id: "l-ok", value: "ok" }] },
+                    { kind: "call", id: "c-typo", fn: { kind: "ident", id: "i-typo", name: "prin" }, args: [{ kind: "literal", id: "l-typo", value: "x" }] },
+                    { kind: "literal", id: "l-ret", value: 0 },
+                ],
             }],
         }));
         expect(undefRef.returnValue).toBe(1);
-        expect(JSON.parse(undefRef.output)).toEqual({ error: "undefined_reference", name: "missing_var" });
+        const undefErr = JSON.parse(undefRef.output);
+        expect(undefErr.error).toBe("undefined_reference");
+        expect(undefErr.name).toBe("prin");
+        expect(undefErr.candidates).toContain("print");
+
+        // Transitive call-graph effect violation (pure main -> pure helper -> io logger -> print)
+        const effViolation = await runCompilerWasm(stage2, JSON.stringify({
+            kind: "module", id: "mod-eff", name: "eff", imports: [],
+            definitions: [
+                {
+                    kind: "fn", id: "fn-log", name: "logger", params: [], effects: ["io"],
+                    returnType: { kind: "basic", name: "Int" }, contracts: [],
+                    body: [
+                        { kind: "call", id: "c-p", fn: { kind: "ident", id: "i-p", name: "print" }, args: [{ kind: "literal", id: "l-p", value: "hi" }] },
+                        { kind: "literal", id: "l-0", value: 0 },
+                    ],
+                },
+                {
+                    kind: "fn", id: "fn-mid", name: "helper", params: [], effects: ["pure"],
+                    returnType: { kind: "basic", name: "Int" }, contracts: [],
+                    body: [{ kind: "call", id: "c-log", fn: { kind: "ident", id: "i-log", name: "logger" }, args: [] }],
+                },
+                {
+                    kind: "fn", id: "fn-m", name: "main", params: [], effects: ["pure"],
+                    returnType: { kind: "basic", name: "Int" }, contracts: [],
+                    body: [{ kind: "call", id: "c-mid", fn: { kind: "ident", id: "i-mid", name: "helper" }, args: [] }],
+                },
+            ],
+        }));
+        expect(effViolation.returnValue).toBe(1);
+        expect(JSON.parse(effViolation.output)).toEqual({
+            error: "effect_violation",
+            function: "helper",
+            callee: "logger",
+            required: "io",
+        });
+
+        // Built-in QF-LIA interval contract verifier with concrete counterexample
+        const contractFail = await runCompilerWasm(stage2, JSON.stringify({
+            kind: "module", id: "mod-ctr", name: "ctr", imports: [],
+            definitions: [
+                {
+                    kind: "fn", id: "fn-dec", name: "dec",
+                    params: [{ kind: "param", id: "p-x", name: "x", type: { kind: "basic", name: "Int" } }],
+                    effects: ["pure"], returnType: { kind: "basic", name: "Int" },
+                    contracts: [
+                        { kind: "pre", id: "pre-1", condition: { kind: "binop", id: "b-pre", op: ">=", left: { kind: "ident", id: "i-px", name: "x" }, right: { kind: "literal", id: "l-p0", value: 0 } } },
+                        { kind: "post", id: "post-1", condition: { kind: "binop", id: "b-post", op: ">=", left: { kind: "ident", id: "i-res", name: "result" }, right: { kind: "literal", id: "l-r0", value: 0 } } },
+                    ],
+                    body: [{ kind: "binop", id: "b-dec", op: "-", left: { kind: "ident", id: "i-bx", name: "x" }, right: { kind: "literal", id: "l-b1", value: 1 } }],
+                },
+                {
+                    kind: "fn", id: "fn-m2", name: "main", params: [], effects: ["pure"],
+                    returnType: { kind: "basic", name: "Int" }, contracts: [],
+                    body: [{ kind: "call", id: "c-dec", fn: { kind: "ident", id: "i-dec", name: "dec" }, args: [{ kind: "literal", id: "l-5", value: 5 }] }],
+                },
+            ],
+        }));
+        expect(contractFail.returnValue).toBe(1);
+        expect(JSON.parse(contractFail.output)).toEqual({
+            error: "contract_failure",
+            function: "dec",
+            counterexample: { x: 0, result: -1 },
+        });
     });
 });
