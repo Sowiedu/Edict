@@ -35,6 +35,11 @@ interface TranspiledBridgeModule {
         imports?: WebAssembly.Imports,
         options?: { autoResetHeap?: boolean },
     ) => Promise<Record<string, (...args: unknown[]) => unknown>>;
+    loadBridgeSync: (
+        wasmBytes: Uint8Array,
+        imports?: WebAssembly.Imports,
+        options?: { autoResetHeap?: boolean },
+    ) => Record<string, (...args: unknown[]) => unknown>;
 }
 
 /**
@@ -1191,5 +1196,307 @@ describe("generateTsBridge — loadBridge, heap reset, and allocator fallback", 
         expect(memory.buffer.byteLength).toBeGreaterThanOrEqual(131072); // grew cleanly
         // Verify 8-byte alignment of __heap_ptr
         expect(getHeapPtr() % 8).toBe(0);
+    });
+
+    it("emits oxlint-clean code (zero non-null assertions, no useless assignment, no em dashes), hoisted lookups, scalar fast-path, and loadBridgeSync", () => {
+        const tsCode = generateTsBridge(multiExportModule);
+        assertZeroExternalImports(tsCode);
+        assertStrictTypeChecks(tsCode);
+
+        // (a) Zero non-null assertions (!) anywhere in generated TS output
+        // Strip string literals and comments, then ensure `!` only appears as `!==`, `!=`, or prefix logical NOT `!ident`
+        const codeWithoutComments = tsCode.replace(/\/\/[^\n]*/g, "");
+        expect(codeWithoutComments).not.toMatch(/[A-Za-z0-9_\]\)]!(?!=)/);
+        expect(tsCode).not.toContain("__cachedDV!");
+        expect(tsCode).not.toContain("__cachedU8!");
+        expect(tsCode).not.toContain("__rawElems[__i]!");
+
+        // (b) No useless initial assignment `let prev = -1;`
+        expect(tsCode).not.toContain("let prev = -1;");
+        expect(tsCode).toContain("let prev: number;");
+
+        // (c) No Unicode em dashes in generated output
+        expect(tsCode).not.toContain("\u2014");
+
+        // Eager view initialization (never null)
+        expect(tsCode).toContain("let __cachedBuf = __memory.buffer;");
+        expect(tsCode).toContain("let __cachedDV = new DataView(__cachedBuf);");
+        expect(tsCode).toContain("let __cachedU8 = new Uint8Array(__cachedBuf);");
+
+        // Hoisted function lookups in createBridge()
+        expect(tsCode).toContain("const __fn_add = __exports[\"add\"]");
+        expect(tsCode).toContain("const __fn_echo = __exports[\"echo\"]");
+        expect(tsCode).toContain("const __fn_strByteLen = __exports[\"strByteLen\"]");
+
+        // Pure scalar function `add` omits try/finally and __heapReset
+        const addMethodMatch = tsCode.match(/add\(a: number, b: number\): number \{[\s\S]*?\n        \},/);
+        expect(addMethodMatch).not.toBeNull();
+        expect(addMethodMatch![0]).not.toContain("try {");
+        expect(addMethodMatch![0]).not.toContain("finally");
+        expect(addMethodMatch![0]).not.toContain("__heapReset");
+        expect(addMethodMatch![0]).toContain("__fn_add((a | 0), (b | 0))");
+
+        // Heap-using function `echo` still uses try/finally and __heapReset
+        const echoMethodMatch = tsCode.match(/echo\(s: string\): string \{[\s\S]*?\n        \},/);
+        expect(echoMethodMatch).not.toBeNull();
+        expect(echoMethodMatch![0]).toContain("try {");
+        expect(echoMethodMatch![0]).toContain("__heapReset()");
+
+        // loadBridgeSync executes synchronously against compiled WASM
+        expect(tsCode).toContain("export function loadBridgeSync(");
+        const bridgeMod = loadGeneratedBridgeModule(tsCode);
+        const wasmBytes = buildCleanMultiExportWasm({ exportAlloc: true });
+        const syncBridge = bridgeMod.loadBridgeSync(wasmBytes);
+        expect(syncBridge.add!(10, 32)).toBe(42);
+        // Short ASCII fast-path (<= 64 bytes), boundary (64 bytes), long ASCII (> 64 bytes), and UTF-8
+        expect(syncBridge.echo!("")).toBe("");
+        expect(syncBridge.echo!("fast-ascii")).toBe("fast-ascii");
+        const exact64 = "a".repeat(64);
+        expect(syncBridge.echo!(exact64)).toBe(exact64);
+        const over64 = "b".repeat(65);
+        expect(syncBridge.echo!(over64)).toBe(over64);
+        expect(syncBridge.echo!("café 日本語 🎉")).toBe("café 日本語 🎉");
+    });
+
+    it("marshals Array<Record> and Array<Enum> params and return values end-to-end against real WASM", async () => {
+        // Array<Record> param & return
+        const arrRecAst = {
+            kind: "module",
+            name: "arr_record_e2e",
+            imports: [],
+            definitions: [
+                {
+                    kind: "record",
+                    name: "Metric",
+                    fields: [
+                        { kind: "field", name: "name", type: { kind: "basic", name: "String" } },
+                        { kind: "field", name: "value", type: { kind: "basic", name: "Float" } },
+                        { kind: "field", name: "ok", type: { kind: "basic", name: "Bool" } },
+                    ],
+                },
+                {
+                    kind: "fn",
+                    name: "summarize",
+                    export: true,
+                    params: [
+                        {
+                            kind: "param",
+                            name: "metrics",
+                            type: { kind: "array", element: { kind: "named", name: "Metric" } },
+                        },
+                    ],
+                    effects: ["pure"],
+                    returnType: { kind: "basic", name: "String" },
+                    contracts: [],
+                    body: [
+                        {
+                            kind: "let",
+                            name: "second",
+                            value: {
+                                kind: "call",
+                                fn: { kind: "ident", name: "array_get" },
+                                args: [{ kind: "ident", name: "metrics" }, { kind: "literal", value: 1 }],
+                            },
+                        },
+                        {
+                            kind: "string_interp",
+                            parts: [
+                                { kind: "access", target: { kind: "ident", name: "second" }, field: "name" },
+                                { kind: "literal", value: "=" },
+                                { kind: "access", target: { kind: "ident", name: "second" }, field: "value" },
+                                { kind: "literal", value: ":" },
+                                {
+                                    kind: "call",
+                                    fn: { kind: "ident", name: "array_length" },
+                                    args: [{ kind: "ident", name: "metrics" }],
+                                },
+                            ],
+                        },
+                    ],
+                },
+                {
+                    kind: "fn",
+                    name: "main",
+                    params: [],
+                    effects: ["pure"],
+                    returnType: { kind: "array", element: { kind: "named", name: "Metric" } },
+                    contracts: [],
+                    body: [
+                        {
+                            kind: "array",
+                            elements: [
+                                {
+                                    kind: "record_expr",
+                                    name: "Metric",
+                                    fields: [
+                                        { kind: "field_init", name: "name", value: { kind: "literal", value: "cpu" } },
+                                        { kind: "field_init", name: "value", value: { kind: "literal", value: 42.5 } },
+                                        { kind: "field_init", name: "ok", value: { kind: "literal", value: true } },
+                                    ],
+                                },
+                                {
+                                    kind: "record_expr",
+                                    name: "Metric",
+                                    fields: [
+                                        { kind: "field_init", name: "name", value: { kind: "literal", value: "disk" } },
+                                        { kind: "field_init", name: "value", value: { kind: "literal", value: 91.25 } },
+                                        { kind: "field_init", name: "ok", value: { kind: "literal", value: false } },
+                                    ],
+                                },
+                            ],
+                        },
+                    ],
+                },
+            ],
+        };
+
+        const ar = await compileAndInstantiateEdictModule(arrRecAst, { main: 0, summarize: 1 });
+        const arCode = generateTsBridge(ar.module);
+        assertZeroExternalImports(arCode);
+        assertStrictTypeChecks(arCode);
+        expect(arCode).not.toContain("__rawElems[__i]!");
+
+        const arBridge = loadGeneratedBridgeModule(arCode).createBridge(ar.instance);
+        const returnedMetrics = arBridge.main!();
+        expect(returnedMetrics).toEqual([
+            { name: "cpu", value: 42.5, ok: true },
+            { name: "disk", value: 91.25, ok: false },
+        ]);
+        expect(
+            arBridge.summarize!([
+                { name: "mem", value: 55.5, ok: true },
+                { name: "net", value: 12.25, ok: false },
+            ]),
+        ).toBe("net=12.25:2");
+
+        // Array<Enum> param & return
+        const arrEnumAst = {
+            kind: "module",
+            name: "arr_enum_e2e",
+            imports: [],
+            definitions: [
+                {
+                    kind: "enum",
+                    name: "Event",
+                    variants: [
+                        { kind: "variant", name: "Ping", fields: [] },
+                        {
+                            kind: "variant",
+                            name: "Alert",
+                            fields: [
+                                { kind: "field", name: "msg", type: { kind: "basic", name: "String" } },
+                                { kind: "field", name: "sev", type: { kind: "basic", name: "Int" } },
+                            ],
+                        },
+                    ],
+                },
+                {
+                    kind: "fn",
+                    name: "describeSecond",
+                    export: true,
+                    params: [
+                        {
+                            kind: "param",
+                            name: "events",
+                            type: { kind: "array", element: { kind: "named", name: "Event" } },
+                        },
+                    ],
+                    effects: ["pure"],
+                    returnType: { kind: "basic", name: "String" },
+                    contracts: [],
+                    body: [
+                        {
+                            kind: "let",
+                            name: "ev",
+                            value: {
+                                kind: "call",
+                                fn: { kind: "ident", name: "array_get" },
+                                args: [{ kind: "ident", name: "events" }, { kind: "literal", value: 1 }],
+                            },
+                        },
+                        {
+                            kind: "match",
+                            target: { kind: "ident", name: "ev" },
+                            arms: [
+                                {
+                                    kind: "arm",
+                                    pattern: { kind: "constructor", name: "Ping", fields: [] },
+                                    body: [{ kind: "literal", value: "ping" }],
+                                },
+                                {
+                                    kind: "arm",
+                                    pattern: {
+                                        kind: "constructor",
+                                        name: "Alert",
+                                        fields: [
+                                            { kind: "binding", name: "msg" },
+                                            { kind: "binding", name: "sev" },
+                                        ],
+                                    },
+                                    body: [
+                                        {
+                                            kind: "string_interp",
+                                            parts: [
+                                                { kind: "ident", name: "msg" },
+                                                { kind: "literal", value: "#" },
+                                                { kind: "ident", name: "sev" },
+                                            ],
+                                        },
+                                    ],
+                                },
+                            ],
+                        },
+                    ],
+                },
+                {
+                    kind: "fn",
+                    name: "main",
+                    params: [],
+                    effects: ["pure"],
+                    returnType: { kind: "array", element: { kind: "named", name: "Event" } },
+                    contracts: [],
+                    body: [
+                        {
+                            kind: "array",
+                            elements: [
+                                { kind: "enum_constructor", enumName: "Event", variant: "Ping", fields: [] },
+                                {
+                                    kind: "enum_constructor",
+                                    enumName: "Event",
+                                    variant: "Alert",
+                                    fields: [
+                                        { kind: "field_init", name: "msg", value: { kind: "literal", value: "hot" } },
+                                        { kind: "field_init", name: "sev", value: { kind: "literal", value: 3 } },
+                                    ],
+                                },
+                            ],
+                        },
+                    ],
+                },
+            ],
+        };
+
+        const ae = await compileAndInstantiateEdictModule(arrEnumAst, { main: 0, describeSecond: 1 });
+        const aeCode = generateTsBridge(ae.module);
+        assertZeroExternalImports(aeCode);
+        assertStrictTypeChecks(aeCode);
+
+        const aeBridge = loadGeneratedBridgeModule(aeCode).createBridge(ae.instance);
+        expect(aeBridge.main!()).toEqual([
+            { tag: "Ping" },
+            { tag: "Alert", msg: "hot", sev: 3 },
+        ]);
+        expect(
+            aeBridge.describeSecond!([
+                { tag: "Ping" },
+                { tag: "Alert", msg: "disk-full", sev: 2 },
+            ]),
+        ).toBe("disk-full#2");
+        expect(
+            aeBridge.describeSecond!([
+                { tag: "Alert", msg: "first", sev: 1 },
+                { tag: "Ping" },
+            ]),
+        ).toBe("ping");
     });
 });

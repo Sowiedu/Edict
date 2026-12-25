@@ -57,6 +57,8 @@ export interface TypedModuleInfo {
     callArgCoercions: Map<string, string>;
     /** callSiteNodeId → resolved concrete effects from effect variable unification */
     resolvedCallSiteEffects: Map<string, ConcreteEffect[]>;
+    /** literalNodeId → coerced type (e.g. unannotated whole-number literal coerced to Float in binop) */
+    inferredLiteralTypes?: Map<string, TypeExpr>;
 }
 
 export interface TypeCheckResult {
@@ -93,6 +95,7 @@ export function typeCheck(module: EdictModule, options?: TypeCheckOptions): Type
             stringInterpCoercions: new Map(base.stringInterpCoercions),
             callArgCoercions: new Map(base.callArgCoercions),
             resolvedCallSiteEffects: new Map(base.resolvedCallSiteEffects),
+            inferredLiteralTypes: new Map(base.inferredLiteralTypes),
         }
         : {
             inferredReturnTypes: new Map(),
@@ -101,6 +104,7 @@ export function typeCheck(module: EdictModule, options?: TypeCheckOptions): Type
             stringInterpCoercions: new Map(),
             callArgCoercions: new Map(),
             resolvedCallSiteEffects: new Map(),
+            inferredLiteralTypes: new Map(),
         };
     const rootEnv = new TypeEnv();
 
@@ -373,19 +377,49 @@ function inferLiteral(expr: Expression & { kind: "literal" }): TypeExpr {
     return UNKNOWN_TYPE;
 }
 
+const FLOAT_LITERAL_COERCION_OPS = new Set([
+    "+", "-", "*", "/", "<", "<=", ">", ">=", "==", "!=",
+]);
+
+function isFloatType(type: TypeExpr, env: TypeEnv): boolean {
+    const resolved = resolveType(type, env);
+    return resolved.kind === "basic" && resolved.name === "Float";
+}
+
+function isUnannotatedIntLiteral(expr: Expression): boolean {
+    return expr.kind === "literal"
+        && typeof expr.value === "number"
+        && Number.isInteger(expr.value)
+        && !expr.type;
+}
+
 function inferBinop(
     expr: Expression & { kind: "binop" },
     env: TypeEnv,
     errors: StructuredError[],
     typeInfo: TypedModuleInfo,
 ): TypeExpr {
-    const leftType = inferExpr(expr.left, env, errors, typeInfo);
-    const rightType = inferExpr(expr.right, env, errors, typeInfo);
+    let leftType = inferExpr(expr.left, env, errors, typeInfo);
+    let rightType = inferExpr(expr.right, env, errors, typeInfo);
 
     // unknown propagation
     if (isUnknown(leftType) || isUnknown(rightType)) return UNKNOWN_TYPE;
 
     const op = expr.op;
+
+    // Bidirectional whole-number Float literal coercion:
+    // JSON drops trailing `.0` (e.g. `85.0` serializes as `85`). When one
+    // operand resolves to Float and the other is an unannotated integer literal,
+    // treat that literal as Float and record the inferred type for IR/codegen.
+    if (FLOAT_LITERAL_COERCION_OPS.has(op)) {
+        if (isFloatType(leftType, env) && isUnannotatedIntLiteral(expr.right)) {
+            rightType = FLOAT_TYPE;
+            typeInfo.inferredLiteralTypes?.set(expr.right.id, FLOAT_TYPE);
+        } else if (isFloatType(rightType, env) && isUnannotatedIntLiteral(expr.left)) {
+            leftType = FLOAT_TYPE;
+            typeInfo.inferredLiteralTypes?.set(expr.left.id, FLOAT_TYPE);
+        }
+    }
 
     // Logical operators: and, or, implies → Bool (no provenance propagation)
     if (op === "and" || op === "or" || op === "implies") {

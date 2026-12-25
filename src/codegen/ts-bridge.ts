@@ -196,6 +196,27 @@ function isExportedFunction(fn: FunctionDef): boolean {
     return (fn as FunctionDef & { export?: boolean }).export === true;
 }
 
+function hoistedFnIdent(name: string, index: number): string {
+    return VALID_JS_IDENT.test(name) ? `__fn_${name}` : `__fn_${index}`;
+}
+
+/**
+ * Determine whether an exported function only accepts and returns pure scalar
+ * WASM values (Int, Int64, Float, Bool, or void) with no heap marshalling.
+ */
+function isScalarOnlyFunction(fn: FunctionDef, index: ModuleTypeIndex): boolean {
+    for (const p of fn.params) {
+        if (isHeapType(p.type ?? DEFAULT_INT_TYPE, index)) {
+            return false;
+        }
+    }
+    const isVoid = fn.body.length === 0 && !fn.returnType;
+    if (!isVoid && isHeapType(fn.returnType ?? DEFAULT_INT_TYPE, index)) {
+        return false;
+    }
+    return true;
+}
+
 function safeParamIdent(name: string, index: number): string {
     if (!VALID_JS_IDENT.test(name) || JS_RESERVED_WORDS.has(name)) {
         return `_${name.replace(/[^A-Za-z0-9_$]/g, "_") || `arg${index}`}`;
@@ -470,15 +491,15 @@ function emitDecodeWasmValue(
             return rawExpr;
         case "array": {
             const elemDecode = slotWasmKind(rt.element, index) === "i64"
-                ? `BigInt(__raw)`
-                : emitDecodeWasmValue("__raw", rt.element, index);
+                ? `BigInt(__elem)`
+                : emitDecodeWasmValue("__elem", rt.element, index);
             return `((__arrPtr: number): ${typeToTs(rt, index)} => { `
                 + `const { dv: __dv } = __getViews(); `
                 + `const __len = __dv.getInt32(__arrPtr, true); `
-                + `const __out: ${typeToTs(rt, index)} = new Array(__len); `
+                + `const __out: ${typeToTs(rt, index)} = []; `
                 + `for (let __i = 0; __i < __len; __i++) { `
-                + `const __raw = __dv.getInt32(__arrPtr + 4 + __i * 4, true); `
-                + `__out[__i] = ${elemDecode}; `
+                + `const __elem = __dv.getInt32(__arrPtr + 4 + __i * 4, true); `
+                + `__out.push(${elemDecode}); `
                 + `} return __out; })(${rawExpr})`;
         }
         case "option": {
@@ -574,7 +595,7 @@ function emitEncodeWasmValue(
                 + `const __ptr = __base + 8; `
                 + `__dv.setInt32(__ptr, __rawElems.length, true); `
                 + `for (let __i = 0; __i < __rawElems.length; __i++) { `
-                + `__dv.setInt32(__ptr + 4 + __i * 4, __rawElems[__i]!, true); `
+                + `__dv.setInt32(__ptr + 4 + __i * 4, __rawElems[__i] ?? 0, true); `
                 + `} return __ptr; })(${valExpr})`;
         }
         case "option": {
@@ -797,6 +818,7 @@ export function generateTsBridge(
     const enums: EnumDef[] = [];
     const aliases: TypeDef[] = [];
     const exportedFns: FunctionDef[] = [];
+    const seenExports = new Set<string>();
 
     const index: ModuleTypeIndex = {
         records: new Map(),
@@ -819,7 +841,8 @@ export function generateTsBridge(
                 index.aliases.set(def.name, def);
                 break;
             case "fn":
-                if (isExportedFunction(def)) {
+                if (isExportedFunction(def) && !seenExports.has(def.name)) {
+                    seenExports.add(def.name);
                     exportedFns.push(def);
                 }
                 break;
@@ -866,7 +889,7 @@ export function generateTsBridge(
     const lines: string[] = [];
 
     lines.push(`// Auto-generated standalone TypeScript bridge for Edict module "${module.name}"`);
-    lines.push(`// Zero external dependencies — safe for Node.js, browsers, Deno, Bun, and Workers.`);
+    lines.push(`// Zero external dependencies - safe for Node.js, browsers, Deno, Bun, and Workers.`);
     lines.push(``);
 
     // --- ABI Drift Guard Constants ---
@@ -952,6 +975,8 @@ export function generateTsBridge(
     lines.push(`    instance: WebAssembly.Instance,`);
     lines.push(`    options?: BridgeOptions,`);
     lines.push(`): ${bridgeInterfaceName} {`);
+    const hasHeapExports = exportedFns.some((fn) => !isScalarOnlyFunction(fn, index));
+
     lines.push(`    const __exports = instance.exports as Record<string, unknown>;`);
     lines.push(`    if (typeof __exports.__abi_hash === "function") {`);
     lines.push(`        const __actualAbiHash = (__exports.__abi_hash as () => number)() | 0;`);
@@ -959,12 +984,21 @@ export function generateTsBridge(
     lines.push(`            throw new Error(\`ABI hash mismatch for module ${JSON.stringify(module.name)}: expected \${EXPECTED_ABI_HASH}, got \${__actualAbiHash}\`);`);
     lines.push(`        }`);
     lines.push(`    }`);
-    lines.push(`    for (const __exportName of EXPECTED_EXPORTS) {`);
-    lines.push(`        if (typeof __exports[__exportName] !== "function") {`);
-    lines.push(`            throw new Error(\`ABI mismatch for module ${JSON.stringify(module.name)}: missing required WASM export "\${__exportName}"\`);`);
-    lines.push(`        }`);
-    lines.push(`    }`);
-    if (exportedFns.length > 0) {
+    for (let i = 0; i < exportedFns.length; i++) {
+        const fn = exportedFns[i]!;
+        const fnVar = hoistedFnIdent(fn.name, i);
+        const isVoid = fn.body.length === 0 && !fn.returnType;
+        const retType = fn.returnType ?? DEFAULT_INT_TYPE;
+        const wasmParamSig = fn.params
+            .map((p, idx) => `a${idx}: ${wasmTsType(p.type ?? DEFAULT_INT_TYPE, index)}`)
+            .join(", ");
+        const wasmRetSig = isVoid ? "void" : wasmTsType(retType, index);
+        lines.push(`    const ${fnVar} = __exports[${JSON.stringify(fn.name)}] as ((${wasmParamSig}) => ${wasmRetSig}) | undefined;`);
+        lines.push(`    if (typeof ${fnVar} !== "function") {`);
+        lines.push(`        throw new Error(\`ABI mismatch for module ${JSON.stringify(module.name)}: missing required WASM export ${JSON.stringify(fn.name)}\`);`);
+        lines.push(`    }`);
+    }
+    if (hasHeapExports) {
         lines.push(`    const __autoResetHeap = options?.autoResetHeap ?? ${defaultAutoResetHeap};`);
     } else {
         lines.push(`    void options;`);
@@ -978,9 +1012,9 @@ export function generateTsBridge(
     }
 
     if (usage.needsGetViews) {
-        lines.push(`    let __cachedBuf: ArrayBuffer | null = null;`);
-        lines.push(`    let __cachedDV: DataView | null = null;`);
-        lines.push(`    let __cachedU8: Uint8Array | null = null;`);
+        lines.push(`    let __cachedBuf = __memory.buffer;`);
+        lines.push(`    let __cachedDV = new DataView(__cachedBuf);`);
+        lines.push(`    let __cachedU8 = new Uint8Array(__cachedBuf);`);
         lines.push(``);
         lines.push(`    function __getViews(): { dv: DataView; u8: Uint8Array } {`);
         lines.push(`        const buf = __memory.buffer;`);
@@ -989,7 +1023,7 @@ export function generateTsBridge(
         lines.push(`            __cachedDV = new DataView(buf);`);
         lines.push(`            __cachedU8 = new Uint8Array(buf);`);
         lines.push(`        }`);
-        lines.push(`        return { dv: __cachedDV!, u8: __cachedU8! };`);
+        lines.push(`        return { dv: __cachedDV, u8: __cachedU8 };`);
         lines.push(`    }`);
     }
 
@@ -1019,7 +1053,7 @@ export function generateTsBridge(
         lines.push(`            const curPages = memSize >>> 16;`);
         lines.push(`            const pagesNeeded = ((newPtr - memSize) + 65535) >>> 16;`);
         lines.push(`            const growPages = pagesNeeded > curPages ? pagesNeeded : curPages;`);
-        lines.push(`            let prev = -1;`);
+        lines.push(`            let prev: number;`);
         lines.push(`            try {`);
         lines.push(`                prev = __memory.grow(growPages);`);
         lines.push(`            } catch {`);
@@ -1047,7 +1081,22 @@ export function generateTsBridge(
         lines.push(`    function __readString(ptr: number): string {`);
         lines.push(`        const { dv, u8 } = __getViews();`);
         lines.push(`        const len = dv.getInt32(ptr, true);`);
-        lines.push(`        return __textDecoder.decode(u8.subarray(ptr + 4, ptr + 4 + len));`);
+        lines.push(`        if (len === 0) return "";`);
+        lines.push(`        const start = ptr + 4;`);
+        lines.push(`        if (len <= 64) {`);
+        lines.push(`            let ascii = true;`);
+        lines.push(`            let s = "";`);
+        lines.push(`            for (let i = 0; i < len; i++) {`);
+        lines.push(`                const b = u8[start + i];`);
+        lines.push(`                if (b === undefined || b >= 128) {`);
+        lines.push(`                    ascii = false;`);
+        lines.push(`                    break;`);
+        lines.push(`                }`);
+        lines.push(`                s += String.fromCharCode(b);`);
+        lines.push(`            }`);
+        lines.push(`            if (ascii) return s;`);
+        lines.push(`        }`);
+        lines.push(`        return __textDecoder.decode(u8.subarray(start, start + len));`);
         lines.push(`    }`);
     }
 
@@ -1055,6 +1104,26 @@ export function generateTsBridge(
         lines.push(`    const __textEncoder = new TextEncoder();`);
         lines.push(``);
         lines.push(`    function __writeString(str: string): number {`);
+        lines.push(`        const slen = str.length;`);
+        lines.push(`        if (slen <= 64) {`);
+        lines.push(`            let ascii = true;`);
+        lines.push(`            for (let i = 0; i < slen; i++) {`);
+        lines.push(`                if (str.charCodeAt(i) >= 128) {`);
+        lines.push(`                    ascii = false;`);
+        lines.push(`                    break;`);
+        lines.push(`                }`);
+        lines.push(`            }`);
+        lines.push(`            if (ascii) {`);
+        lines.push(`                const ptr = __alloc(4 + slen);`);
+        lines.push(`                const { dv, u8 } = __getViews();`);
+        lines.push(`                dv.setInt32(ptr, slen, true);`);
+        lines.push(`                const off = ptr + 4;`);
+        lines.push(`                for (let i = 0; i < slen; i++) {`);
+        lines.push(`                    u8[off + i] = str.charCodeAt(i);`);
+        lines.push(`                }`);
+        lines.push(`                return ptr;`);
+        lines.push(`            }`);
+        lines.push(`        }`);
         lines.push(`        const bytes = __textEncoder.encode(str);`);
         lines.push(`        const ptr = __alloc(4 + bytes.length);`);
         lines.push(`        const { dv, u8 } = __getViews();`);
@@ -1092,7 +1161,9 @@ export function generateTsBridge(
     lines.push(``);
     lines.push(`    return {`);
 
-    for (const fn of exportedFns) {
+    for (let fnIdx = 0; fnIdx < exportedFns.length; fnIdx++) {
+        const fn = exportedFns[fnIdx]!;
+        const fnVar = hoistedFnIdent(fn.name, fnIdx);
         const paramNames = fn.params.map((p, i) => safeParamIdent(p.name, i));
         const paramsDecl = fn.params
             .map((p, i) => `${paramNames[i]}: ${typeToTs(p.type ?? DEFAULT_INT_TYPE, index)}`)
@@ -1100,40 +1171,45 @@ export function generateTsBridge(
         const isVoid = fn.body.length === 0 && !fn.returnType;
         const retType = fn.returnType ?? DEFAULT_INT_TYPE;
         const retTs = isVoid ? "void" : typeToTs(retType, index);
-        const wasmParamSig = fn.params
-            .map((p, i) => `a${i}: ${wasmTsType(p.type ?? DEFAULT_INT_TYPE, index)}`)
-            .join(", ");
-        const wasmRetSig = isVoid ? "void" : wasmTsType(retType, index);
+        const scalarOnly = isScalarOnlyFunction(fn, index);
 
         lines.push(`        ${formatPropKey(fn.name)}(${paramsDecl}): ${retTs} {`);
-        lines.push(`            const __fn = __exports[${JSON.stringify(fn.name)}] as ((${wasmParamSig}) => ${wasmRetSig}) | undefined;`);
-        lines.push(`            if (typeof __fn !== "function") {`);
-        lines.push(`                throw new Error(\`WASM module does not export function ${JSON.stringify(fn.name)}\`);`);
-        lines.push(`            }`);
-        lines.push(`            try {`);
-        const callArgs: string[] = [];
-        for (let i = 0; i < fn.params.length; i++) {
-            const pType = fn.params[i]!.type ?? DEFAULT_INT_TYPE;
-            const argVar = `__arg${i}`;
-            lines.push(`                const ${argVar} = ${emitEncodeWasmValue(paramNames[i]!, pType, index)};`);
-            callArgs.push(argVar);
-        }
-        if (isVoid) {
-            lines.push(`                __fn(${callArgs.join(", ")});`);
-        } else {
-            const callExpr = `__fn(${callArgs.join(", ")})`;
-            if (isHeapType(retType, index) || resolveRuntimeType(retType, index).kind === "basic") {
-                lines.push(`                const __raw = ${callExpr};`);
-                lines.push(`                return ${emitDecodeWasmValue("__raw", retType, index)};`);
+        if (scalarOnly) {
+            const encodedArgs = fn.params.map((p, i) =>
+                emitEncodeWasmValue(paramNames[i]!, p.type ?? DEFAULT_INT_TYPE, index),
+            );
+            const callExpr = `${fnVar}(${encodedArgs.join(", ")})`;
+            if (isVoid) {
+                lines.push(`            ${callExpr};`);
             } else {
-                lines.push(`                return ${callExpr};`);
+                lines.push(`            return ${emitDecodeWasmValue(callExpr, retType, index)};`);
             }
+        } else {
+            lines.push(`            try {`);
+            const callArgs: string[] = [];
+            for (let i = 0; i < fn.params.length; i++) {
+                const pType = fn.params[i]!.type ?? DEFAULT_INT_TYPE;
+                const argVar = `__arg${i}`;
+                lines.push(`                const ${argVar} = ${emitEncodeWasmValue(paramNames[i]!, pType, index)};`);
+                callArgs.push(argVar);
+            }
+            if (isVoid) {
+                lines.push(`                ${fnVar}(${callArgs.join(", ")});`);
+            } else {
+                const callExpr = `${fnVar}(${callArgs.join(", ")})`;
+                if (isHeapType(retType, index) || resolveRuntimeType(retType, index).kind === "basic") {
+                    lines.push(`                const __raw = ${callExpr};`);
+                    lines.push(`                return ${emitDecodeWasmValue("__raw", retType, index)};`);
+                } else {
+                    lines.push(`                return ${callExpr};`);
+                }
+            }
+            lines.push(`            } finally {`);
+            lines.push(`                if (__autoResetHeap && __heapReset) {`);
+            lines.push(`                    __heapReset();`);
+            lines.push(`                }`);
+            lines.push(`            }`);
         }
-        lines.push(`            } finally {`);
-        lines.push(`                if (__autoResetHeap && __heapReset) {`);
-        lines.push(`                    __heapReset();`);
-        lines.push(`                }`);
-        lines.push(`            }`);
         lines.push(`        },`);
     }
 
@@ -1156,6 +1232,21 @@ export function generateTsBridge(
     lines.push(`    options?: BridgeOptions,`);
     lines.push(`): Promise<${bridgeInterfaceName}> {`);
     lines.push(`    const { instance } = await WebAssembly.instantiate(wasmBytes as unknown as BufferSource, imports ?? {});`);
+    lines.push(`    return createBridge(instance, options);`);
+    lines.push(`}`);
+    lines.push(``);
+
+    // --- loadBridgeSync ---
+    lines.push(`/**`);
+    lines.push(` * Synchronously instantiate a compiled Edict WASM binary and return a typed bridge.`);
+    lines.push(` */`);
+    lines.push(`export function loadBridgeSync(`);
+    lines.push(`    wasmBytes: Uint8Array,`);
+    lines.push(`    imports?: WebAssembly.Imports,`);
+    lines.push(`    options?: BridgeOptions,`);
+    lines.push(`): ${bridgeInterfaceName} {`);
+    lines.push(`    const mod = new WebAssembly.Module(wasmBytes as unknown as BufferSource);`);
+    lines.push(`    const instance = new WebAssembly.Instance(mod, imports ?? {});`);
     lines.push(`    return createBridge(instance, options);`);
     lines.push(`}`);
     lines.push(``);
