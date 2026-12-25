@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.33.0](https://github.com/Sowiedu/Edict/compare/v1.32.0...v1.33.0) (2026-12-25)
+
+
+### Features
+
+* **codegen:** upgrade TS bridge with WebAssembly.Module cache, Void/Bytes/paramNames, runtime dedup, and JSPI async host imports ([245aa63](https://github.com/Sowiedu/Edict/commit/245aa63f397e4801a2651bc638e91a7c6f10aad2))
+* **compiler:** preserve typed external host imports and add Void, Bytes, and FunctionType.paramNames ([8e7b70a](https://github.com/Sowiedu/Edict/commit/8e7b70af3de48026c14ec5507cf024b5019e6170))
+* **stage2,bytes:** wire multi-callee helper dedup into Stage 2 and register pure-WASM Bytes primitives ([0fb7142](https://github.com/Sowiedu/Edict/commit/0fb71425b27bc24bfb4717c6573340154b13d5ea))
+* **wasm-regex:** deduplicate regex helpers, add ASCII/prefix fast-paths, and add multi-match/offset builtins ([e0656c7](https://github.com/Sowiedu/Edict/commit/e0656c7b037d9c670c5f0709bd941ea8d7eccfed))
+
 ## [1.32.0](https://github.com/Sowiedu/Edict/compare/v1.31.0...v1.32.0) (2026-12-25)
 
 
