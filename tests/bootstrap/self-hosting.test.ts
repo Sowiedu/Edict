@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
 import { runDirect } from "../../src/codegen/runner.js";
+import { buildCorpus } from "../../benchmarks/error-recovery/corpus.js";
 
 const COMPILER_PATH = resolve(process.cwd(), "bootstrap/compiler.edict.json");
 
@@ -254,14 +255,12 @@ describe("True Self-Hosting Bootstrap (Edict compiling Edict)", () => {
             ],
         }));
         expect(effViolation.returnValue).toBe(1);
-        expect(JSON.parse(effViolation.output)).toEqual({
-            error: "effect_violation",
-            function: "helper",
-            callee: "logger",
-            required: "io",
-        });
+        const effErr = JSON.parse(effViolation.output);
+        expect(effErr.error).toBe("effect_in_pure");
+        expect(effErr.functionName).toBe("helper");
+        expect(effErr.calleeName).toBe("logger");
 
-        // Built-in QF-LIA interval contract verifier with concrete counterexample
+        // Built-in contract verifier with concrete counterexample
         const contractFail = await runCompilerWasm(stage2, JSON.stringify({
             kind: "module", id: "mod-ctr", name: "ctr", imports: [],
             definitions: [
@@ -283,10 +282,29 @@ describe("True Self-Hosting Bootstrap (Edict compiling Edict)", () => {
             ],
         }));
         expect(contractFail.returnValue).toBe(1);
-        expect(JSON.parse(contractFail.output)).toEqual({
-            error: "contract_failure",
-            function: "dec",
-            counterexample: { x: 0, result: -1 },
-        });
+        const ctrErr = JSON.parse(contractFail.output);
+        expect(ctrErr.error).toBe("contract_failure");
+        expect(ctrErr.functionName ?? ctrErr.function).toBe("dec");
+        expect(ctrErr.counterexample).toEqual({ x: 0, result: -1 });
     });
+
+    it("Stage 2 catches 37/37 broken programs in the error-recovery corpus with matching error types", async () => {
+        const corpus = (await buildCorpus()).filter(e => e.stage !== "patch");
+        expect(corpus.length).toBe(37);
+
+        for (const entry of corpus) {
+            const tsRes = await check(entry.brokenAst);
+            expect(tsRes.ok, `TS accepted ${entry.id}`).toBe(false);
+            const tsError = tsRes.errors[0]?.error;
+
+            const v2Res = await runCompilerWasm(stage2, JSON.stringify(entry.brokenAst));
+            expect(v2Res.returnValue, `Stage 2 accepted broken ${entry.id}`).toBe(1);
+            const v2Err = JSON.parse(v2Res.output).error as string;
+            const matchesTargetOrTs = entry.targetErrors.includes(v2Err) || v2Err === tsError;
+            expect(
+                matchesTargetOrTs,
+                `${entry.id}: expected ${entry.targetErrors.join("|")} (ts=${tsError}), got ${v2Err}`,
+            ).toBe(true);
+        }
+    }, 30_000);
 });

@@ -36,6 +36,7 @@ import type {
 } from "../src/ast/nodes.js";
 import type { TypeExpr } from "../src/ast/types.js";
 import { ALL_BUILTINS } from "../src/builtins/builtin-meta.js";
+import { CHECKER_DEFINITIONS } from "./self-hosted-checker.js";
 
 // =============================================================================
 // Minimal AST Constructor Helpers (unique deterministic node IDs)
@@ -1739,6 +1740,7 @@ const FN_REG_HOF_ONE = fnDef("reg_hof_one", [
             fnParams: call("map_set", acc(id("c1"), "fnParams"), id("hname"), id("pstr")),
             fnIsUser: call("map_set", acc(id("c1"), "fnIsUser"), id("hname"), lit(0)),
             fnIsIo: call("map_set", acc(id("c1"), "fnIsIo"), id("hname"), lit(0)),
+            strConcatFnIdx: if_(bin("==", id("hname"), lit("string_concat")), [id("fIdx")], [acc(id("c1"), "strConcatFnIdx")]),
             nextFnIdx: bin("+", id("fIdx"), lit(1)),
         }),
     ]),
@@ -2166,6 +2168,260 @@ const FN_EMIT_HEAP_HELPERS = fnDef("emit_heap_helpers", [], TInt, [
     let_("f2", TInt, call("wrap_func_body", pushBytes(call("bytes_new"), 0x00, 0x23, 0x00, 0x24, 0x01, 0x0B))),
     let_("f3", TInt, call("wrap_func_body", pushBytes(call("bytes_new"), 0x00, 0x23, 0x00, 0x0B))),
     call("bytes_concat", call("bytes_concat", id("f0"), id("f1")), call("bytes_concat", id("f2"), id("f3"))),
+]);
+
+// WASM-native core array & string builtins (zero JS boundary crossings!)
+const FN_EMIT_ARR_LEN = fnDef("emit_arr_len", [], TInt, [
+    call("wrap_func_body", pushBytes(call("bytes_new"), 0x00, 0x20, 0x00, 0x28, 0x02, 0x00, 0x0B)),
+]);
+
+const FN_EMIT_ARR_EMPTY = fnDef("emit_arr_empty", [], TInt, [
+    call("wrap_func_body", pushBytes(call("bytes_new"), 0x00, 0x20, 0x00, 0x28, 0x02, 0x00, 0x45, 0x0B)),
+]);
+
+const FN_EMIT_ARR_GET = fnDef("emit_arr_get", [], TInt, [
+    call("wrap_func_body", pushBytes(
+        call("bytes_new"),
+        0x00,
+        0x20, 0x01, 0x20, 0x00, 0x28, 0x02, 0x00, 0x4F, // ge_u(idx, len)
+        0x04, 0x7F, 0x41, 0x00, 0x05,
+        0x20, 0x00, 0x20, 0x01, 0x41, 0x02, 0x74, 0x6A, 0x28, 0x02, 0x04,
+        0x0B, 0x0B,
+    )),
+]);
+
+const FN_EMIT_ARR_PUSH = fnDef("emit_arr_push", [["allocIdx", TInt]], TInt, [
+    // params: p=0, val=1; locals: len=2, res=3
+    let_("b0", TInt, pushBytes(
+        call("bytes_new"),
+        0x01, 0x02, 0x7F,
+        0x20, 0x00, 0x28, 0x02, 0x00, 0x21, 0x02, // len = load(p, 0)
+        0x41, 0x08, 0x20, 0x02, 0x41, 0x02, 0x74, 0x6A, 0x10, // __alloc(8 + (len<<2))
+    )),
+    let_("b1", TInt, pushBytes(
+        call("encode_u32", id("b0"), id("allocIdx")),
+        0x21, 0x03,
+        0x20, 0x03, 0x20, 0x02, 0x41, 0x01, 0x6A, 0x36, 0x02, 0x00, // store(res, 0, len+1)
+        0x20, 0x02, 0x41, 0x00, 0x4A, 0x04, 0x40,
+        0x20, 0x03, 0x41, 0x04, 0x6A,
+        0x20, 0x00, 0x41, 0x04, 0x6A,
+        0x20, 0x02, 0x41, 0x02, 0x74,
+        0xFC, 0x0A, 0x00, 0x00, // memory.copy
+        0x0B,
+        0x20, 0x03, 0x20, 0x02, 0x41, 0x02, 0x74, 0x6A, 0x20, 0x01, 0x36, 0x02, 0x04,
+        0x20, 0x03, 0x0B,
+    )),
+    call("wrap_func_body", id("b1")),
+]);
+
+const FN_EMIT_ARR_SET = fnDef("emit_arr_set", [["allocIdx", TInt]], TInt, [
+    // params: p=0, idx=1, val=2; locals: len=3, res=4
+    let_("b0", TInt, pushBytes(
+        call("bytes_new"),
+        0x01, 0x02, 0x7F,
+        0x20, 0x00, 0x28, 0x02, 0x00, 0x21, 0x03,
+        0x41, 0x04, 0x20, 0x03, 0x41, 0x02, 0x74, 0x6A, 0x10,
+    )),
+    let_("b1", TInt, pushBytes(
+        call("encode_u32", id("b0"), id("allocIdx")),
+        0x21, 0x04,
+        0x20, 0x04, 0x20, 0x03, 0x36, 0x02, 0x00,
+        0x20, 0x03, 0x41, 0x00, 0x4A, 0x04, 0x40,
+        0x20, 0x04, 0x41, 0x04, 0x6A,
+        0x20, 0x00, 0x41, 0x04, 0x6A,
+        0x20, 0x03, 0x41, 0x02, 0x74,
+        0xFC, 0x0A, 0x00, 0x00,
+        0x0B,
+        0x20, 0x01, 0x20, 0x03, 0x4F, 0x45, 0x04, 0x40, // if !(idx >=u len)
+        0x20, 0x04, 0x20, 0x01, 0x41, 0x02, 0x74, 0x6A, 0x20, 0x02, 0x36, 0x02, 0x04,
+        0x0B,
+        0x20, 0x04, 0x0B,
+    )),
+    call("wrap_func_body", id("b1")),
+]);
+
+const FN_EMIT_ARR_POP = fnDef("emit_arr_pop", [["allocIdx", TInt]], TInt, [
+    // params: p=0; locals: len=1, nlen=2, res=3
+    let_("b0", TInt, pushBytes(
+        call("bytes_new"),
+        0x01, 0x03, 0x7F,
+        0x20, 0x00, 0x28, 0x02, 0x00, 0x21, 0x01,
+        0x20, 0x01, 0x41, 0x00, 0x4A, 0x04, 0x7F, 0x20, 0x01, 0x41, 0x01, 0x6B, 0x05, 0x41, 0x00, 0x0B, 0x21, 0x02,
+        0x41, 0x04, 0x20, 0x02, 0x41, 0x02, 0x74, 0x6A, 0x10,
+    )),
+    let_("b1", TInt, pushBytes(
+        call("encode_u32", id("b0"), id("allocIdx")),
+        0x21, 0x03,
+        0x20, 0x03, 0x20, 0x02, 0x36, 0x02, 0x00,
+        0x20, 0x02, 0x41, 0x00, 0x4A, 0x04, 0x40,
+        0x20, 0x03, 0x41, 0x04, 0x6A,
+        0x20, 0x00, 0x41, 0x04, 0x6A,
+        0x20, 0x02, 0x41, 0x02, 0x74,
+        0xFC, 0x0A, 0x00, 0x00,
+        0x0B,
+        0x20, 0x03, 0x0B,
+    )),
+    call("wrap_func_body", id("b1")),
+]);
+
+const FN_EMIT_ARR_CONCAT = fnDef("emit_arr_concat", [["allocIdx", TInt]], TInt, [
+    // params: a=0, b=1; locals: la=2, lb=3, tot=4, res=5
+    let_("b0", TInt, pushBytes(
+        call("bytes_new"),
+        0x01, 0x04, 0x7F,
+        0x20, 0x00, 0x28, 0x02, 0x00, 0x21, 0x02,
+        0x20, 0x01, 0x28, 0x02, 0x00, 0x21, 0x03,
+        0x20, 0x02, 0x20, 0x03, 0x6A, 0x21, 0x04,
+        0x41, 0x04, 0x20, 0x04, 0x41, 0x02, 0x74, 0x6A, 0x10,
+    )),
+    let_("b1", TInt, pushBytes(
+        call("encode_u32", id("b0"), id("allocIdx")),
+        0x21, 0x05,
+        0x20, 0x05, 0x20, 0x04, 0x36, 0x02, 0x00,
+        0x20, 0x02, 0x41, 0x00, 0x4A, 0x04, 0x40,
+        0x20, 0x05, 0x41, 0x04, 0x6A,
+        0x20, 0x00, 0x41, 0x04, 0x6A,
+        0x20, 0x02, 0x41, 0x02, 0x74,
+        0xFC, 0x0A, 0x00, 0x00,
+        0x0B,
+        0x20, 0x03, 0x41, 0x00, 0x4A, 0x04, 0x40,
+        0x20, 0x05, 0x41, 0x04, 0x6A, 0x20, 0x02, 0x41, 0x02, 0x74, 0x6A,
+        0x20, 0x01, 0x41, 0x04, 0x6A,
+        0x20, 0x03, 0x41, 0x02, 0x74,
+        0xFC, 0x0A, 0x00, 0x00,
+        0x0B,
+        0x20, 0x05, 0x0B,
+    )),
+    call("wrap_func_body", id("b1")),
+]);
+
+const FN_EMIT_ARR_SLICE = fnDef("emit_arr_slice", [["allocIdx", TInt]], TInt, [
+    // params: p=0, s=1, e=2; locals: len=3, nlen=4, res=5
+    let_("b0", TInt, pushBytes(
+        call("bytes_new"),
+        0x01, 0x03, 0x7F,
+        0x20, 0x00, 0x28, 0x02, 0x00, 0x21, 0x03,
+        0x20, 0x01, 0x41, 0x00, 0x48, 0x04, 0x40, 0x41, 0x00, 0x21, 0x01, 0x0B,
+        0x20, 0x01, 0x20, 0x03, 0x4A, 0x04, 0x40, 0x20, 0x03, 0x21, 0x01, 0x0B,
+        0x20, 0x02, 0x20, 0x01, 0x48, 0x04, 0x40, 0x20, 0x01, 0x21, 0x02, 0x0B,
+        0x20, 0x02, 0x20, 0x03, 0x4A, 0x04, 0x40, 0x20, 0x03, 0x21, 0x02, 0x0B,
+        0x20, 0x02, 0x20, 0x01, 0x6B, 0x21, 0x04,
+        0x41, 0x04, 0x20, 0x04, 0x41, 0x02, 0x74, 0x6A, 0x10,
+    )),
+    let_("b1", TInt, pushBytes(
+        call("encode_u32", id("b0"), id("allocIdx")),
+        0x21, 0x05,
+        0x20, 0x05, 0x20, 0x04, 0x36, 0x02, 0x00,
+        0x20, 0x04, 0x41, 0x00, 0x4A, 0x04, 0x40,
+        0x20, 0x05, 0x41, 0x04, 0x6A,
+        0x20, 0x00, 0x41, 0x04, 0x6A, 0x20, 0x01, 0x41, 0x02, 0x74, 0x6A,
+        0x20, 0x04, 0x41, 0x02, 0x74,
+        0xFC, 0x0A, 0x00, 0x00,
+        0x0B,
+        0x20, 0x05, 0x0B,
+    )),
+    call("wrap_func_body", id("b1")),
+]);
+
+const FN_EMIT_ARR_CONTAINS = fnDef("emit_arr_contains", [], TInt, [
+    // params: p=0, val=1; locals: len=2, i=3, found=4
+    call("wrap_func_body", pushBytes(
+        call("bytes_new"),
+        0x01, 0x03, 0x7F,
+        0x02, 0x40,
+        0x20, 0x00, 0x28, 0x02, 0x00, 0x21, 0x02,
+        0x41, 0x00, 0x21, 0x04,
+        0x41, 0x00, 0x21, 0x03,
+        0x20, 0x02, 0x41, 0x00, 0x4A, 0x04, 0x40, 0x03, 0x40,
+        0x20, 0x00, 0x20, 0x03, 0x41, 0x02, 0x74, 0x6A, 0x28, 0x02, 0x04,
+        0x20, 0x01, 0x46, 0x04, 0x40, 0x41, 0x01, 0x21, 0x04, 0x0C, 0x03, 0x0B,
+        0x20, 0x03, 0x41, 0x01, 0x6A, 0x21, 0x03,
+        0x20, 0x03, 0x20, 0x02, 0x48, 0x0D, 0x00,
+        0x0B, 0x0B, 0x0B,
+        0x20, 0x04, 0x0B,
+    )),
+]);
+
+const FN_EMIT_ARR_REVERSE = fnDef("emit_arr_reverse", [["allocIdx", TInt]], TInt, [
+    // params: p=0; locals: len=1, res=2, i=3
+    let_("b0", TInt, pushBytes(
+        call("bytes_new"),
+        0x01, 0x03, 0x7F,
+        0x20, 0x00, 0x28, 0x02, 0x00, 0x21, 0x01,
+        0x41, 0x04, 0x20, 0x01, 0x41, 0x02, 0x74, 0x6A, 0x10,
+    )),
+    let_("b1", TInt, pushBytes(
+        call("encode_u32", id("b0"), id("allocIdx")),
+        0x21, 0x02,
+        0x20, 0x02, 0x20, 0x01, 0x36, 0x02, 0x00,
+        0x41, 0x00, 0x21, 0x03,
+        0x20, 0x01, 0x41, 0x00, 0x4A, 0x04, 0x40, 0x03, 0x40,
+        0x20, 0x02, 0x20, 0x03, 0x41, 0x02, 0x74, 0x6A,
+        0x20, 0x00, 0x20, 0x01, 0x41, 0x01, 0x6B, 0x20, 0x03, 0x6B, 0x41, 0x02, 0x74, 0x6A, 0x28, 0x02, 0x04,
+        0x36, 0x02, 0x04,
+        0x20, 0x03, 0x41, 0x01, 0x6A, 0x21, 0x03,
+        0x20, 0x03, 0x20, 0x01, 0x48, 0x0D, 0x00,
+        0x0B, 0x0B,
+        0x20, 0x02, 0x0B,
+    )),
+    call("wrap_func_body", id("b1")),
+]);
+
+const FN_EMIT_STR_CONCAT = fnDef("emit_str_concat", [["allocIdx", TInt]], TInt, [
+    // params: a=0, b=1; locals: la=2, lb=3, res=4
+    let_("b0", TInt, pushBytes(
+        call("bytes_new"),
+        0x01, 0x03, 0x7F,
+        0x20, 0x00, 0x28, 0x02, 0x00, 0x21, 0x02,
+        0x20, 0x01, 0x28, 0x02, 0x00, 0x21, 0x03,
+        0x41, 0x04, 0x20, 0x02, 0x6A, 0x20, 0x03, 0x6A, 0x10,
+    )),
+    let_("b1", TInt, pushBytes(
+        call("encode_u32", id("b0"), id("allocIdx")),
+        0x21, 0x04,
+        0x20, 0x04, 0x20, 0x02, 0x20, 0x03, 0x6A, 0x36, 0x02, 0x00,
+        0x20, 0x02, 0x41, 0x00, 0x4A, 0x04, 0x40,
+        0x20, 0x04, 0x41, 0x04, 0x6A,
+        0x20, 0x00, 0x41, 0x04, 0x6A,
+        0x20, 0x02,
+        0xFC, 0x0A, 0x00, 0x00,
+        0x0B,
+        0x20, 0x03, 0x41, 0x00, 0x4A, 0x04, 0x40,
+        0x20, 0x04, 0x41, 0x04, 0x6A, 0x20, 0x02, 0x6A,
+        0x20, 0x01, 0x41, 0x04, 0x6A,
+        0x20, 0x03,
+        0xFC, 0x0A, 0x00, 0x00,
+        0x0B,
+        0x20, 0x04, 0x0B,
+    )),
+    call("wrap_func_body", id("b1")),
+]);
+
+const FN_EMIT_STR_LEN = fnDef("emit_str_len", [], TInt, [
+    // params: p=0; locals: blen=1, i=2, chars=3, b=4
+    // Exact UTF-8 -> UTF-16 code unit length
+    call("wrap_func_body", pushBytes(
+        call("bytes_new"),
+        0x01, 0x04, 0x7F,
+        0x20, 0x00, 0x28, 0x02, 0x00, 0x21, 0x01,
+        0x41, 0x00, 0x21, 0x02,
+        0x41, 0x00, 0x21, 0x03,
+        0x20, 0x01, 0x41, 0x00, 0x4A, 0x04, 0x40, 0x03, 0x40,
+        0x20, 0x00, 0x20, 0x02, 0x6A, 0x2D, 0x00, 0x04, 0x21, 0x04, // b = load8_u(p+i, 4)
+        0x20, 0x04, 0x41, 0x80, 0x01, 0x48, 0x04, 0x40, // if b < 0x80
+        0x20, 0x03, 0x41, 0x01, 0x6A, 0x21, 0x03,
+        0x05,
+        0x20, 0x04, 0x41, 0xF0, 0x01, 0x4E, 0x04, 0x40, // else if b >= 0xF0
+        0x20, 0x03, 0x41, 0x02, 0x6A, 0x21, 0x03,
+        0x05,
+        0x20, 0x04, 0x41, 0xC0, 0x01, 0x4E, 0x04, 0x40, // else if b >= 0xC0
+        0x20, 0x03, 0x41, 0x01, 0x6A, 0x21, 0x03,
+        0x0B, 0x0B, 0x0B,
+        0x20, 0x02, 0x41, 0x01, 0x6A, 0x21, 0x02,
+        0x20, 0x02, 0x20, 0x01, 0x48, 0x0D, 0x00,
+        0x0B, 0x0B,
+        0x20, 0x03, 0x0B,
+    )),
 ]);
 
 // WASM-native HOF generators (emitted directly from Edict!)
@@ -3558,23 +3814,23 @@ const FN_ADD_EXPORT = fnDef("add_export", [
 ]);
 
 const FN_COUNT_HOFS = fnDef("count_hofs", [["hofs", TInt]], TInt, [
-    bin("+",
-        bin("+",
-            if_(call("map_has", id("hofs"), lit("array_map")), [lit(1)], [lit(0)]),
-            if_(call("map_has", id("hofs"), lit("array_filter")), [lit(1)], [lit(0)]),
-        ),
-        bin("+",
-            bin("+",
-                if_(call("map_has", id("hofs"), lit("array_reduce")), [lit(1)], [lit(0)]),
-                if_(call("map_has", id("hofs"), lit("array_find")), [lit(1)], [lit(0)]),
-            ),
-            if_(call("map_has", id("hofs"), lit("array_sort")), [lit(1)], [lit(0)]),
-        ),
-    ),
+    call("map_size", id("hofs")),
 ]);
 
 const FN_ADD_HOF_FN_TYPES = fnDef("add_hof_fn_types", [["b", TInt], ["hofs", TInt], ["sigMap", TInt]], TInt, [
-    let_("b1", TInt, if_(call("map_has", id("hofs"), lit("array_map")), [call("encode_u32", id("b"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("b")])),
+    let_("b01", TInt, if_(call("map_has", id("hofs"), lit("array_length")), [call("encode_u32", id("b"), call("type_pool_get", id("sigMap"), lit("i"), lit(0x7F)))], [id("b")])),
+    let_("b02", TInt, if_(call("map_has", id("hofs"), lit("array_isEmpty")), [call("encode_u32", id("b01"), call("type_pool_get", id("sigMap"), lit("i"), lit(0x7F)))], [id("b01")])),
+    let_("b03", TInt, if_(call("map_has", id("hofs"), lit("array_get")), [call("encode_u32", id("b02"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("b02")])),
+    let_("b04", TInt, if_(call("map_has", id("hofs"), lit("array_push")), [call("encode_u32", id("b03"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("b03")])),
+    let_("b05", TInt, if_(call("map_has", id("hofs"), lit("array_set")), [call("encode_u32", id("b04"), call("type_pool_get", id("sigMap"), lit("iii"), lit(0x7F)))], [id("b04")])),
+    let_("b06", TInt, if_(call("map_has", id("hofs"), lit("array_pop")), [call("encode_u32", id("b05"), call("type_pool_get", id("sigMap"), lit("i"), lit(0x7F)))], [id("b05")])),
+    let_("b07", TInt, if_(call("map_has", id("hofs"), lit("array_concat")), [call("encode_u32", id("b06"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("b06")])),
+    let_("b08", TInt, if_(call("map_has", id("hofs"), lit("array_slice")), [call("encode_u32", id("b07"), call("type_pool_get", id("sigMap"), lit("iii"), lit(0x7F)))], [id("b07")])),
+    let_("b09", TInt, if_(call("map_has", id("hofs"), lit("array_contains")), [call("encode_u32", id("b08"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("b08")])),
+    let_("b10", TInt, if_(call("map_has", id("hofs"), lit("array_reverse")), [call("encode_u32", id("b09"), call("type_pool_get", id("sigMap"), lit("i"), lit(0x7F)))], [id("b09")])),
+    let_("b11", TInt, if_(call("map_has", id("hofs"), lit("string_concat")), [call("encode_u32", id("b10"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("b10")])),
+    let_("b12", TInt, if_(call("map_has", id("hofs"), lit("string_length")), [call("encode_u32", id("b11"), call("type_pool_get", id("sigMap"), lit("i"), lit(0x7F)))], [id("b11")])),
+    let_("b1", TInt, if_(call("map_has", id("hofs"), lit("array_map")), [call("encode_u32", id("b12"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("b12")])),
     let_("b2", TInt, if_(call("map_has", id("hofs"), lit("array_filter")), [call("encode_u32", id("b1"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("b1")])),
     let_("b3", TInt, if_(call("map_has", id("hofs"), lit("array_reduce")), [call("encode_u32", id("b2"), call("type_pool_get", id("sigMap"), lit("iii"), lit(0x7F)))], [id("b2")])),
     let_("b4", TInt, if_(call("map_has", id("hofs"), lit("array_find")), [call("encode_u32", id("b3"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("b3")])),
@@ -3582,7 +3838,19 @@ const FN_ADD_HOF_FN_TYPES = fnDef("add_hof_fn_types", [["b", TInt], ["hofs", TIn
 ]);
 
 const FN_EMIT_HOF_BODIES = fnDef("emit_hof_bodies", [["b", TInt], ["hofs", TInt], ["allocIdx", TInt], ["cb1Type", TInt], ["cb2Type", TInt]], TInt, [
-    let_("b1", TInt, if_(call("map_has", id("hofs"), lit("array_map")), [call("bytes_concat", id("b"), call("emit_hof_map", id("allocIdx"), id("cb1Type")))], [id("b")])),
+    let_("b01", TInt, if_(call("map_has", id("hofs"), lit("array_length")), [call("bytes_concat", id("b"), call("emit_arr_len"))], [id("b")])),
+    let_("b02", TInt, if_(call("map_has", id("hofs"), lit("array_isEmpty")), [call("bytes_concat", id("b01"), call("emit_arr_empty"))], [id("b01")])),
+    let_("b03", TInt, if_(call("map_has", id("hofs"), lit("array_get")), [call("bytes_concat", id("b02"), call("emit_arr_get"))], [id("b02")])),
+    let_("b04", TInt, if_(call("map_has", id("hofs"), lit("array_push")), [call("bytes_concat", id("b03"), call("emit_arr_push", id("allocIdx")))], [id("b03")])),
+    let_("b05", TInt, if_(call("map_has", id("hofs"), lit("array_set")), [call("bytes_concat", id("b04"), call("emit_arr_set", id("allocIdx")))], [id("b04")])),
+    let_("b06", TInt, if_(call("map_has", id("hofs"), lit("array_pop")), [call("bytes_concat", id("b05"), call("emit_arr_pop", id("allocIdx")))], [id("b05")])),
+    let_("b07", TInt, if_(call("map_has", id("hofs"), lit("array_concat")), [call("bytes_concat", id("b06"), call("emit_arr_concat", id("allocIdx")))], [id("b06")])),
+    let_("b08", TInt, if_(call("map_has", id("hofs"), lit("array_slice")), [call("bytes_concat", id("b07"), call("emit_arr_slice", id("allocIdx")))], [id("b07")])),
+    let_("b09", TInt, if_(call("map_has", id("hofs"), lit("array_contains")), [call("bytes_concat", id("b08"), call("emit_arr_contains"))], [id("b08")])),
+    let_("b10", TInt, if_(call("map_has", id("hofs"), lit("array_reverse")), [call("bytes_concat", id("b09"), call("emit_arr_reverse", id("allocIdx")))], [id("b09")])),
+    let_("b11", TInt, if_(call("map_has", id("hofs"), lit("string_concat")), [call("bytes_concat", id("b10"), call("emit_str_concat", id("allocIdx")))], [id("b10")])),
+    let_("b12", TInt, if_(call("map_has", id("hofs"), lit("string_length")), [call("bytes_concat", id("b11"), call("emit_str_len"))], [id("b11")])),
+    let_("b1", TInt, if_(call("map_has", id("hofs"), lit("array_map")), [call("bytes_concat", id("b12"), call("emit_hof_map", id("allocIdx"), id("cb1Type")))], [id("b12")])),
     let_("b2", TInt, if_(call("map_has", id("hofs"), lit("array_filter")), [call("bytes_concat", id("b1"), call("emit_hof_filter", id("allocIdx"), id("cb1Type")))], [id("b1")])),
     let_("b3", TInt, if_(call("map_has", id("hofs"), lit("array_reduce")), [call("bytes_concat", id("b2"), call("emit_hof_reduce", id("cb2Type")))], [id("b2")])),
     let_("b4", TInt, if_(call("map_has", id("hofs"), lit("array_find")), [call("bytes_concat", id("b3"), call("emit_hof_find", id("allocIdx"), id("cb1Type")))], [id("b3")])),
@@ -3731,6 +3999,12 @@ const FN_COMPILE_MODULE = fnDef("compile_module", [["jsonStr", TStr]], TCompileO
                         [call("flatten_mods_imp_cnt", id("root"), lit(0), call("json_len", id("root")), lit(0))],
                         [if_(call("json_has", id("root"), lit("imports")), [call("json_len", call("json_field", id("root"), lit("imports")))], [lit(0)])])),
 
+                    // Pass 0: Schema version & structural validation (v3 checker)
+                    let_("preErr", TStr, call("check_module_v3_pre", id("root"), id("isMulti"), id("defMap"), id("dlen"))),
+                    if_(
+                        bin("!=", id("preErr"), lit("")),
+                        [recExpr("CompileOut", { ok: lit(false), wasmBytes: call("bytes_new"), err: id("preErr") })],
+                        [
                     let_("definedNames", TInt, call("collect_def_names", call("map_new"), id("defMap"), lit(0), id("dlen"))),
                     let_("stInit", TStrTable, recExpr("StrTable", {
                         offsets: call("map_new"),
@@ -3851,8 +4125,20 @@ const FN_COMPILE_MODULE = fnDef("compile_module", [["jsonStr", TStr]], TCompileO
                                         strEqFnIdx: bin("+", id("totImports"), lit(1)),
                                         nextFnIdx: bin("+", id("totImports"), lit(6)),
                                     })),
-                                    // Register any used WASM-native HOF builtins right after helpers!
-                                    let_("cH1", TModCtx, call("reg_hof_one", id("ctx3"), id("scan2"), lit("array_map"), lit("ii"), lit("Array"))),
+                                    // Register any used WASM-native array, string, and HOF builtins right after helpers!
+                                    let_("cR01", TModCtx, call("reg_hof_one", id("ctx3"), id("scan2"), lit("array_length"), lit("i"), lit("Int"))),
+                                    let_("cR02", TModCtx, call("reg_hof_one", id("cR01"), id("scan2"), lit("array_isEmpty"), lit("i"), lit("Bool"))),
+                                    let_("cR03", TModCtx, call("reg_hof_one", id("cR02"), id("scan2"), lit("array_get"), lit("ii"), lit("Int"))),
+                                    let_("cR04", TModCtx, call("reg_hof_one", id("cR03"), id("scan2"), lit("array_push"), lit("ii"), lit("Array"))),
+                                    let_("cR05", TModCtx, call("reg_hof_one", id("cR04"), id("scan2"), lit("array_set"), lit("iii"), lit("Array"))),
+                                    let_("cR06", TModCtx, call("reg_hof_one", id("cR05"), id("scan2"), lit("array_pop"), lit("i"), lit("Array"))),
+                                    let_("cR07", TModCtx, call("reg_hof_one", id("cR06"), id("scan2"), lit("array_concat"), lit("ii"), lit("Array"))),
+                                    let_("cR08", TModCtx, call("reg_hof_one", id("cR07"), id("scan2"), lit("array_slice"), lit("iii"), lit("Array"))),
+                                    let_("cR09", TModCtx, call("reg_hof_one", id("cR08"), id("scan2"), lit("array_contains"), lit("ii"), lit("Bool"))),
+                                    let_("cR10", TModCtx, call("reg_hof_one", id("cR09"), id("scan2"), lit("array_reverse"), lit("i"), lit("Array"))),
+                                    let_("cR11", TModCtx, call("reg_hof_one", id("cR10"), id("scan2"), lit("string_concat"), lit("ii"), lit("String"))),
+                                    let_("cR12", TModCtx, call("reg_hof_one", id("cR11"), id("scan2"), lit("string_length"), lit("i"), lit("Int"))),
+                                    let_("cH1", TModCtx, call("reg_hof_one", id("cR12"), id("scan2"), lit("array_map"), lit("ii"), lit("Array"))),
                                     let_("cH2", TModCtx, call("reg_hof_one", id("cH1"), id("scan2"), lit("array_filter"), lit("ii"), lit("Array"))),
                                     let_("cH3", TModCtx, call("reg_hof_one", id("cH2"), id("scan2"), lit("array_reduce"), lit("iii"), lit("Int"))),
                                     let_("cH4", TModCtx, call("reg_hof_one", id("cH3"), id("scan2"), lit("array_find"), lit("ii"), lit("Option"))),
@@ -3860,7 +4146,13 @@ const FN_COMPILE_MODULE = fnDef("compile_module", [["jsonStr", TStr]], TCompileO
                                     let_("ctx4", TModCtx, call("reg_defs", id("cH5"), id("defMap"), lit(0), id("dlen"), id("hasMainDef"), id("reachable"))),
                                     let_("ctx5", TModCtx, call("reg_lambdas", id("ctx4"), id("scan2"), lit(0), acc(id("scan2"), "lamCount"), id("hasMainDef"), id("reachable"))),
 
-                                    // Pass 4b: Transitive call-graph effect checking (pure cannot transitively call io!)
+                                    // Pass 4b: Full v3 static checking (complexity, resolver, typecheck, multi-effect, approval, contracts)
+                                    let_("v3Err", TStr, call("check_module_v3_post", id("root"), id("isMulti"), id("defMap"), id("dlen"), id("impMap"), id("ilen"), acc(id("ctx5"), "allNames"), acc(id("ctx5"), "allNameCnt"))),
+                                    if_(
+                                        bin("!=", id("v3Err"), lit("")),
+                                        [recExpr("CompileOut", { ok: lit(false), wasmBytes: call("bytes_new"), err: id("v3Err") })],
+                                        [
+                                    // Pass 4c: Transitive call-graph effect checking (pure cannot transitively call io!)
                                     let_("effErr", TStr, call("check_effects", id("defMap"), lit(0), id("dlen"), id("ctx5"), acc(id("scan2"), "callEdges"), acc(id("scan2"), "callEdgeCnt"), call("map_new"))),
                                     if_(
                                         bin("!=", id("effErr"), lit("")),
@@ -4000,8 +4292,12 @@ const FN_COMPILE_MODULE = fnDef("compile_module", [["jsonStr", TStr]], TCompileO
                                     ),
                                         ],
                                     ),
+                                        ],
+                                    ),
                                 ],
                             ),
+                        ],
+                    ),
                         ],
                     ),
                 ],
@@ -4042,6 +4338,7 @@ const FN_MAIN = fnDef("main", [], TInt, [
 
 const ALL_DEFINITIONS: Definition[] = [
     ...RECORDS,
+    ...CHECKER_DEFINITIONS,
     FN_FS_CODE,
     FN_FS_CL,
     FN_FS_ERR,
@@ -4123,6 +4420,18 @@ const ALL_DEFINITIONS: Definition[] = [
     FN_EMIT_ALLOC_BODY,
     FN_EMIT_STRING_EQ_BODY,
     FN_EMIT_HEAP_HELPERS,
+    FN_EMIT_ARR_LEN,
+    FN_EMIT_ARR_EMPTY,
+    FN_EMIT_ARR_GET,
+    FN_EMIT_ARR_PUSH,
+    FN_EMIT_ARR_SET,
+    FN_EMIT_ARR_POP,
+    FN_EMIT_ARR_CONCAT,
+    FN_EMIT_ARR_SLICE,
+    FN_EMIT_ARR_CONTAINS,
+    FN_EMIT_ARR_REVERSE,
+    FN_EMIT_STR_CONCAT,
+    FN_EMIT_STR_LEN,
     FN_EMIT_HOF_MAP,
     FN_EMIT_HOF_FILTER,
     FN_EMIT_HOF_REDUCE,
