@@ -10,13 +10,42 @@
 import * as binaryen from "./wasm-encoder.js";
 import type { IRMatch, IRExpr } from "../ir/types.js";
 import type { Pattern } from "../ast/nodes.js";
+import type { TypeExpr } from "../ast/types.js";
 import { wasmValidationError } from "../errors/structured-errors.js";
 import {
     type CompilationContext,
     type TcoContext,
     FunctionContext,
+    edictTypeToWasm,
 } from "./types.js";
 import { compileIRExpr, irExprWasmType } from "./compile-ir-expr.js";
+
+/** Resolve payload WASM type for built-in parameterized Option<T>/Result<T, E> constructor fields. */
+function resolveConstructorFieldWasmType(
+    targetType: TypeExpr,
+    variantName: string,
+    fieldIndex: number,
+    fallback: binaryen.Type,
+): binaryen.Type {
+    if (fieldIndex !== 0) return fallback;
+    let cur = targetType;
+    while (
+        cur.kind === "refined"
+        || cur.kind === "confidence"
+        || cur.kind === "fresh"
+        || cur.kind === "provenance"
+    ) {
+        cur = cur.base;
+    }
+    if (cur.kind === "option" && variantName === "Some") {
+        return edictTypeToWasm(cur.inner);
+    }
+    if (cur.kind === "result") {
+        if (variantName === "Ok") return edictTypeToWasm(cur.ok);
+        if (variantName === "Err") return edictTypeToWasm(cur.err);
+    }
+    return fallback;
+}
 
 
 export function compileIRMatch(
@@ -132,11 +161,17 @@ export function compileIRMatch(
                             if (subPattern.kind === "binding") {
                                 const fieldLayout = variantLayout.fields[j];
                                 if (fieldLayout) {
-                                    const bindIndex = ctx.addLocal(subPattern.name, fieldLayout.wasmType);
+                                    const fieldWasmType = resolveConstructorFieldWasmType(
+                                        expr.target.resolvedType,
+                                        pattern.name,
+                                        j,
+                                        fieldLayout.wasmType,
+                                    );
+                                    const bindIndex = ctx.addLocal(subPattern.name, fieldWasmType);
                                     fieldBindings.push({
                                         localIndex: bindIndex,
                                         offset: fieldLayout.offset,
-                                        wasmType: fieldLayout.wasmType,
+                                        wasmType: fieldWasmType,
                                     });
                                 }
                             } else if (subPattern.kind !== "wildcard") {
@@ -169,7 +204,9 @@ export function compileIRMatch(
                 for (const binding of fieldBindings) {
                     const loadField = binding.wasmType === binaryen.f64
                         ? mod.f64.load(binding.offset, 0, getTarget())
-                        : mod.i32.load(binding.offset, 0, getTarget());
+                        : binding.wasmType === binaryen.i64
+                            ? mod.i64.load(binding.offset, 0, getTarget())
+                            : mod.i32.load(binding.offset, 0, getTarget());
                     sets.push(mod.local.set(binding.localIndex, loadField));
                 }
                 armExpr = mod.block(null, [...sets, bodyExpr], matchResultType);
