@@ -426,10 +426,49 @@ describe.skipIf(!fullBundleExists)("EdictQuickJS — compileAndRun() (full self-
         expect(result.exitCode).toBe(0);
     }, 30_000);
 
-    it("regex: compileAndRun reports missing host-only builtins", () => {
-        // regex.edict.json uses host regex builtins not included in the minimal
-        // runInterpreted() host set. Verify the error is clear and actionable.
+    it("regex: compileAndRun executes regexTest/regexMatch/regexReplace natively in pure WASM inside QuickJS", () => {
+        // regexTest, regexMatch, regexCaptures, and regexReplace are compiled directly
+        // into zero-import WASM, so regex.edict.json executes end-to-end inside QuickJS.
         const ast = loadExample("regex.edict.json");
+        const result = edict.compileAndRun(ast);
+        expect(result.ok).toBe(true);
+        expect(result.exitCode).toBe(0);
+    }, 30_000);
+
+    it("host-io: compileAndRun reports missing host-only I/O builtins", () => {
+        // readFile is a host-only I/O builtin not included in the minimal
+        // runInterpreted() host set. Verify the error is clear and actionable.
+        const ast = {
+            kind: "module",
+            id: "mod-qjs-io",
+            name: "qjs_io",
+            imports: [],
+            definitions: [
+                {
+                    kind: "fn",
+                    id: "fn-main",
+                    name: "main",
+                    params: [],
+                    effects: ["io"],
+                    returnType: { kind: "basic", name: "Int" },
+                    contracts: [],
+                    body: [
+                        {
+                            kind: "let",
+                            id: "l1",
+                            name: "r",
+                            value: {
+                                kind: "call",
+                                id: "c1",
+                                fn: { kind: "ident", id: "i1", name: "readFile" },
+                                args: [{ kind: "literal", id: "s1", value: "/tmp/nonexistent" }],
+                            },
+                        },
+                        { kind: "literal", id: "ret", value: 0 },
+                    ],
+                },
+            ],
+        };
         const result = edict.compileAndRun(ast);
         expect(result.ok).toBe(false);
         expect(result.output).toContain("unimplemented host builtin");

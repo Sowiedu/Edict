@@ -65,11 +65,15 @@ import {
     WASM_NATIVE_ROUND3_GENERATORS,
     WASM_NATIVE_ROUND4_GENERATORS,
     WASM_NATIVE_ROUND5_GENERATORS,
+    WASM_NATIVE_ROUND6_GENERATORS,
 } from "../src/codegen/wasm-runtime-builtins.js";
 import {
     WASM_NATIVE_JSON_GENERATORS,
     WASM_NATIVE_JSON_BUILDER_GENERATORS,
 } from "../src/codegen/wasm-json-builtins.js";
+import {
+    WASM_NATIVE_REGEX_GENERATORS,
+} from "../src/codegen/wasm-regex-builtins.js";
 import { CHECKER_DEFINITIONS } from "./self-hosted-checker.js";
 
 // =============================================================================
@@ -3319,8 +3323,10 @@ const ROUND3_STAGE2_SPECS: Round3Stage2Spec[] = Object.entries({
     ...WASM_NATIVE_ROUND3_GENERATORS,
     ...WASM_NATIVE_ROUND4_GENERATORS,
     ...WASM_NATIVE_ROUND5_GENERATORS,
+    ...Object.fromEntries(WASM_NATIVE_ROUND6_GENERATORS),
     ...WASM_NATIVE_JSON_GENERATORS,
     ...WASM_NATIVE_JSON_BUILDER_GENERATORS,
+    ...Object.fromEntries(WASM_NATIVE_REGEX_GENERATORS),
 }).map(([name, genFn]) => {
     const meta = DERIVED_BUILTINS.find(b => b.name === name);
     if (!meta) throw new Error(`Round 3 Stage 2 builtin '${name}' not found in ALL_BUILTINS`);

@@ -100,19 +100,23 @@ export function resolve(module: EdictModule, onlyDefs?: ReadonlySet<string>): St
                 if (err) errors.push(err);
             }
         }
-        // Resolve type expressions in declared import types
+    }
+
+    // Register definitions before resolving import type references so typed
+    // imports can reference locally declared RecordDef/EnumDef/TypeDef types.
+    for (const def of module.definitions) {
+        const info = defToSymbolInfo(def);
+        const err = moduleScope.define(def.name, info);
+        if (err) errors.push(err);
+    }
+
+    // Resolve type expressions in declared import types
+    for (const imp of module.imports) {
         if (imp.types) {
             for (const typeExpr of Object.values(imp.types)) {
                 resolveTypeExpr(typeExpr, moduleScope, errors);
             }
         }
-    }
-
-    // Register definitions
-    for (const def of module.definitions) {
-        const info = defToSymbolInfo(def);
-        const err = moduleScope.define(def.name, info);
-        if (err) errors.push(err);
     }
 
     // =========================================================================

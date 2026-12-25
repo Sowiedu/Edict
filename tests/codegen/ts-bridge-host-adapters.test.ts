@@ -20,8 +20,6 @@ import { join, resolve } from "node:path";
 
 import { generateTsBridge } from "../../src/codegen/ts-bridge.js";
 import { check } from "../../src/check.js";
-import { validate } from "../../src/validator/validate.js";
-import { typeCheck } from "../../src/checker/check.js";
 import { compile } from "../../src/codegen/codegen.js";
 import type { EdictModule } from "../../src/ast/nodes.js";
 
@@ -88,20 +86,6 @@ async function checkAndCompile(rawAst: unknown): Promise<{ module: EdictModule; 
     const mod = checked.module!;
 
     const compiled = compile(mod, { backend: "typescript", typeInfo: checked.typeInfo });
-    expect(compiled.ok).toBe(true);
-    if (!compiled.ok) {
-        throw new Error(`compile failed: ${JSON.stringify(compiled.errors)}`);
-    }
-    return { module: mod, wasm: compiled.wasm };
-}
-
-function validateTypeCheckAndCompile(rawAst: unknown): { module: EdictModule; wasm: Uint8Array } {
-    const validated = validate(rawAst);
-    expect(validated.ok).toBe(true);
-    const mod = rawAst as EdictModule;
-    const tc = typeCheck(mod);
-    expect(tc.errors).toEqual([]);
-    const compiled = compile(mod, { backend: "typescript", typeInfo: tc.typeInfo });
     expect(compiled.ok).toBe(true);
     if (!compiled.ok) {
         throw new Error(`compile failed: ${JSON.stringify(compiled.errors)}`);
@@ -304,7 +288,7 @@ describe("generateTsBridge — typed host effect adapters", () => {
             ],
         };
 
-        const { module, wasm } = validateTypeCheckAndCompile({
+        const { module, wasm } = await checkAndCompile({
             ...ast,
             id: "mod-service-host-io",
             imports: ast.imports.map((imp, idx) => ({ ...imp, id: `imp-${idx}` })),
