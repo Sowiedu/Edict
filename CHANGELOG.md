@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.25.0](https://github.com/Sowiedu/Edict/compare/v1.24.1...v1.25.0) (2026-12-25)
+
+
+### Features
+
+* **bootstrap:** v2 optimizing self-hosted compiler with 40/40 example parity ([3af0d23](https://github.com/Sowiedu/Edict/commit/3af0d23f3fcbd4c5645fd445e7233de20d2eaf17))
+
+
+### Performance Improvements
+
+* **runtime:** 32-way persistent HAMT maps, cached memory views, and geometric memory.grow ([1212e64](https://github.com/Sowiedu/Edict/commit/1212e6414efa263b2383f2cb4e56835a57eaab74))
+
 ## [1.24.1](https://github.com/Sowiedu/Edict/compare/v1.24.0...v1.24.1) (2026-12-25)
 
 
