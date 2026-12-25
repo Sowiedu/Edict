@@ -10,10 +10,6 @@ import type { VerificationCoverage } from "../errors/structured-errors.js";
 // Re-export UASF types under agent-facing aliases (single source of truth)
 export type { UasfPackage as SkillPackage } from "../mcp/uasf.js";
 export type { UasfMetadata as SkillMetadata } from "../mcp/uasf.js";
-export type { UasfBinary as SkillBinary } from "../mcp/uasf.js";
-export type { UasfInterface as SkillInterface } from "../mcp/uasf.js";
-export type { UasfVerification as SkillVerification } from "../mcp/uasf.js";
-export type { UasfCapabilities as SkillCapabilities } from "../mcp/uasf.js";
 
 /**
  * Input for packageSkill() — the already-compiled module + WASM binary.

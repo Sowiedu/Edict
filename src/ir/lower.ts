@@ -380,7 +380,7 @@ function lowerExpr(
 ): IRExpr {
     switch (expr.kind) {
         case "literal":
-            return lowerLiteral(expr, ctx);
+            return lowerLiteral(expr);
 
         case "ident":
             return lowerIdent(expr, ctx, scope);
@@ -447,7 +447,6 @@ function lowerExpr(
 
 function lowerLiteral(
     expr: Expression & { kind: "literal" },
-    _ctx: LoweringContext,
 ): IRExpr {
     let resolvedType: TypeExpr;
     if (expr.type) {

@@ -16,10 +16,11 @@ import {
 type BytesNode =
     | { kind: "empty"; len: 0 }
     | { kind: "leaf"; data: Uint8Array; len: number }
-    | { kind: "push"; prev: BytesNode; byte: number; len: number }
-    | { kind: "concat"; left: BytesNode; right: BytesNode; len: number };
+    | { kind: "push"; prev: BytesNode; byte: number; len: number; flat?: Uint8Array }
+    | { kind: "concat"; left: BytesNode; right: BytesNode; len: number; flat?: Uint8Array };
 
 const EMPTY_NODE: BytesNode = { kind: "empty", len: 0 };
+const EMPTY_BYTES = new Uint8Array(0);
 
 function getBytesStore(state: RuntimeState): BytesNode[] {
     if (!state.bytesNodes) state.bytesNodes = [];
@@ -38,28 +39,41 @@ function getBytesNode(state: RuntimeState, handle: number): BytesNode {
     return store[handle]!;
 }
 
-/** Flatten a persistent rope into a single Uint8Array (iterative, stack-safe). */
+/** Flatten a persistent rope into a single Uint8Array (iterative, stack-safe, cached on node). */
 function flattenBytes(root: BytesNode): Uint8Array {
+    if (root.kind === "empty" || root.len === 0) return EMPTY_BYTES;
+    if (root.kind === "leaf") return root.data;
+    if (root.flat) return root.flat;
+
     const out = new Uint8Array(root.len);
-    if (root.len === 0) return out;
     // Iterative traversal writing from right-to-left for push chains, or explicit stack with offsets
     const stack: { node: BytesNode; offset: number }[] = [{ node: root, offset: 0 }];
     while (stack.length > 0) {
         const item = stack.pop()!;
         let cur = item.node;
-        let off = item.offset;
+        const off = item.offset;
         // Unroll linear push chains iteratively so 100k pushes never blow JS stack
         while (cur.kind === "push") {
+            if (cur.flat) {
+                out.set(cur.flat, off);
+                cur = EMPTY_NODE;
+                break;
+            }
             out[off + cur.len - 1] = cur.byte;
             cur = cur.prev;
         }
         if (cur.kind === "leaf") {
             out.set(cur.data, off);
         } else if (cur.kind === "concat") {
-            stack.push({ node: cur.right, offset: off + cur.left.len });
-            stack.push({ node: cur.left, offset: off });
+            if (cur.flat) {
+                out.set(cur.flat, off);
+            } else {
+                stack.push({ node: cur.right, offset: off + cur.left.len });
+                stack.push({ node: cur.left, offset: off });
+            }
         }
     }
+    root.flat = out;
     return out;
 }
 

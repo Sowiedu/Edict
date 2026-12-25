@@ -805,6 +805,11 @@ edict.export(ast)       → Package as UASF portable skill
 edict.import_skill(pkg) → Import and execute a UASF skill package
 edict.generate_tests(ast) → Generate tests from Z3-verified contracts
 edict.replay(trace)     → Record and replay deterministic execution traces
+edict.deploy(ast, cfg)  → Compile and deploy to edge runtimes (Cloudflare Workers)
+edict.invoke(url, in)   → Invoke a deployed WASM service via HTTP
+edict.invoke_skill(pkg) → Invoke a UASF skill package directly
+edict.package(ast)      → Package a compiled program as a deployable skill bundle
+edict.support()         → Sponsorship and support information for the project
 ```
 
 **Example agent session**:
@@ -971,7 +976,7 @@ All pipeline phases are complete and verified:
 - [x] Effect checking (Phase 3) — call-graph propagation, fixed-point analysis
 - [x] Contract verification (Phase 4) — Z3/SMT with counterexamples, caching, worker offloading
 - [x] WASM code generation (Phase 5) — pure-JS WASM encoder, closures, HOFs, records, enums, strings
-- [x] MCP toolchain (Phase 6) — 22 MCP tools, 7 resources, schema/examples/errors access
+- [x] MCP toolchain (Phase 6) — 23 MCP tools, 7 resources, schema/examples/errors access
 - [x] 41 example programs covering all language features (beginner → advanced)
 - [x] 2675 tests across 136 test files
 - [x] End-to-end smoke test: agent produces AST → compile → run via MCP

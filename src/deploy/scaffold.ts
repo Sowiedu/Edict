@@ -131,19 +131,32 @@ export default {
         const bytesNodes = [];
         const flattenBytes = (node) => {
             if (!node || node.len === 0) return new Uint8Array(0);
+            if (node.kind === "leaf") return node.data;
+            if (node.flat) return node.flat;
             const out = new Uint8Array(node.len);
             const stack = [{ node, offset: 0 }];
             while (stack.length > 0) {
                 let { node: cur, offset: off } = stack.pop();
-                while (cur.kind === "push") { out[off + cur.len - 1] = cur.byte; cur = cur.prev; }
+                while (cur.kind === "push") {
+                    if (cur.flat) { out.set(cur.flat, off); cur = { kind: "empty", len: 0 }; break; }
+                    out[off + cur.len - 1] = cur.byte;
+                    cur = cur.prev;
+                }
                 if (cur.kind === "leaf") out.set(cur.data, off);
                 else if (cur.kind === "concat") {
-                    stack.push({ node: cur.right, offset: off + cur.left.len });
-                    stack.push({ node: cur.left, offset: off });
+                    if (cur.flat) out.set(cur.flat, off);
+                    else {
+                        stack.push({ node: cur.right, offset: off + cur.left.len });
+                        stack.push({ node: cur.left, offset: off });
+                    }
                 }
             }
+            node.flat = out;
             return out;
         };
+        const WEEK_MS = 604800000n;
+        const EPOCH_MONDAY_OFFSET_MS = 259200000n;
+        const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         let wasmExports = null;
 
         // ── Host import functions ──────────────────────────────────────
@@ -195,6 +208,15 @@ export default {
             int64ToInt: (n) => Number(n) | 0,
             int64ToString: (n) => writeString(wasmExports, String(n)),
             intToInt64: (n) => BigInt(n),
+            format_currency: (cents, symbolPtr) => {
+                const symbol = readString(wasmExports.memory, symbolPtr);
+                const c = BigInt(cents);
+                const negative = c < 0n;
+                const abs = negative ? -c : c;
+                const whole = (abs / 100n).toString().replace(/\\B(?=(\\d{3})+(?!\\d))/g, ",");
+                const frac = (abs % 100n).toString().padStart(2, "0");
+                return writeString(wasmExports, (negative ? "-" : "") + symbol + whole + "." + frac);
+            },
 
             // Math
             abs: (x) => Math.abs(x),
@@ -347,11 +369,14 @@ export default {
 
             // JSON
             jsonParse: (ptr) => {
+                const str = readString(wasmExports.memory, ptr);
                 try {
-                    const str = readString(wasmExports.memory, ptr);
                     JSON.parse(str); // validate
-                    return ptr; // return original string pointer
-                } catch { return 0; }
+                    return writeResult(wasmExports, 0, writeString(wasmExports, str));
+                } catch (e) {
+                    const msg = e instanceof Error ? e.message : "Invalid JSON";
+                    return writeResult(wasmExports, 1, writeString(wasmExports, msg));
+                }
             },
             jsonStringify: (ptr) => {
                 const str = readString(wasmExports.memory, ptr);
@@ -433,6 +458,17 @@ export default {
                 const m = mapNodes[h];
                 if (!m) return writeArray(wasmExports, []);
                 return writeArray(wasmExports, Array.from(m.keys()).map((k) => writeString(wasmExports, k)));
+            },
+            map_delete: (h, kPtr) => {
+                const next = new Map(mapNodes[h] || []);
+                next.delete(readString(wasmExports.memory, kPtr));
+                mapNodes.push(next);
+                return mapNodes.length - 1;
+            },
+            map_values: (h) => {
+                const m = mapNodes[h];
+                if (!m) return writeArray(wasmExports, []);
+                return writeArray(wasmExports, Array.from(m.values()));
             },
 
             // Bytes (persistent rope buffers)
@@ -520,6 +556,26 @@ export default {
                 return isNaN(ts) ? -1 : ts;
             },
             diffMs: (a, b) => a - b,
+            datetime_week_start: (epochMs) => {
+                const ms = BigInt(epochMs);
+                const shifted = ms + EPOCH_MONDAY_OFFSET_MS;
+                const rem = ((shifted % WEEK_MS) + WEEK_MS) % WEEK_MS;
+                return ms - rem;
+            },
+            datetime_utc_date: (epochMs) => {
+                const d = new Date(Number(epochMs));
+                if (Number.isNaN(d.getTime())) return writeString(wasmExports, "");
+                const year = d.getUTCFullYear();
+                const y = year < 0 ? "-" + String(-year).padStart(4, "0") : String(year).padStart(4, "0");
+                const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+                const day = String(d.getUTCDate()).padStart(2, "0");
+                return writeString(wasmExports, y + "-" + m + "-" + day);
+            },
+            datetime_format_short: (epochMs) => {
+                const d = new Date(Number(epochMs));
+                if (Number.isNaN(d.getTime())) return writeString(wasmExports, "");
+                return writeString(wasmExports, SHORT_MONTHS[d.getUTCMonth()] + " " + d.getUTCDate());
+            },
 
             // Regex
             regexTest: (patPtr, strPtr) => {
@@ -532,16 +588,18 @@ export default {
                 try {
                     const m = readString(wasmExports.memory, strPtr)
                         .match(new RegExp(readString(wasmExports.memory, patPtr)));
-                    return m ? writeString(wasmExports, m[0]) : 0;
-                } catch { return 0; }
+                    return writeString(wasmExports, m ? m[0] : "");
+                } catch { return writeString(wasmExports, ""); }
             },
-            regexReplace: (patPtr, strPtr, replPtr) => {
+            regexReplace: (inputPtr, patPtr, replPtr) => {
+                const input = readString(wasmExports.memory, inputPtr);
                 try {
-                    const result = readString(wasmExports.memory, strPtr)
-                        .replace(new RegExp(readString(wasmExports.memory, patPtr), "g"),
-                                 readString(wasmExports.memory, replPtr));
+                    const result = input.replace(
+                        new RegExp(readString(wasmExports.memory, patPtr), "g"),
+                        readString(wasmExports.memory, replPtr),
+                    );
                     return writeString(wasmExports, result);
-                } catch { return writeString(wasmExports, readString(wasmExports.memory, strPtr)); }
+                } catch { return writeString(wasmExports, input); }
             },
 
             // Crypto (Workers crypto.subtle is async — use pure JS sync for sha256/md5)
@@ -553,57 +611,14 @@ export default {
             hmac: (_algo, _key, _data) => writeString(wasmExports, ""),
 
             // HTTP (Workers fetch is async — can't be called from sync host imports)
-            httpGet: (urlPtr) => {
-                // Return Err Result: tag=1 (Err), value=error string
-                const errPtr = writeString(wasmExports, "fetch_not_available_sync");
-                const resultPtr = allocateHeap(wasmExports, 16);
-                const view = new DataView(wasmExports.memory.buffer);
-                view.setInt32(resultPtr, 1, true);     // tag = Err
-                view.setInt32(resultPtr + 8, errPtr, true); // error string
-                return resultPtr;
-            },
-            httpPost: (urlPtr, bodyPtr) => {
-                const errPtr = writeString(wasmExports, "fetch_not_available_sync");
-                const resultPtr = allocateHeap(wasmExports, 16);
-                const view = new DataView(wasmExports.memory.buffer);
-                view.setInt32(resultPtr, 1, true);
-                view.setInt32(resultPtr + 8, errPtr, true);
-                return resultPtr;
-            },
-            httpPut: (urlPtr, bodyPtr) => {
-                const errPtr = writeString(wasmExports, "fetch_not_available_sync");
-                const resultPtr = allocateHeap(wasmExports, 16);
-                const view = new DataView(wasmExports.memory.buffer);
-                view.setInt32(resultPtr, 1, true);
-                view.setInt32(resultPtr + 8, errPtr, true);
-                return resultPtr;
-            },
-            httpDelete: (urlPtr) => {
-                const errPtr = writeString(wasmExports, "fetch_not_available_sync");
-                const resultPtr = allocateHeap(wasmExports, 16);
-                const view = new DataView(wasmExports.memory.buffer);
-                view.setInt32(resultPtr, 1, true);
-                view.setInt32(resultPtr + 8, errPtr, true);
-                return resultPtr;
-            },
+            httpGet: (_urlPtr) => writeResult(wasmExports, 1, writeString(wasmExports, "fetch_not_available_sync")),
+            httpPost: (_urlPtr, _bodyPtr) => writeResult(wasmExports, 1, writeString(wasmExports, "fetch_not_available_sync")),
+            httpPut: (_urlPtr, _bodyPtr) => writeResult(wasmExports, 1, writeString(wasmExports, "fetch_not_available_sync")),
+            httpDelete: (_urlPtr) => writeResult(wasmExports, 1, writeString(wasmExports, "fetch_not_available_sync")),
 
             // IO (Workers KV is async)
-            readFile: (_pathPtr) => {
-                const errPtr = writeString(wasmExports, "kv_not_available_sync");
-                const resultPtr = allocateHeap(wasmExports, 16);
-                const view = new DataView(wasmExports.memory.buffer);
-                view.setInt32(resultPtr, 1, true);
-                view.setInt32(resultPtr + 8, errPtr, true);
-                return resultPtr;
-            },
-            writeFile: (_pathPtr, _contentPtr) => {
-                const errPtr = writeString(wasmExports, "kv_not_available_sync");
-                const resultPtr = allocateHeap(wasmExports, 16);
-                const view = new DataView(wasmExports.memory.buffer);
-                view.setInt32(resultPtr, 1, true);
-                view.setInt32(resultPtr + 8, errPtr, true);
-                return resultPtr;
-            },
+            readFile: (_pathPtr) => writeResult(wasmExports, 1, writeString(wasmExports, "kv_not_available_sync")),
+            writeFile: (_pathPtr, _contentPtr) => writeResult(wasmExports, 1, writeString(wasmExports, "kv_not_available_sync")),
             env: (namePtr) => {
                 const name = readString(wasmExports.memory, namePtr);
                 const value = env[name] || "";

@@ -16,6 +16,7 @@ import {
     BOOL_TYPE,
     STRING_TYPE,
     ARRAY_STRING_TYPE,
+    ARRAY_T_TYPE,
     T_TYPE,
 } from "../../ast/type-constants.js";
 import {
@@ -243,6 +244,59 @@ export const MAP_BUILTINS: BuiltinDef[] = [
                     ptrs.push(writeStringResult(ctx.state, k, ctx.encoder));
                 }
                 return writeArrayResult(ctx.state, ptrs);
+            },
+        },
+    },
+    {
+        name: "map_delete",
+        type: { kind: "fn_type", params: [INT_TYPE, STRING_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: {
+            kind: "host",
+            factory: (ctx: HostContext) => (handle: number, keyPtr: number): number => {
+                const parent = getMapNode(ctx.state, handle);
+                if (!parent) {
+                    return pushMapNode(ctx.state, { kind: "live", map: new Map() });
+                }
+                if (getMapSize(parent) === 0) {
+                    return handle;
+                }
+                const liveMap = reroot(parent);
+                const key = readString(ctx.state, keyPtr, ctx.decoder);
+                if (!liveMap.has(key)) {
+                    return handle;
+                }
+                const prevVal = liveMap.get(key)!;
+                const prevSize = liveMap.size;
+                liveMap.delete(key);
+
+                // Create new live node inheriting liveMap; turn parent into an undo-diff
+                const nextNode: PersistentMapNode = { kind: "live", map: liveMap };
+                const asDiff = parent as unknown as Extract<PersistentMapNode, { kind: "diff" }>;
+                asDiff.kind = "diff";
+                asDiff.key = key;
+                asDiff.hadKey = true;
+                asDiff.prevVal = prevVal;
+                asDiff.size = prevSize;
+                asDiff.next = nextNode;
+
+                return pushMapNode(ctx.state, nextNode);
+            },
+        },
+    },
+    {
+        name: "map_values",
+        type: { kind: "fn_type", params: [INT_TYPE], effects: ["pure"], returnType: ARRAY_T_TYPE },
+        impl: {
+            kind: "host",
+            factory: (ctx: HostContext) => (handle: number): number => {
+                const node = getMapNode(ctx.state, handle);
+                if (!node || getMapSize(node) === 0) return writeArrayResult(ctx.state, []);
+                const liveMap = node.kind === "live" ? node.map : reroot(node);
+                const vals: number[] = [];
+                for (const v of liveMap.values()) {
+                    vals.push(v);
+                }
+                return writeArrayResult(ctx.state, vals);
             },
         },
     },

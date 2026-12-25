@@ -53,10 +53,6 @@ export const JSON_BUILTINS: BuiltinDef[] = [
             kind: "host",
             factory: (ctx: HostContext) => (ptr: number): number => {
                 const str = readString(ctx.state, ptr, ctx.decoder);
-                if (str === PRELOADED_AST_SENTINEL && ctx.state.preloadedAst !== undefined) {
-                    const handle = pushJsonNode(ctx.state, ctx.state.preloadedAst);
-                    return writeResultValue(ctx.state, 0, handle);
-                }
                 try {
                     JSON.parse(str);
                     // Valid JSON — return Ok(strPtr) with original string
@@ -77,10 +73,6 @@ export const JSON_BUILTINS: BuiltinDef[] = [
             kind: "host",
             factory: (ctx: HostContext) => (ptr: number): number => {
                 const str = readString(ctx.state, ptr, ctx.decoder);
-                if (str === PRELOADED_AST_SENTINEL && ctx.state.preloadedAst !== undefined) {
-                    const handle = pushJsonNode(ctx.state, ctx.state.preloadedAst);
-                    return writeResultValue(ctx.state, 0, handle);
-                }
                 try {
                     const parsed = JSON.parse(str);
                     return writeStringResult(ctx.state, JSON.stringify(parsed), ctx.encoder);

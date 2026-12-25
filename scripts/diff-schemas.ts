@@ -47,8 +47,6 @@ function diffSchemas(
 
     const oldProps = (oldSchema.properties || {}) as Record<string, unknown>;
     const newProps = (newSchema.properties || {}) as Record<string, unknown>;
-    const oldRequired = new Set((oldSchema.required || []) as string[]);
-    const newRequired = new Set((newSchema.required || []) as string[]);
 
     // Detect added properties
     for (const key of Object.keys(newProps)) {

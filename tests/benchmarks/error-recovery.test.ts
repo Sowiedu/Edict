@@ -3,17 +3,21 @@
 // =============================================================================
 // Ensures the benchmark infrastructure itself works correctly.
 
-import { describe, it, expect } from "vitest";
-import { buildCorpus } from "../../benchmarks/error-recovery/corpus.js";
-import { runBenchmark, mockRepairStrategy } from "../../benchmarks/error-recovery/runner.js";
+import { describe, it, expect, beforeAll } from "vitest";
+import { buildCorpus, type CorpusEntry } from "../../benchmarks/error-recovery/corpus.js";
+import { runBenchmark, mockRepairStrategy, type BenchmarkReport } from "../../benchmarks/error-recovery/runner.js";
 import { check } from "../../src/check.js";
-import { buildErrorCatalog } from "../../src/errors/error-catalog.js";
 
 describe("Error Recovery Benchmark", () => {
 
     describe("corpus", () => {
-        it("derives entries from the error catalog", async () => {
-            const corpus = await buildCorpus();
+        let corpus: CorpusEntry[];
+
+        beforeAll(async () => {
+            corpus = await buildCorpus();
+        }, 30_000);
+
+        it("derives entries from the error catalog", () => {
             const catalogEntries = corpus.filter(e => e.source === "catalog");
             expect(catalogEntries.length).toBeGreaterThan(0);
             // Should have entries from multiple stages
@@ -21,21 +25,18 @@ describe("Error Recovery Benchmark", () => {
             expect(stages.size).toBeGreaterThanOrEqual(3);
         });
 
-        it("includes manual edge-case entries", async () => {
-            const corpus = await buildCorpus();
+        it("includes manual edge-case entries", () => {
             const manualEntries = corpus.filter(e => e.source === "manual");
             expect(manualEntries.length).toBeGreaterThan(0);
         });
 
-        it("all entries have unique IDs", async () => {
-            const corpus = await buildCorpus();
+        it("all entries have unique IDs", () => {
             const ids = corpus.map(e => e.id);
             expect(new Set(ids).size).toBe(ids.length);
         });
 
         it("every included broken AST actually fails the pipeline", async () => {
             // buildCorpus() pre-filters stale entries, so all should fail
-            const corpus = await buildCorpus();
             for (const entry of corpus) {
                 const result = await check(entry.brokenAst);
                 expect(result.ok, `Entry ${entry.id} should fail but passed`).toBe(false);
@@ -43,7 +44,6 @@ describe("Error Recovery Benchmark", () => {
         }, 30_000);
 
         it("catalog-derived fixed ASTs pass the pipeline", async () => {
-            const corpus = await buildCorpus();
             const catalogEntries = corpus.filter(e => e.source === "catalog");
             const passing: string[] = [];
             const failing: string[] = [];
@@ -78,34 +78,36 @@ describe("Error Recovery Benchmark", () => {
     });
 
     describe("runner", () => {
-        it("produces structured results", async () => {
-            const results = await runBenchmark();
+        let results: BenchmarkReport;
+
+        beforeAll(async () => {
+            results = await runBenchmark();
+        }, 60_000);
+
+        it("produces structured results", () => {
             expect(results.strategy).toBe("mock-deterministic");
             expect(results.corpusSize).toBeGreaterThan(0);
             expect(results.summary.recoveryRate).toBeGreaterThanOrEqual(0);
             expect(results.summary.recoveryRate).toBeLessThanOrEqual(1);
             expect(results.entries.length).toBe(results.corpusSize);
-        }, 60_000);
+        });
 
-        it("recovers at least some entries", async () => {
-            const results = await runBenchmark();
+        it("recovers at least some entries", () => {
             const recovered = results.entries.filter(e => e.recovered);
             expect(recovered.length).toBeGreaterThan(0);
-        }, 60_000);
+        });
 
-        it("reports breakdowns by stage and difficulty", async () => {
-            const results = await runBenchmark();
+        it("reports breakdowns by stage and difficulty", () => {
             expect(Object.keys(results.summary.byStage).length).toBeGreaterThan(0);
             expect(Object.keys(results.summary.byDifficulty).length).toBeGreaterThan(0);
-        }, 60_000);
+        });
 
-        it("CI regression gate: recovery rate stays above threshold", async () => {
-            const results = await runBenchmark();
+        it("CI regression gate: recovery rate stays above threshold", () => {
             expect(
                 results.summary.recoveryRate,
                 `Recovery rate ${(results.summary.recoveryRate * 100).toFixed(1)}% dropped below CI threshold. ` +
                 `Failed entries: ${results.entries.filter(e => !e.recovered).map(e => e.id).join(", ")}`,
             ).toBeGreaterThanOrEqual(0.55);
-        }, 60_000);
+        });
     });
 });

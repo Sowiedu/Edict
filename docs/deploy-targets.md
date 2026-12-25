@@ -91,13 +91,13 @@ Generates (and optionally deploys) a Cloudflare Worker bundle.
 
 ## Adding New Deploy Targets
 
-Deploy targets are handled in the `handleDeploy` function (`src/mcp/handlers.ts`). To add a new target:
+Deploy targets are handled in the `handleDeploy` function ([`src/mcp/handlers/deploy.ts`](../src/mcp/handlers/deploy.ts), re-exported via [`src/mcp/handlers.ts`](../src/mcp/handlers.ts)). To add a new target:
 
-1. Create an API client in `src/deploy/` (see `cloudflare-api.ts` for reference)
+1. Create an API client in `src/deploy/` (see [`cloudflare-api.ts`](../src/deploy/cloudflare-api.ts) for reference)
 2. Add a `case` branch in `handleDeploy`'s target switch
 3. Add the target to `validTargets` in the default error case
-4. Export types from `src/index.ts`
-5. Update `deploy.ts` tool description to list the new target
+4. Export types from [`src/index.ts`](../src/index.ts)
+5. Update [`src/mcp/tools/deploy.ts`](../src/mcp/tools/deploy.ts) tool description to list the new target
 6. Add tests in `tests/deploy/`
 
 All deploy targets must:
