@@ -40,6 +40,10 @@ import type { EdictModule } from "../../src/ast/nodes.js";
 // Shared Test Helpers
 // =============================================================================
 
+const HAS_JSPI =
+    typeof (WebAssembly as unknown as { Suspending?: unknown }).Suspending === "function"
+    && typeof (WebAssembly as unknown as { promising?: unknown }).promising === "function";
+
 function loadTranspiledModule(tsCode: string): Record<string, unknown> {
     const { code } = esbuild.transformSync(tsCode, {
         loader: "ts",
@@ -593,30 +597,42 @@ describe("p7-4 (b): paramNames in HostImports and Void return type", () => {
             ["unnamed", 204],
         ]);
 
-        // Execute asynchronously via JSPI with Void Promise-returning host handlers
-        const asyncEvents: unknown[] = [];
-        const asyncBridge = await loaded.loadAsyncBridge({
-            logger: {
-                emitEvent: async (l, msg, d) => {
-                    await new Promise((r) => setTimeout(r, 5));
-                    asyncEvents.push(["async-emit", l, msg, d]);
+        // Execute asynchronously via JSPI with Void Promise-returning host handlers (Node 24+/JSPI runtimes)
+        if (HAS_JSPI) {
+            const asyncEvents: unknown[] = [];
+            const asyncBridge = await loaded.loadAsyncBridge({
+                logger: {
+                    emitEvent: async (l, msg, d) => {
+                        await new Promise((r) => setTimeout(r, 5));
+                        asyncEvents.push(["async-emit", l, msg, d]);
+                    },
+                    partialNames: async (topic, code) => {
+                        await new Promise((r) => setTimeout(r, 5));
+                        asyncEvents.push(["async-partial", topic, code]);
+                    },
+                    unnamed: (code) => {
+                        asyncEvents.push(["sync-unnamed", code]);
+                    },
                 },
-                partialNames: async (topic, code) => {
-                    await new Promise((r) => setTimeout(r, 5));
-                    asyncEvents.push(["async-partial", topic, code]);
-                },
-                unnamed: (code) => {
-                    asyncEvents.push(["sync-unnamed", code]);
-                },
-            },
-        });
-        expect(await asyncBridge.notify(3, "ready", false)).toBeUndefined();
-        expect(await asyncBridge.ping(200)).toBeUndefined();
-        expect(asyncEvents).toEqual([
-            ["async-emit", 3, "ready", false],
-            ["async-partial", "ready", 3],
-            ["sync-unnamed", 200],
-        ]);
+            });
+            expect(await asyncBridge.notify(3, "ready", false)).toBeUndefined();
+            expect(await asyncBridge.ping(200)).toBeUndefined();
+            expect(asyncEvents).toEqual([
+                ["async-emit", 3, "ready", false],
+                ["async-partial", "ready", 3],
+                ["sync-unnamed", 200],
+            ]);
+        } else {
+            await expect(
+                loaded.loadAsyncBridge({
+                    logger: {
+                        emitEvent: () => undefined,
+                        partialNames: () => undefined,
+                        unnamed: () => undefined,
+                    },
+                }),
+            ).rejects.toThrow(/WebAssembly JSPI \(WebAssembly\.Suspending\) is required/);
+        }
     });
 });
 
@@ -1266,76 +1282,85 @@ describe("p7-5 [P2]: Async / Promise host imports via WebAssembly JSPI (asyncHos
             getEmbeddedWasmModule: () => WebAssembly.Module;
         };
 
-        // 1. Live JSPI via loadAsyncBridge() with REAL async setTimeout Promises
-        const saved = new Map<string, string>();
-        const trace: string[] = [];
-        const asyncBridge = await mod.loadAsyncBridge({
-            http: {
-                fetch: async (url) => {
-                    trace.push(`fetch:start:${url}`);
-                    await new Promise((r) => setTimeout(r, 5));
-                    trace.push(`fetch:done:${url}`);
-                    return `async:${url}`;
-                },
-            },
-            store: {
-                put: async (key, val) => {
-                    trace.push(`put:start:${key}`);
-                    await new Promise((r) => setTimeout(r, 5));
-                    saved.set(key, val);
-                    trace.push(`put:done:${key}`);
-                    return val.length;
-                },
-            },
-        });
-
-        const res = await asyncBridge.fetchAndSave("item-1", "https://example.test/data");
-        expect(res).toBe("async:https://example.test/data#len=31");
-        expect(saved.get("item-1")).toBe("async:https://example.test/data");
-        expect(trace).toEqual([
-            "fetch:start:https://example.test/data",
-            "fetch:done:https://example.test/data",
-            "put:start:item-1",
-            "put:done:item-1",
-        ]);
-        expect(await asyncBridge.main()).toBe(99);
-
-        // 2. Verify heap is cleanly reset after every async JSPI call AND after rejection
-        let rawInst: WebAssembly.Instance | null = null;
-        let shouldFail = false;
-        const jspiImports = mod.createAsyncHostImports(
-            {
+        // 1. Live JSPI via loadAsyncBridge() with REAL async setTimeout Promises (Node 24+/JSPI runtimes)
+        if (HAS_JSPI) {
+            const saved = new Map<string, string>();
+            const trace: string[] = [];
+            const asyncBridge = await mod.loadAsyncBridge({
                 http: {
                     fetch: async (url) => {
-                        await new Promise((r) => setTimeout(r, 2));
-                        if (shouldFail) throw new Error(`network_down:${url}`);
-                        return `fetched:${url}:${"z".repeat(128)}`;
+                        trace.push(`fetch:start:${url}`);
+                        await new Promise((r) => setTimeout(r, 5));
+                        trace.push(`fetch:done:${url}`);
+                        return `async:${url}`;
                     },
                 },
                 store: {
-                    put: (_key, val) => val.length, // synchronous handler also accepted!
+                    put: async (key, val) => {
+                        trace.push(`put:start:${key}`);
+                        await new Promise((r) => setTimeout(r, 5));
+                        saved.set(key, val);
+                        trace.push(`put:done:${key}`);
+                        return val.length;
+                    },
                 },
-            },
-            () => {
-                if (!rawInst) throw new Error("not ready");
-                return rawInst;
-            },
-        );
-        rawInst = await WebAssembly.instantiate(mod.getEmbeddedWasmModule(), jspiImports);
-        const getHeapPtr = rawInst.exports.__get_heap_ptr as () => number;
-        const initialHeap = getHeapPtr();
+            });
 
-        const inspectedBridge = mod.createAsyncBridge(rawInst, { autoResetHeap: true });
-        for (let i = 0; i < 10; i++) {
-            const out = await inspectedBridge.fetchAndSave(`k-${i}`, `https://example.test/${i}`);
-            expect(out).toBe(`fetched:https://example.test/${i}:${"z".repeat(128)}#len=${`fetched:https://example.test/${i}:${"z".repeat(128)}`.length}`);
+            const res = await asyncBridge.fetchAndSave("item-1", "https://example.test/data");
+            expect(res).toBe("async:https://example.test/data#len=31");
+            expect(saved.get("item-1")).toBe("async:https://example.test/data");
+            expect(trace).toEqual([
+                "fetch:start:https://example.test/data",
+                "fetch:done:https://example.test/data",
+                "put:start:item-1",
+                "put:done:item-1",
+            ]);
+            expect(await asyncBridge.main()).toBe(99);
+
+            // 2. Verify heap is cleanly reset after every async JSPI call AND after rejection
+            let rawInst: WebAssembly.Instance | null = null;
+            let shouldFail = false;
+            const jspiImports = mod.createAsyncHostImports(
+                {
+                    http: {
+                        fetch: async (url) => {
+                            await new Promise((r) => setTimeout(r, 2));
+                            if (shouldFail) throw new Error(`network_down:${url}`);
+                            return `fetched:${url}:${"z".repeat(128)}`;
+                        },
+                    },
+                    store: {
+                        put: (_key, val) => val.length, // synchronous handler also accepted!
+                    },
+                },
+                () => {
+                    if (!rawInst) throw new Error("not ready");
+                    return rawInst;
+                },
+            );
+            rawInst = await WebAssembly.instantiate(mod.getEmbeddedWasmModule(), jspiImports);
+            const getHeapPtr = rawInst.exports.__get_heap_ptr as () => number;
+            const initialHeap = getHeapPtr();
+
+            const inspectedBridge = mod.createAsyncBridge(rawInst, { autoResetHeap: true });
+            for (let i = 0; i < 10; i++) {
+                const out = await inspectedBridge.fetchAndSave(`k-${i}`, `https://example.test/${i}`);
+                expect(out).toBe(`fetched:https://example.test/${i}:${"z".repeat(128)}#len=${`fetched:https://example.test/${i}:${"z".repeat(128)}`.length}`);
+                expect(getHeapPtr()).toBe(initialHeap);
+            }
+
+            // Rejection resets heap via finally and propagates the host error
+            shouldFail = true;
+            await expect(inspectedBridge.fetchAndSave("k-err", "https://bad.test")).rejects.toThrow("network_down:https://bad.test");
             expect(getHeapPtr()).toBe(initialHeap);
+        } else {
+            await expect(
+                mod.loadAsyncBridge({
+                    http: { fetch: (u) => u },
+                    store: { put: (_k, v) => v.length },
+                }),
+            ).rejects.toThrow(/WebAssembly JSPI \(WebAssembly\.Suspending\) is required/);
         }
-
-        // Rejection resets heap via finally and propagates the host error
-        shouldFail = true;
-        await expect(inspectedBridge.fetchAndSave("k-err", "https://bad.test")).rejects.toThrow("network_down:https://bad.test");
-        expect(getHeapPtr()).toBe(initialHeap);
 
         // 3. Standalone (non-embedded) loadAsyncBridge with custom interface names
         const standaloneAsyncTs = generateTsBridge(module, {
@@ -1348,29 +1373,31 @@ describe("p7-5 [P2]: Async / Promise host imports via WebAssembly JSPI (asyncHos
         expect(standaloneAsyncTs).toContain("export interface AsyncPipelineBridge {");
         assertStrictTypeChecks(standaloneAsyncTs);
 
-        const standaloneAsyncMod = loadTranspiledModule(standaloneAsyncTs) as {
-            loadAsyncBridge: (
-                src: Uint8Array | WebAssembly.Module,
-                h: {
-                    http: { fetch: (url: string) => string | Promise<string> };
-                    store: { put: (key: string, val: string) => number | Promise<number> };
-                },
-            ) => Promise<{ fetchAndSave: (k: string, u: string) => Promise<string> }>;
-        };
-        const bFromBytes = await standaloneAsyncMod.loadAsyncBridge(wasm, {
-            http: { fetch: async (u) => `s:${u}` },
-            store: { put: async (_k, v) => v.length },
-        });
-        expect(await bFromBytes.fetchAndSave("a", "b")).toBe("s:b#len=3");
+        if (HAS_JSPI) {
+            const standaloneAsyncMod = loadTranspiledModule(standaloneAsyncTs) as {
+                loadAsyncBridge: (
+                    src: Uint8Array | WebAssembly.Module,
+                    h: {
+                        http: { fetch: (url: string) => string | Promise<string> };
+                        store: { put: (key: string, val: string) => number | Promise<number> };
+                    },
+                ) => Promise<{ fetchAndSave: (k: string, u: string) => Promise<string> }>;
+            };
+            const bFromBytes = await standaloneAsyncMod.loadAsyncBridge(wasm, {
+                http: { fetch: async (u) => `s:${u}` },
+                store: { put: async (_k, v) => v.length },
+            });
+            expect(await bFromBytes.fetchAndSave("a", "b")).toBe("s:b#len=3");
 
-        const bFromMod = await standaloneAsyncMod.loadAsyncBridge(
-            new WebAssembly.Module(wasm as unknown as BufferSource),
-            {
-                http: { fetch: (u) => `sync:${u}` },
-                store: { put: (_k, v) => v.length },
-            },
-        );
-        expect(await bFromMod.fetchAndSave("a", "c")).toBe("sync:c#len=6");
+            const bFromMod = await standaloneAsyncMod.loadAsyncBridge(
+                new WebAssembly.Module(wasm as unknown as BufferSource),
+                {
+                    http: { fetch: (u) => `sync:${u}` },
+                    store: { put: (_k, v) => v.length },
+                },
+            );
+            expect(await bFromMod.fetchAndSave("a", "c")).toBe("sync:c#len=6");
+        }
     });
 
     it("throws clear runtime errors when WebAssembly.Suspending or WebAssembly.promising is unavailable", async () => {
