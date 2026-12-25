@@ -89,6 +89,8 @@ export interface IRFunction {
     readonly closureEnv: IRClosureVar[];
     /** Whether this function is a lifted lambda */
     readonly isLambda: boolean;
+    /** Whether this function is exported from the compiled WASM module */
+    readonly export?: boolean;
 }
 
 /**

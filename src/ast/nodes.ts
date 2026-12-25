@@ -190,6 +190,8 @@ export interface FunctionDef {
     intent?: IntentDeclaration;
     approval?: ApprovalGate;
     blame?: BlameAnnotation;
+    /** Whether this function is exported from the compiled WASM module. */
+    export?: boolean;
     body: Expression[];
 }
 
