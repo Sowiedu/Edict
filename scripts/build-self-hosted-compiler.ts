@@ -69,6 +69,8 @@ import {
     WASM_NATIVE_CRYPTO_HELPERS,
     WASM_NATIVE_CRYPTO_DEPS,
     WASM_NATIVE_BYTES_PUBLIC_GENERATORS,
+    WASM_NATIVE_ROUND8_BYTES_GENERATORS,
+    WASM_NATIVE_ROUND8_CRYPTO_GENERATORS,
 } from "../src/codegen/wasm-runtime-builtins.js";
 import {
     WASM_NATIVE_JSON_GENERATORS,
@@ -918,14 +920,18 @@ const FN_SCAN_ADD_BUILTIN = fnDef("scan_add_builtin", [["res", TScanRes], ["name
                             if_(bin("==", id("name"), lit("array_set")), [call("map_set", id("h1"), lit("__array_set_cow"), lit(1))], [
                                 if_(bin("==", id("name"), lit("array_pop")), [call("map_set", id("h1"), lit("__array_pop_cow"), lit(1))], [
                                     if_(bin("==", id("name"), lit("string_concat")), [call("map_set", id("h1"), lit("__string_concat_cow"), lit(1))], [
-                                        if_(bin("==", id("name"), lit("sha256")), [call("map_set", id("h1"), lit("__sha256_raw"), lit(1))], [
+                                        if_(bin("or", bin("==", id("name"), lit("sha256")), bin("==", id("name"), lit("sha256_bytes"))), [call("map_set", id("h1"), lit("__sha256_raw"), lit(1))], [
                                             if_(bin("==", id("name"), lit("md5")), [call("map_set", id("h1"), lit("__md5_raw"), lit(1))], [
-                                                if_(bin("or", bin("==", id("name"), lit("hmac")), bin("==", id("name"), lit("hmac_hex_key"))), [
+                                                if_(bin("or", bin("==", id("name"), lit("hmac")), bin("or", bin("==", id("name"), lit("hmac_hex_key")), bin("==", id("name"), lit("hmac_bytes")))), [
                                                     call("map_set", call("map_set", call("map_set", id("h1"), lit("__sha256_raw"), lit(1)), lit("__md5_raw"), lit(1)), lit("__hmac_core"), lit(1)),
                                                 ], [
-                                                    if_(call("string_startsWith", id("name"), lit("regex")), [
-                                                        call("map_set", call("map_set", id("h1"), lit("__regex_compile"), lit(1)), lit("__regex_exec_compiled"), lit(1)),
-                                                    ], [id("h1")]),
+                                                    if_(bin("==", id("name"), lit("hmac_bytes_raw")), [
+                                                        call("map_set", call("map_set", id("h1"), lit("__sha256_raw"), lit(1)), lit("__md5_raw"), lit(1)),
+                                                    ], [
+                                                        if_(call("string_startsWith", id("name"), lit("regex")), [
+                                                            call("map_set", call("map_set", id("h1"), lit("__regex_compile"), lit(1)), lit("__regex_exec_compiled"), lit(1)),
+                                                        ], [id("h1")]),
+                                                    ]),
                                                 ]),
                                             ]),
                                         ]),
@@ -3453,6 +3459,8 @@ const ROUND3_STAGE2_SPECS: Round3Stage2Spec[] = [
         ...WASM_NATIVE_ROUND5_GENERATORS,
         ...Object.fromEntries(WASM_NATIVE_ROUND6_GENERATORS),
         ...Object.fromEntries(WASM_NATIVE_BYTES_PUBLIC_GENERATORS),
+        ...Object.fromEntries(WASM_NATIVE_ROUND8_BYTES_GENERATORS),
+        ...Object.fromEntries(WASM_NATIVE_ROUND8_CRYPTO_GENERATORS),
         ...WASM_NATIVE_JSON_GENERATORS,
         ...WASM_NATIVE_JSON_BUILDER_GENERATORS,
         ...Object.fromEntries(WASM_NATIVE_REGEX_GENERATORS),
