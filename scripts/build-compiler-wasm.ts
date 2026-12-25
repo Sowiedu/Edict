@@ -43,7 +43,7 @@ async function main(): Promise<void> {
     if (!ck.ok || !ck.module) {
         throw new Error(`Stage 0 check failed: ${JSON.stringify(ck.errors.slice(0, 5))}`);
     }
-    const st1 = compile(ck.module, { typeInfo: ck.typeInfo, backend: "typescript", maxMemoryPages: 1024 });
+    const st1 = compile(ck.module, { typeInfo: ck.typeInfo, backend: "typescript", maxMemoryPages: 4096 });
     if (!st1.ok) {
         throw new Error(`Stage 0 compile failed: ${JSON.stringify(st1.errors)}`);
     }

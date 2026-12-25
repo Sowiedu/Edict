@@ -40,7 +40,7 @@ describe("True Self-Hosting Bootstrap (Edict compiling Edict)", () => {
         compilerJson = readFileSync(COMPILER_PATH, "utf8");
         const checkRes = await check(JSON.parse(compilerJson));
         expect(checkRes.ok).toBe(true);
-        const compRes = compile(checkRes.module!, { typeInfo: checkRes.typeInfo, backend: "typescript", maxMemoryPages: 1024 });
+        const compRes = compile(checkRes.module!, { typeInfo: checkRes.typeInfo, backend: "typescript", maxMemoryPages: 4096 });
         if (!compRes.ok) throw new Error(`Stage 0 compile failed: ${JSON.stringify(compRes.errors)}`);
         expect(compRes.ok).toBe(true);
         stage1 = compRes.wasm;

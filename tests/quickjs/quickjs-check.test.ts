@@ -417,10 +417,19 @@ describe.skipIf(!fullBundleExists)("EdictQuickJS — compileAndRun() (full self-
         expect(result.returnValue).toBe(11);
     }, 30_000);
 
-    it("crypto: compileAndRun reports missing host-only builtins", () => {
-        // crypto.edict.json uses host crypto builtins not included in the minimal
-        // runInterpreted() host set. Verify the error is clear and actionable.
+    it("crypto: compileAndRun executes sha256/md5/hmac natively in pure WASM inside QuickJS", () => {
+        // sha256, md5, and hmac are compiled directly into zero-import WASM, so
+        // crypto.edict.json executes end-to-end inside QuickJS without host crypto imports.
         const ast = loadExample("crypto.edict.json");
+        const result = edict.compileAndRun(ast);
+        expect(result.ok).toBe(true);
+        expect(result.exitCode).toBe(0);
+    }, 30_000);
+
+    it("regex: compileAndRun reports missing host-only builtins", () => {
+        // regex.edict.json uses host regex builtins not included in the minimal
+        // runInterpreted() host set. Verify the error is clear and actionable.
+        const ast = loadExample("regex.edict.json");
         const result = edict.compileAndRun(ast);
         expect(result.ok).toBe(false);
         expect(result.output).toContain("unimplemented host builtin");

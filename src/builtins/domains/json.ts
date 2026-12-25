@@ -5,6 +5,7 @@
 import type { BuiltinDef } from "../builtin-types.js";
 import {
     INT_TYPE,
+    INT64_TYPE,
     FLOAT_TYPE,
     BOOL_TYPE,
     STRING_TYPE,
@@ -28,6 +29,17 @@ import {
     generateJsonField,
     generateJsonFieldStr,
     generateJsonKeys,
+    generateJsonNull,
+    generateJsonFromBool,
+    generateJsonFromInt,
+    generateJsonFromInt64,
+    generateJsonFromFloat,
+    generateJsonFromStr,
+    generateJsonArrNew,
+    generateJsonArrPush,
+    generateJsonObjNew,
+    generateJsonObjSet,
+    generateJsonToString,
 } from "../../codegen/wasm-json-builtins.js";
 
 /** Sentinel passed to json_parse() when RuntimeState.preloadedAst is already in memory. */
@@ -109,5 +121,61 @@ export const JSON_BUILTINS: BuiltinDef[] = [
         name: "json_keys",
         type: { kind: "fn_type", params: [INT_TYPE], effects: ["pure"], returnType: ARRAY_STRING_TYPE },
         impl: { kind: "wasm", generator: generateJsonKeys },
+    },
+    // Structured JSON DOM builders & serializer
+    {
+        name: "json_null",
+        type: { kind: "fn_type", params: [], effects: ["pure"], returnType: INT_TYPE },
+        impl: { kind: "wasm", generator: generateJsonNull },
+    },
+    {
+        name: "json_from_bool",
+        type: { kind: "fn_type", params: [BOOL_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: { kind: "wasm", generator: generateJsonFromBool },
+    },
+    {
+        name: "json_from_int",
+        type: { kind: "fn_type", params: [INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: { kind: "wasm", generator: generateJsonFromInt },
+    },
+    {
+        name: "json_from_int64",
+        type: { kind: "fn_type", params: [INT64_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: { kind: "wasm", generator: generateJsonFromInt64 },
+    },
+    {
+        name: "json_from_float",
+        type: { kind: "fn_type", params: [FLOAT_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: { kind: "wasm", generator: generateJsonFromFloat },
+    },
+    {
+        name: "json_from_str",
+        type: { kind: "fn_type", params: [STRING_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: { kind: "wasm", generator: generateJsonFromStr },
+    },
+    {
+        name: "json_arr_new",
+        type: { kind: "fn_type", params: [], effects: ["pure"], returnType: INT_TYPE },
+        impl: { kind: "wasm", generator: generateJsonArrNew },
+    },
+    {
+        name: "json_arr_push",
+        type: { kind: "fn_type", params: [INT_TYPE, INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: { kind: "wasm", generator: generateJsonArrPush },
+    },
+    {
+        name: "json_obj_new",
+        type: { kind: "fn_type", params: [], effects: ["pure"], returnType: INT_TYPE },
+        impl: { kind: "wasm", generator: generateJsonObjNew },
+    },
+    {
+        name: "json_obj_set",
+        type: { kind: "fn_type", params: [INT_TYPE, STRING_TYPE, INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: { kind: "wasm", generator: generateJsonObjSet },
+    },
+    {
+        name: "json_to_string",
+        type: { kind: "fn_type", params: [INT_TYPE], effects: ["pure"], returnType: STRING_TYPE },
+        impl: { kind: "wasm", generator: generateJsonToString },
     },
 ];

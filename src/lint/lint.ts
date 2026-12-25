@@ -919,9 +919,10 @@ function getSupportedContainers(): Map<string, TypeExpr[]> {
  * Check if a concrete container type matches a supported container type.
  * type_var in the supported type acts as a wildcard — matches any concrete type.
  */
-function containerMatchesSupported(concrete: TypeExpr, supported: TypeExpr): boolean {
+function containerMatchesSupported(concrete: TypeExpr | undefined, supported: TypeExpr | undefined): boolean {
+    if (!supported) return false;
     if (supported.kind === "type_var") return true;
-    if (concrete.kind !== supported.kind) return false;
+    if (!concrete || concrete.kind !== supported.kind) return false;
 
     switch (concrete.kind) {
         case "array":
