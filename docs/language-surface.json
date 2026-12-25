@@ -105,6 +105,7 @@
     "ceilFloat": "IEEE-754 64-bit ceiling rounding returning Float (WASM f64.ceil / Rust f64::ceil / JS Math.ceil)",
     "datetime_format_short": "Grandfathered short UTC date formatter (prefer general formatDate / calendar primitives for new work)",
     "datetime_format_tz": "IANA timezone/offset date formatting (ECMA-402 / Go time / Chrono)",
+    "datetime_parse_iso": "RFC 3339 / ISO-8601 timestamp parser returning Option<Int64> (Go time.Parse / Rust chrono)",
     "datetime_utc_date": "ISO-8601 UTC calendar date YYYY-MM-DD (ISO-8601 / Go time / Python)",
     "datetime_week_start": "ISO-8601 Monday UTC week boundary truncation (ISO-8601 / SQL date_trunc)",
     "diffMs": "Elapsed millisecond difference between epoch timestamps (Go time.Sub / Rust)",
@@ -189,6 +190,7 @@
     "string_length": "String length in code units (ECMA-262 String.length)",
     "string_repeat": "String repetition (ECMA-262 String.repeat / Rust str::repeat)",
     "string_replace": "Substring replacement (ECMA-262 replaceAll / Rust str::replace)",
+    "string_split": "Delimiter-based string splitting into Array<String> (ECMA-262 String.split / Rust str::split)",
     "string_startsWith": "Prefix predicate (JS startsWith / Rust str::starts_with)",
     "string_trim": "Whitespace trimming (ECMA-262 trim / Rust str::trim)",
     "substring": "Indexed substring extraction (ECMA-262 String.substring)",
@@ -201,6 +203,7 @@
     "unwrapOk": "Unwrap Result success value or trap (Rust Result::unwrap)",
     "unwrapOkOr": "Unwrap Result success with default (Rust Result::unwrap_or)",
     "unwrapOr": "Unwrap Option with default value (Rust Option::unwrap_or)",
+    "uri_encode": "RFC 3986 percent-encoding for URI components (RFC 3986 / ECMA-262 encodeURIComponent)",
     "writeFile": "Write UTF-8 file contents (POSIX / Node fs.writeFileSync / Rust std::fs)"
   }
 }

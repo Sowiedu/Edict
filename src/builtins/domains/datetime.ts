@@ -11,6 +11,7 @@ import {
     generateDatetimeUtcDate,
     generateDatetimeFormatShort,
     generateDatetimeFormatTz,
+    generateDatetimeParseIso,
 } from "../../codegen/wasm-runtime-builtins.js";
 
 export const DATETIME_BUILTINS: BuiltinDef[] = [
@@ -77,5 +78,15 @@ export const DATETIME_BUILTINS: BuiltinDef[] = [
             returnType: STRING_TYPE,
         },
         impl: { kind: "wasm", generator: generateDatetimeFormatTz },
+    },
+    {
+        name: "datetime_parse_iso",
+        type: {
+            kind: "fn_type",
+            params: [STRING_TYPE],
+            effects: ["pure"],
+            returnType: { kind: "option", inner: INT64_TYPE },
+        },
+        impl: { kind: "wasm", generator: generateDatetimeParseIso },
     },
 ];

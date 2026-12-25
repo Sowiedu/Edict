@@ -6008,6 +6008,1581 @@ export function generateCeilFloat(mod: binaryen.Module): void {
     );
 }
 
+// =============================================================================
+// Round 5: Zero-Import ISO-8601 Parsing, String Split, URI Encode & Crypto
+// =============================================================================
+
+/** FIPS 180-4 SHA-256 round constants K[0..63]. */
+const SHA256_K: readonly number[] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/** RFC 1321 MD5 sine-derived table T[0..63]. */
+const MD5_T: readonly number[] = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+];
+
+/** RFC 1321 MD5 per-round left-rotate shift amounts S[0..63]. */
+const MD5_S: readonly number[] = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+];
+
+/**
+ * datetime_parse_iso(s: i32) -> i32 (Option<Int64>)
+ * Pure-WASM RFC 3339 / ISO-8601 date and timestamp parser using Howard Hinnant's
+ * exact proleptic Gregorian `days_from_civil` algorithm.
+ * Returns Some(epochMs) ([tag=1, i64 at +8], 16B) on valid input, or None ([tag=0], 8B).
+ */
+export function generateDatetimeParseIso(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const i64 = binaryen.i64;
+    const sPtr = 0;
+    const locals: binaryen.Type[] = [];
+    const alloc = (t: binaryen.Type): number => 1 + (locals.push(t) - 1);
+
+    const len = alloc(i32);
+    const start = alloc(i32);
+    const end = alloc(i32);
+    const pos = alloc(i32);
+    const ch = alloc(i32);
+    const d0 = alloc(i32);
+    const d1 = alloc(i32);
+    const year = alloc(i32);
+    const month = alloc(i32);
+    const day = alloc(i32);
+    const maxDay = alloc(i32);
+    const hour = alloc(i32);
+    const min = alloc(i32);
+    const sec = alloc(i32);
+    const ms = alloc(i32);
+    const fracDigits = alloc(i32);
+    const tzSign = alloc(i32);
+    const tzHour = alloc(i32);
+    const tzMin = alloc(i32);
+    const tzOffsetSec = alloc(i32);
+    const ok = alloc(i32);
+    const resPtr = alloc(i32);
+
+    const y64 = alloc(i64);
+    const era = alloc(i64);
+    const yoe = alloc(i64);
+    const mp = alloc(i64);
+    const doy = alloc(i64);
+    const doe = alloc(i64);
+    const days = alloc(i64);
+    const epochMs = alloc(i64);
+
+    const byteAt = (idxExpr: binaryen.ExpressionRef): binaryen.ExpressionRef =>
+        mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(sPtr, i32), idxExpr));
+
+    // Parse 2 ASCII digits at (baseExpr, baseExpr+1) into targetLocal; branch to failLabel on non-digit.
+    const parse2Digits = (
+        baseExpr: binaryen.ExpressionRef,
+        targetLocal: number,
+        failLabel: string,
+    ): binaryen.ExpressionRef =>
+        mod.block(null, [
+            mod.local.set(d0, mod.i32.sub(byteAt(baseExpr), mod.i32.const(48))),
+            mod.br(failLabel, mod.i32.gt_u(mod.local.get(d0, i32), mod.i32.const(9))),
+            mod.local.set(d1, mod.i32.sub(byteAt(mod.i32.add(baseExpr, mod.i32.const(1))), mod.i32.const(48))),
+            mod.br(failLabel, mod.i32.gt_u(mod.local.get(d1, i32), mod.i32.const(9))),
+            mod.local.set(
+                targetLocal,
+                mod.i32.add(mod.i32.mul(mod.local.get(d0, i32), mod.i32.const(10)), mod.local.get(d1, i32)),
+            ),
+        ], binaryen.none);
+
+    const isLeapYear = mod.i32.or(
+        mod.i32.and(
+            mod.i32.eqz(mod.i32.rem_s(mod.local.get(year, i32), mod.i32.const(4))),
+            mod.i32.ne(mod.i32.rem_s(mod.local.get(year, i32), mod.i32.const(100)), mod.i32.const(0)),
+        ),
+        mod.i32.eqz(mod.i32.rem_s(mod.local.get(year, i32), mod.i32.const(400))),
+    );
+
+    const body = mod.block(null, [
+        mod.local.set(ok, mod.i32.const(0)),
+        mod.local.set(epochMs, i64Const(mod, 0n)),
+        emitTrimAsciiWhitespace(mod, sPtr, len, start, end, ch, "__dpi"),
+        mod.block("__dpi_fail", [
+            // Must have at least 10 bytes for YYYY-MM-DD
+            mod.br("__dpi_fail", mod.i32.lt_s(mod.i32.sub(mod.local.get(end, i32), mod.local.get(start, i32)), mod.i32.const(10))),
+            mod.local.set(pos, mod.local.get(start, i32)),
+            // Verify '-' separators at +4 and +7
+            mod.br("__dpi_fail", mod.i32.ne(byteAt(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(4))), mod.i32.const(45))),
+            mod.br("__dpi_fail", mod.i32.ne(byteAt(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(7))), mod.i32.const(45))),
+            // Parse YYYY (two 2-digit chunks)
+            parse2Digits(mod.local.get(pos, i32), year, "__dpi_fail"),
+            parse2Digits(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(2)), maxDay, "__dpi_fail"),
+            mod.local.set(year, mod.i32.add(mod.i32.mul(mod.local.get(year, i32), mod.i32.const(100)), mod.local.get(maxDay, i32))),
+            // Parse MM and DD
+            parse2Digits(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(5)), month, "__dpi_fail"),
+            parse2Digits(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(8)), day, "__dpi_fail"),
+            // Validate month in 1..12
+            mod.br("__dpi_fail", mod.i32.or(
+                mod.i32.lt_s(mod.local.get(month, i32), mod.i32.const(1)),
+                mod.i32.gt_s(mod.local.get(month, i32), mod.i32.const(12)),
+            )),
+            // Exact Gregorian max days for month/year
+            mod.local.set(
+                maxDay,
+                mod.if(
+                    mod.i32.eq(mod.local.get(month, i32), mod.i32.const(2)),
+                    mod.if(isLeapYear, mod.i32.const(29), mod.i32.const(28)),
+                    mod.if(
+                        mod.i32.or(
+                            mod.i32.or(
+                                mod.i32.eq(mod.local.get(month, i32), mod.i32.const(4)),
+                                mod.i32.eq(mod.local.get(month, i32), mod.i32.const(6)),
+                            ),
+                            mod.i32.or(
+                                mod.i32.eq(mod.local.get(month, i32), mod.i32.const(9)),
+                                mod.i32.eq(mod.local.get(month, i32), mod.i32.const(11)),
+                            ),
+                        ),
+                        mod.i32.const(30),
+                        mod.i32.const(31),
+                    ),
+                ),
+            ),
+            mod.br("__dpi_fail", mod.i32.or(
+                mod.i32.lt_s(mod.local.get(day, i32), mod.i32.const(1)),
+                mod.i32.gt_s(mod.local.get(day, i32), mod.local.get(maxDay, i32)),
+            )),
+
+            mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(10))),
+            mod.local.set(hour, mod.i32.const(0)),
+            mod.local.set(min, mod.i32.const(0)),
+            mod.local.set(sec, mod.i32.const(0)),
+            mod.local.set(ms, mod.i32.const(0)),
+            mod.local.set(tzOffsetSec, mod.i32.const(0)),
+
+            // Optional time component: ('T' | 't' | ' ') HH:mm:ss [.frac] [Z | z | (+|-)HH[:?]MM]
+            mod.if(
+                mod.i32.lt_s(mod.local.get(pos, i32), mod.local.get(end, i32)),
+                mod.block(null, [
+                    mod.local.set(ch, byteAt(mod.local.get(pos, i32))),
+                    mod.br(
+                        "__dpi_fail",
+                        mod.i32.eqz(mod.i32.or(
+                            mod.i32.or(
+                                mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(84)),  // 'T'
+                                mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(116)), // 't'
+                            ),
+                            mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(32)),      // ' '
+                        )),
+                    ),
+                    mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                    // Need at least 8 bytes for HH:mm:ss
+                    mod.br("__dpi_fail", mod.i32.gt_s(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(8)), mod.local.get(end, i32))),
+                    mod.br("__dpi_fail", mod.i32.ne(byteAt(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(2))), mod.i32.const(58))),
+                    mod.br("__dpi_fail", mod.i32.ne(byteAt(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(5))), mod.i32.const(58))),
+                    parse2Digits(mod.local.get(pos, i32), hour, "__dpi_fail"),
+                    parse2Digits(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(3)), min, "__dpi_fail"),
+                    parse2Digits(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(6)), sec, "__dpi_fail"),
+                    mod.br("__dpi_fail", mod.i32.gt_s(mod.local.get(hour, i32), mod.i32.const(23))),
+                    mod.br("__dpi_fail", mod.i32.gt_s(mod.local.get(min, i32), mod.i32.const(59))),
+                    mod.br("__dpi_fail", mod.i32.gt_s(mod.local.get(sec, i32), mod.i32.const(59))),
+                    mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(8))),
+
+                    // Optional fractional seconds: '.' followed by 1+ ASCII digits
+                    mod.if(
+                        mod.i32.lt_s(mod.local.get(pos, i32), mod.local.get(end, i32)),
+                        mod.if(
+                            mod.i32.eq(byteAt(mod.local.get(pos, i32)), mod.i32.const(46)), // '.'
+                            mod.block(null, [
+                                mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                                mod.local.set(fracDigits, mod.i32.const(0)),
+                                mod.block("__dpi_frac_done", [
+                                    mod.loop("__dpi_frac_loop", mod.block(null, [
+                                        mod.br("__dpi_frac_done", mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(end, i32))),
+                                        mod.local.set(d0, mod.i32.sub(byteAt(mod.local.get(pos, i32)), mod.i32.const(48))),
+                                        mod.br("__dpi_frac_done", mod.i32.gt_u(mod.local.get(d0, i32), mod.i32.const(9))),
+                                        mod.if(
+                                            mod.i32.eq(mod.local.get(fracDigits, i32), mod.i32.const(0)),
+                                            mod.local.set(ms, mod.i32.mul(mod.local.get(d0, i32), mod.i32.const(100))),
+                                            mod.if(
+                                                mod.i32.eq(mod.local.get(fracDigits, i32), mod.i32.const(1)),
+                                                mod.local.set(ms, mod.i32.add(mod.local.get(ms, i32), mod.i32.mul(mod.local.get(d0, i32), mod.i32.const(10)))),
+                                                mod.if(
+                                                    mod.i32.eq(mod.local.get(fracDigits, i32), mod.i32.const(2)),
+                                                    mod.local.set(ms, mod.i32.add(mod.local.get(ms, i32), mod.local.get(d0, i32))),
+                                                ),
+                                            ),
+                                        ),
+                                        mod.local.set(fracDigits, mod.i32.add(mod.local.get(fracDigits, i32), mod.i32.const(1))),
+                                        mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                                        mod.br("__dpi_frac_loop"),
+                                    ], binaryen.none)),
+                                ], binaryen.none),
+                                mod.br("__dpi_fail", mod.i32.eqz(mod.local.get(fracDigits, i32))),
+                            ], binaryen.none),
+                        ),
+                    ),
+
+                    // Optional timezone suffix: Z / z / +HH:MM / -HH:MM / +HHMM / -HHMM
+                    mod.if(
+                        mod.i32.lt_s(mod.local.get(pos, i32), mod.local.get(end, i32)),
+                        mod.block(null, [
+                            mod.local.set(ch, byteAt(mod.local.get(pos, i32))),
+                            mod.if(
+                                mod.i32.or(
+                                    mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(90)),  // 'Z'
+                                    mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(122)), // 'z'
+                                ),
+                                mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                                mod.block(null, [
+                                    mod.if(
+                                        mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(43)), // '+'
+                                        mod.local.set(tzSign, mod.i32.const(1)),
+                                        mod.if(
+                                            mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(45)), // '-'
+                                            mod.local.set(tzSign, mod.i32.const(-1)),
+                                            mod.br("__dpi_fail"),
+                                        ),
+                                    ),
+                                    mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                                    mod.br("__dpi_fail", mod.i32.gt_s(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(2)), mod.local.get(end, i32))),
+                                    parse2Digits(mod.local.get(pos, i32), tzHour, "__dpi_fail"),
+                                    mod.br("__dpi_fail", mod.i32.gt_s(mod.local.get(tzHour, i32), mod.i32.const(23))),
+                                    mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(2))),
+                                    mod.if(
+                                        mod.i32.lt_s(mod.local.get(pos, i32), mod.local.get(end, i32)),
+                                        mod.if(
+                                            mod.i32.eq(byteAt(mod.local.get(pos, i32)), mod.i32.const(58)), // ':'
+                                            mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                                        ),
+                                    ),
+                                    mod.br("__dpi_fail", mod.i32.gt_s(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(2)), mod.local.get(end, i32))),
+                                    parse2Digits(mod.local.get(pos, i32), tzMin, "__dpi_fail"),
+                                    mod.br("__dpi_fail", mod.i32.gt_s(mod.local.get(tzMin, i32), mod.i32.const(59))),
+                                    mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(2))),
+                                    mod.local.set(
+                                        tzOffsetSec,
+                                        mod.i32.mul(
+                                            mod.local.get(tzSign, i32),
+                                            mod.i32.add(
+                                                mod.i32.mul(mod.local.get(tzHour, i32), mod.i32.const(3600)),
+                                                mod.i32.mul(mod.local.get(tzMin, i32), mod.i32.const(60)),
+                                            ),
+                                        ),
+                                    ),
+                                ], binaryen.none),
+                            ),
+                        ], binaryen.none),
+                    ),
+                    // Reject any trailing unparsed bytes
+                    mod.br("__dpi_fail", mod.i32.ne(mod.local.get(pos, i32), mod.local.get(end, i32))),
+                ], binaryen.none),
+            ),
+
+            // Howard Hinnant days_from_civil(year, month, day) in i64
+            mod.local.set(
+                y64,
+                mod.i64.sub(
+                    mod.i64.extend_s.i32(mod.local.get(year, i32)),
+                    mod.if(
+                        mod.i32.le_s(mod.local.get(month, i32), mod.i32.const(2)),
+                        i64Const(mod, 1n),
+                        i64Const(mod, 0n),
+                    ),
+                ),
+            ),
+            mod.local.set(
+                era,
+                mod.i64.div_s(
+                    mod.if(
+                        mod.i64.ge_s(mod.local.get(y64, i64), i64Const(mod, 0n)),
+                        mod.local.get(y64, i64),
+                        mod.i64.sub(mod.local.get(y64, i64), i64Const(mod, 399n)),
+                    ),
+                    i64Const(mod, 400n),
+                ),
+            ),
+            mod.local.set(yoe, mod.i64.sub(mod.local.get(y64, i64), mod.i64.mul(mod.local.get(era, i64), i64Const(mod, 400n)))),
+            mod.local.set(
+                mp,
+                mod.i64.extend_s.i32(
+                    mod.i32.add(
+                        mod.local.get(month, i32),
+                        mod.if(
+                            mod.i32.gt_s(mod.local.get(month, i32), mod.i32.const(2)),
+                            mod.i32.const(-3),
+                            mod.i32.const(9),
+                        ),
+                    ),
+                ),
+            ),
+            mod.local.set(
+                doy,
+                mod.i64.sub(
+                    mod.i64.add(
+                        mod.i64.div_s(
+                            mod.i64.add(mod.i64.mul(i64Const(mod, 153n), mod.local.get(mp, i64)), i64Const(mod, 2n)),
+                            i64Const(mod, 5n),
+                        ),
+                        mod.i64.extend_s.i32(mod.local.get(day, i32)),
+                    ),
+                    i64Const(mod, 1n),
+                ),
+            ),
+            mod.local.set(
+                doe,
+                mod.i64.add(
+                    mod.i64.sub(
+                        mod.i64.add(
+                            mod.i64.mul(mod.local.get(yoe, i64), i64Const(mod, 365n)),
+                            mod.i64.div_s(mod.local.get(yoe, i64), i64Const(mod, 4n)),
+                        ),
+                        mod.i64.div_s(mod.local.get(yoe, i64), i64Const(mod, 100n)),
+                    ),
+                    mod.local.get(doy, i64),
+                ),
+            ),
+            mod.local.set(
+                days,
+                mod.i64.sub(
+                    mod.i64.add(mod.i64.mul(mod.local.get(era, i64), i64Const(mod, 146097n)), mod.local.get(doe, i64)),
+                    i64Const(mod, 719468n),
+                ),
+            ),
+            mod.local.set(
+                epochMs,
+                mod.i64.add(
+                    mod.i64.mul(
+                        mod.i64.add(
+                            mod.i64.mul(mod.local.get(days, i64), i64Const(mod, 86400n)),
+                            mod.i64.extend_s.i32(
+                                mod.i32.sub(
+                                    mod.i32.add(
+                                        mod.i32.add(
+                                            mod.i32.mul(mod.local.get(hour, i32), mod.i32.const(3600)),
+                                            mod.i32.mul(mod.local.get(min, i32), mod.i32.const(60)),
+                                        ),
+                                        mod.local.get(sec, i32),
+                                    ),
+                                    mod.local.get(tzOffsetSec, i32),
+                                ),
+                            ),
+                        ),
+                        i64Const(mod, 1000n),
+                    ),
+                    mod.i64.extend_s.i32(mod.local.get(ms, i32)),
+                ),
+            ),
+            mod.local.set(ok, mod.i32.const(1)),
+        ], binaryen.none),
+
+        mod.if(
+            mod.local.get(ok, i32),
+            mod.block(null, [
+                mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(16)], i32)),
+                mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(1)),
+                mod.i64.store(8, 0, mod.local.get(resPtr, i32), mod.local.get(epochMs, i64)),
+            ], binaryen.none),
+            mod.block(null, [
+                mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(8)], i32)),
+                mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(0)),
+            ], binaryen.none),
+        ),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction(
+        "datetime_parse_iso",
+        binaryen.createType([i32]),
+        i32,
+        locals,
+        body,
+    );
+}
+
+/**
+ * string_split(s: i32, delim: i32) -> i32 (Array<String>)
+ * Pure-WASM delimiter-based string splitter returning a standard growable
+ * Array<String> ([ARRAY_MAGIC][cap][len][strPtr0...]).
+ * Non-empty delimiter matches exact UTF-8 byte sequences non-overlappingly;
+ * empty delimiter splits into individual UTF-8 code points ('' -> []).
+ */
+export function generateStringSplit(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const sPtr = 0, dPtr = 1;
+    const locals: binaryen.Type[] = [];
+    const alloc = (t: binaryen.Type): number => 2 + (locals.push(t) - 1);
+
+    const sLen = alloc(i32);
+    const dLen = alloc(i32);
+    const limit = alloc(i32);
+    const count = alloc(i32);
+    const i = alloc(i32);
+    const j = alloc(i32);
+    const matched = alloc(i32);
+    const segStart = alloc(i32);
+    const segLen = alloc(i32);
+    const outIdx = alloc(i32);
+    const base = alloc(i32);
+    const arrPtr = alloc(i32);
+    const elemPtr = alloc(i32);
+    const b = alloc(i32);
+    const cpLen = alloc(i32);
+
+    const emitCheckMatchAtI = (misLabel: string, inLabel: string): binaryen.ExpressionRef =>
+        mod.block(null, [
+            mod.local.set(matched, mod.i32.const(1)),
+            mod.local.set(j, mod.i32.const(0)),
+            mod.block(misLabel, [
+                mod.loop(inLabel, mod.block(null, [
+                    mod.if(
+                        mod.i32.ne(
+                            mod.i32.load8_u(
+                                4, 0,
+                                mod.i32.add(mod.local.get(sPtr, i32), mod.i32.add(mod.local.get(i, i32), mod.local.get(j, i32))),
+                            ),
+                            mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(dPtr, i32), mod.local.get(j, i32))),
+                        ),
+                        mod.block(null, [
+                            mod.local.set(matched, mod.i32.const(0)),
+                            mod.br(misLabel),
+                        ], binaryen.none),
+                    ),
+                    mod.local.set(j, mod.i32.add(mod.local.get(j, i32), mod.i32.const(1))),
+                    mod.br(inLabel, mod.i32.lt_s(mod.local.get(j, i32), mod.local.get(dLen, i32))),
+                ], binaryen.none)),
+            ], binaryen.none),
+        ], binaryen.none);
+
+    const emitUtf8StepLen = (): binaryen.ExpressionRef =>
+        mod.block(null, [
+            mod.local.set(b, mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(sPtr, i32), mod.local.get(i, i32)))),
+            mod.local.set(
+                cpLen,
+                mod.if(
+                    mod.i32.lt_u(mod.local.get(b, i32), mod.i32.const(0x80)),
+                    mod.i32.const(1),
+                    mod.if(
+                        mod.i32.eq(mod.i32.and(mod.local.get(b, i32), mod.i32.const(0xE0)), mod.i32.const(0xC0)),
+                        mod.i32.const(2),
+                        mod.if(
+                            mod.i32.eq(mod.i32.and(mod.local.get(b, i32), mod.i32.const(0xF0)), mod.i32.const(0xE0)),
+                            mod.i32.const(3),
+                            mod.if(
+                                mod.i32.eq(mod.i32.and(mod.local.get(b, i32), mod.i32.const(0xF8)), mod.i32.const(0xF0)),
+                                mod.i32.const(4),
+                                mod.i32.const(1),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+            mod.if(
+                mod.i32.gt_s(mod.i32.add(mod.local.get(i, i32), mod.local.get(cpLen, i32)), mod.local.get(sLen, i32)),
+                mod.local.set(cpLen, mod.i32.sub(mod.local.get(sLen, i32), mod.local.get(i, i32))),
+            ),
+        ], binaryen.none);
+
+    const emitAllocArray = (lenExpr: binaryen.ExpressionRef): binaryen.ExpressionRef =>
+        mod.block(null, [
+            mod.local.set(base, mod.call("__alloc", [
+                mod.i32.add(mod.i32.const(12), mod.i32.shl(lenExpr, mod.i32.const(2))),
+            ], i32)),
+            mod.i32.store(0, 0, mod.local.get(base, i32), mod.i32.const(ARRAY_MAGIC)),
+            mod.i32.store(4, 0, mod.local.get(base, i32), lenExpr),
+            mod.local.set(arrPtr, mod.i32.add(mod.local.get(base, i32), mod.i32.const(8))),
+            mod.i32.store(0, 0, mod.local.get(arrPtr, i32), lenExpr),
+        ], binaryen.none);
+
+    const emitPushSlice = (startExpr: binaryen.ExpressionRef, lenExpr: binaryen.ExpressionRef): binaryen.ExpressionRef =>
+        mod.block(null, [
+            mod.local.set(segLen, lenExpr),
+            mod.local.set(elemPtr, mod.call("__alloc", [mod.i32.add(mod.i32.const(4), mod.local.get(segLen, i32))], i32)),
+            mod.i32.store(0, 0, mod.local.get(elemPtr, i32), mod.local.get(segLen, i32)),
+            mod.if(
+                mod.i32.gt_s(mod.local.get(segLen, i32), mod.i32.const(0)),
+                mod.mem.copy(
+                    mod.i32.add(mod.local.get(elemPtr, i32), mod.i32.const(4)),
+                    mod.i32.add(mod.i32.add(mod.local.get(sPtr, i32), mod.i32.const(4)), startExpr),
+                    mod.local.get(segLen, i32),
+                ),
+            ),
+            mod.i32.store(
+                4, 0,
+                mod.i32.add(mod.local.get(arrPtr, i32), mod.i32.shl(mod.local.get(outIdx, i32), mod.i32.const(2))),
+                mod.local.get(elemPtr, i32),
+            ),
+            mod.local.set(outIdx, mod.i32.add(mod.local.get(outIdx, i32), mod.i32.const(1))),
+        ], binaryen.none);
+
+    const body = mod.block(null, [
+        mod.local.set(sLen, mod.i32.load(0, 0, mod.local.get(sPtr, i32))),
+        mod.local.set(dLen, mod.i32.load(0, 0, mod.local.get(dPtr, i32))),
+        mod.if(
+            mod.i32.le_s(mod.local.get(dLen, i32), mod.i32.const(0)),
+            // Empty delimiter: split by UTF-8 code points ('' -> [])
+            mod.if(
+                mod.i32.le_s(mod.local.get(sLen, i32), mod.i32.const(0)),
+                emitAllocArray(mod.i32.const(0)),
+                mod.block(null, [
+                    mod.local.set(count, mod.i32.const(0)),
+                    mod.local.set(i, mod.i32.const(0)),
+                    mod.loop("__ss_cp_cnt", mod.block(null, [
+                        emitUtf8StepLen(),
+                        mod.local.set(count, mod.i32.add(mod.local.get(count, i32), mod.i32.const(1))),
+                        mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.local.get(cpLen, i32))),
+                        mod.br("__ss_cp_cnt", mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(sLen, i32))),
+                    ], binaryen.none)),
+                    emitAllocArray(mod.local.get(count, i32)),
+                    mod.local.set(i, mod.i32.const(0)),
+                    mod.local.set(outIdx, mod.i32.const(0)),
+                    mod.loop("__ss_cp_emit", mod.block(null, [
+                        emitUtf8StepLen(),
+                        emitPushSlice(mod.local.get(i, i32), mod.local.get(cpLen, i32)),
+                        mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.local.get(cpLen, i32))),
+                        mod.br("__ss_cp_emit", mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(sLen, i32))),
+                    ], binaryen.none)),
+                ], binaryen.none),
+            ),
+            // Non-empty delimiter: 2-pass non-overlapping split
+            mod.block(null, [
+                mod.local.set(count, mod.i32.const(0)),
+                mod.local.set(limit, mod.i32.sub(mod.local.get(sLen, i32), mod.local.get(dLen, i32))),
+                mod.if(
+                    mod.i32.ge_s(mod.local.get(limit, i32), mod.i32.const(0)),
+                    mod.block(null, [
+                        mod.local.set(i, mod.i32.const(0)),
+                        mod.loop("__ss_cnt", mod.block(null, [
+                            emitCheckMatchAtI("__ss_cnt_mis", "__ss_cnt_in"),
+                            mod.if(
+                                mod.local.get(matched, i32),
+                                mod.block(null, [
+                                    mod.local.set(count, mod.i32.add(mod.local.get(count, i32), mod.i32.const(1))),
+                                    mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.local.get(dLen, i32))),
+                                ], binaryen.none),
+                                mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
+                            ),
+                            mod.br("__ss_cnt", mod.i32.le_s(mod.local.get(i, i32), mod.local.get(limit, i32))),
+                        ], binaryen.none)),
+                    ], binaryen.none),
+                ),
+                emitAllocArray(mod.i32.add(mod.local.get(count, i32), mod.i32.const(1))),
+                mod.local.set(segStart, mod.i32.const(0)),
+                mod.local.set(outIdx, mod.i32.const(0)),
+                mod.if(
+                    mod.i32.ge_s(mod.local.get(limit, i32), mod.i32.const(0)),
+                    mod.block(null, [
+                        mod.local.set(i, mod.i32.const(0)),
+                        mod.loop("__ss_emit", mod.block(null, [
+                            emitCheckMatchAtI("__ss_emit_mis", "__ss_emit_in"),
+                            mod.if(
+                                mod.local.get(matched, i32),
+                                mod.block(null, [
+                                    emitPushSlice(
+                                        mod.local.get(segStart, i32),
+                                        mod.i32.sub(mod.local.get(i, i32), mod.local.get(segStart, i32)),
+                                    ),
+                                    mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.local.get(dLen, i32))),
+                                    mod.local.set(segStart, mod.local.get(i, i32)),
+                                ], binaryen.none),
+                                mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
+                            ),
+                            mod.br("__ss_emit", mod.i32.le_s(mod.local.get(i, i32), mod.local.get(limit, i32))),
+                        ], binaryen.none)),
+                    ], binaryen.none),
+                ),
+                // Final trailing segment [segStart, sLen)
+                emitPushSlice(
+                    mod.local.get(segStart, i32),
+                    mod.i32.sub(mod.local.get(sLen, i32), mod.local.get(segStart, i32)),
+                ),
+            ], binaryen.none),
+        ),
+        mod.local.get(arrPtr, i32),
+    ], i32);
+
+    mod.addFunction(
+        "string_split",
+        binaryen.createType([i32, i32]),
+        i32,
+        locals,
+        body,
+    );
+}
+
+/**
+ * uri_encode(s: i32) -> i32 (String)
+ * Pure-WASM RFC 3986 percent-encoding: unreserved ASCII bytes
+ * ('A'-'Z', 'a'-'z', '0'-'9', '-', '_', '.', '~') pass through verbatim;
+ * all other bytes encode as '%' followed by two uppercase hex digits.
+ */
+export function generateUriEncode(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const sPtr = 0;
+    const locals: binaryen.Type[] = [];
+    const alloc = (t: binaryen.Type): number => 1 + (locals.push(t) - 1);
+
+    const len = alloc(i32);
+    const outLen = alloc(i32);
+    const i = alloc(i32);
+    const outPos = alloc(i32);
+    const b = alloc(i32);
+    const nib = alloc(i32);
+    const resPtr = alloc(i32);
+
+    const isUnreserved = (): binaryen.ExpressionRef =>
+        mod.i32.or(
+            mod.i32.or(
+                mod.i32.le_u(mod.i32.sub(mod.local.get(b, i32), mod.i32.const(65)), mod.i32.const(25)), // 'A'-'Z'
+                mod.i32.le_u(mod.i32.sub(mod.local.get(b, i32), mod.i32.const(97)), mod.i32.const(25)), // 'a'-'z'
+            ),
+            mod.i32.or(
+                mod.i32.le_u(mod.i32.sub(mod.local.get(b, i32), mod.i32.const(48)), mod.i32.const(9)),  // '0'-'9'
+                mod.i32.or(
+                    mod.i32.or(
+                        mod.i32.eq(mod.local.get(b, i32), mod.i32.const(45)),  // '-'
+                        mod.i32.eq(mod.local.get(b, i32), mod.i32.const(95)),  // '_'
+                    ),
+                    mod.i32.or(
+                        mod.i32.eq(mod.local.get(b, i32), mod.i32.const(46)),  // '.'
+                        mod.i32.eq(mod.local.get(b, i32), mod.i32.const(126)), // '~'
+                    ),
+                ),
+            ),
+        );
+
+    const upperHexChar = (): binaryen.ExpressionRef =>
+        mod.if(
+            mod.i32.lt_u(mod.local.get(nib, i32), mod.i32.const(10)),
+            mod.i32.add(mod.i32.const(48), mod.local.get(nib, i32)),
+            mod.i32.add(mod.i32.const(55), mod.local.get(nib, i32)),
+        );
+
+    const body = mod.block(null, [
+        mod.local.set(len, mod.i32.load(0, 0, mod.local.get(sPtr, i32))),
+        mod.local.set(outLen, mod.i32.const(0)),
+        mod.if(
+            mod.i32.gt_s(mod.local.get(len, i32), mod.i32.const(0)),
+            mod.block(null, [
+                mod.local.set(i, mod.i32.const(0)),
+                mod.loop("__ue_cnt", mod.block(null, [
+                    mod.local.set(b, mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(sPtr, i32), mod.local.get(i, i32)))),
+                    mod.local.set(
+                        outLen,
+                        mod.i32.add(
+                            mod.local.get(outLen, i32),
+                            mod.if(isUnreserved(), mod.i32.const(1), mod.i32.const(3)),
+                        ),
+                    ),
+                    mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
+                    mod.br("__ue_cnt", mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(len, i32))),
+                ], binaryen.none)),
+            ], binaryen.none),
+        ),
+        mod.local.set(resPtr, mod.call("__alloc", [mod.i32.add(mod.i32.const(4), mod.local.get(outLen, i32))], i32)),
+        mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.local.get(outLen, i32)),
+        mod.if(
+            mod.i32.gt_s(mod.local.get(len, i32), mod.i32.const(0)),
+            mod.block(null, [
+                mod.local.set(i, mod.i32.const(0)),
+                mod.local.set(outPos, mod.i32.const(0)),
+                mod.loop("__ue_out", mod.block(null, [
+                    mod.local.set(b, mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(sPtr, i32), mod.local.get(i, i32)))),
+                    mod.if(
+                        isUnreserved(),
+                        mod.block(null, [
+                            mod.i32.store8(4, 0, mod.i32.add(mod.local.get(resPtr, i32), mod.local.get(outPos, i32)), mod.local.get(b, i32)),
+                            mod.local.set(outPos, mod.i32.add(mod.local.get(outPos, i32), mod.i32.const(1))),
+                        ], binaryen.none),
+                        mod.block(null, [
+                            mod.i32.store8(4, 0, mod.i32.add(mod.local.get(resPtr, i32), mod.local.get(outPos, i32)), mod.i32.const(37)), // '%'
+                            mod.local.set(nib, mod.i32.and(mod.i32.shr_u(mod.local.get(b, i32), mod.i32.const(4)), mod.i32.const(15))),
+                            mod.i32.store8(5, 0, mod.i32.add(mod.local.get(resPtr, i32), mod.local.get(outPos, i32)), upperHexChar()),
+                            mod.local.set(nib, mod.i32.and(mod.local.get(b, i32), mod.i32.const(15))),
+                            mod.i32.store8(6, 0, mod.i32.add(mod.local.get(resPtr, i32), mod.local.get(outPos, i32)), upperHexChar()),
+                            mod.local.set(outPos, mod.i32.add(mod.local.get(outPos, i32), mod.i32.const(3))),
+                        ], binaryen.none),
+                    ),
+                    mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
+                    mod.br("__ue_out", mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(len, i32))),
+                ], binaryen.none)),
+            ], binaryen.none),
+        ),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction(
+        "uri_encode",
+        binaryen.createType([i32]),
+        i32,
+        locals,
+        body,
+    );
+}
+
+/**
+ * Emit inline lowercase hex encoding of `rawLenExpr` bytes at `rawPtrLocal`
+ * into a freshly allocated Edict string pointer stored in `resPtrLocal`.
+ */
+function emitHexEncodeLower(
+    mod: binaryen.Module,
+    rawPtrLocal: number,
+    rawLenExpr: binaryen.ExpressionRef,
+    resPtrLocal: number,
+    iLocal: number,
+    bLocal: number,
+    nibLocal: number,
+    prefix: string,
+): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    const lowerHex = (): binaryen.ExpressionRef =>
+        mod.if(
+            mod.i32.lt_u(mod.local.get(nibLocal, i32), mod.i32.const(10)),
+            mod.i32.add(mod.i32.const(48), mod.local.get(nibLocal, i32)),
+            mod.i32.add(mod.i32.const(87), mod.local.get(nibLocal, i32)),
+        );
+    return mod.block(null, [
+        mod.local.set(
+            resPtrLocal,
+            mod.call("__alloc", [mod.i32.add(mod.i32.const(4), mod.i32.shl(rawLenExpr, mod.i32.const(1)))], i32),
+        ),
+        mod.i32.store(0, 0, mod.local.get(resPtrLocal, i32), mod.i32.shl(rawLenExpr, mod.i32.const(1))),
+        mod.local.set(iLocal, mod.i32.const(0)),
+        mod.if(
+            mod.i32.gt_s(rawLenExpr, mod.i32.const(0)),
+            mod.loop(`${prefix}_hex`, mod.block(null, [
+                mod.local.set(bLocal, mod.i32.load8_u(0, 0, mod.i32.add(mod.local.get(rawPtrLocal, i32), mod.local.get(iLocal, i32)))),
+                mod.local.set(nibLocal, mod.i32.and(mod.i32.shr_u(mod.local.get(bLocal, i32), mod.i32.const(4)), mod.i32.const(15))),
+                mod.i32.store8(
+                    4, 0,
+                    mod.i32.add(mod.local.get(resPtrLocal, i32), mod.i32.shl(mod.local.get(iLocal, i32), mod.i32.const(1))),
+                    lowerHex(),
+                ),
+                mod.local.set(nibLocal, mod.i32.and(mod.local.get(bLocal, i32), mod.i32.const(15))),
+                mod.i32.store8(
+                    5, 0,
+                    mod.i32.add(mod.local.get(resPtrLocal, i32), mod.i32.shl(mod.local.get(iLocal, i32), mod.i32.const(1))),
+                    lowerHex(),
+                ),
+                mod.local.set(iLocal, mod.i32.add(mod.local.get(iLocal, i32), mod.i32.const(1))),
+                mod.br(`${prefix}_hex`, mod.i32.lt_s(mod.local.get(iLocal, i32), rawLenExpr)),
+            ], binaryen.none)),
+        ),
+    ], binaryen.none);
+}
+
+/** Emit FIPS 180-4 SHA-256 K[0..63] table initialization at `kBufLocal + 0..255`. */
+function emitInitSha256Table(mod: binaryen.Module, kBufLocal: number): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    const stmts: binaryen.ExpressionRef[] = [];
+    for (let t = 0; t < 64; t++) {
+        stmts.push(mod.i32.store(t * 4, 0, mod.local.get(kBufLocal, i32), mod.i32.const(SHA256_K[t]! | 0)));
+    }
+    return mod.block(null, stmts, binaryen.none);
+}
+
+/** Emit RFC 1321 MD5 T[0..63] (+0..255) and S[0..63] (+256..319) table initialization at `tBufLocal`. */
+function emitInitMd5Table(mod: binaryen.Module, tBufLocal: number): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    const stmts: binaryen.ExpressionRef[] = [];
+    for (let t = 0; t < 64; t++) {
+        stmts.push(mod.i32.store(t * 4, 0, mod.local.get(tBufLocal, i32), mod.i32.const(MD5_T[t]! | 0)));
+    }
+    for (let t = 0; t < 64; t++) {
+        stmts.push(mod.i32.store8(256 + t, 0, mod.local.get(tBufLocal, i32), mod.i32.const(MD5_S[t]!)));
+    }
+    return mod.block(null, stmts, binaryen.none);
+}
+
+interface Sha256Locals {
+    msgPtr: number;
+    msgLen: number;
+    outPtr: number;
+    scratchPtr: number; // 512 bytes: K[0..63] at +0, W[0..63] at +256
+    padBuf: number;
+    paddedLen: number;
+    blkOff: number;
+    t: number;
+    wAddr: number;
+    x: number;
+    y: number;
+    s0: number;
+    s1: number;
+    temp1: number;
+    temp2: number;
+    h0: number;
+    h1: number;
+    h2: number;
+    h3: number;
+    h4: number;
+    h5: number;
+    h6: number;
+    h7: number;
+    a: number;
+    b: number;
+    c: number;
+    d: number;
+    e: number;
+    f: number;
+    g: number;
+    h: number;
+}
+
+/**
+ * Emit inline FIPS 180-4 SHA-256 over raw byte slice `(L.msgPtr, L.msgLen)`
+ * writing 32 raw digest bytes to `L.outPtr`. Assumes `L.scratchPtr + 0..255`
+ * already holds `SHA256_K[0..63]` (and uses `+256..511` for message schedule `W`).
+ */
+function emitSha256Raw(mod: binaryen.Module, L: Sha256Locals, prefix: string): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    const rotr = (loc: number, n: number): binaryen.ExpressionRef =>
+        mod.i32.or(
+            mod.i32.shr_u(mod.local.get(loc, i32), mod.i32.const(n)),
+            mod.i32.shl(mod.local.get(loc, i32), mod.i32.const(32 - n)),
+        );
+    const storeBe32 = (baseExpr: binaryen.ExpressionRef, offset: number, valLocal: number): binaryen.ExpressionRef =>
+        mod.block(null, [
+            mod.i32.store8(offset, 0, baseExpr, mod.i32.and(mod.i32.shr_u(mod.local.get(valLocal, i32), mod.i32.const(24)), mod.i32.const(255))),
+            mod.i32.store8(offset + 1, 0, baseExpr, mod.i32.and(mod.i32.shr_u(mod.local.get(valLocal, i32), mod.i32.const(16)), mod.i32.const(255))),
+            mod.i32.store8(offset + 2, 0, baseExpr, mod.i32.and(mod.i32.shr_u(mod.local.get(valLocal, i32), mod.i32.const(8)), mod.i32.const(255))),
+            mod.i32.store8(offset + 3, 0, baseExpr, mod.i32.and(mod.local.get(valLocal, i32), mod.i32.const(255))),
+        ], binaryen.none);
+
+    return mod.block(null, [
+        // Padded length = ((msgLen + 9) + 63) & ~63 = (msgLen + 72) & -64
+        mod.local.set(L.paddedLen, mod.i32.and(mod.i32.add(mod.local.get(L.msgLen, i32), mod.i32.const(72)), mod.i32.const(-64))),
+        mod.local.set(L.padBuf, mod.call("__alloc", [mod.local.get(L.paddedLen, i32)], i32)),
+        mod.if(
+            mod.i32.gt_s(mod.local.get(L.msgLen, i32), mod.i32.const(0)),
+            mod.mem.copy(mod.local.get(L.padBuf, i32), mod.local.get(L.msgPtr, i32), mod.local.get(L.msgLen, i32)),
+        ),
+        // Zero padding tail [msgLen .. paddedLen - 1]
+        mod.local.set(L.t, mod.local.get(L.msgLen, i32)),
+        mod.loop(`${prefix}_zero`, mod.block(null, [
+            mod.i32.store8(0, 0, mod.i32.add(mod.local.get(L.padBuf, i32), mod.local.get(L.t, i32)), mod.i32.const(0)),
+            mod.local.set(L.t, mod.i32.add(mod.local.get(L.t, i32), mod.i32.const(1))),
+            mod.br(`${prefix}_zero`, mod.i32.lt_s(mod.local.get(L.t, i32), mod.local.get(L.paddedLen, i32))),
+        ], binaryen.none)),
+        // Append 0x80 marker and 64-bit big-endian bit length
+        mod.i32.store8(0, 0, mod.i32.add(mod.local.get(L.padBuf, i32), mod.local.get(L.msgLen, i32)), mod.i32.const(0x80)),
+        mod.local.set(L.x, mod.i32.shr_u(mod.local.get(L.msgLen, i32), mod.i32.const(29))),
+        mod.local.set(L.y, mod.i32.shl(mod.local.get(L.msgLen, i32), mod.i32.const(3))),
+        mod.local.set(L.wAddr, mod.i32.sub(mod.i32.add(mod.local.get(L.padBuf, i32), mod.local.get(L.paddedLen, i32)), mod.i32.const(8))),
+        storeBe32(mod.local.get(L.wAddr, i32), 0, L.x),
+        storeBe32(mod.local.get(L.wAddr, i32), 4, L.y),
+
+        // Initial hash state H0..H7
+        mod.local.set(L.h0, mod.i32.const(0x6a09e667 | 0)),
+        mod.local.set(L.h1, mod.i32.const(0xbb67ae85 | 0)),
+        mod.local.set(L.h2, mod.i32.const(0x3c6ef372 | 0)),
+        mod.local.set(L.h3, mod.i32.const(0xa54ff53a | 0)),
+        mod.local.set(L.h4, mod.i32.const(0x510e527f | 0)),
+        mod.local.set(L.h5, mod.i32.const(0x9b05688c | 0)),
+        mod.local.set(L.h6, mod.i32.const(0x1f83d9ab | 0)),
+        mod.local.set(L.h7, mod.i32.const(0x5be0cd19 | 0)),
+
+        // Process each 64-byte block
+        mod.local.set(L.blkOff, mod.i32.const(0)),
+        mod.loop(`${prefix}_blk`, mod.block(null, [
+            // Load W[0..15] as big-endian u32
+            mod.local.set(L.t, mod.i32.const(0)),
+            mod.loop(`${prefix}_w0`, mod.block(null, [
+                mod.local.set(
+                    L.wAddr,
+                    mod.i32.add(
+                        mod.i32.add(mod.local.get(L.padBuf, i32), mod.local.get(L.blkOff, i32)),
+                        mod.i32.shl(mod.local.get(L.t, i32), mod.i32.const(2)),
+                    ),
+                ),
+                mod.i32.store(
+                    256, 0,
+                    mod.i32.add(mod.local.get(L.scratchPtr, i32), mod.i32.shl(mod.local.get(L.t, i32), mod.i32.const(2))),
+                    mod.i32.or(
+                        mod.i32.or(
+                            mod.i32.shl(mod.i32.load8_u(0, 0, mod.local.get(L.wAddr, i32)), mod.i32.const(24)),
+                            mod.i32.shl(mod.i32.load8_u(1, 0, mod.local.get(L.wAddr, i32)), mod.i32.const(16)),
+                        ),
+                        mod.i32.or(
+                            mod.i32.shl(mod.i32.load8_u(2, 0, mod.local.get(L.wAddr, i32)), mod.i32.const(8)),
+                            mod.i32.load8_u(3, 0, mod.local.get(L.wAddr, i32)),
+                        ),
+                    ),
+                ),
+                mod.local.set(L.t, mod.i32.add(mod.local.get(L.t, i32), mod.i32.const(1))),
+                mod.br(`${prefix}_w0`, mod.i32.lt_s(mod.local.get(L.t, i32), mod.i32.const(16))),
+            ], binaryen.none)),
+
+            // Expand W[16..63]
+            mod.local.set(L.t, mod.i32.const(16)),
+            mod.loop(`${prefix}_w1`, mod.block(null, [
+                mod.local.set(L.wAddr, mod.i32.add(mod.local.get(L.scratchPtr, i32), mod.i32.shl(mod.local.get(L.t, i32), mod.i32.const(2)))),
+                mod.local.set(L.x, mod.i32.load(256 - 60, 0, mod.local.get(L.wAddr, i32))), // W[t-15]
+                mod.local.set(L.s0, mod.i32.xor(mod.i32.xor(rotr(L.x, 7), rotr(L.x, 18)), mod.i32.shr_u(mod.local.get(L.x, i32), mod.i32.const(3)))),
+                mod.local.set(L.y, mod.i32.load(256 - 8, 0, mod.local.get(L.wAddr, i32))),  // W[t-2]
+                mod.local.set(L.s1, mod.i32.xor(mod.i32.xor(rotr(L.y, 17), rotr(L.y, 19)), mod.i32.shr_u(mod.local.get(L.y, i32), mod.i32.const(10)))),
+                mod.i32.store(
+                    256, 0,
+                    mod.local.get(L.wAddr, i32),
+                    mod.i32.add(
+                        mod.i32.add(mod.i32.load(256 - 64, 0, mod.local.get(L.wAddr, i32)), mod.local.get(L.s0, i32)),
+                        mod.i32.add(mod.i32.load(256 - 28, 0, mod.local.get(L.wAddr, i32)), mod.local.get(L.s1, i32)),
+                    ),
+                ),
+                mod.local.set(L.t, mod.i32.add(mod.local.get(L.t, i32), mod.i32.const(1))),
+                mod.br(`${prefix}_w1`, mod.i32.lt_s(mod.local.get(L.t, i32), mod.i32.const(64))),
+            ], binaryen.none)),
+
+            // Working variables a..h
+            mod.local.set(L.a, mod.local.get(L.h0, i32)),
+            mod.local.set(L.b, mod.local.get(L.h1, i32)),
+            mod.local.set(L.c, mod.local.get(L.h2, i32)),
+            mod.local.set(L.d, mod.local.get(L.h3, i32)),
+            mod.local.set(L.e, mod.local.get(L.h4, i32)),
+            mod.local.set(L.f, mod.local.get(L.h5, i32)),
+            mod.local.set(L.g, mod.local.get(L.h6, i32)),
+            mod.local.set(L.h, mod.local.get(L.h7, i32)),
+
+            // 64 compression rounds
+            mod.local.set(L.t, mod.i32.const(0)),
+            mod.loop(`${prefix}_rnd`, mod.block(null, [
+                mod.local.set(L.wAddr, mod.i32.add(mod.local.get(L.scratchPtr, i32), mod.i32.shl(mod.local.get(L.t, i32), mod.i32.const(2)))),
+                mod.local.set(L.s1, mod.i32.xor(mod.i32.xor(rotr(L.e, 6), rotr(L.e, 11)), rotr(L.e, 25))),
+                mod.local.set(
+                    L.x, // ch = (e & f) ^ (~e & g)
+                    mod.i32.xor(
+                        mod.i32.and(mod.local.get(L.e, i32), mod.local.get(L.f, i32)),
+                        mod.i32.and(mod.i32.xor(mod.local.get(L.e, i32), mod.i32.const(-1)), mod.local.get(L.g, i32)),
+                    ),
+                ),
+                mod.local.set(
+                    L.temp1,
+                    mod.i32.add(
+                        mod.i32.add(
+                            mod.i32.add(mod.local.get(L.h, i32), mod.local.get(L.s1, i32)),
+                            mod.local.get(L.x, i32),
+                        ),
+                        mod.i32.add(
+                            mod.i32.load(0, 0, mod.local.get(L.wAddr, i32)),   // K[t]
+                            mod.i32.load(256, 0, mod.local.get(L.wAddr, i32)), // W[t]
+                        ),
+                    ),
+                ),
+                mod.local.set(L.s0, mod.i32.xor(mod.i32.xor(rotr(L.a, 2), rotr(L.a, 13)), rotr(L.a, 22))),
+                mod.local.set(
+                    L.y, // maj = (a & b) ^ (a & c) ^ (b & c)
+                    mod.i32.xor(
+                        mod.i32.xor(
+                            mod.i32.and(mod.local.get(L.a, i32), mod.local.get(L.b, i32)),
+                            mod.i32.and(mod.local.get(L.a, i32), mod.local.get(L.c, i32)),
+                        ),
+                        mod.i32.and(mod.local.get(L.b, i32), mod.local.get(L.c, i32)),
+                    ),
+                ),
+                mod.local.set(L.temp2, mod.i32.add(mod.local.get(L.s0, i32), mod.local.get(L.y, i32))),
+                mod.local.set(L.h, mod.local.get(L.g, i32)),
+                mod.local.set(L.g, mod.local.get(L.f, i32)),
+                mod.local.set(L.f, mod.local.get(L.e, i32)),
+                mod.local.set(L.e, mod.i32.add(mod.local.get(L.d, i32), mod.local.get(L.temp1, i32))),
+                mod.local.set(L.d, mod.local.get(L.c, i32)),
+                mod.local.set(L.c, mod.local.get(L.b, i32)),
+                mod.local.set(L.b, mod.local.get(L.a, i32)),
+                mod.local.set(L.a, mod.i32.add(mod.local.get(L.temp1, i32), mod.local.get(L.temp2, i32))),
+                mod.local.set(L.t, mod.i32.add(mod.local.get(L.t, i32), mod.i32.const(1))),
+                mod.br(`${prefix}_rnd`, mod.i32.lt_s(mod.local.get(L.t, i32), mod.i32.const(64))),
+            ], binaryen.none)),
+
+            mod.local.set(L.h0, mod.i32.add(mod.local.get(L.h0, i32), mod.local.get(L.a, i32))),
+            mod.local.set(L.h1, mod.i32.add(mod.local.get(L.h1, i32), mod.local.get(L.b, i32))),
+            mod.local.set(L.h2, mod.i32.add(mod.local.get(L.h2, i32), mod.local.get(L.c, i32))),
+            mod.local.set(L.h3, mod.i32.add(mod.local.get(L.h3, i32), mod.local.get(L.d, i32))),
+            mod.local.set(L.h4, mod.i32.add(mod.local.get(L.h4, i32), mod.local.get(L.e, i32))),
+            mod.local.set(L.h5, mod.i32.add(mod.local.get(L.h5, i32), mod.local.get(L.f, i32))),
+            mod.local.set(L.h6, mod.i32.add(mod.local.get(L.h6, i32), mod.local.get(L.g, i32))),
+            mod.local.set(L.h7, mod.i32.add(mod.local.get(L.h7, i32), mod.local.get(L.h, i32))),
+
+            mod.local.set(L.blkOff, mod.i32.add(mod.local.get(L.blkOff, i32), mod.i32.const(64))),
+            mod.br(`${prefix}_blk`, mod.i32.lt_s(mod.local.get(L.blkOff, i32), mod.local.get(L.paddedLen, i32))),
+        ], binaryen.none)),
+
+        // Write 32 raw digest bytes in big-endian order
+        storeBe32(mod.local.get(L.outPtr, i32), 0, L.h0),
+        storeBe32(mod.local.get(L.outPtr, i32), 4, L.h1),
+        storeBe32(mod.local.get(L.outPtr, i32), 8, L.h2),
+        storeBe32(mod.local.get(L.outPtr, i32), 12, L.h3),
+        storeBe32(mod.local.get(L.outPtr, i32), 16, L.h4),
+        storeBe32(mod.local.get(L.outPtr, i32), 20, L.h5),
+        storeBe32(mod.local.get(L.outPtr, i32), 24, L.h6),
+        storeBe32(mod.local.get(L.outPtr, i32), 28, L.h7),
+    ], binaryen.none);
+}
+
+interface Md5Locals {
+    msgPtr: number;
+    msgLen: number;
+    outPtr: number;
+    scratchPtr: number; // 320 bytes: T[0..63] at +0..255, S[0..63] at +256..319
+    padBuf: number;
+    paddedLen: number;
+    blkOff: number;
+    t: number;
+    fVal: number;
+    gIdx: number;
+    shift: number;
+    rot: number;
+    a0: number;
+    b0: number;
+    c0: number;
+    d0: number;
+    a: number;
+    b: number;
+    c: number;
+    d: number;
+}
+
+/**
+ * Emit inline RFC 1321 MD5 over raw byte slice `(L.msgPtr, L.msgLen)`
+ * writing 16 raw digest bytes to `L.outPtr`. Assumes `L.scratchPtr` already
+ * holds `MD5_T[0..63]` at `+0..255` and `MD5_S[0..63]` at `+256..319`.
+ */
+function emitMd5Raw(mod: binaryen.Module, L: Md5Locals, prefix: string): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    const storeLe32 = (baseExpr: binaryen.ExpressionRef, offset: number, valLocal: number): binaryen.ExpressionRef =>
+        mod.block(null, [
+            mod.i32.store8(offset, 0, baseExpr, mod.i32.and(mod.local.get(valLocal, i32), mod.i32.const(255))),
+            mod.i32.store8(offset + 1, 0, baseExpr, mod.i32.and(mod.i32.shr_u(mod.local.get(valLocal, i32), mod.i32.const(8)), mod.i32.const(255))),
+            mod.i32.store8(offset + 2, 0, baseExpr, mod.i32.and(mod.i32.shr_u(mod.local.get(valLocal, i32), mod.i32.const(16)), mod.i32.const(255))),
+            mod.i32.store8(offset + 3, 0, baseExpr, mod.i32.and(mod.i32.shr_u(mod.local.get(valLocal, i32), mod.i32.const(24)), mod.i32.const(255))),
+        ], binaryen.none);
+
+    return mod.block(null, [
+        mod.local.set(L.paddedLen, mod.i32.and(mod.i32.add(mod.local.get(L.msgLen, i32), mod.i32.const(72)), mod.i32.const(-64))),
+        mod.local.set(L.padBuf, mod.call("__alloc", [mod.local.get(L.paddedLen, i32)], i32)),
+        mod.if(
+            mod.i32.gt_s(mod.local.get(L.msgLen, i32), mod.i32.const(0)),
+            mod.mem.copy(mod.local.get(L.padBuf, i32), mod.local.get(L.msgPtr, i32), mod.local.get(L.msgLen, i32)),
+        ),
+        mod.local.set(L.t, mod.local.get(L.msgLen, i32)),
+        mod.loop(`${prefix}_zero`, mod.block(null, [
+            mod.i32.store8(0, 0, mod.i32.add(mod.local.get(L.padBuf, i32), mod.local.get(L.t, i32)), mod.i32.const(0)),
+            mod.local.set(L.t, mod.i32.add(mod.local.get(L.t, i32), mod.i32.const(1))),
+            mod.br(`${prefix}_zero`, mod.i32.lt_s(mod.local.get(L.t, i32), mod.local.get(L.paddedLen, i32))),
+        ], binaryen.none)),
+        mod.i32.store8(0, 0, mod.i32.add(mod.local.get(L.padBuf, i32), mod.local.get(L.msgLen, i32)), mod.i32.const(0x80)),
+        // 64-bit little-endian bit length at paddedLen - 8
+        mod.local.set(L.fVal, mod.i32.shl(mod.local.get(L.msgLen, i32), mod.i32.const(3))),
+        mod.local.set(L.gIdx, mod.i32.shr_u(mod.local.get(L.msgLen, i32), mod.i32.const(29))),
+        mod.i32.store(0, 0, mod.i32.sub(mod.i32.add(mod.local.get(L.padBuf, i32), mod.local.get(L.paddedLen, i32)), mod.i32.const(8)), mod.local.get(L.fVal, i32)),
+        mod.i32.store(4, 0, mod.i32.sub(mod.i32.add(mod.local.get(L.padBuf, i32), mod.local.get(L.paddedLen, i32)), mod.i32.const(8)), mod.local.get(L.gIdx, i32)),
+
+        // Initial MD5 state A, B, C, D
+        mod.local.set(L.a0, mod.i32.const(0x67452301 | 0)),
+        mod.local.set(L.b0, mod.i32.const(0xefcdab89 | 0)),
+        mod.local.set(L.c0, mod.i32.const(0x98badcfe | 0)),
+        mod.local.set(L.d0, mod.i32.const(0x10325476 | 0)),
+
+        mod.local.set(L.blkOff, mod.i32.const(0)),
+        mod.loop(`${prefix}_blk`, mod.block(null, [
+            mod.local.set(L.a, mod.local.get(L.a0, i32)),
+            mod.local.set(L.b, mod.local.get(L.b0, i32)),
+            mod.local.set(L.c, mod.local.get(L.c0, i32)),
+            mod.local.set(L.d, mod.local.get(L.d0, i32)),
+            mod.local.set(L.t, mod.i32.const(0)),
+            mod.loop(`${prefix}_rnd`, mod.block(null, [
+                mod.if(
+                    mod.i32.lt_s(mod.local.get(L.t, i32), mod.i32.const(16)),
+                    mod.block(null, [
+                        mod.local.set(
+                            L.fVal,
+                            mod.i32.or(
+                                mod.i32.and(mod.local.get(L.b, i32), mod.local.get(L.c, i32)),
+                                mod.i32.and(mod.i32.xor(mod.local.get(L.b, i32), mod.i32.const(-1)), mod.local.get(L.d, i32)),
+                            ),
+                        ),
+                        mod.local.set(L.gIdx, mod.local.get(L.t, i32)),
+                    ], binaryen.none),
+                    mod.if(
+                        mod.i32.lt_s(mod.local.get(L.t, i32), mod.i32.const(32)),
+                        mod.block(null, [
+                            mod.local.set(
+                                L.fVal,
+                                mod.i32.or(
+                                    mod.i32.and(mod.local.get(L.d, i32), mod.local.get(L.b, i32)),
+                                    mod.i32.and(mod.i32.xor(mod.local.get(L.d, i32), mod.i32.const(-1)), mod.local.get(L.c, i32)),
+                                ),
+                            ),
+                            mod.local.set(
+                                L.gIdx,
+                                mod.i32.and(
+                                    mod.i32.add(mod.i32.mul(mod.local.get(L.t, i32), mod.i32.const(5)), mod.i32.const(1)),
+                                    mod.i32.const(15),
+                                ),
+                            ),
+                        ], binaryen.none),
+                        mod.if(
+                            mod.i32.lt_s(mod.local.get(L.t, i32), mod.i32.const(48)),
+                            mod.block(null, [
+                                mod.local.set(
+                                    L.fVal,
+                                    mod.i32.xor(mod.i32.xor(mod.local.get(L.b, i32), mod.local.get(L.c, i32)), mod.local.get(L.d, i32)),
+                                ),
+                                mod.local.set(
+                                    L.gIdx,
+                                    mod.i32.and(
+                                        mod.i32.add(mod.i32.mul(mod.local.get(L.t, i32), mod.i32.const(3)), mod.i32.const(5)),
+                                        mod.i32.const(15),
+                                    ),
+                                ),
+                            ], binaryen.none),
+                            mod.block(null, [
+                                mod.local.set(
+                                    L.fVal,
+                                    mod.i32.xor(
+                                        mod.local.get(L.c, i32),
+                                        mod.i32.or(mod.local.get(L.b, i32), mod.i32.xor(mod.local.get(L.d, i32), mod.i32.const(-1))),
+                                    ),
+                                ),
+                                mod.local.set(L.gIdx, mod.i32.and(mod.i32.mul(mod.local.get(L.t, i32), mod.i32.const(7)), mod.i32.const(15))),
+                            ], binaryen.none),
+                        ),
+                    ),
+                ),
+                mod.local.set(
+                    L.fVal,
+                    mod.i32.add(
+                        mod.i32.add(mod.local.get(L.fVal, i32), mod.local.get(L.a, i32)),
+                        mod.i32.add(
+                            mod.i32.load(0, 0, mod.i32.add(mod.local.get(L.scratchPtr, i32), mod.i32.shl(mod.local.get(L.t, i32), mod.i32.const(2)))),
+                            mod.i32.load(
+                                0, 0,
+                                mod.i32.add(
+                                    mod.i32.add(mod.local.get(L.padBuf, i32), mod.local.get(L.blkOff, i32)),
+                                    mod.i32.shl(mod.local.get(L.gIdx, i32), mod.i32.const(2)),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+                mod.local.set(L.shift, mod.i32.load8_u(256, 0, mod.i32.add(mod.local.get(L.scratchPtr, i32), mod.local.get(L.t, i32)))),
+                mod.local.set(
+                    L.rot,
+                    mod.i32.or(
+                        mod.i32.shl(mod.local.get(L.fVal, i32), mod.local.get(L.shift, i32)),
+                        mod.i32.shr_u(mod.local.get(L.fVal, i32), mod.i32.sub(mod.i32.const(32), mod.local.get(L.shift, i32))),
+                    ),
+                ),
+                mod.local.set(L.a, mod.local.get(L.d, i32)),
+                mod.local.set(L.d, mod.local.get(L.c, i32)),
+                mod.local.set(L.c, mod.local.get(L.b, i32)),
+                mod.local.set(L.b, mod.i32.add(mod.local.get(L.b, i32), mod.local.get(L.rot, i32))),
+                mod.local.set(L.t, mod.i32.add(mod.local.get(L.t, i32), mod.i32.const(1))),
+                mod.br(`${prefix}_rnd`, mod.i32.lt_s(mod.local.get(L.t, i32), mod.i32.const(64))),
+            ], binaryen.none)),
+
+            mod.local.set(L.a0, mod.i32.add(mod.local.get(L.a0, i32), mod.local.get(L.a, i32))),
+            mod.local.set(L.b0, mod.i32.add(mod.local.get(L.b0, i32), mod.local.get(L.b, i32))),
+            mod.local.set(L.c0, mod.i32.add(mod.local.get(L.c0, i32), mod.local.get(L.c, i32))),
+            mod.local.set(L.d0, mod.i32.add(mod.local.get(L.d0, i32), mod.local.get(L.d, i32))),
+
+            mod.local.set(L.blkOff, mod.i32.add(mod.local.get(L.blkOff, i32), mod.i32.const(64))),
+            mod.br(`${prefix}_blk`, mod.i32.lt_s(mod.local.get(L.blkOff, i32), mod.local.get(L.paddedLen, i32))),
+        ], binaryen.none)),
+
+        // Write 16 raw digest bytes in little-endian order
+        storeLe32(mod.local.get(L.outPtr, i32), 0, L.a0),
+        storeLe32(mod.local.get(L.outPtr, i32), 4, L.b0),
+        storeLe32(mod.local.get(L.outPtr, i32), 8, L.c0),
+        storeLe32(mod.local.get(L.outPtr, i32), 12, L.d0),
+    ], binaryen.none);
+}
+
+/**
+ * sha256(s: i32) -> i32 (String)
+ * Pure-WASM FIPS 180-4 SHA-256 over the string's UTF-8 bytes, returning
+ * a 64-character lowercase hex string with zero host imports.
+ */
+export function generateSha256(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const sPtr = 0;
+    const locals: binaryen.Type[] = [];
+    const alloc = (t: binaryen.Type): number => 1 + (locals.push(t) - 1);
+
+    const L: Sha256Locals = {
+        msgPtr: alloc(i32),
+        msgLen: alloc(i32),
+        outPtr: alloc(i32),
+        scratchPtr: alloc(i32),
+        padBuf: alloc(i32),
+        paddedLen: alloc(i32),
+        blkOff: alloc(i32),
+        t: alloc(i32),
+        wAddr: alloc(i32),
+        x: alloc(i32),
+        y: alloc(i32),
+        s0: alloc(i32),
+        s1: alloc(i32),
+        temp1: alloc(i32),
+        temp2: alloc(i32),
+        h0: alloc(i32),
+        h1: alloc(i32),
+        h2: alloc(i32),
+        h3: alloc(i32),
+        h4: alloc(i32),
+        h5: alloc(i32),
+        h6: alloc(i32),
+        h7: alloc(i32),
+        a: alloc(i32),
+        b: alloc(i32),
+        c: alloc(i32),
+        d: alloc(i32),
+        e: alloc(i32),
+        f: alloc(i32),
+        g: alloc(i32),
+        h: alloc(i32),
+    };
+    const resPtr = alloc(i32);
+
+    const body = mod.block(null, [
+        mod.local.set(L.msgPtr, mod.i32.add(mod.local.get(sPtr, i32), mod.i32.const(4))),
+        mod.local.set(L.msgLen, mod.i32.load(0, 0, mod.local.get(sPtr, i32))),
+        mod.local.set(L.scratchPtr, mod.call("__alloc", [mod.i32.const(544)], i32)), // 512B scratch + 32B raw digest
+        mod.local.set(L.outPtr, mod.i32.add(mod.local.get(L.scratchPtr, i32), mod.i32.const(512))),
+        emitInitSha256Table(mod, L.scratchPtr),
+        emitSha256Raw(mod, L, "__sha256"),
+        emitHexEncodeLower(mod, L.outPtr, mod.i32.const(32), resPtr, L.t, L.x, L.y, "__sha256"),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction(
+        "sha256",
+        binaryen.createType([i32]),
+        i32,
+        locals,
+        body,
+    );
+}
+
+/**
+ * md5(s: i32) -> i32 (String)
+ * Pure-WASM RFC 1321 MD5 over the string's UTF-8 bytes, returning
+ * a 32-character lowercase hex string with zero host imports.
+ */
+export function generateMd5(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const sPtr = 0;
+    const locals: binaryen.Type[] = [];
+    const alloc = (t: binaryen.Type): number => 1 + (locals.push(t) - 1);
+
+    const L: Md5Locals = {
+        msgPtr: alloc(i32),
+        msgLen: alloc(i32),
+        outPtr: alloc(i32),
+        scratchPtr: alloc(i32),
+        padBuf: alloc(i32),
+        paddedLen: alloc(i32),
+        blkOff: alloc(i32),
+        t: alloc(i32),
+        fVal: alloc(i32),
+        gIdx: alloc(i32),
+        shift: alloc(i32),
+        rot: alloc(i32),
+        a0: alloc(i32),
+        b0: alloc(i32),
+        c0: alloc(i32),
+        d0: alloc(i32),
+        a: alloc(i32),
+        b: alloc(i32),
+        c: alloc(i32),
+        d: alloc(i32),
+    };
+    const resPtr = alloc(i32);
+
+    const body = mod.block(null, [
+        mod.local.set(L.msgPtr, mod.i32.add(mod.local.get(sPtr, i32), mod.i32.const(4))),
+        mod.local.set(L.msgLen, mod.i32.load(0, 0, mod.local.get(sPtr, i32))),
+        mod.local.set(L.scratchPtr, mod.call("__alloc", [mod.i32.const(336)], i32)), // 320B tables + 16B raw digest
+        mod.local.set(L.outPtr, mod.i32.add(mod.local.get(L.scratchPtr, i32), mod.i32.const(320))),
+        emitInitMd5Table(mod, L.scratchPtr),
+        emitMd5Raw(mod, L, "__md5"),
+        emitHexEncodeLower(mod, L.outPtr, mod.i32.const(16), resPtr, L.t, L.fVal, L.gIdx, "__md5"),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction(
+        "md5",
+        binaryen.createType([i32]),
+        i32,
+        locals,
+        body,
+    );
+}
+
+/**
+ * hmac(algo: i32, key: i32, data: i32) -> i32 (String)
+ * Pure-WASM RFC 2104 HMAC supporting SHA-256 ('sha256' / 'SHA256' / 'sha-256')
+ * and MD5 ('md5' / 'MD5'), returning lowercase hex or '' for unsupported algorithms.
+ * Handles keys > 64 bytes via RFC 2104 key pre-hashing, with zero host imports.
+ */
+export function generateHmac(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const algoPtr = 0, keyPtr = 1, dataPtr = 2;
+    const locals: binaryen.Type[] = [];
+    const alloc = (t: binaryen.Type): number => 3 + (locals.push(t) - 1);
+
+    const algoLen = alloc(i32);
+    const algoId = alloc(i32); // 0 = invalid, 1 = sha256, 2 = md5
+    const digestLen = alloc(i32);
+    const keyLen = alloc(i32);
+    const dataLen = alloc(i32);
+    const hmacState = alloc(i32); // +0: kBlock(64), +64: innerDigest(32), +96: outerDigest(32), +128: outerMsg(96)
+    const innerMsg = alloc(i32);
+    const step = alloc(i32);
+    const resPtr = alloc(i32);
+
+    // Shared hash locals (SHA-256 uses all; MD5 reuses a subset cleanly)
+    const msgPtr = alloc(i32);
+    const msgLen = alloc(i32);
+    const outPtr = alloc(i32);
+    const scratchPtr = alloc(i32); // 512 bytes
+    const padBuf = alloc(i32);
+    const paddedLen = alloc(i32);
+    const blkOff = alloc(i32);
+    const t = alloc(i32);
+    const wAddr = alloc(i32);
+    const x = alloc(i32);
+    const y = alloc(i32);
+    const s0 = alloc(i32);
+    const s1 = alloc(i32);
+    const temp1 = alloc(i32);
+    const temp2 = alloc(i32);
+    const h0 = alloc(i32);
+    const h1 = alloc(i32);
+    const h2 = alloc(i32);
+    const h3 = alloc(i32);
+    const h4 = alloc(i32);
+    const h5 = alloc(i32);
+    const h6 = alloc(i32);
+    const h7 = alloc(i32);
+    const a = alloc(i32);
+    const b = alloc(i32);
+    const c = alloc(i32);
+    const d = alloc(i32);
+    const e = alloc(i32);
+    const f = alloc(i32);
+    const g = alloc(i32);
+    const h = alloc(i32);
+
+    const shaLocals: Sha256Locals = {
+        msgPtr, msgLen, outPtr, scratchPtr, padBuf, paddedLen, blkOff,
+        t, wAddr, x, y, s0, s1, temp1, temp2,
+        h0, h1, h2, h3, h4, h5, h6, h7,
+        a, b, c, d, e, f, g, h,
+    };
+    const md5Locals: Md5Locals = {
+        msgPtr, msgLen, outPtr, scratchPtr, padBuf, paddedLen, blkOff,
+        t, fVal: x, gIdx: y, shift: s0, rot: s1,
+        a0: h0, b0: h1, c0: h2, d0: h3,
+        a, b, c, d,
+    };
+
+    const algoLowerByte = (idx: number): binaryen.ExpressionRef => {
+        const raw = mod.i32.load8_u(4 + idx, 0, mod.local.get(algoPtr, i32));
+        return mod.i32.or(raw, mod.i32.const(0x20));
+    };
+
+    const eqAlgoAscii = (expectedLower: string): binaryen.ExpressionRef => {
+        let cmpChain: binaryen.ExpressionRef = mod.i32.const(1);
+        for (let k = 0; k < expectedLower.length; k++) {
+            const code = expectedLower.charCodeAt(k);
+            // Digits & '-' must match exact byte (no 0x20 OR); letters a-z match via (raw | 0x20)
+            const cmp = (code >= 97 && code <= 122)
+                ? mod.i32.eq(algoLowerByte(k), mod.i32.const(code))
+                : mod.i32.eq(mod.i32.load8_u(4 + k, 0, mod.local.get(algoPtr, i32)), mod.i32.const(code));
+            cmpChain = k === 0 ? cmp : mod.i32.and(cmpChain, cmp);
+        }
+        return mod.if(
+            mod.i32.eq(mod.local.get(algoLen, i32), mod.i32.const(expectedLower.length)),
+            cmpChain,
+            mod.i32.const(0),
+        );
+    };
+
+    const emitBuildInnerMsg = (): binaryen.ExpressionRef =>
+        mod.block(null, [
+            mod.local.set(t, mod.i32.const(0)),
+            mod.loop("__hmac_ipad", mod.block(null, [
+                mod.i32.store8(
+                    0, 0,
+                    mod.i32.add(mod.local.get(innerMsg, i32), mod.local.get(t, i32)),
+                    mod.i32.xor(
+                        mod.i32.load8_u(0, 0, mod.i32.add(mod.local.get(hmacState, i32), mod.local.get(t, i32))),
+                        mod.i32.const(0x36),
+                    ),
+                ),
+                mod.local.set(t, mod.i32.add(mod.local.get(t, i32), mod.i32.const(1))),
+                mod.br("__hmac_ipad", mod.i32.lt_s(mod.local.get(t, i32), mod.i32.const(64))),
+            ], binaryen.none)),
+            mod.if(
+                mod.i32.gt_s(mod.local.get(dataLen, i32), mod.i32.const(0)),
+                mod.mem.copy(
+                    mod.i32.add(mod.local.get(innerMsg, i32), mod.i32.const(64)),
+                    mod.i32.add(mod.local.get(dataPtr, i32), mod.i32.const(4)),
+                    mod.local.get(dataLen, i32),
+                ),
+            ),
+            mod.local.set(msgPtr, mod.local.get(innerMsg, i32)),
+            mod.local.set(msgLen, mod.i32.add(mod.i32.const(64), mod.local.get(dataLen, i32))),
+            mod.local.set(outPtr, mod.i32.add(mod.local.get(hmacState, i32), mod.i32.const(64))), // innerDigest
+        ], binaryen.none);
+
+    const body = mod.block(null, [
+        mod.local.set(algoLen, mod.i32.load(0, 0, mod.local.get(algoPtr, i32))),
+        mod.local.set(algoId, mod.i32.const(0)),
+        mod.if(
+            mod.i32.or(eqAlgoAscii("sha256"), eqAlgoAscii("sha-256")),
+            mod.block(null, [
+                mod.local.set(algoId, mod.i32.const(1)),
+                mod.local.set(digestLen, mod.i32.const(32)),
+            ], binaryen.none),
+            mod.if(
+                eqAlgoAscii("md5"),
+                mod.block(null, [
+                    mod.local.set(algoId, mod.i32.const(2)),
+                    mod.local.set(digestLen, mod.i32.const(16)),
+                ], binaryen.none),
+            ),
+        ),
+        mod.if(
+            mod.i32.eqz(mod.local.get(algoId, i32)),
+            // Unsupported algorithm -> return empty string ""
+            mod.block(null, [
+                mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(4)], i32)),
+                mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(0)),
+            ], binaryen.none),
+            mod.block(null, [
+                mod.local.set(keyLen, mod.i32.load(0, 0, mod.local.get(keyPtr, i32))),
+                mod.local.set(dataLen, mod.i32.load(0, 0, mod.local.get(dataPtr, i32))),
+                mod.local.set(hmacState, mod.call("__alloc", [mod.i32.const(224)], i32)),
+                mod.local.set(scratchPtr, mod.call("__alloc", [mod.i32.const(512)], i32)),
+                mod.local.set(innerMsg, mod.call("__alloc", [mod.i32.add(mod.i32.const(64), mod.local.get(dataLen, i32))], i32)),
+
+                // Initialize chosen hash tables once
+                mod.if(
+                    mod.i32.eq(mod.local.get(algoId, i32), mod.i32.const(1)),
+                    emitInitSha256Table(mod, scratchPtr),
+                    emitInitMd5Table(mod, scratchPtr),
+                ),
+
+                // Zero kBlock[0..63]
+                mod.local.set(t, mod.i32.const(0)),
+                mod.loop("__hmac_zk", mod.block(null, [
+                    mod.i32.store(0, 0, mod.i32.add(mod.local.get(hmacState, i32), mod.local.get(t, i32)), mod.i32.const(0)),
+                    mod.local.set(t, mod.i32.add(mod.local.get(t, i32), mod.i32.const(4))),
+                    mod.br("__hmac_zk", mod.i32.lt_s(mod.local.get(t, i32), mod.i32.const(64))),
+                ], binaryen.none)),
+
+                // Step setup: keyLen > 64 starts at step 0 (pre-hash key into kBlock); otherwise copy key and start at step 1
+                mod.if(
+                    mod.i32.gt_s(mod.local.get(keyLen, i32), mod.i32.const(64)),
+                    mod.block(null, [
+                        mod.local.set(msgPtr, mod.i32.add(mod.local.get(keyPtr, i32), mod.i32.const(4))),
+                        mod.local.set(msgLen, mod.local.get(keyLen, i32)),
+                        mod.local.set(outPtr, mod.local.get(hmacState, i32)), // kBlock
+                        mod.local.set(step, mod.i32.const(0)),
+                    ], binaryen.none),
+                    mod.block(null, [
+                        mod.if(
+                            mod.i32.gt_s(mod.local.get(keyLen, i32), mod.i32.const(0)),
+                            mod.mem.copy(
+                                mod.local.get(hmacState, i32),
+                                mod.i32.add(mod.local.get(keyPtr, i32), mod.i32.const(4)),
+                                mod.local.get(keyLen, i32),
+                            ),
+                        ),
+                        emitBuildInnerMsg(),
+                        mod.local.set(step, mod.i32.const(1)),
+                    ], binaryen.none),
+                ),
+
+                // Unified 3-step RFC 2104 state machine: 0=prehash key, 1=inner hash, 2=outer hash
+                mod.block("__hmac_done", [
+                    mod.loop("__hmac_step", mod.block(null, [
+                        mod.if(
+                            mod.i32.eq(mod.local.get(algoId, i32), mod.i32.const(1)),
+                            emitSha256Raw(mod, shaLocals, "__hmac_sha"),
+                            emitMd5Raw(mod, md5Locals, "__hmac_md5"),
+                        ),
+                        mod.if(
+                            mod.i32.eq(mod.local.get(step, i32), mod.i32.const(0)),
+                            mod.block(null, [
+                                emitBuildInnerMsg(),
+                                mod.local.set(step, mod.i32.const(1)),
+                                mod.br("__hmac_step"),
+                            ], binaryen.none),
+                        ),
+                        mod.if(
+                            mod.i32.eq(mod.local.get(step, i32), mod.i32.const(1)),
+                            mod.block(null, [
+                                // Build outerMsg at hmacState + 128: (kBlock ^ 0x5C) || innerDigest
+                                mod.local.set(t, mod.i32.const(0)),
+                                mod.loop("__hmac_opad", mod.block(null, [
+                                    mod.i32.store8(
+                                        128, 0,
+                                        mod.i32.add(mod.local.get(hmacState, i32), mod.local.get(t, i32)),
+                                        mod.i32.xor(
+                                            mod.i32.load8_u(0, 0, mod.i32.add(mod.local.get(hmacState, i32), mod.local.get(t, i32))),
+                                            mod.i32.const(0x5C),
+                                        ),
+                                    ),
+                                    mod.local.set(t, mod.i32.add(mod.local.get(t, i32), mod.i32.const(1))),
+                                    mod.br("__hmac_opad", mod.i32.lt_s(mod.local.get(t, i32), mod.i32.const(64))),
+                                ], binaryen.none)),
+                                mod.mem.copy(
+                                    mod.i32.add(mod.local.get(hmacState, i32), mod.i32.const(192)), // 128 + 64
+                                    mod.i32.add(mod.local.get(hmacState, i32), mod.i32.const(64)),  // innerDigest
+                                    mod.local.get(digestLen, i32),
+                                ),
+                                mod.local.set(msgPtr, mod.i32.add(mod.local.get(hmacState, i32), mod.i32.const(128))),
+                                mod.local.set(msgLen, mod.i32.add(mod.i32.const(64), mod.local.get(digestLen, i32))),
+                                mod.local.set(outPtr, mod.i32.add(mod.local.get(hmacState, i32), mod.i32.const(96))), // outerDigest
+                                mod.local.set(step, mod.i32.const(2)),
+                                mod.br("__hmac_step"),
+                            ], binaryen.none),
+                        ),
+                        mod.br("__hmac_done"),
+                    ], binaryen.none)),
+                ], binaryen.none),
+
+                // Hex-encode outerDigest (at hmacState + 96)
+                mod.local.set(outPtr, mod.i32.add(mod.local.get(hmacState, i32), mod.i32.const(96))),
+                emitHexEncodeLower(mod, outPtr, mod.local.get(digestLen, i32), resPtr, t, x, y, "__hmac"),
+            ], binaryen.none),
+        ),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction(
+        "hmac",
+        binaryen.createType([i32, i32, i32]),
+        i32,
+        locals,
+        body,
+    );
+}
+
 /**
  * Registry of all WASM-native string runtime builtin generators exported by this module.
  * Useful for wiring into src/builtins/domains/* and Stage 2 extraction.
@@ -6034,6 +7609,8 @@ export const WASM_NATIVE_STRING_GENERATORS: Readonly<Record<string, (mod: binary
     string_replace: generateStringReplace,
     string_compare_locale: generateStringCompareLocale,
     format_currency: generateFormatCurrency,
+    string_split: generateStringSplit,
+    uri_encode: generateUriEncode,
 };
 
 /**
@@ -6137,4 +7714,20 @@ export const WASM_NATIVE_ROUND4_GENERATORS: Readonly<Record<string, (mod: binary
     roundFloat: generateRoundFloat,
     floorFloat: generateFloorFloat,
     ceilFloat: generateCeilFloat,
+};
+
+/**
+ * Combined registry of all Round 5 WASM-native builtin generators (p5-3 & p5-7):
+ * zero-import RFC 3339 / ISO-8601 date/timestamp parsing (`datetime_parse_iso`),
+ * delimiter-based string splitting (`string_split`), RFC 3986 percent-encoding
+ * (`uri_encode`), and pure-WASM cryptographic hashing/MAC (`sha256`, `md5`, `hmac`)
+ * for Stage 2 extraction.
+ */
+export const WASM_NATIVE_ROUND5_GENERATORS: Readonly<Record<string, (mod: binaryen.Module) => void>> = {
+    datetime_parse_iso: generateDatetimeParseIso,
+    string_split: generateStringSplit,
+    uri_encode: generateUriEncode,
+    sha256: generateSha256,
+    md5: generateMd5,
+    hmac: generateHmac,
 };
