@@ -36,6 +36,7 @@ import {
     generateWasmArray64Builtins,
     resolveArrayBuiltinCall,
 } from "./wasm-array64-builtins.js";
+import { generateStringCmp } from "./wasm-runtime-builtins.js";
 import { compileWithSelfHosted } from "./self-hosted-compiler.js";
 import { buildAbiManifest } from "./ts-bridge.js";
 import { lowerModule } from "../ir/lower.js";
@@ -331,9 +332,12 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
             compileFunctionFromIR(irFn, cc, options?.debugMode ? debugFnNamePtrs : undefined);
         }
 
-        // Generate internal WASM runtime helpers (__alloc with memory.grow, __string_eq)
+        // Generate internal WASM runtime helpers (__alloc with memory.grow, __string_eq, optional __string_cmp)
         generateAllocHelper(mod);
         generateStringEqHelper(mod);
+        if (usedBuiltins.has("__string_cmp")) {
+            generateStringCmp(mod);
+        }
 
         // Generate referenced WASM-native builtins (arrays, strings, HOFs, COW helpers)
         generateWasmBuiltins(mod, usedBuiltins);
@@ -835,12 +839,15 @@ function collectUsedWasmBuiltins(
                 break;
             case "ir_binop":
                 if (
-                    expr.op === "+"
-                    && expr.resolvedOperandType.kind === "basic"
+                    expr.resolvedOperandType.kind === "basic"
                     && expr.resolvedOperandType.name === "String"
                 ) {
-                    used.add("string_concat");
-                    used.add("__string_concat_cow");
+                    if (expr.op === "+") {
+                        used.add("string_concat");
+                        used.add("__string_concat_cow");
+                    } else if (expr.op === "<" || expr.op === "<=" || expr.op === ">" || expr.op === ">=") {
+                        used.add("__string_cmp");
+                    }
                 }
                 visit(expr.left);
                 visit(expr.right);

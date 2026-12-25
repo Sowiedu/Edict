@@ -863,6 +863,91 @@ export function generateStringConcat(mod: binaryen.Module): void {
 }
 
 /**
+ * Internal helper: __string_cmp(aPtr: i32, bPtr: i32) -> i32
+ * Compares two length-prefixed UTF-8 strings ([len:i32][bytes...]) lexicographically
+ * in unsigned byte order (which equals Unicode code point order for all UTF-8 strings
+ * and matches JS '<'/'>' for all ASCII/Latin/BMP strings).
+ * Returns -1 if a < b, 0 if a == b, 1 if a > b.
+ * Zero host imports and zero calls to __alloc.
+ *
+ * @param mod - WASM module builder receiving the internal `__string_cmp` function
+ */
+export function generateStringCmp(mod: binaryen.Module): void {
+    // Params: aPtr=0, bPtr=1
+    // Locals: lenA=2, lenB=3, minLen=4, i=5, byteA=6, byteB=7, res=8
+    const aPtr = 0, bPtr = 1;
+    const lenA = 2, lenB = 3, minLen = 4, i = 5, byteA = 6, byteB = 7, res = 8;
+    const i32 = binaryen.i32;
+
+    const cmp = mod.block("__strcmp_done", [
+        // Fast path: identical pointer -> 0
+        mod.if(
+            mod.i32.eq(mod.local.get(aPtr, i32), mod.local.get(bPtr, i32)),
+            mod.block(null, [
+                mod.local.set(res, mod.i32.const(0)),
+                mod.br("__strcmp_done"),
+            ], binaryen.none),
+        ),
+        mod.local.set(lenA, mod.i32.load(0, 0, mod.local.get(aPtr, i32))),
+        mod.local.set(lenB, mod.i32.load(0, 0, mod.local.get(bPtr, i32))),
+        mod.local.set(
+            minLen,
+            mod.if(
+                mod.i32.lt_s(mod.local.get(lenA, i32), mod.local.get(lenB, i32)),
+                mod.local.get(lenA, i32),
+                mod.local.get(lenB, i32),
+            ),
+        ),
+        mod.local.set(i, mod.i32.const(0)),
+        mod.if(
+            mod.i32.gt_s(mod.local.get(minLen, i32), mod.i32.const(0)),
+            mod.loop("__strcmp_loop", mod.block(null, [
+                mod.local.set(byteA, mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(aPtr, i32), mod.local.get(i, i32)))),
+                mod.local.set(byteB, mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(bPtr, i32), mod.local.get(i, i32)))),
+                mod.if(
+                    mod.i32.ne(mod.local.get(byteA, i32), mod.local.get(byteB, i32)),
+                    mod.block(null, [
+                        mod.local.set(
+                            res,
+                            mod.if(
+                                mod.i32.lt_u(mod.local.get(byteA, i32), mod.local.get(byteB, i32)),
+                                mod.i32.const(-1),
+                                mod.i32.const(1),
+                            ),
+                        ),
+                        mod.br("__strcmp_done"),
+                    ], binaryen.none),
+                ),
+                mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
+                mod.br("__strcmp_loop", mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(minLen, i32))),
+            ], binaryen.none)),
+        ),
+        // All prefix bytes matched: compare lengths
+        mod.local.set(
+            res,
+            mod.if(
+                mod.i32.lt_s(mod.local.get(lenA, i32), mod.local.get(lenB, i32)),
+                mod.i32.const(-1),
+                mod.if(
+                    mod.i32.gt_s(mod.local.get(lenA, i32), mod.local.get(lenB, i32)),
+                    mod.i32.const(1),
+                    mod.i32.const(0),
+                ),
+            ),
+        ),
+    ], binaryen.none);
+
+    const body = mod.block(null, [cmp, mod.local.get(res, i32)], i32);
+    mod.addFunction(
+        "__string_cmp",
+        binaryen.createType([i32, i32]),
+        i32,
+        [i32, i32, i32, i32, i32, i32, i32],
+        body,
+    );
+}
+
+/**
  * string_length(sPtr: i32) -> i32
  * Computes exact UTF-16 code-unit length (identical to JS String.prototype.length)
  * using a 4-byte SWAR ASCII fast path with exact UTF-8 fallback.

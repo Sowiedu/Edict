@@ -43,6 +43,7 @@ import {
     generateArraySetCowHelper,
     generateArrayPopCowHelper,
     generateStringConcatCowHelper,
+    generateStringCmp,
     generateSubstring,
     generateIntToString,
     generateStringCharCodeAt,
@@ -963,7 +964,8 @@ const FN_ADD_LAMBDA_CAP = fnDef("add_lambda_cap", [
             let_("cnt", TInt, call("map_get", acc(id("res"), "lamCapCount"), id("lifted"), lit(0))),
             let_("idxKey", TStr, bin("+", bin("+", id("lifted"), lit("#")), call("intToString", id("cnt")))),
             let_("wt", TInt, call("map_get", acc(id("outer"), "wasmTypes"), id("vname"), lit(0x7F))),
-            let_("et", TStr, call("map_get", acc(id("outer"), "edictTypes"), id("vname"), lit("Int"))),
+            let_("etRaw", TStr, call("map_get", acc(id("outer"), "edictTypes"), id("vname"), lit("Int"))),
+            let_("et", TStr, if_(bin("==", id("etRaw"), lit("")), [lit("Int")], [id("etRaw")])),
             updateScan("res", {
                 lamCapCount: call("map_set", acc(id("res"), "lamCapCount"), id("lifted"), bin("+", id("cnt"), lit(1))),
                 lamCapName: call("map_set", call("map_set", acc(id("res"), "lamCapName"), id("idxKey"), id("vname")), id("seenKey"), id("vname")),
@@ -1088,7 +1090,7 @@ const FN_SCOPE_ADD_PARAMS = fnDef("scope_add_params", [["sc", TScopeInfo], ["ps"
         let_("scNext", TScopeInfo, recExpr("ScopeInfo", {
             vars: call("map_set", acc(id("sc"), "vars"), id("pn"), lit(1)),
             wasmTypes: call("map_set", acc(id("sc"), "wasmTypes"), id("pn"), call("type_to_wasm", id("pt"))),
-            edictTypes: call("map_set", acc(id("sc"), "edictTypes"), id("pn"), call("type_to_edict", id("pt"))),
+            edictTypes: call("map_set", acc(id("sc"), "edictTypes"), id("pn"), if_(bin(">=", id("pt"), lit(0)), [call("type_to_edict", id("pt"))], [lit("")])),
         })),
         call("scope_add_params", id("scNext"), id("ps"), bin("+", id("idx"), lit(1)), id("len")),
     ]),
@@ -1112,7 +1114,7 @@ const FN_SCAN_EXPR_LIST = fnDef("scan_expr_list", [
                     recExpr("ScopeInfo", {
                         vars: call("map_set", acc(id("sc"), "vars"), id("ln"), lit(1)),
                         wasmTypes: call("map_set", acc(id("sc"), "wasmTypes"), id("ln"), call("type_to_wasm", id("lt"))),
-                        edictTypes: call("map_set", acc(id("sc"), "edictTypes"), id("ln"), call("type_to_edict", id("lt"))),
+                        edictTypes: call("map_set", acc(id("sc"), "edictTypes"), id("ln"), if_(bin(">=", id("lt"), lit(0)), [call("type_to_edict", id("lt"))], [lit("")])),
                     }),
                 ],
                 [id("sc")],
@@ -1188,7 +1190,7 @@ const FN_MIGHT_BE_STRING = fnDef("might_be_string", [
                 let_("nm", TStr, call("json_field_str", id("expr"), lit("name"))),
                 if_(call("map_has", acc(id("sc"), "edictTypes"), id("nm")), [
                     let_("et", TStr, call("map_get", acc(id("sc"), "edictTypes"), id("nm"), lit(""))),
-                    bin("==", id("et"), lit("String")),
+                    bin("or", bin("==", id("et"), lit("String")), bin("==", id("et"), lit(""))),
                 ], [if_(call("map_has", id("fnRetMap"), id("nm")), [
                     let_("et", TStr, call("map_get", id("fnRetMap"), id("nm"), lit(""))),
                     bin("==", id("et"), lit("String")),
@@ -1203,7 +1205,12 @@ const FN_MIGHT_BE_STRING = fnDef("might_be_string", [
                         bin("==", id("et"), lit("String")),
                     ], [
                         let_("bs", TBuiltinSig, call("builtin_sig", id("bmeta"), id("cn"))),
-                        if_(acc(id("bs"), "found"), [bin("==", acc(id("bs"), "retEdict"), lit("String"))], [lit(true)]),
+                        if_(acc(id("bs"), "found"), [
+                            bin("or",
+                                bin("==", acc(id("bs"), "retEdict"), lit("String")),
+                                bin("or", bin("==", id("cn"), lit("array_get")), bin("==", id("cn"), lit("array_reduce"))),
+                            ),
+                        ], [lit(true)]),
                     ]),
                 ], [lit(true)]),
             )),
@@ -1504,7 +1511,19 @@ const FN_SCAN_EXPR = fnDef("scan_expr", [
                             [call("scan_add_builtin", id("r0"), lit("string_concat"))],
                             [id("r0")],
                         )),
-                        let_("r2", TScanRes, call("scan_expr", id("r1"), id("lhs"), id("caller"), id("sc"))),
+                        let_("isRelOp", TBool, bin("or", bin("==", id("op"), lit("<")), bin("or", bin("==", id("op"), lit("<=")), bin("or", bin("==", id("op"), lit(">")), bin("==", id("op"), lit(">=")))))),
+                        let_("r1b", TScanRes, if_(
+                            bin("and",
+                                id("isRelOp"),
+                                bin("or",
+                                    call("might_be_string", id("lhs"), id("sc"), acc(id("r1"), "bmeta"), acc(id("r1"), "fnRetMap")),
+                                    call("might_be_string", id("rhs"), id("sc"), acc(id("r1"), "bmeta"), acc(id("r1"), "fnRetMap")),
+                                ),
+                            ),
+                            [updateScan("r1", { hofs: call("map_set", acc(id("r1"), "hofs"), lit("__string_cmp"), lit(1)) })],
+                            [id("r1")],
+                        )),
+                        let_("r2", TScanRes, call("scan_expr", id("r1b"), id("lhs"), id("caller"), id("sc"))),
                         call("scan_expr", id("r2"), id("rhs"), id("caller"), id("sc")),
                     ]),
                 )),
@@ -3149,6 +3168,7 @@ const FN_EMIT_ARR_PUSH_COW = buildWasmHelperEmitter("emit_arr_push_cow", generat
 const FN_EMIT_ARR_SET_COW = buildWasmHelperEmitter("emit_arr_set_cow", generateArraySetCowHelper);
 const FN_EMIT_ARR_POP_COW = buildWasmHelperEmitter("emit_arr_pop_cow", generateArrayPopCowHelper);
 const FN_EMIT_STR_CONCAT_COW = buildWasmHelperEmitter("emit_str_concat_cow", generateStringConcatCowHelper);
+const FN_EMIT_STR_CMP = buildWasmHelperEmitter("emit_str_cmp", generateStringCmp, false);
 const FN_EMIT_SUBSTRING = buildWasmHelperEmitter("emit_substring", generateSubstring);
 const FN_EMIT_INT_TO_STR = buildWasmHelperEmitter("emit_int_to_str", generateIntToString);
 const FN_EMIT_STR_CHAR_CODE_AT = buildWasmHelperEmitter("emit_str_char_code_at", generateStringCharCodeAt, false);
@@ -5317,14 +5337,21 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                                         let_("lW", TInt, acc(id("sL"), "lastWasm")),
                                         let_("sR", TFnState, call("compile_expr_exp", id("rNode"), id("ctx"), id("sL"), lit(false), if_(bin("or", id("isFloatBin"), bin("==", id("lW"), lit(0x7C))), [lit("Float")], [lit("")]))),
                                         if_(
-                                            bin("==", acc(id("sL"), "lastEdict"), lit("String")),
-                                            [match_(
-                                                id("op"),
-                                                arm(litPat("+"), updateFnState("sR", { code: call("emit_call_op", acc(id("sR"), "code"), acc(id("ctx"), "strConcatFnIdx")), lastWasm: lit(0x7F), lastEdict: lit("String") })),
-                                                arm(litPat("=="), updateFnState("sR", { code: call("emit_call_op", acc(id("sR"), "code"), acc(id("ctx"), "strEqFnIdx")), lastWasm: lit(0x7F), lastEdict: lit("Bool") })),
-                                                arm(litPat("!="), updateFnState("sR", { code: call("bytes_push", call("emit_call_op", acc(id("sR"), "code"), acc(id("ctx"), "strEqFnIdx")), lit(0x45)), lastWasm: lit(0x7F), lastEdict: lit("Bool") })),
-                                                arm(wildPat(), updateFnState("sR", { code: call("bytes_push", acc(id("sR"), "code"), lit(0x46)), lastWasm: lit(0x7F), lastEdict: lit("Bool") })),
-                                            )],
+                                            bin("or", bin("==", acc(id("sL"), "lastEdict"), lit("String")), bin("==", acc(id("sR"), "lastEdict"), lit("String"))),
+                                            [
+                                                let_("strCmpIdx", TInt, call("map_get", acc(id("ctx"), "fnIdx"), lit("__string_cmp"), lit(0))),
+                                                match_(
+                                                    id("op"),
+                                                    arm(litPat("+"), updateFnState("sR", { code: call("emit_call_op", acc(id("sR"), "code"), acc(id("ctx"), "strConcatFnIdx")), lastWasm: lit(0x7F), lastEdict: lit("String") })),
+                                                    arm(litPat("=="), updateFnState("sR", { code: call("emit_call_op", acc(id("sR"), "code"), acc(id("ctx"), "strEqFnIdx")), lastWasm: lit(0x7F), lastEdict: lit("Bool") })),
+                                                    arm(litPat("!="), updateFnState("sR", { code: call("bytes_push", call("emit_call_op", acc(id("sR"), "code"), acc(id("ctx"), "strEqFnIdx")), lit(0x45)), lastWasm: lit(0x7F), lastEdict: lit("Bool") })),
+                                                    arm(litPat("<"), updateFnState("sR", { code: call("bytes_push", call("emit_i32_const", call("emit_call_op", acc(id("sR"), "code"), id("strCmpIdx")), lit(0)), lit(0x48)), lastWasm: lit(0x7F), lastEdict: lit("Bool") })),
+                                                    arm(litPat(">"), updateFnState("sR", { code: call("bytes_push", call("emit_i32_const", call("emit_call_op", acc(id("sR"), "code"), id("strCmpIdx")), lit(0)), lit(0x4A)), lastWasm: lit(0x7F), lastEdict: lit("Bool") })),
+                                                    arm(litPat("<="), updateFnState("sR", { code: call("bytes_push", call("emit_i32_const", call("emit_call_op", acc(id("sR"), "code"), id("strCmpIdx")), lit(0)), lit(0x4C)), lastWasm: lit(0x7F), lastEdict: lit("Bool") })),
+                                                    arm(litPat(">="), updateFnState("sR", { code: call("bytes_push", call("emit_i32_const", call("emit_call_op", acc(id("sR"), "code"), id("strCmpIdx")), lit(0)), lit(0x4E)), lastWasm: lit(0x7F), lastEdict: lit("Bool") })),
+                                                    arm(wildPat(), updateFnState("sR", { code: call("bytes_push", acc(id("sR"), "code"), lit(0x46)), lastWasm: lit(0x7F), lastEdict: lit("Bool") })),
+                                                ),
+                                            ],
                                             [if_(
                                                 bin("==", id("lW"), lit(0x7C)),
                                                 [match_(
@@ -5892,7 +5919,8 @@ const FN_ADD_HOF_FN_TYPES = fnDef("add_hof_fn_types", [["b", TInt], ["hofs", TIn
     let_("bC2", TInt, if_(call("map_has", id("hofs"), lit("__array_set_cow")), [call("encode_u32", id("bC1"), call("type_pool_get", id("sigMap"), lit("iiii"), lit(0x7F)))], [id("bC1")])),
     let_("bC3", TInt, if_(call("map_has", id("hofs"), lit("__array_pop_cow")), [call("encode_u32", id("bC2"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("bC2")])),
     let_("bC4", TInt, if_(call("map_has", id("hofs"), lit("__string_concat_cow")), [call("encode_u32", id("bC3"), call("type_pool_get", id("sigMap"), lit("iii"), lit(0x7F)))], [id("bC3")])),
-    let_("b1", TInt, if_(call("map_has", id("hofs"), lit("array_map")), [call("encode_u32", id("bC4"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("bC4")])),
+    let_("bC5", TInt, if_(call("map_has", id("hofs"), lit("__string_cmp")), [call("encode_u32", id("bC4"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("bC4")])),
+    let_("b1", TInt, if_(call("map_has", id("hofs"), lit("array_map")), [call("encode_u32", id("bC5"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("bC5")])),
     let_("b2", TInt, if_(call("map_has", id("hofs"), lit("array_filter")), [call("encode_u32", id("b1"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("b1")])),
     let_("b3", TInt, if_(call("map_has", id("hofs"), lit("array_reduce")), [call("encode_u32", id("b2"), call("type_pool_get", id("sigMap"), lit("iii"), lit(0x7F)))], [id("b2")])),
     let_("b4", TInt, if_(call("map_has", id("hofs"), lit("array_find")), [call("encode_u32", id("b3"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("b3")])),
@@ -5971,7 +5999,8 @@ const FN_EMIT_HOF_BODIES = fnDef("emit_hof_bodies", [["b", TInt], ["hofs", TInt]
     let_("bC2", TInt, if_(call("map_has", id("hofs"), lit("__array_set_cow")), [call("bytes_concat", id("bC1"), call("emit_arr_set_cow", id("allocIdx")))], [id("bC1")])),
     let_("bC3", TInt, if_(call("map_has", id("hofs"), lit("__array_pop_cow")), [call("bytes_concat", id("bC2"), call("emit_arr_pop_cow", id("allocIdx")))], [id("bC2")])),
     let_("bC4", TInt, if_(call("map_has", id("hofs"), lit("__string_concat_cow")), [call("bytes_concat", id("bC3"), call("emit_str_concat_cow", id("allocIdx")))], [id("bC3")])),
-    let_("b1", TInt, if_(call("map_has", id("hofs"), lit("array_map")), [call("bytes_concat", id("bC4"), call("emit_hof_map", id("allocIdx"), id("cb1Type")))], [id("bC4")])),
+    let_("bC5", TInt, if_(call("map_has", id("hofs"), lit("__string_cmp")), [call("bytes_concat", id("bC4"), call("emit_str_cmp"))], [id("bC4")])),
+    let_("b1", TInt, if_(call("map_has", id("hofs"), lit("array_map")), [call("bytes_concat", id("bC5"), call("emit_hof_map", id("allocIdx"), id("cb1Type")))], [id("bC5")])),
     let_("b2", TInt, if_(call("map_has", id("hofs"), lit("array_filter")), [call("bytes_concat", id("b1"), call("emit_hof_filter", id("allocIdx"), id("cb1Type")))], [id("b1")])),
     let_("b3", TInt, if_(call("map_has", id("hofs"), lit("array_reduce")), [call("bytes_concat", id("b2"), call("emit_hof_reduce", id("cb2Type")))], [id("b2")])),
     let_("b4", TInt, if_(call("map_has", id("hofs"), lit("array_find")), [call("bytes_concat", id("b3"), call("emit_hof_find", id("allocIdx"), id("cb1Type")))], [id("b3")])),
@@ -6327,7 +6356,8 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                     let_("cC2", TModCtx, call("reg_hof_one", id("cC1"), id("scan2"), lit("__array_set_cow"), lit("iiii"), lit("Array"))),
                                     let_("cC3", TModCtx, call("reg_hof_one", id("cC2"), id("scan2"), lit("__array_pop_cow"), lit("ii"), lit("Array"))),
                                     let_("cC4", TModCtx, call("reg_hof_one", id("cC3"), id("scan2"), lit("__string_concat_cow"), lit("iii"), lit("String"))),
-                                    let_("cH1", TModCtx, call("reg_hof_one", id("cC4"), id("scan2"), lit("array_map"), lit("ii"), lit("Array"))),
+                                    let_("cC5", TModCtx, call("reg_hof_one", id("cC4"), id("scan2"), lit("__string_cmp"), lit("ii"), lit("Int"))),
+                                    let_("cH1", TModCtx, call("reg_hof_one", id("cC5"), id("scan2"), lit("array_map"), lit("ii"), lit("Array"))),
                                     let_("cH2", TModCtx, call("reg_hof_one", id("cH1"), id("scan2"), lit("array_filter"), lit("ii"), lit("Array"))),
                                     let_("cH3", TModCtx, call("reg_hof_one", id("cH2"), id("scan2"), lit("array_reduce"), lit("iii"), lit("Int"))),
                                     let_("cH4", TModCtx, call("reg_hof_one", id("cH3"), id("scan2"), lit("array_find"), lit("ii"), lit("Option"))),
@@ -6750,6 +6780,7 @@ const ALL_DEFINITIONS: Definition[] = [
     FN_EMIT_ARR_SET_COW,
     FN_EMIT_ARR_POP_COW,
     FN_EMIT_STR_CONCAT_COW,
+    FN_EMIT_STR_CMP,
     FN_EMIT_SUBSTRING,
     FN_EMIT_INT_TO_STR,
     FN_EMIT_STR_CHAR_CODE_AT,

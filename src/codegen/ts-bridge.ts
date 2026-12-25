@@ -49,6 +49,11 @@ export interface TsBridgeOptions {
      */
     bridgeInterfaceName?: string;
     /**
+     * Alias for `bridgeInterfaceName`. Used when `bridgeInterfaceName` is not
+     * specified. Defaults to `"EdictBridge"`.
+     */
+    interfaceName?: string;
+    /**
      * Optional compiled WASM binary to embed directly as base64 inside the
      * generated TypeScript bridge. When provided, the generated file exports
      * `getEmbeddedWasmBytes()` and makes the WASM binary argument optional in
@@ -893,7 +898,7 @@ export function generateTsBridge(
     options?: TsBridgeOptions,
 ): string {
     const defaultAutoResetHeap = options?.defaultAutoResetHeap ?? true;
-    const bridgeInterfaceName = options?.bridgeInterfaceName ?? "EdictBridge";
+    const bridgeInterfaceName = options?.bridgeInterfaceName ?? options?.interfaceName ?? "EdictBridge";
     const hasEmbeddedWasm = options?.embedWasm !== undefined;
 
     const records: RecordDef[] = [];

@@ -241,12 +241,24 @@ export function compileIRBinop(
             }
             return isFloat ? mod.f64.ne(left, right) : isInt64 ? mod.i64.ne(left, right) : mod.i32.ne(left, right);
         case "<":
+            if (isStringOperand) {
+                return mod.i32.lt_s(mod.call("__string_cmp", [left, right], binaryen.i32), mod.i32.const(0));
+            }
             return isFloat ? mod.f64.lt(left, right) : isInt64 ? mod.i64.lt_s(left, right) : mod.i32.lt_s(left, right);
         case ">":
+            if (isStringOperand) {
+                return mod.i32.gt_s(mod.call("__string_cmp", [left, right], binaryen.i32), mod.i32.const(0));
+            }
             return isFloat ? mod.f64.gt(left, right) : isInt64 ? mod.i64.gt_s(left, right) : mod.i32.gt_s(left, right);
         case "<=":
+            if (isStringOperand) {
+                return mod.i32.le_s(mod.call("__string_cmp", [left, right], binaryen.i32), mod.i32.const(0));
+            }
             return isFloat ? mod.f64.le(left, right) : isInt64 ? mod.i64.le_s(left, right) : mod.i32.le_s(left, right);
         case ">=":
+            if (isStringOperand) {
+                return mod.i32.ge_s(mod.call("__string_cmp", [left, right], binaryen.i32), mod.i32.const(0));
+            }
             return isFloat ? mod.f64.ge(left, right) : isInt64 ? mod.i64.ge_s(left, right) : mod.i32.ge_s(left, right);
         case "and":
             return mod.i32.and(left, right);
