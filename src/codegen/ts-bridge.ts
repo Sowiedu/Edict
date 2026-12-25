@@ -8,6 +8,8 @@
 // - Strings:  [len: i32 (LE)][utf8 bytes...] allocated via __alloc(4 + byteLen)
 //             (with fallback to __get_heap_ptr/__set_heap_ptr + 8-byte alignment
 //             + memory.grow if __alloc is not exported).
+// - Bytes:    [len: i32 (LE)][raw bytes...] allocated via __alloc(4 + byteLen),
+//             marshalled as independent Uint8Array copies safe after __heap_reset.
 // - Records:  fields at fieldIndex * 8 bytes (i32 / i64 / f64 little-endian).
 // - Enums:    tag (i32) at offset 0, variant fields at 8 + fieldIndex * 8 bytes.
 // - Option:   None = tag 0 (8B), Some(v) = tag 1 with value at offset 8 (16B).
@@ -66,11 +68,21 @@ export interface TsBridgeOptions {
     /**
      * Optional compiled WASM binary to embed directly as base64 inside the
      * generated TypeScript bridge. When provided, the generated file exports
-     * `getEmbeddedWasmBytes()` and makes the WASM binary argument optional in
-     * `loadBridge()` and `loadBridgeSync()`, enabling zero-config single-file
-     * imports in browsers, Vite, Vitest, Node.js, Deno, Bun, and edge workers.
+     * `getEmbeddedWasmBytes()` and `getEmbeddedWasmModule()` (lazy-compiled
+     * cached `WebAssembly.Module`), and makes the WASM binary argument optional
+     * in `loadBridge()`, `loadBridgeSync()`, and `loadAsyncBridge()`, enabling
+     * zero-config single-file imports in browsers, Vite, Vitest, Node.js, Deno,
+     * Bun, and edge workers.
      */
     embedWasm?: Uint8Array;
+    /**
+     * When `true` and the module has typed host imports, also emit WebAssembly
+     * JSPI (`WebAssembly.Suspending` / `WebAssembly.promising`) async wrappers:
+     * `AsyncHostImports`, `Async<BridgeInterface>`, `createAsyncHostImports()`,
+     * `createAsyncBridge()`, and `loadAsyncBridge()`, allowing host handlers to
+     * return Promises transparently. Defaults to `false`.
+     */
+    asyncHostImports?: boolean;
 }
 
 /** WASM signature entry for a single exported function in an ABI manifest. */
@@ -167,7 +179,7 @@ export function buildAbiManifest(module: EdictModule): AbiManifest {
             const params = fn.params.map((p) =>
                 slotWasmKind(p.type ?? DEFAULT_INT_TYPE, index),
             );
-            const isVoid = fn.body.length === 0 && !fn.returnType;
+            const isVoid = isVoidReturn(fn, index);
             const returnType: AbiExportEntry["returnType"] = isVoid
                 ? "void"
                 : slotWasmKind(fn.returnType ?? DEFAULT_INT_TYPE, index);
@@ -209,6 +221,8 @@ interface HelperUsage {
     needsGetViews: boolean;
     needsReadString: boolean;
     needsWriteString: boolean;
+    needsReadBytes: boolean;
+    needsWriteBytes: boolean;
     needsResultType: boolean;
     readRecords: Set<string>;
     writeRecords: Set<string>;
@@ -233,12 +247,66 @@ function createEmptyHelperUsage(): HelperUsage {
         needsGetViews: false,
         needsReadString: false,
         needsWriteString: false,
+        needsReadBytes: false,
+        needsWriteBytes: false,
         needsResultType: false,
         readRecords: new Set(),
         writeRecords: new Set(),
         readEnums: new Set(),
         writeEnums: new Set(),
     };
+}
+
+function mergeHelperUsage(a: HelperUsage, b: HelperUsage): HelperUsage {
+    return {
+        needsAlloc: a.needsAlloc || b.needsAlloc,
+        needsGetViews: a.needsGetViews || b.needsGetViews,
+        needsReadString: a.needsReadString || b.needsReadString,
+        needsWriteString: a.needsWriteString || b.needsWriteString,
+        needsReadBytes: a.needsReadBytes || b.needsReadBytes,
+        needsWriteBytes: a.needsWriteBytes || b.needsWriteBytes,
+        needsResultType: a.needsResultType || b.needsResultType,
+        readRecords: new Set([...a.readRecords, ...b.readRecords]),
+        writeRecords: new Set([...a.writeRecords, ...b.writeRecords]),
+        readEnums: new Set([...a.readEnums, ...b.readEnums]),
+        writeEnums: new Set([...a.writeEnums, ...b.writeEnums]),
+    };
+}
+
+function hasAnyRuntimeHelper(u: HelperUsage): boolean {
+    return u.needsGetViews
+        || u.needsAlloc
+        || u.needsReadString
+        || u.needsWriteString
+        || u.needsReadBytes
+        || u.needsWriteBytes
+        || u.readRecords.size > 0
+        || u.writeRecords.size > 0
+        || u.readEnums.size > 0
+        || u.writeEnums.size > 0;
+}
+
+function getRuntimeHelperNames(
+    u: HelperUsage,
+    records: RecordDef[],
+    enums: EnumDef[],
+): string[] {
+    const names: string[] = [];
+    if (u.needsGetViews) names.push("__getViews");
+    if (u.needsAlloc) names.push("__alloc");
+    if (u.needsReadString) names.push("__readString");
+    if (u.needsWriteString) names.push("__writeString");
+    if (u.needsReadBytes) names.push("__readBytes");
+    if (u.needsWriteBytes) names.push("__writeBytes");
+    for (const rec of records) {
+        if (u.readRecords.has(rec.name)) names.push(`__readRecord_${rec.name}`);
+        if (u.writeRecords.has(rec.name)) names.push(`__writeRecord_${rec.name}`);
+    }
+    for (const en of enums) {
+        if (u.readEnums.has(en.name)) names.push(`__readEnum_${en.name}`);
+        if (u.writeEnums.has(en.name)) names.push(`__writeEnum_${en.name}`);
+    }
+    return names;
 }
 
 /**
@@ -378,6 +446,33 @@ function hoistedFnIdent(name: string, index: number): string {
 }
 
 /**
+ * Determine whether a TypeExpr resolves to the Void basic type.
+ */
+function isVoidType(type: TypeExpr | undefined, index: ModuleTypeIndex): boolean {
+    if (!type) return false;
+    const rt = resolveRuntimeType(type, index);
+    return rt.kind === "basic" && (rt.name as string) === "Void";
+}
+
+/**
+ * Determine whether an exported function has a void return type (either empty
+ * body without explicit returnType, or returnType resolving to Void).
+ */
+function isVoidReturn(fn: FunctionDef, index: ModuleTypeIndex): boolean {
+    if (fn.body.length === 0 && !fn.returnType) return true;
+    return isVoidType(fn.returnType, index);
+}
+
+/**
+ * Resolve the TypeScript parameter identifier for a host import parameter,
+ * honoring optional `paramNames` metadata on `FunctionType` when present.
+ */
+function getHostImportParamName(fnType: FunctionType, index: number): string {
+    const rawName = (fnType as { paramNames?: string[] }).paramNames?.[index];
+    return rawName ? safeParamIdent(rawName, index) : `arg${index}`;
+}
+
+/**
  * Determine whether an exported function only accepts and returns pure scalar
  * WASM values (Int, Int64, Float, Bool, or void) with no heap marshalling.
  */
@@ -387,7 +482,7 @@ function isScalarOnlyFunction(fn: FunctionDef, index: ModuleTypeIndex): boolean 
             return false;
         }
     }
-    const isVoid = fn.body.length === 0 && !fn.returnType;
+    const isVoid = isVoidReturn(fn, index);
     if (!isVoid && isHeapType(fn.returnType ?? DEFAULT_INT_TYPE, index)) {
         return false;
     }
@@ -465,7 +560,7 @@ function wasmTsType(type: TypeExpr, index: ModuleTypeIndex): "number" | "bigint"
 function typeToTs(type: TypeExpr, index: ModuleTypeIndex): string {
     switch (type.kind) {
         case "basic":
-            switch (type.name) {
+            switch (type.name as string) {
                 case "Int":
                 case "Float":
                     return "number";
@@ -475,6 +570,12 @@ function typeToTs(type: TypeExpr, index: ModuleTypeIndex): string {
                     return "boolean";
                 case "String":
                     return "string";
+                case "Bytes":
+                    return "Uint8Array";
+                case "Void":
+                    return "void";
+                default:
+                    return "number";
             }
         case "named":
             return type.name;
@@ -508,7 +609,7 @@ function isHeapType(type: TypeExpr, index: ModuleTypeIndex): boolean {
     const rt = resolveRuntimeType(type, index);
     switch (rt.kind) {
         case "basic":
-            return rt.name === "String";
+            return rt.name === "String" || (rt.name as string) === "Bytes";
         case "named":
             return index.records.has(rt.name) || index.enums.has(rt.name);
         case "array":
@@ -542,6 +643,14 @@ function markTypeUsage(
                     usage.needsWriteString = true;
                     usage.needsAlloc = true;
                 }
+            } else if ((rt.name as string) === "Bytes") {
+                usage.needsGetViews = true;
+                if (dir === "read") {
+                    usage.needsReadBytes = true;
+                } else {
+                    usage.needsWriteBytes = true;
+                    usage.needsAlloc = true;
+                }
             }
             break;
         case "named": {
@@ -550,7 +659,7 @@ function markTypeUsage(
                 const set = dir === "read" ? usage.readRecords : usage.writeRecords;
                 if (set.has(rec.name)) return;
                 set.add(rec.name);
-                usage.needsGetViews = true;
+                if (rec.fields.length > 0) usage.needsGetViews = true;
                 if (dir === "write") usage.needsAlloc = true;
                 for (const f of rec.fields) {
                     markTypeUsage(f.type, dir, index, usage);
@@ -590,10 +699,82 @@ function markTypeUsage(
             markTypeUsage(rt.err, dir, index, usage);
             break;
         case "tuple":
-            usage.needsGetViews = true;
+            if (rt.elements.length > 0) usage.needsGetViews = true;
             if (dir === "write") usage.needsAlloc = true;
             for (const el of rt.elements) {
                 markTypeUsage(el, dir, index, usage);
+            }
+            break;
+    }
+}
+
+/**
+ * Record ONLY the runtime helpers directly referenced at the call site by
+ * `emitDecodeWasmValue` (`dir === "read"`) or `emitEncodeWasmValue`
+ * (`dir === "write"`), without descending into record/enum helper bodies.
+ * Ensures destructured bindings from `__createBridgeRuntime` have zero unused locals.
+ */
+function markDirectTypeUsage(
+    type: TypeExpr,
+    dir: "read" | "write",
+    index: ModuleTypeIndex,
+    direct: HelperUsage,
+): void {
+    const rt = resolveRuntimeType(type, index);
+    switch (rt.kind) {
+        case "basic":
+            if (rt.name === "String") {
+                if (dir === "read") direct.needsReadString = true;
+                else direct.needsWriteString = true;
+            } else if ((rt.name as string) === "Bytes") {
+                if (dir === "read") direct.needsReadBytes = true;
+                else direct.needsWriteBytes = true;
+            }
+            break;
+        case "named":
+            if (index.records.has(rt.name)) {
+                if (dir === "read") direct.readRecords.add(rt.name);
+                else direct.writeRecords.add(rt.name);
+            } else if (index.enums.has(rt.name)) {
+                if (dir === "read") direct.readEnums.add(rt.name);
+                else direct.writeEnums.add(rt.name);
+            }
+            break;
+        case "array":
+            direct.needsGetViews = true;
+            if (dir === "write") direct.needsAlloc = true;
+            if (slotWasmKind(rt.element, index) === "i32") {
+                markDirectTypeUsage(rt.element, dir, index, direct);
+            }
+            break;
+        case "option":
+            direct.needsGetViews = true;
+            if (dir === "write") direct.needsAlloc = true;
+            if (dir === "write" || slotWasmKind(rt.inner, index) === "i32") {
+                markDirectTypeUsage(rt.inner, dir, index, direct);
+            }
+            break;
+        case "result":
+            direct.needsGetViews = true;
+            if (dir === "write") direct.needsAlloc = true;
+            if (dir === "write" || slotWasmKind(rt.ok, index) === "i32") {
+                markDirectTypeUsage(rt.ok, dir, index, direct);
+            }
+            if (dir === "write" || slotWasmKind(rt.err, index) === "i32") {
+                markDirectTypeUsage(rt.err, dir, index, direct);
+            }
+            break;
+        case "tuple":
+            if (rt.elements.length === 0) {
+                if (dir === "write") direct.needsAlloc = true;
+            } else {
+                direct.needsGetViews = true;
+                if (dir === "write") direct.needsAlloc = true;
+                for (const el of rt.elements) {
+                    if (dir === "write" || slotWasmKind(el, index) === "i32") {
+                        markDirectTypeUsage(el, dir, index, direct);
+                    }
+                }
             }
             break;
     }
@@ -648,7 +829,7 @@ function emitDecodeWasmValue(
     const rt = resolveRuntimeType(type, index);
     switch (rt.kind) {
         case "basic":
-            switch (rt.name) {
+            switch (rt.name as string) {
                 case "Int":
                 case "Float":
                 case "Int64":
@@ -657,6 +838,10 @@ function emitDecodeWasmValue(
                     return `(${rawExpr} !== 0)`;
                 case "String":
                     return `__readString(${rawExpr})`;
+                case "Bytes":
+                    return `__readBytes(${rawExpr})`;
+                default:
+                    return rawExpr;
             }
         case "named":
             if (index.records.has(rt.name)) {
@@ -760,7 +945,7 @@ function emitEncodeWasmValue(
     const rt = resolveRuntimeType(type, index);
     switch (rt.kind) {
         case "basic":
-            switch (rt.name) {
+            switch (rt.name as string) {
                 case "Int":
                     return `(${valExpr} | 0)`;
                 case "Float":
@@ -770,6 +955,10 @@ function emitEncodeWasmValue(
                     return `(${valExpr} ? 1 : 0)`;
                 case "String":
                     return `__writeString(${valExpr})`;
+                case "Bytes":
+                    return `__writeBytes(${valExpr})`;
+                default:
+                    return `(${valExpr} | 0)`;
             }
         case "named":
             if (index.records.has(rt.name)) {
@@ -1074,6 +1263,27 @@ function emitStringAndTypeHelpers(
         lines.push(`    }`);
     }
 
+    if (usage.needsReadBytes) {
+        if (lines.length > 0) lines.push(``);
+        lines.push(`    function __readBytes(ptr: number): Uint8Array {`);
+        lines.push(`        const { dv, u8 } = __getViews();`);
+        lines.push(`        const len = dv.getInt32(ptr, true);`);
+        lines.push(`        return u8.slice(ptr + 4, ptr + 4 + len);`);
+        lines.push(`    }`);
+    }
+
+    if (usage.needsWriteBytes) {
+        if (lines.length > 0) lines.push(``);
+        lines.push(`    function __writeBytes(bytes: Uint8Array): number {`);
+        lines.push(`        const len = bytes.byteLength;`);
+        lines.push(`        const ptr = __alloc(4 + len);`);
+        lines.push(`        const { dv, u8 } = __getViews();`);
+        lines.push(`        dv.setInt32(ptr, len, true);`);
+        lines.push(`        u8.set(bytes, ptr + 4);`);
+        lines.push(`        return ptr;`);
+        lines.push(`    }`);
+    }
+
     for (const rec of records) {
         if (usage.readRecords.has(rec.name)) {
             lines.push(``);
@@ -1099,26 +1309,16 @@ function emitStringAndTypeHelpers(
     return lines;
 }
 
-function emitCreateHostImports(
-    moduleName: string,
-    hostImportsInterfaceName: string,
-    groups: HostImportGroup[],
-    hostUsage: HelperUsage,
+function emitBridgeRuntime(
+    unionUsage: HelperUsage,
     records: RecordDef[],
     enums: EnumDef[],
     index: ModuleTypeIndex,
 ): string[] {
     const lines: string[] = [];
-    lines.push(`/**`);
-    lines.push(` * Create a WebAssembly.Imports object wrapping typed JS/TS host handlers with`);
-    lines.push(` * automatic linear-memory marshalling for module "${moduleName}".`);
-    lines.push(` */`);
-    lines.push(`export function createHostImports(`);
-    lines.push(`    handlers: ${hostImportsInterfaceName},`);
-    lines.push(`    getInstance: () => WebAssembly.Instance,`);
-    lines.push(`): WebAssembly.Imports {`);
+    lines.push(`function __createBridgeRuntime(getInstance: () => WebAssembly.Instance) {`);
 
-    if (!hostUsage.needsGetViews && !hostUsage.needsAlloc) {
+    if (!unionUsage.needsGetViews && !unionUsage.needsAlloc) {
         lines.push(`    void getInstance;`);
     } else {
         lines.push(`    let __cachedInst: WebAssembly.Instance | null = null;`);
@@ -1134,7 +1334,7 @@ function emitCreateHostImports(
         lines.push(`    }`);
     }
 
-    if (hostUsage.needsGetViews) {
+    if (unionUsage.needsGetViews) {
         lines.push(`    let __cachedBuf: ArrayBufferLike | null = null;`);
         lines.push(`    let __cachedDV: DataView | null = null;`);
         lines.push(`    let __cachedU8: Uint8Array | null = null;`);
@@ -1151,7 +1351,7 @@ function emitCreateHostImports(
         lines.push(`    }`);
     }
 
-    if (hostUsage.needsAlloc) {
+    if (unionUsage.needsAlloc) {
         lines.push(``);
         lines.push(`    function __alloc(size: number): number {`);
         lines.push(`        const exports = __getExports();`);
@@ -1198,7 +1398,37 @@ function emitCreateHostImports(
         lines.push(`    }`);
     }
 
-    lines.push(...emitStringAndTypeHelpers(hostUsage, records, enums, index));
+    lines.push(...emitStringAndTypeHelpers(unionUsage, records, enums, index));
+
+    const exportedHelpers = getRuntimeHelperNames(unionUsage, records, enums);
+    lines.push(``);
+    lines.push(`    return { ${exportedHelpers.join(", ")} };`);
+    lines.push(`}`);
+    return lines;
+}
+
+function emitCreateHostImports(
+    moduleName: string,
+    hostImportsInterfaceName: string,
+    groups: HostImportGroup[],
+    hostDirectNames: string[],
+    index: ModuleTypeIndex,
+): string[] {
+    const lines: string[] = [];
+    lines.push(`/**`);
+    lines.push(` * Create a WebAssembly.Imports object wrapping typed JS/TS host handlers with`);
+    lines.push(` * automatic linear-memory marshalling for module "${moduleName}".`);
+    lines.push(` */`);
+    lines.push(`export function createHostImports(`);
+    lines.push(`    handlers: ${hostImportsInterfaceName},`);
+    lines.push(`    getInstance: () => WebAssembly.Instance,`);
+    lines.push(`): WebAssembly.Imports {`);
+
+    if (hostDirectNames.length === 0) {
+        lines.push(`    void getInstance;`);
+    } else {
+        lines.push(`    const { ${hostDirectNames.join(", ")} } = __createBridgeRuntime(getInstance);`);
+    }
 
     lines.push(``);
     lines.push(`    return {`);
@@ -1209,7 +1439,8 @@ function emitCreateHostImports(
                 .map((p, i) => `arg${i}: ${wasmTsType(p, index)}`)
                 .join(", ");
             const retType = entry.fnType.returnType as TypeExpr | undefined;
-            const wasmRet = retType ? wasmTsType(retType, index) : "void";
+            const isVoid = !retType || isVoidType(retType, index);
+            const wasmRet = isVoid ? "void" : wasmTsType(retType, index);
             const modAccess = formatPropAccess("handlers", group.moduleName);
             const fnAccess = formatPropAccess(modAccess, entry.importName);
 
@@ -1222,7 +1453,7 @@ function emitCreateHostImports(
                 decodedArgs.push(pVar);
             }
             const callExpr = `${fnAccess}(${decodedArgs.join(", ")})`;
-            if (!retType) {
+            if (isVoid) {
                 lines.push(`                ${callExpr};`);
             } else {
                 lines.push(`                const __res = ${callExpr};`);
@@ -1232,6 +1463,181 @@ function emitCreateHostImports(
         }
         lines.push(`        },`);
     }
+    lines.push(`    };`);
+    lines.push(`}`);
+    return lines;
+}
+
+function emitCreateAsyncHostImports(
+    moduleName: string,
+    asyncHostImportsName: string,
+    groups: HostImportGroup[],
+    hostDirectNames: string[],
+    index: ModuleTypeIndex,
+): string[] {
+    const lines: string[] = [];
+    lines.push(`/**`);
+    lines.push(` * Create a WebAssembly.Imports object wrapping sync or async (Promise-returning)`);
+    lines.push(` * JS/TS host handlers via WebAssembly JSPI (WebAssembly.Suspending) with`);
+    lines.push(` * automatic linear-memory marshalling for module "${moduleName}".`);
+    lines.push(` */`);
+    lines.push(`export function createAsyncHostImports(`);
+    lines.push(`    handlers: ${asyncHostImportsName},`);
+    lines.push(`    getInstance: () => WebAssembly.Instance,`);
+    lines.push(`): WebAssembly.Imports {`);
+    lines.push(`    const __Suspending = (WebAssembly as unknown as {`);
+    lines.push(`        Suspending?: new (fn: (...args: never[]) => unknown) => WebAssembly.ImportValue;`);
+    lines.push(`    }).Suspending;`);
+    lines.push(`    if (typeof __Suspending !== "function") {`);
+    lines.push(`        throw new Error("WebAssembly JSPI (WebAssembly.Suspending) is required for async host imports");`);
+    lines.push(`    }`);
+
+    if (hostDirectNames.length === 0) {
+        lines.push(`    void getInstance;`);
+    } else {
+        lines.push(`    const { ${hostDirectNames.join(", ")} } = __createBridgeRuntime(getInstance);`);
+    }
+
+    lines.push(``);
+    lines.push(`    return {`);
+    for (const group of groups) {
+        lines.push(`        ${formatPropKey(group.moduleName)}: {`);
+        for (const entry of group.entries) {
+            const wasmParams = entry.fnType.params
+                .map((p, i) => `arg${i}: ${wasmTsType(p, index)}`)
+                .join(", ");
+            const retType = entry.fnType.returnType as TypeExpr | undefined;
+            const isVoid = !retType || isVoidType(retType, index);
+            const wasmRet = isVoid ? "Promise<void>" : `Promise<${wasmTsType(retType, index)}>`;
+            const modAccess = formatPropAccess("handlers", group.moduleName);
+            const fnAccess = formatPropAccess(modAccess, entry.importName);
+
+            lines.push(`            ${formatPropKey(entry.importName)}: new __Suspending(async (${wasmParams}): ${wasmRet} => {`);
+            const decodedArgs: string[] = [];
+            for (let i = 0; i < entry.fnType.params.length; i++) {
+                const pType = entry.fnType.params[i]!;
+                const pVar = `__p${i}`;
+                lines.push(`                const ${pVar} = ${emitDecodeWasmValue(`arg${i}`, pType, index)};`);
+                decodedArgs.push(pVar);
+            }
+            const callExpr = `${fnAccess}(${decodedArgs.join(", ")})`;
+            if (isVoid) {
+                lines.push(`                await ${callExpr};`);
+            } else {
+                lines.push(`                const __res = await ${callExpr};`);
+                lines.push(`                return ${emitEncodeWasmValue("__res", retType, index)};`);
+            }
+            lines.push(`            }),`);
+        }
+        lines.push(`        },`);
+    }
+    lines.push(`    };`);
+    lines.push(`}`);
+    return lines;
+}
+
+function emitCreateAsyncBridge(
+    moduleName: string,
+    asyncBridgeInterfaceName: string,
+    exportedFns: FunctionDef[],
+    bridgeDirectNames: string[],
+    defaultAutoResetHeap: boolean,
+    index: ModuleTypeIndex,
+): string[] {
+    const lines: string[] = [];
+    lines.push(`/**`);
+    lines.push(` * Create an async JSPI-enabled typed bridge wrapping an already-instantiated`);
+    lines.push(` * Edict WebAssembly.Instance using WebAssembly.promising.`);
+    lines.push(` */`);
+    lines.push(`export function createAsyncBridge(`);
+    lines.push(`    instance: WebAssembly.Instance,`);
+    lines.push(`    options?: BridgeOptions,`);
+    lines.push(`): ${asyncBridgeInterfaceName} {`);
+    lines.push(`    const __promising = (WebAssembly as unknown as {`);
+    lines.push(`        promising?: <T extends (...args: never[]) => unknown>(fn: T) => (...args: Parameters<T>) => Promise<ReturnType<T>>;`);
+    lines.push(`    }).promising;`);
+    lines.push(`    if (typeof __promising !== "function") {`);
+    lines.push(`        throw new Error("WebAssembly JSPI (WebAssembly.promising) is required for async host imports");`);
+    lines.push(`    }`);
+    lines.push(`    const __exports = instance.exports as Record<string, unknown>;`);
+    lines.push(`    if (typeof __exports.__abi_hash === "function") {`);
+    lines.push(`        const __actualAbiHash = (__exports.__abi_hash as () => number)() | 0;`);
+    lines.push(`        if (__actualAbiHash !== EXPECTED_ABI_HASH) {`);
+    lines.push(`            throw new Error(\`ABI hash mismatch for module ${JSON.stringify(moduleName)}: expected \${EXPECTED_ABI_HASH}, got \${__actualAbiHash}\`);`);
+    lines.push(`        }`);
+    lines.push(`    }`);
+
+    if (exportedFns.length === 0) {
+        lines.push(`    void __promising;`);
+        lines.push(`    void options;`);
+    } else {
+        for (let i = 0; i < exportedFns.length; i++) {
+            const fn = exportedFns[i]!;
+            const fnVar = hoistedFnIdent(fn.name, i);
+            const rawVar = `__raw_${i}`;
+            const isVoid = isVoidReturn(fn, index);
+            const retType = fn.returnType ?? DEFAULT_INT_TYPE;
+            const wasmParamSig = fn.params
+                .map((p, idx) => `a${idx}: ${wasmTsType(p.type ?? DEFAULT_INT_TYPE, index)}`)
+                .join(", ");
+            const wasmRetSig = isVoid ? "void" : wasmTsType(retType, index);
+            lines.push(`    const ${rawVar} = __exports[${JSON.stringify(fn.name)}] as ((${wasmParamSig}) => ${wasmRetSig}) | undefined;`);
+            lines.push(`    if (typeof ${rawVar} !== "function") {`);
+            lines.push(`        throw new Error(\`ABI mismatch for module ${JSON.stringify(moduleName)}: missing required WASM export ${JSON.stringify(fn.name)}\`);`);
+            lines.push(`    }`);
+            lines.push(`    const ${fnVar} = __promising(${rawVar});`);
+        }
+        lines.push(`    const __autoResetHeap = options?.autoResetHeap ?? ${defaultAutoResetHeap};`);
+    }
+
+    lines.push(`    const __heapReset = typeof __exports.__heap_reset === "function"`);
+    lines.push(`        ? (__exports.__heap_reset as () => void)`);
+    lines.push(`        : null;`);
+
+    if (bridgeDirectNames.length > 0) {
+        lines.push(`    const { ${bridgeDirectNames.join(", ")} } = __createBridgeRuntime(() => instance);`);
+    }
+
+    lines.push(``);
+    lines.push(`    return {`);
+    for (let fnIdx = 0; fnIdx < exportedFns.length; fnIdx++) {
+        const fn = exportedFns[fnIdx]!;
+        const fnVar = hoistedFnIdent(fn.name, fnIdx);
+        const paramNames = fn.params.map((p, i) => safeParamIdent(p.name, i));
+        const paramsDecl = fn.params
+            .map((p, i) => `${paramNames[i]}: ${typeToTs(p.type ?? DEFAULT_INT_TYPE, index)}`)
+            .join(", ");
+        const isVoid = isVoidReturn(fn, index);
+        const retType = fn.returnType ?? DEFAULT_INT_TYPE;
+        const retTs = isVoid ? "void" : typeToTs(retType, index);
+
+        lines.push(`        async ${formatPropKey(fn.name)}(${paramsDecl}): Promise<${retTs}> {`);
+        lines.push(`            try {`);
+        const callArgs: string[] = [];
+        for (let i = 0; i < fn.params.length; i++) {
+            const pType = fn.params[i]!.type ?? DEFAULT_INT_TYPE;
+            const argVar = `__arg${i}`;
+            lines.push(`                const ${argVar} = ${emitEncodeWasmValue(paramNames[i]!, pType, index)};`);
+            callArgs.push(argVar);
+        }
+        if (isVoid) {
+            lines.push(`                await ${fnVar}(${callArgs.join(", ")});`);
+        } else {
+            lines.push(`                const __raw = await ${fnVar}(${callArgs.join(", ")});`);
+            lines.push(`                return ${emitDecodeWasmValue("__raw", retType, index)};`);
+        }
+        lines.push(`            } finally {`);
+        lines.push(`                if (__autoResetHeap && __heapReset) {`);
+        lines.push(`                    __heapReset();`);
+        lines.push(`                }`);
+        lines.push(`            }`);
+        lines.push(`        },`);
+    }
+    lines.push(`        resetHeap(): void {`);
+    lines.push(`            if (__heapReset) {`);
+    lines.push(`                __heapReset();`);
+    lines.push(`            }`);
+    lines.push(`        },`);
     lines.push(`    };`);
     lines.push(`}`);
     return lines;
@@ -1276,13 +1682,19 @@ function encodeBase64(bytes: Uint8Array): string {
  * - TypeScript interfaces and discriminated unions for all module `RecordDef`,
  *   `EnumDef`, and `TypeDef` definitions.
  * - `createBridge(instance, options?)`, `loadBridge(wasmBytes?, imports?, options?)`,
- *   and `loadBridgeSync(wasmBytes?, imports?, options?)` returning typed wrappers
+ *   and `loadBridgeSync(wasmBytes?, imports?, options?)` accepting either raw
+ *   `Uint8Array` or a precompiled `WebAssembly.Module`, returning typed wrappers
  *   for `'main'` (if present) and every `FunctionDef` with `export: true`, invoked
  *   via clean `__env`-free WASM export signatures.
  * - Optional self-contained base64-embedded WASM (`options.embedWasm`) with
- *   `getEmbeddedWasmBytes()` and zero-argument `loadBridge()` / `loadBridgeSync()`.
+ *   `getEmbeddedWasmBytes()`, lazy-cached `getEmbeddedWasmModule()`, and
+ *   zero-argument `loadBridge()` / `loadBridgeSync()`.
+ * - Optional WebAssembly JSPI async host adapters (`options.asyncHostImports`)
+ *   with `AsyncHostImports`, `Async<BridgeInterface>`, `createAsyncHostImports()`,
+ *   `createAsyncBridge()`, and `loadAsyncBridge()`.
  * - Full ABI marshalling for `Int`, `Int64` (`bigint`), `Float`, `Bool`, `String`,
- *   `Record`, `Enum`, `Array<T>`, `Option<T>`, `Result<T, E>`, and `Tuple`.
+ *   `Bytes` (`Uint8Array`), `Void`, `Record`, `Enum`, `Array<T>`, `Option<T>`,
+ *   `Result<T, E>`, and `Tuple`.
  * - `resetHeap(): void` and `autoResetHeap` (default `true`) for leak-free
  *   request-scoped execution.
  *
@@ -1301,6 +1713,7 @@ export function generateTsBridge(
             ? "HostImports"
             : `${bridgeInterfaceName}HostImports`);
     const hasEmbeddedWasm = options?.embedWasm !== undefined;
+    const wantAsyncHostImports = options?.asyncHostImports === true;
 
     const records: RecordDef[] = [];
     const enums: EnumDef[] = [];
@@ -1339,9 +1752,14 @@ export function generateTsBridge(
 
     const hostImportGroups = collectHostImports(module);
     const hasHostImports = hostImportGroups.length > 0;
+    const emitAsyncHost = wantAsyncHostImports && hasHostImports;
+    const asyncHostImportsName = `Async${hostImportsInterfaceName}`;
+    const asyncBridgeInterfaceName = `Async${bridgeInterfaceName}`;
 
     const usage = createEmptyHelperUsage();
     const hostUsage = createEmptyHelperUsage();
+    const bridgeDirect = createEmptyHelperUsage();
+    const hostDirect = createEmptyHelperUsage();
 
     // Detect Result<T, E> inside all declared types so EdictResult is always emitted when referenced
     for (const alias of aliases) markResultTypesInTypeExpr(alias.definition, usage);
@@ -1359,11 +1777,13 @@ export function generateTsBridge(
         for (const p of fn.params) {
             const pType = p.type ?? DEFAULT_INT_TYPE;
             markTypeUsage(pType, "write", index, usage);
+            markDirectTypeUsage(pType, "write", index, bridgeDirect);
         }
-        const isVoid = fn.body.length === 0 && !fn.returnType;
+        const isVoid = isVoidReturn(fn, index);
         if (!isVoid) {
             const retType = fn.returnType ?? DEFAULT_INT_TYPE;
             markTypeUsage(retType, "read", index, usage);
+            markDirectTypeUsage(retType, "read", index, bridgeDirect);
         }
     }
 
@@ -1374,14 +1794,20 @@ export function generateTsBridge(
             for (const pType of entry.fnType.params) {
                 markResultTypesInTypeExpr(pType, hostUsage);
                 markTypeUsage(pType, "read", index, hostUsage);
+                markDirectTypeUsage(pType, "read", index, hostDirect);
             }
             const retType = entry.fnType.returnType as TypeExpr | undefined;
-            if (retType) {
+            if (retType && !isVoidType(retType, index)) {
                 markResultTypesInTypeExpr(retType, hostUsage);
                 markTypeUsage(retType, "write", index, hostUsage);
+                markDirectTypeUsage(retType, "write", index, hostDirect);
             }
         }
     }
+
+    const unionUsage = mergeHelperUsage(usage, hostUsage);
+    const bridgeDirectNames = getRuntimeHelperNames(bridgeDirect, records, enums);
+    const hostDirectNames = getRuntimeHelperNames(hostDirect, records, enums);
 
     const abiManifest = buildAbiManifest(module);
     const lines: string[] = [];
@@ -1397,7 +1823,7 @@ export function generateTsBridge(
     lines.push(`export const EXPECTED_EXPORTS: readonly string[] = ${JSON.stringify(abiManifest.exports.map((e) => e.name))};`);
     lines.push(``);
 
-    // --- Optional Embedded WASM Binary ---
+    // --- Optional Embedded WASM Binary & Lazy Cached WebAssembly.Module ---
     if (hasEmbeddedWasm) {
         const encodedWasm = encodeBase64(options!.embedWasm!);
         lines.push(`const __EMBEDDED_WASM_BASE64 = ${JSON.stringify(encodedWasm)};`);
@@ -1428,6 +1854,15 @@ export function generateTsBridge(
         lines.push(` */`);
         lines.push(`export function getEmbeddedWasmBytes(): Uint8Array {`);
         lines.push(`    return __decodeEmbeddedWasm();`);
+        lines.push(`}`);
+        lines.push(``);
+        lines.push(`let __cachedEmbeddedModule: WebAssembly.Module | null = null;`);
+        lines.push(`/** Compile (once) and return the cached embedded WebAssembly.Module. */`);
+        lines.push(`export function getEmbeddedWasmModule(): WebAssembly.Module {`);
+        lines.push(`    if (!__cachedEmbeddedModule) {`);
+        lines.push(`        __cachedEmbeddedModule = new WebAssembly.Module(__decodeEmbeddedWasm() as unknown as BufferSource);`);
+        lines.push(`    }`);
+        lines.push(`    return __cachedEmbeddedModule;`);
         lines.push(`}`);
         lines.push(``);
     }
@@ -1492,11 +1927,31 @@ export function generateTsBridge(
             lines.push(`    ${formatPropKey(group.moduleName)}: {`);
             for (const entry of group.entries) {
                 const paramsStr = entry.fnType.params
-                    .map((p, i) => `arg${i}: ${typeToTs(p, index)}`)
+                    .map((p, i) => `${getHostImportParamName(entry.fnType, i)}: ${typeToTs(p, index)}`)
                     .join(", ");
                 const retType = entry.fnType.returnType as TypeExpr | undefined;
-                const retStr = retType ? typeToTs(retType, index) : "void";
+                const retStr = !retType || isVoidType(retType, index) ? "void" : typeToTs(retType, index);
                 lines.push(`        ${formatPropKey(entry.importName)}(${paramsStr}): ${retStr};`);
+            }
+            lines.push(`    };`);
+        }
+        lines.push(`}`);
+        lines.push(``);
+    }
+
+    // --- Async host imports interface (when asyncHostImports is enabled) ---
+    if (emitAsyncHost) {
+        lines.push(`/** Typed async-capable JS/TS host effect handlers (sync or Promise) required by module "${module.name}". */`);
+        lines.push(`export interface ${asyncHostImportsName} {`);
+        for (const group of hostImportGroups) {
+            lines.push(`    ${formatPropKey(group.moduleName)}: {`);
+            for (const entry of group.entries) {
+                const paramsStr = entry.fnType.params
+                    .map((p, i) => `${getHostImportParamName(entry.fnType, i)}: ${typeToTs(p, index)}`)
+                    .join(", ");
+                const retType = entry.fnType.returnType as TypeExpr | undefined;
+                const retStr = !retType || isVoidType(retType, index) ? "void" : typeToTs(retType, index);
+                lines.push(`        ${formatPropKey(entry.importName)}(${paramsStr}): ${retStr} | Promise<${retStr}>;`);
             }
             lines.push(`    };`);
         }
@@ -1511,7 +1966,7 @@ export function generateTsBridge(
         const paramsStr = fn.params
             .map((p, i) => `${safeParamIdent(p.name, i)}: ${typeToTs(p.type ?? DEFAULT_INT_TYPE, index)}`)
             .join(", ");
-        const isVoid = fn.body.length === 0 && !fn.returnType;
+        const isVoid = isVoidReturn(fn, index);
         const retStr = isVoid ? "void" : typeToTs(fn.returnType ?? DEFAULT_INT_TYPE, index);
         lines.push(`    ${formatPropKey(fn.name)}(${paramsStr}): ${retStr};`);
     }
@@ -1520,14 +1975,47 @@ export function generateTsBridge(
     lines.push(`}`);
     lines.push(``);
 
+    // --- Async bridge interface (when asyncHostImports is enabled) ---
+    if (emitAsyncHost) {
+        lines.push(`/** Typed async JSPI JS/TS interface for exported functions in module "${module.name}". */`);
+        lines.push(`export interface ${asyncBridgeInterfaceName} {`);
+        for (const fn of exportedFns) {
+            const paramsStr = fn.params
+                .map((p, i) => `${safeParamIdent(p.name, i)}: ${typeToTs(p.type ?? DEFAULT_INT_TYPE, index)}`)
+                .join(", ");
+            const isVoid = isVoidReturn(fn, index);
+            const retStr = isVoid ? "void" : typeToTs(fn.returnType ?? DEFAULT_INT_TYPE, index);
+            lines.push(`    ${formatPropKey(fn.name)}(${paramsStr}): Promise<${retStr}>;`);
+        }
+        lines.push(`    /** Reset the WASM bump-allocator heap via __heap_reset (no-op if not exported). */`);
+        lines.push(`    resetHeap(): void;`);
+        lines.push(`}`);
+        lines.push(``);
+    }
+
+    // --- Shared deduplicated runtime helper factory (only for host-importing modules) ---
+    if (hasHostImports && hasAnyRuntimeHelper(unionUsage)) {
+        lines.push(...emitBridgeRuntime(unionUsage, records, enums, index));
+        lines.push(``);
+    }
+
     if (hasHostImports) {
         lines.push(...emitCreateHostImports(
             module.name,
             hostImportsInterfaceName,
             hostImportGroups,
-            hostUsage,
-            records,
-            enums,
+            hostDirectNames,
+            index,
+        ));
+        lines.push(``);
+    }
+
+    if (emitAsyncHost) {
+        lines.push(...emitCreateAsyncHostImports(
+            module.name,
+            asyncHostImportsName,
+            hostImportGroups,
+            hostDirectNames,
             index,
         ));
         lines.push(``);
@@ -1554,7 +2042,7 @@ export function generateTsBridge(
     for (let i = 0; i < exportedFns.length; i++) {
         const fn = exportedFns[i]!;
         const fnVar = hoistedFnIdent(fn.name, i);
-        const isVoid = fn.body.length === 0 && !fn.returnType;
+        const isVoid = isVoidReturn(fn, index);
         const retType = fn.returnType ?? DEFAULT_INT_TYPE;
         const wasmParamSig = fn.params
             .map((p, idx) => `a${idx}: ${wasmTsType(p.type ?? DEFAULT_INT_TYPE, index)}`)
@@ -1574,75 +2062,81 @@ export function generateTsBridge(
     lines.push(`        ? (__exports.__heap_reset as () => void)`);
     lines.push(`        : null;`);
 
-    if (usage.needsGetViews || usage.needsAlloc) {
-        lines.push(`    const __memory = __exports.memory as WebAssembly.Memory;`);
-    }
+    if (hasHostImports) {
+        if (bridgeDirectNames.length > 0) {
+            lines.push(`    const { ${bridgeDirectNames.join(", ")} } = __createBridgeRuntime(() => instance);`);
+        }
+    } else {
+        if (usage.needsGetViews || usage.needsAlloc) {
+            lines.push(`    const __memory = __exports.memory as WebAssembly.Memory;`);
+        }
 
-    if (usage.needsGetViews) {
-        lines.push(`    let __cachedBuf = __memory.buffer;`);
-        lines.push(`    let __cachedDV = new DataView(__cachedBuf);`);
-        lines.push(`    let __cachedU8 = new Uint8Array(__cachedBuf);`);
-        lines.push(``);
-        lines.push(`    function __getViews(): { dv: DataView; u8: Uint8Array } {`);
-        lines.push(`        const buf = __memory.buffer;`);
-        lines.push(`        if (__cachedBuf !== buf) {`);
-        lines.push(`            __cachedBuf = buf;`);
-        lines.push(`            __cachedDV = new DataView(buf);`);
-        lines.push(`            __cachedU8 = new Uint8Array(buf);`);
-        lines.push(`        }`);
-        lines.push(`        return { dv: __cachedDV, u8: __cachedU8 };`);
-        lines.push(`    }`);
-    }
+        if (usage.needsGetViews) {
+            lines.push(`    let __cachedBuf = __memory.buffer;`);
+            lines.push(`    let __cachedDV = new DataView(__cachedBuf);`);
+            lines.push(`    let __cachedU8 = new Uint8Array(__cachedBuf);`);
+            lines.push(``);
+            lines.push(`    function __getViews(): { dv: DataView; u8: Uint8Array } {`);
+            lines.push(`        const buf = __memory.buffer;`);
+            lines.push(`        if (__cachedBuf !== buf) {`);
+            lines.push(`            __cachedBuf = buf;`);
+            lines.push(`            __cachedDV = new DataView(buf);`);
+            lines.push(`            __cachedU8 = new Uint8Array(buf);`);
+            lines.push(`        }`);
+            lines.push(`        return { dv: __cachedDV, u8: __cachedU8 };`);
+            lines.push(`    }`);
+        }
 
-    if (usage.needsAlloc) {
-        lines.push(`    const __wasmAlloc = typeof __exports.__alloc === "function"`);
-        lines.push(`        ? (__exports.__alloc as (size: number) => number)`);
-        lines.push(`        : null;`);
-        lines.push(`    const __getHeapPtr = typeof __exports.__get_heap_ptr === "function"`);
-        lines.push(`        ? (__exports.__get_heap_ptr as () => number)`);
-        lines.push(`        : null;`);
-        lines.push(`    const __setHeapPtr = typeof __exports.__set_heap_ptr === "function"`);
-        lines.push(`        ? (__exports.__set_heap_ptr as (v: number) => void)`);
-        lines.push(`        : null;`);
-        lines.push(``);
-        lines.push(`    function __alloc(size: number): number {`);
-        lines.push(`        if (__wasmAlloc) {`);
-        lines.push(`            return __wasmAlloc(size);`);
-        lines.push(`        }`);
-        lines.push(`        if (!__getHeapPtr || !__setHeapPtr) {`);
-        lines.push(`            throw new Error("WASM module exports neither __alloc nor __get_heap_ptr/__set_heap_ptr");`);
-        lines.push(`        }`);
-        lines.push(`        const ptr = __getHeapPtr();`);
-        lines.push(`        const aligned = (size + 7) & ~7;`);
-        lines.push(`        const newPtr = ptr + aligned;`);
-        lines.push(`        const memSize = __memory.buffer.byteLength;`);
-        lines.push(`        if (newPtr > memSize) {`);
-        lines.push(`            const curPages = memSize >>> 16;`);
-        lines.push(`            const pagesNeeded = ((newPtr - memSize) + 65535) >>> 16;`);
-        lines.push(`            const growPages = pagesNeeded > curPages ? pagesNeeded : curPages;`);
-        lines.push(`            let prev: number;`);
-        lines.push(`            try {`);
-        lines.push(`                prev = __memory.grow(growPages);`);
-        lines.push(`            } catch {`);
-        lines.push(`                prev = -1;`);
-        lines.push(`            }`);
-        lines.push(`            if (prev === -1 && growPages > pagesNeeded) {`);
-        lines.push(`                try {`);
-        lines.push(`                    prev = __memory.grow(pagesNeeded);`);
-        lines.push(`                } catch {`);
-        lines.push(`                    prev = -1;`);
-        lines.push(`                }`);
-        lines.push(`            }`);
-        lines.push(`            if (prev === -1) {`);
-        lines.push(`                throw new Error(\`WASM out of memory: requested \${size} bytes at offset \${ptr} (limit \${memSize})\`);`);
-        lines.push(`            }`);
-        lines.push(`        }`);
-        lines.push(`        __setHeapPtr(newPtr);`);
-        lines.push(`        return ptr;`);
-        lines.push(`    }`);
-    }
+        if (usage.needsAlloc) {
+            lines.push(`    const __wasmAlloc = typeof __exports.__alloc === "function"`);
+            lines.push(`        ? (__exports.__alloc as (size: number) => number)`);
+            lines.push(`        : null;`);
+            lines.push(`    const __getHeapPtr = typeof __exports.__get_heap_ptr === "function"`);
+            lines.push(`        ? (__exports.__get_heap_ptr as () => number)`);
+            lines.push(`        : null;`);
+            lines.push(`    const __setHeapPtr = typeof __exports.__set_heap_ptr === "function"`);
+            lines.push(`        ? (__exports.__set_heap_ptr as (v: number) => void)`);
+            lines.push(`        : null;`);
+            lines.push(``);
+            lines.push(`    function __alloc(size: number): number {`);
+            lines.push(`        if (__wasmAlloc) {`);
+            lines.push(`            return __wasmAlloc(size);`);
+            lines.push(`        }`);
+            lines.push(`        if (!__getHeapPtr || !__setHeapPtr) {`);
+            lines.push(`            throw new Error("WASM module exports neither __alloc nor __get_heap_ptr/__set_heap_ptr");`);
+            lines.push(`        }`);
+            lines.push(`        const ptr = __getHeapPtr();`);
+            lines.push(`        const aligned = (size + 7) & ~7;`);
+            lines.push(`        const newPtr = ptr + aligned;`);
+            lines.push(`        const memSize = __memory.buffer.byteLength;`);
+            lines.push(`        if (newPtr > memSize) {`);
+            lines.push(`            const curPages = memSize >>> 16;`);
+            lines.push(`            const pagesNeeded = ((newPtr - memSize) + 65535) >>> 16;`);
+            lines.push(`            const growPages = pagesNeeded > curPages ? pagesNeeded : curPages;`);
+            lines.push(`            let prev: number;`);
+            lines.push(`            try {`);
+            lines.push(`                prev = __memory.grow(growPages);`);
+            lines.push(`            } catch {`);
+            lines.push(`                prev = -1;`);
+            lines.push(`            }`);
+            lines.push(`            if (prev === -1 && growPages > pagesNeeded) {`);
+            lines.push(`                try {`);
+            lines.push(`                    prev = __memory.grow(pagesNeeded);`);
+            lines.push(`                } catch {`);
+            lines.push(`                    prev = -1;`);
+            lines.push(`                }`);
+            lines.push(`            }`);
+            lines.push(`            if (prev === -1) {`);
+            lines.push(`                throw new Error(\`WASM out of memory: requested \${size} bytes at offset \${ptr} (limit \${memSize})\`);`);
+            lines.push(`            }`);
+            lines.push(`        }`);
+            lines.push(`        __setHeapPtr(newPtr);`);
+            lines.push(`        return ptr;`);
+            lines.push(`    }`);
+        }
 
-    lines.push(...emitStringAndTypeHelpers(usage, records, enums, index));
+        lines.push(...emitStringAndTypeHelpers(usage, records, enums, index));
+    }
 
     // Emit bridge return object
     lines.push(``);
@@ -1655,7 +2149,7 @@ export function generateTsBridge(
         const paramsDecl = fn.params
             .map((p, i) => `${paramNames[i]}: ${typeToTs(p.type ?? DEFAULT_INT_TYPE, index)}`)
             .join(", ");
-        const isVoid = fn.body.length === 0 && !fn.returnType;
+        const isVoid = isVoidReturn(fn, index);
         const retType = fn.returnType ?? DEFAULT_INT_TYPE;
         const retTs = isVoid ? "void" : typeToTs(retType, index);
         const scalarOnly = isScalarOnlyFunction(fn, index) && !hostAllocatesHeap;
@@ -1709,18 +2203,30 @@ export function generateTsBridge(
     lines.push(`}`);
     lines.push(``);
 
-    // --- loadBridge & loadBridgeSync ---
+    if (emitAsyncHost) {
+        lines.push(...emitCreateAsyncBridge(
+            module.name,
+            asyncBridgeInterfaceName,
+            exportedFns,
+            bridgeDirectNames,
+            defaultAutoResetHeap,
+            index,
+        ));
+        lines.push(``);
+    }
+
+    // --- loadBridge, loadBridgeSync, and optional loadAsyncBridge ---
     if (hasHostImports) {
         if (hasEmbeddedWasm) {
             lines.push(`/**`);
-            lines.push(` * Instantiate a compiled Edict WASM binary (or the embedded WASM binary when omitted) with typed host handlers and return a typed bridge.`);
+            lines.push(` * Instantiate a compiled Edict WASM binary or precompiled WebAssembly.Module (or the cached embedded WebAssembly.Module when omitted) with typed host handlers and return a typed bridge.`);
             lines.push(` */`);
             lines.push(`export async function loadBridge(`);
             lines.push(`    handlers: ${hostImportsInterfaceName},`);
             lines.push(`    options?: BridgeOptions,`);
-            lines.push(`    wasmBytes?: Uint8Array,`);
+            lines.push(`    wasmBytes?: Uint8Array | WebAssembly.Module,`);
             lines.push(`): Promise<${bridgeInterfaceName}> {`);
-            lines.push(`    const __wasmSource = wasmBytes ?? __decodeEmbeddedWasm();`);
+            lines.push(`    const __wasmSource = wasmBytes ?? getEmbeddedWasmModule();`);
             lines.push(`    let __inst: WebAssembly.Instance | null = null;`);
             lines.push(`    const __wasmImports = createHostImports(handlers, () => {`);
             lines.push(`        if (!__inst) {`);
@@ -1728,21 +2234,23 @@ export function generateTsBridge(
             lines.push(`        }`);
             lines.push(`        return __inst;`);
             lines.push(`    });`);
-            lines.push(`    const { instance } = await WebAssembly.instantiate(__wasmSource as unknown as BufferSource, __wasmImports);`);
+            lines.push(`    const instance = __wasmSource instanceof WebAssembly.Module`);
+            lines.push(`        ? await WebAssembly.instantiate(__wasmSource, __wasmImports)`);
+            lines.push(`        : (await WebAssembly.instantiate(__wasmSource as unknown as BufferSource, __wasmImports)).instance;`);
             lines.push(`    __inst = instance;`);
             lines.push(`    return createBridge(instance, options);`);
             lines.push(`}`);
             lines.push(``);
 
             lines.push(`/**`);
-            lines.push(` * Synchronously instantiate a compiled Edict WASM binary (or the embedded WASM binary when omitted) with typed host handlers and return a typed bridge.`);
+            lines.push(` * Synchronously instantiate a compiled Edict WASM binary or precompiled WebAssembly.Module (or the cached embedded WebAssembly.Module when omitted) with typed host handlers and return a typed bridge.`);
             lines.push(` */`);
             lines.push(`export function loadBridgeSync(`);
             lines.push(`    handlers: ${hostImportsInterfaceName},`);
             lines.push(`    options?: BridgeOptions,`);
-            lines.push(`    wasmBytes?: Uint8Array,`);
+            lines.push(`    wasmBytes?: Uint8Array | WebAssembly.Module,`);
             lines.push(`): ${bridgeInterfaceName} {`);
-            lines.push(`    const __wasmSource = wasmBytes ?? __decodeEmbeddedWasm();`);
+            lines.push(`    const __wasmSource = wasmBytes ?? getEmbeddedWasmModule();`);
             lines.push(`    let __inst: WebAssembly.Instance | null = null;`);
             lines.push(`    const __wasmImports = createHostImports(handlers, () => {`);
             lines.push(`        if (!__inst) {`);
@@ -1750,18 +2258,46 @@ export function generateTsBridge(
             lines.push(`        }`);
             lines.push(`        return __inst;`);
             lines.push(`    });`);
-            lines.push(`    const mod = new WebAssembly.Module(__wasmSource as unknown as BufferSource);`);
+            lines.push(`    const mod = __wasmSource instanceof WebAssembly.Module`);
+            lines.push(`        ? __wasmSource`);
+            lines.push(`        : new WebAssembly.Module(__wasmSource as unknown as BufferSource);`);
             lines.push(`    const instance = new WebAssembly.Instance(mod, __wasmImports);`);
             lines.push(`    __inst = instance;`);
             lines.push(`    return createBridge(instance, options);`);
             lines.push(`}`);
             lines.push(``);
+
+            if (emitAsyncHost) {
+                lines.push(`/**`);
+                lines.push(` * Instantiate a compiled Edict WASM binary or precompiled WebAssembly.Module (or the cached embedded WebAssembly.Module when omitted) with sync or async JSPI host handlers and return an async typed bridge.`);
+                lines.push(` */`);
+                lines.push(`export async function loadAsyncBridge(`);
+                lines.push(`    handlers: ${asyncHostImportsName},`);
+                lines.push(`    options?: BridgeOptions,`);
+                lines.push(`    wasmSource?: Uint8Array | WebAssembly.Module,`);
+                lines.push(`): Promise<${asyncBridgeInterfaceName}> {`);
+                lines.push(`    const __wasmSource = wasmSource ?? getEmbeddedWasmModule();`);
+                lines.push(`    let __inst: WebAssembly.Instance | null = null;`);
+                lines.push(`    const __wasmImports = createAsyncHostImports(handlers, () => {`);
+                lines.push(`        if (!__inst) {`);
+                lines.push(`            throw new Error("WASM instance not yet initialized");`);
+                lines.push(`        }`);
+                lines.push(`        return __inst;`);
+                lines.push(`    });`);
+                lines.push(`    const instance = __wasmSource instanceof WebAssembly.Module`);
+                lines.push(`        ? await WebAssembly.instantiate(__wasmSource, __wasmImports)`);
+                lines.push(`        : (await WebAssembly.instantiate(__wasmSource as unknown as BufferSource, __wasmImports)).instance;`);
+                lines.push(`    __inst = instance;`);
+                lines.push(`    return createAsyncBridge(instance, options);`);
+                lines.push(`}`);
+                lines.push(``);
+            }
         } else {
             lines.push(`/**`);
-            lines.push(` * Instantiate a compiled Edict WASM binary with typed host handlers and return a typed bridge.`);
+            lines.push(` * Instantiate a compiled Edict WASM binary or precompiled WebAssembly.Module with typed host handlers and return a typed bridge.`);
             lines.push(` */`);
             lines.push(`export async function loadBridge(`);
-            lines.push(`    wasmBytes: Uint8Array,`);
+            lines.push(`    wasmBytes: Uint8Array | WebAssembly.Module,`);
             lines.push(`    handlers: ${hostImportsInterfaceName},`);
             lines.push(`    options?: BridgeOptions,`);
             lines.push(`): Promise<${bridgeInterfaceName}> {`);
@@ -1772,17 +2308,19 @@ export function generateTsBridge(
             lines.push(`        }`);
             lines.push(`        return __inst;`);
             lines.push(`    });`);
-            lines.push(`    const { instance } = await WebAssembly.instantiate(wasmBytes as unknown as BufferSource, __wasmImports);`);
+            lines.push(`    const instance = wasmBytes instanceof WebAssembly.Module`);
+            lines.push(`        ? await WebAssembly.instantiate(wasmBytes, __wasmImports)`);
+            lines.push(`        : (await WebAssembly.instantiate(wasmBytes as unknown as BufferSource, __wasmImports)).instance;`);
             lines.push(`    __inst = instance;`);
             lines.push(`    return createBridge(instance, options);`);
             lines.push(`}`);
             lines.push(``);
 
             lines.push(`/**`);
-            lines.push(` * Synchronously instantiate a compiled Edict WASM binary with typed host handlers and return a typed bridge.`);
+            lines.push(` * Synchronously instantiate a compiled Edict WASM binary or precompiled WebAssembly.Module with typed host handlers and return a typed bridge.`);
             lines.push(` */`);
             lines.push(`export function loadBridgeSync(`);
-            lines.push(`    wasmBytes: Uint8Array,`);
+            lines.push(`    wasmBytes: Uint8Array | WebAssembly.Module,`);
             lines.push(`    handlers: ${hostImportsInterfaceName},`);
             lines.push(`    options?: BridgeOptions,`);
             lines.push(`): ${bridgeInterfaceName} {`);
@@ -1793,67 +2331,102 @@ export function generateTsBridge(
             lines.push(`        }`);
             lines.push(`        return __inst;`);
             lines.push(`    });`);
-            lines.push(`    const mod = new WebAssembly.Module(wasmBytes as unknown as BufferSource);`);
+            lines.push(`    const mod = wasmBytes instanceof WebAssembly.Module`);
+            lines.push(`        ? wasmBytes`);
+            lines.push(`        : new WebAssembly.Module(wasmBytes as unknown as BufferSource);`);
             lines.push(`    const instance = new WebAssembly.Instance(mod, __wasmImports);`);
             lines.push(`    __inst = instance;`);
             lines.push(`    return createBridge(instance, options);`);
             lines.push(`}`);
             lines.push(``);
+
+            if (emitAsyncHost) {
+                lines.push(`/**`);
+                lines.push(` * Instantiate a compiled Edict WASM binary or precompiled WebAssembly.Module with sync or async JSPI host handlers and return an async typed bridge.`);
+                lines.push(` */`);
+                lines.push(`export async function loadAsyncBridge(`);
+                lines.push(`    wasmSource: Uint8Array | WebAssembly.Module,`);
+                lines.push(`    handlers: ${asyncHostImportsName},`);
+                lines.push(`    options?: BridgeOptions,`);
+                lines.push(`): Promise<${asyncBridgeInterfaceName}> {`);
+                lines.push(`    let __inst: WebAssembly.Instance | null = null;`);
+                lines.push(`    const __wasmImports = createAsyncHostImports(handlers, () => {`);
+                lines.push(`        if (!__inst) {`);
+                lines.push(`            throw new Error("WASM instance not yet initialized");`);
+                lines.push(`        }`);
+                lines.push(`        return __inst;`);
+                lines.push(`    });`);
+                lines.push(`    const instance = wasmSource instanceof WebAssembly.Module`);
+                lines.push(`        ? await WebAssembly.instantiate(wasmSource, __wasmImports)`);
+                lines.push(`        : (await WebAssembly.instantiate(wasmSource as unknown as BufferSource, __wasmImports)).instance;`);
+                lines.push(`    __inst = instance;`);
+                lines.push(`    return createAsyncBridge(instance, options);`);
+                lines.push(`}`);
+                lines.push(``);
+            }
         }
     } else if (hasEmbeddedWasm) {
         lines.push(`/**`);
-        lines.push(` * Instantiate a compiled Edict WASM binary (or the embedded WASM binary when omitted) and return a typed bridge.`);
+        lines.push(` * Instantiate a compiled Edict WASM binary or precompiled WebAssembly.Module (or the cached embedded WebAssembly.Module when omitted) and return a typed bridge.`);
         lines.push(` */`);
         lines.push(`export async function loadBridge(`);
-        lines.push(`    wasmBytes?: Uint8Array,`);
+        lines.push(`    wasmBytes?: Uint8Array | WebAssembly.Module,`);
         lines.push(`    imports?: WebAssembly.Imports,`);
         lines.push(`    options?: BridgeOptions,`);
         lines.push(`): Promise<${bridgeInterfaceName}> {`);
-        lines.push(`    const __wasmSource = wasmBytes ?? __decodeEmbeddedWasm();`);
-        lines.push(`    const { instance } = await WebAssembly.instantiate(__wasmSource as unknown as BufferSource, imports ?? {});`);
+        lines.push(`    const __wasmSource = wasmBytes ?? getEmbeddedWasmModule();`);
+        lines.push(`    const instance = __wasmSource instanceof WebAssembly.Module`);
+        lines.push(`        ? await WebAssembly.instantiate(__wasmSource, imports ?? {})`);
+        lines.push(`        : (await WebAssembly.instantiate(__wasmSource as unknown as BufferSource, imports ?? {})).instance;`);
         lines.push(`    return createBridge(instance, options);`);
         lines.push(`}`);
         lines.push(``);
 
         // --- loadBridgeSync ---
         lines.push(`/**`);
-        lines.push(` * Synchronously instantiate a compiled Edict WASM binary (or the embedded WASM binary when omitted) and return a typed bridge.`);
+        lines.push(` * Synchronously instantiate a compiled Edict WASM binary or precompiled WebAssembly.Module (or the cached embedded WebAssembly.Module when omitted) and return a typed bridge.`);
         lines.push(` */`);
         lines.push(`export function loadBridgeSync(`);
-        lines.push(`    wasmBytes?: Uint8Array,`);
+        lines.push(`    wasmBytes?: Uint8Array | WebAssembly.Module,`);
         lines.push(`    imports?: WebAssembly.Imports,`);
         lines.push(`    options?: BridgeOptions,`);
         lines.push(`): ${bridgeInterfaceName} {`);
-        lines.push(`    const __wasmSource = wasmBytes ?? __decodeEmbeddedWasm();`);
-        lines.push(`    const mod = new WebAssembly.Module(__wasmSource as unknown as BufferSource);`);
+        lines.push(`    const __wasmSource = wasmBytes ?? getEmbeddedWasmModule();`);
+        lines.push(`    const mod = __wasmSource instanceof WebAssembly.Module`);
+        lines.push(`        ? __wasmSource`);
+        lines.push(`        : new WebAssembly.Module(__wasmSource as unknown as BufferSource);`);
         lines.push(`    const instance = new WebAssembly.Instance(mod, imports ?? {});`);
         lines.push(`    return createBridge(instance, options);`);
         lines.push(`}`);
         lines.push(``);
     } else {
         lines.push(`/**`);
-        lines.push(` * Instantiate a compiled Edict WASM binary and return a typed bridge.`);
+        lines.push(` * Instantiate a compiled Edict WASM binary or precompiled WebAssembly.Module and return a typed bridge.`);
         lines.push(` */`);
         lines.push(`export async function loadBridge(`);
-        lines.push(`    wasmBytes: Uint8Array,`);
+        lines.push(`    wasmBytes: Uint8Array | WebAssembly.Module,`);
         lines.push(`    imports?: WebAssembly.Imports,`);
         lines.push(`    options?: BridgeOptions,`);
         lines.push(`): Promise<${bridgeInterfaceName}> {`);
-        lines.push(`    const { instance } = await WebAssembly.instantiate(wasmBytes as unknown as BufferSource, imports ?? {});`);
+        lines.push(`    const instance = wasmBytes instanceof WebAssembly.Module`);
+        lines.push(`        ? await WebAssembly.instantiate(wasmBytes, imports ?? {})`);
+        lines.push(`        : (await WebAssembly.instantiate(wasmBytes as unknown as BufferSource, imports ?? {})).instance;`);
         lines.push(`    return createBridge(instance, options);`);
         lines.push(`}`);
         lines.push(``);
 
         // --- loadBridgeSync ---
         lines.push(`/**`);
-        lines.push(` * Synchronously instantiate a compiled Edict WASM binary and return a typed bridge.`);
+        lines.push(` * Synchronously instantiate a compiled Edict WASM binary or precompiled WebAssembly.Module and return a typed bridge.`);
         lines.push(` */`);
         lines.push(`export function loadBridgeSync(`);
-        lines.push(`    wasmBytes: Uint8Array,`);
+        lines.push(`    wasmBytes: Uint8Array | WebAssembly.Module,`);
         lines.push(`    imports?: WebAssembly.Imports,`);
         lines.push(`    options?: BridgeOptions,`);
         lines.push(`): ${bridgeInterfaceName} {`);
-        lines.push(`    const mod = new WebAssembly.Module(wasmBytes as unknown as BufferSource);`);
+        lines.push(`    const mod = wasmBytes instanceof WebAssembly.Module`);
+        lines.push(`        ? wasmBytes`);
+        lines.push(`        : new WebAssembly.Module(wasmBytes as unknown as BufferSource);`);
         lines.push(`    const instance = new WebAssembly.Instance(mod, imports ?? {});`);
         lines.push(`    return createBridge(instance, options);`);
         lines.push(`}`);
