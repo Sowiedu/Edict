@@ -153,4 +153,181 @@ describe("Persistent Bytes & Bitwise Builtins", () => {
         expect(res.output).toBe(Buffer.from([0x00, 0x61, 0x73, 0x6D]).toString("base64"));
         expect(res.returnValue).toBe(0xBA);
     });
+
+    it("covers edge cases across json, map, bytes, bitwise, and string char builtins", async () => {
+        const { createHostImports } = await import("../../src/builtins/registry.js");
+        const { wasmInstantiate } = await import("../../src/codegen/wasm-interpreter.js");
+        const { allocateHeap, writeStringResult, readString } = await import("../../src/builtins/host-helpers.js");
+        const { Module, i32, createType } = await import("../../src/codegen/wasm-encoder.js");
+
+        // Build minimal WASM module exposing memory + heap pointer helpers so we can invoke all host builtins directly
+        const mod = new Module();
+        mod.setMemory(1, 4, "memory", []);
+        mod.addGlobal("__heap_ptr", i32, true, mod.i32.const(64));
+        mod.addFunction("__get_heap_ptr", 0x40, i32, [], mod.global.get("__heap_ptr", i32));
+        mod.addFunctionExport("__get_heap_ptr", "__get_heap_ptr");
+        mod.addFunction("__set_heap_ptr", createType([i32]), 0x40, [], mod.global.set("__heap_ptr", mod.local.get(0, i32)));
+        mod.addFunctionExport("__set_heap_ptr", "__set_heap_ptr");
+        // Also exercise wasm-encoder & wasm-interpreter memory.size, memory.grow, xor, shl, shr_s, shr_u
+        mod.addFunction(
+            "ops",
+            createType([i32, i32]),
+            i32,
+            [],
+            mod.i32.xor(
+                mod.i32.shl(mod.local.get(0, i32), mod.i32.const(1)),
+                mod.i32.or(
+                    mod.i32.shr_s(mod.local.get(1, i32), mod.i32.const(1)),
+                    mod.i32.shr_u(mod.local.get(1, i32), mod.i32.const(2)),
+                ),
+            ),
+        );
+        mod.addFunctionExport("ops", "ops");
+        mod.addFunction("mem_grow", createType([i32]), i32, [], mod.mem.grow(mod.local.get(0, i32)));
+        mod.addFunctionExport("mem_grow", "mem_grow");
+        mod.addFunction("mem_size", 0x40, i32, [], mod.mem.size());
+        mod.addFunctionExport("mem_size", "mem_size");
+
+        const wasmBytes = mod.emitBinary();
+        const interp = wasmInstantiate(wasmBytes);
+        const iOps = interp.instance.exports.ops as (a: number, b: number) => number;
+        const iMemSize = interp.instance.exports.mem_size as () => number;
+        const iMemGrow = interp.instance.exports.mem_grow as (d: number) => number;
+        expect(iOps(5, 8)).toBe((5 << 1) ^ ((8 >> 1) | (8 >>> 2)));
+        expect(iMemSize()).toBe(1);
+        expect(iMemGrow(1)).toBe(1);
+        expect(iMemSize()).toBe(2);
+        expect(iMemGrow(0)).toBe(2);
+        expect(iMemGrow(100)).toBe(-1); // exceeds max 4
+
+        // Now test all host builtin edge cases against a live WebAssembly instance
+        const state = { outputParts: [] as string[], instance: null as any };
+        const host = createHostImports(state).host as Record<string, (...args: number[]) => number>;
+        const { instance } = await WebAssembly.instantiate(wasmBytes);
+        state.instance = instance;
+
+        const enc = new TextEncoder();
+        const dec = new TextDecoder();
+        const mkStr = (s: string) => writeStringResult(state, s, enc);
+        const rdStr = (p: number) => readString(state, p, dec);
+
+        // JSON edge cases: all kinds, invalid handles, invalid JSON, non-object/non-array/OOB
+        const badRes = host.json_parse!(mkStr("{bad"));
+        expect(host.isErr!(badRes)).toBe(1);
+        const okRes = host.json_parse!(mkStr('{"n":null,"t":true,"f":false,"i":7,"fl":1.5,"s":"hi","a":[1],"o":{"x":2}}'));
+        expect(host.isOk!(okRes)).toBe(1);
+        const root = host.unwrapOk!(okRes);
+
+        expect(rdStr(host.json_kind!(-1))).toBe("invalid");
+        expect(rdStr(host.json_kind!(root))).toBe("object");
+        expect(rdStr(host.json_kind!(host.json_field!(root, mkStr("n"))))).toBe("null");
+        expect(rdStr(host.json_kind!(host.json_field!(root, mkStr("t"))))).toBe("bool");
+        expect(rdStr(host.json_kind!(host.json_field!(root, mkStr("i"))))).toBe("number");
+        expect(rdStr(host.json_kind!(host.json_field!(root, mkStr("s"))))).toBe("string");
+        expect(rdStr(host.json_kind!(host.json_field!(root, mkStr("a"))))).toBe("array");
+
+        const hNull = host.json_field!(root, mkStr("n"));
+        const hTrue = host.json_field!(root, mkStr("t"));
+        const hFalse = host.json_field!(root, mkStr("f"));
+        const hInt = host.json_field!(root, mkStr("i"));
+        const hFloat = host.json_field!(root, mkStr("fl"));
+        const hStr = host.json_field!(root, mkStr("s"));
+        const hArr = host.json_field!(root, mkStr("a"));
+
+        expect(host.json_bool!(hTrue)).toBe(1);
+        expect(host.json_bool!(hFalse)).toBe(0);
+        expect(host.json_bool!(hStr)).toBe(0);
+        expect(host.json_int!(hInt)).toBe(7);
+        expect(host.json_int!(hStr)).toBe(0);
+        expect(host.json_float!(hFloat)).toBe(1.5);
+        expect(host.json_float!(hStr)).toBe(0);
+        expect(host.json_is_int!(hInt)).toBe(1);
+        expect(host.json_is_int!(hFloat)).toBe(0);
+        expect(host.json_is_int!(hStr)).toBe(0);
+        expect(rdStr(host.json_str!(hStr))).toBe("hi");
+        expect(rdStr(host.json_str!(hInt))).toBe("");
+        expect(host.json_len!(root)).toBe(8);
+        expect(host.json_len!(hArr)).toBe(1);
+        expect(host.json_len!(hNull)).toBe(0);
+        expect(host.json_len!(hInt)).toBe(0);
+        expect(host.json_len!(-1)).toBe(0);
+        expect(host.json_at!(hArr, -1)).toBe(-1);
+        expect(host.json_at!(hArr, 99)).toBe(-1);
+        expect(host.json_at!(root, 0)).toBe(-1);
+        expect(host.json_has!(root, mkStr("n"))).toBe(1);
+        expect(host.json_has!(root, mkStr("missing"))).toBe(0);
+        expect(host.json_has!(root, mkStr("constructor"))).toBe(0);
+        expect(host.json_has!(hArr, mkStr("0"))).toBe(0);
+        expect(host.json_has!(-1, mkStr("x"))).toBe(0);
+        expect(host.json_field!(root, mkStr("missing"))).toBe(-1);
+        expect(host.json_field!(hArr, mkStr("0"))).toBe(-1);
+        expect(host.json_field!(-1, mkStr("x"))).toBe(-1);
+        expect(host.array_length!(host.json_keys!(root))).toBe(8);
+        expect(host.array_length!(host.json_keys!(hArr))).toBe(0);
+        expect(host.array_length!(host.json_keys!(-1))).toBe(0);
+
+        // Map edge cases: invalid handles, missing keys, delta & snapshot materialization (> 16 writes)
+        expect(host.map_get!(-1, mkStr("k"), 42)).toBe(42);
+        expect(host.map_has!(-1, mkStr("k"))).toBe(0);
+        expect(host.map_size!(-1)).toBe(0);
+        expect(host.array_length!(host.map_keys!(-1))).toBe(0);
+
+        let m = host.map_set!(-1, mkStr("k0"), 100);
+        expect(host.map_has!(m, mkStr("k0"))).toBe(1);
+        expect(host.map_has!(m, mkStr("nope"))).toBe(0);
+        expect(host.map_get!(m, mkStr("nope"), -7)).toBe(-7);
+        expect(host.map_size!(m)).toBe(1);
+        expect(host.array_length!(host.map_keys!(m))).toBe(1);
+
+        // Push 20 entries to cross SNAPSHOT_DEPTH (16) and exercise both base and delta paths
+        for (let i = 1; i <= 20; i++) {
+            m = host.map_set!(m, mkStr(`k${i}`), i * 10);
+        }
+        expect(host.map_size!(m)).toBe(21);
+        expect(host.map_get!(m, mkStr("k0"), -1)).toBe(100);
+        expect(host.map_get!(m, mkStr("k16"), -1)).toBe(160);
+        expect(host.map_get!(m, mkStr("k20"), -1)).toBe(200);
+        expect(host.array_length!(host.map_keys!(m))).toBe(21);
+
+        // Bytes edge cases: empty concat, get in/out of bounds, f64, base64 0/1/2/3 byte padding roundtrips
+        const empty = host.bytes_new!();
+        expect(host.bytes_len!(-1)).toBe(0);
+        expect(host.bytes_get!(empty, 0)).toBe(-1);
+        expect(host.bytes_get!(empty, -1)).toBe(-1);
+        expect(rdStr(host.bytes_to_base64!(empty))).toBe("");
+
+        const one = host.bytes_push!(empty, 0x41); // "A" -> "QQ=="
+        expect(host.bytes_len!(host.bytes_concat!(empty, one))).toBe(1);
+        expect(host.bytes_len!(host.bytes_concat!(one, empty))).toBe(1);
+        expect(host.bytes_get!(one, 0)).toBe(0x41);
+        expect(rdStr(host.bytes_to_base64!(one))).toBe("QQ==");
+        const two = host.bytes_push!(one, 0x42); // "AB" -> "QUI="
+        expect(rdStr(host.bytes_to_base64!(two))).toBe("QUI=");
+        const three = host.bytes_push!(two, 0x43); // "ABC" -> "QUJD"
+        expect(rdStr(host.bytes_to_base64!(three))).toBe("QUJD");
+
+        // Roundtrip base64 decode for all padding lengths + invalid chars
+        expect(host.bytes_len!(host.bytes_from_base64!(mkStr("QQ==")))).toBe(1);
+        expect(host.bytes_get!(host.bytes_from_base64!(mkStr("QUI=")), 1)).toBe(0x42);
+        expect(host.bytes_get!(host.bytes_from_base64!(mkStr("QUJD")), 2)).toBe(0x43);
+        expect(host.bytes_len!(host.bytes_from_base64!(mkStr("")))).toBe(0);
+
+        // f64 little-endian encoding
+        const fBytes = host.bytes_from_f64_le!(1.5);
+        expect(host.bytes_len!(fBytes)).toBe(8);
+        expect(host.bytes_get!(fBytes, 7)).toBe(0x3F);
+
+        // Bitwise + string char helpers edge cases
+        expect(host.bit_xor!(0b1100, 0b1010)).toBe(0b0110);
+        expect(host.bit_not!(0)).toBe(-1);
+        expect(host.bit_shr!(-8, 1)).toBe(-4);
+        expect(host.string_charCodeAt!(mkStr("AZ"), 0)).toBe(65);
+        expect(host.string_charCodeAt!(mkStr("AZ"), -1)).toBe(-1);
+        expect(host.string_charCodeAt!(mkStr("AZ"), 5)).toBe(-1);
+        expect(rdStr(host.string_fromCharCode!(65))).toBe("A");
+
+        // Exercise allocateHeap dynamic memory.grow path across page boundary
+        const bigPtr = allocateHeap(state, 70_000);
+        expect(bigPtr).toBeGreaterThanOrEqual(64);
+    });
 });
