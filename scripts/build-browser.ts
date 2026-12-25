@@ -3,7 +3,7 @@
 // =============================================================================
 // Produces two bundles:
 //   1. dist/browser.bundle.js       — lightweight (phases 1-3, lint, patch, compose)
-//   2. dist/browser-full.bundle.js  — full pipeline (+ binaryen codegen, Z3 contracts, WASM execution)
+//   2. dist/browser-full.bundle.js  — full pipeline (+ WASM codegen, Z3 contracts, WASM execution)
 //
 // Usage: tsx scripts/build-browser.ts [--full-only]
 
@@ -68,7 +68,6 @@ if (!fullOnly) {
         minify: false,
         treeShaking: true,
         metafile: true,
-        external: ["binaryen"],
         banner: {
             js: `// edict-lang v${pkg.version} — browser bundle (phases 1-3, lint, patch, compose)\n// https://github.com/Sowiedu/Edict\n`,
         },
@@ -97,7 +96,7 @@ const nodeModuleShim: import("esbuild").Plugin = {
             "node:fs",
             "node:path",
             "node:worker_threads",
-            // binaryen's Emscripten code does `import("module")` for Node's createRequire.
+            // Emscripten-generated code (e.g., z3-solver) may reference `module` for Node createRequire.
             // Runtime Node-detection branch — dead code in browser context.
             "module",
         ];

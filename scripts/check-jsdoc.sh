@@ -47,20 +47,24 @@ total=0
 for f in "${PUBLIC_API_FILES[@]}"; do
   [ -f "$f" ] || continue
 
-  # Find all lines with exported functions/classes
-  grep -n "^export function\|^export async function\|^export class" "$f" | while IFS=: read -r ln rest; do
+  # Find all lines with exported functions/classes (process substitution avoids pipe subshell)
+  while IFS=: read -r ln rest; do
     total=$((total + 1))
     prev=$((ln - 1))
-    prevline=$(sed -n "${prev}p" "$f")
+    if [ "$prev" -gt 0 ]; then
+      prevline=$(sed -n "${prev}p" "$f")
+    else
+      prevline=""
+    fi
 
     # Check for multi-line JSDoc ending (` */`) or single-line JSDoc (`/** ... */`)
-    if echo "$prevline" | grep -q '^\s*\*/' || echo "$prevline" | grep -q '/\*\*.*\*/'; then
+    if echo "$prevline" | grep -q '^[[:space:]]*\*/' || echo "$prevline" | grep -q '/\*\*.*\*/'; then
       : # Has JSDoc
     else
       echo "❌ Missing JSDoc: $f:$ln  $(echo "$rest" | head -c 80)"
       missing=$((missing + 1))
     fi
-  done
+  done < <(grep -n "^export function\|^export async function\|^export class" "$f" || true)
 done
 
 if [ "$missing" -gt 0 ]; then

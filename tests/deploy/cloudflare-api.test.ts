@@ -168,14 +168,22 @@ describe("deployToCloudflare", () => {
         });
         vi.stubGlobal("fetch", mockFetch);
 
-        await deployToCloudflare({
+        const result = await deployToCloudflare({
             ...BASE_CONFIG,
             compatibilityDate: "2025-12-01",
         });
 
-        // Verify FormData was constructed (we can't easily inspect FormData contents,
-        // but the call should succeed)
+        expect(result.ok).toBe(true);
         expect(mockFetch).toHaveBeenCalledOnce();
+        const [, opts] = mockFetch.mock.calls[0]!;
+        const formData = opts.body as FormData;
+        const metadataBlob = formData.get("metadata") as Blob;
+        expect(metadataBlob).toBeInstanceOf(Blob);
+        const metadata = JSON.parse(await metadataBlob.text());
+        expect(metadata).toEqual({
+            main_module: "worker.js",
+            compatibility_date: "2025-12-01",
+        });
 
         vi.unstubAllGlobals();
     });

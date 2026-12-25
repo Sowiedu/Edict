@@ -294,7 +294,7 @@ describe("lint — additional expression branches", () => {
             }],
         } as EdictModule;
         const warnings = lint(mod);
-        expect(warnings).toBeDefined();
+        expect(warnings).toEqual([]);
     });
 
     /** Test lint on module with string_interp expression */
@@ -324,7 +324,9 @@ describe("lint — additional expression branches", () => {
             }],
         } as EdictModule;
         const warnings = lint(mod);
-        expect(warnings).toBeDefined();
+        // x is referenced inside string_interp, so it must not be flagged as unused
+        expect(warnings.some(w => w.warning === "unused_variable")).toBe(false);
+        expect(warnings.some(w => w.warning === "redundant_effect")).toBe(true);
     });
 
     /** Test lint on module with tuple expression */
@@ -353,7 +355,7 @@ describe("lint — additional expression branches", () => {
             }],
         } as EdictModule;
         const warnings = lint(mod);
-        expect(warnings).toBeDefined();
+        expect(warnings).toEqual([]);
     });
 
     /** Test lint on module with lambda expression */
@@ -380,7 +382,7 @@ describe("lint — additional expression branches", () => {
             }],
         } as EdictModule;
         const warnings = lint(mod);
-        expect(warnings).toBeDefined();
+        expect(warnings).toEqual([]);
     });
 });
 
@@ -393,6 +395,7 @@ describe("handleLint — error branch", () => {
     it("returns errors for non-module AST", () => {
         const result = handleLint({ invalid: true });
         expect(result.ok).toBe(false);
-        expect(result.errors).toBeDefined();
+        expect(result.errors).toHaveLength(1);
+        expect(result.errors![0]!.error).toBe("missing_field");
     });
 });

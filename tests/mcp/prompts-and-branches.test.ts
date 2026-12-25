@@ -71,6 +71,9 @@ describe("patchTool handler", () => {
             returnAst: false,
         });
         expect(result.isError).toBeUndefined();
+        const parsed = JSON.parse((result.content[0] as any).text);
+        expect(parsed.ok).toBe(true);
+        expect(parsed.patchedAst).toBeUndefined();
     });
 
     it("returns error for invalid patch", async () => {
@@ -84,7 +87,8 @@ describe("patchTool handler", () => {
         });
         expect(result.isError).toBe(true);
         const parsed = JSON.parse((result.content[0] as any).text);
-        expect(parsed.errors).toBeDefined();
+        expect(parsed.errors).toHaveLength(1);
+        expect(parsed.errors[0].error).toBe("patch_node_not_found");
     });
 
     it("includes patchedAst when returnAst is true", async () => {
@@ -105,7 +109,9 @@ describe("patchTool handler", () => {
         });
         expect(result.isError).toBeUndefined();
         const parsed = JSON.parse((result.content[0] as any).text);
-        expect(parsed.patchedAst).toBeDefined();
+        expect(parsed.ok).toBe(true);
+        expect(parsed.patchedAst.kind).toBe("module");
+        expect(parsed.patchedAst.definitions[0].name).toBe("main");
     });
 });
 
@@ -136,6 +142,8 @@ describe("lintTool handler — additional coverage", () => {
         };
         const result = await lintTool.handler({ ast });
         expect(result.isError).toBeUndefined();
+        const parsed = JSON.parse((result.content[0] as any).text);
+        expect(parsed).toEqual({ warnings: [], count: 0 });
     });
 });
 
@@ -157,7 +165,8 @@ describe("handleCompile + handleRun cycle", () => {
         };
         const compileResult = await handleCompile(ast) as any;
         expect(compileResult.ok).toBe(true);
-        expect(compileResult.wasm).toBeDefined();
+        expect(typeof compileResult.wasm).toBe("string");
+        expect(Array.from(Buffer.from(compileResult.wasm, "base64").subarray(0, 4))).toEqual([0x00, 0x61, 0x73, 0x6d]);
 
         const runResult = await handleRun(compileResult.wasm!);
         expect(runResult.exitCode).toBe(0);
@@ -167,13 +176,15 @@ describe("handleCompile + handleRun cycle", () => {
     it("handleCompile returns errors for invalid AST", async () => {
         const result = await handleCompile({ invalid: true });
         expect(result.ok).toBe(false);
-        expect(result.errors).toBeDefined();
+        expect(result.errors).toHaveLength(1);
+        expect(result.errors![0]!.error).toBe("missing_field");
     });
 
     it("handleRun returns error for invalid base64", async () => {
         const result = await handleRun("invalid-base64");
-        // Invalid WASM should fail during instantiation
-        expect(result.exitCode).toBeDefined();
+        // Invalid WASM should fail during instantiation with non-zero exitCode
+        expect(result.exitCode).toBe(1);
+        expect(result.output).toContain("WASM instantiation error");
     });
 
     it("handleCheck returns errors for type mismatch", async () => {

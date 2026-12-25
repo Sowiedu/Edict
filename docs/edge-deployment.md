@@ -141,5 +141,6 @@ The Worker handles an HTTP request by:
 ## Related Documentation
 
 - [Deploy Targets](deploy-targets.md) — `wasm_binary` and `cloudflare` target reference, adding new targets
-- [CloudflareHostAdapter](../src/deploy/scaffold.ts) — Worker scaffold generator source
+- [Worker scaffold generator](../src/deploy/scaffold.ts) — generates self-contained `worker.js`, `program.wasm`, and `wrangler.toml` bundles
+- [CloudflareHostAdapter](../src/codegen/cloudflare-host-adapter.ts) — Cloudflare Workers host adapter implementation
 - [Cloudflare API client](../src/deploy/cloudflare-api.ts) — Workers Script API upload implementation

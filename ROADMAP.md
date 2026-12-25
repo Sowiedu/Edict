@@ -173,7 +173,7 @@ interface Contract {
 ## Phase 5: WASM Code Generator ✅
 **What**: Translate verified AST → WASM bytecode via a pure-JS WASM binary encoder (replaced `binaryen` in #198).
 
-**Memory model**: Edict targets the **WASM GC proposal** (reference types + garbage collection). No manual memory management. If WASM GC support is insufficient, fall back to linear memory with a simple bump allocator + arena pattern.
+**Memory model**: Linear memory with a bump allocator, arena reset/mark-release helpers, and copy-on-write growable strings and arrays (no WASM GC dependency required).
 
 **Build incrementally**:
 1. Arithmetic expressions and local variables
@@ -215,7 +215,7 @@ edict.deploy(ast,cfg)   → Compile and deploy to edge runtimes (Cloudflare Work
 edict.invoke(url,input) → Invoke a deployed WASM service via HTTP
 edict.invoke_skill(pkg) → Invoke a UASF skill package directly
 edict.package(ast)      → Package a compiled program as a deployable skill bundle
-edict.support()         → Diagnostics and environment info for troubleshooting
+edict.support()         → Sponsorship and support information for the Edict project
 ```
 
 **The full agent loop**:

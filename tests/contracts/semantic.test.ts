@@ -87,76 +87,83 @@ describe("Semantic Assertions", () => {
     // the scalar function body, so Z3 may find counterexamples or report
     // undecidable.  The key property is: no JS crash, result is well-formed.
     // -----------------------------------------------------------------------
-    describe("Translation — each assertion kind produces a Z3 result", () => {
-        it("sorted: translates and produces a verifier result", async () => {
+    describe("Translation — each assertion kind produces a Z3 contract_failure when unconstrained", () => {
+        it("sorted: translates and reports contract_failure with semanticAssertion", async () => {
             const fn = mkFn({
                 contracts: [mkSemanticPost({ assertion: "sorted", target: "result" })],
             });
             const result = await contractVerify(mkModule([fn]));
-            expect(result).toBeDefined();
-            expect(result.errors).toBeDefined();
+            expect(result.errors).toHaveLength(1);
+            expect(result.errors[0]!.error).toBe("contract_failure");
+            expect((result.errors[0] as any).semanticAssertion).toBe("sorted");
         });
 
-        it("no_duplicates: translates and produces a verifier result", async () => {
+        it("no_duplicates: translates and reports contract_failure with semanticAssertion", async () => {
             const fn = mkFn({
                 contracts: [mkSemanticPost({ assertion: "no_duplicates", target: "result" })],
             });
             const result = await contractVerify(mkModule([fn]));
-            expect(result).toBeDefined();
-            expect(result.errors).toBeDefined();
+            expect(result.errors).toHaveLength(1);
+            expect(result.errors[0]!.error).toBe("contract_failure");
+            expect((result.errors[0] as any).semanticAssertion).toBe("no_duplicates");
         });
 
-        it("bounded: translates and produces a verifier result", async () => {
+        it("bounded: translates and reports contract_failure with semanticAssertion", async () => {
             const fn = mkFn({
                 contracts: [mkSemanticPost({ assertion: "bounded", target: "result", args: ["0", "100"] })],
             });
             const result = await contractVerify(mkModule([fn]));
-            expect(result).toBeDefined();
-            expect(result.errors).toBeDefined();
+            expect(result.errors).toHaveLength(1);
+            expect(result.errors[0]!.error).toBe("contract_failure");
+            expect((result.errors[0] as any).semanticAssertion).toBe("bounded");
         });
 
-        it("length_preserved: translates and produces a verifier result", async () => {
+        it("length_preserved: translates and reports contract_failure with semanticAssertion", async () => {
             const fn = mkFn({
                 params: [mkParam("input", "Int")],
                 contracts: [mkSemanticPost({ assertion: "length_preserved", target: "result", args: ["input"] })],
                 body: [mkIdent("input")],
             });
             const result = await contractVerify(mkModule([fn]));
-            expect(result).toBeDefined();
-            expect(result.errors).toBeDefined();
+            expect(result.errors).toHaveLength(1);
+            expect(result.errors[0]!.error).toBe("contract_failure");
+            expect((result.errors[0] as any).semanticAssertion).toBe("length_preserved");
         });
 
-        it("sum_preserved: translates and produces a verifier result", async () => {
+        it("sum_preserved: translates and reports contract_failure with semanticAssertion", async () => {
             const fn = mkFn({
                 params: [mkParam("input", "Int")],
                 contracts: [mkSemanticPost({ assertion: "sum_preserved", target: "result", args: ["input"] })],
                 body: [mkIdent("input")],
             });
             const result = await contractVerify(mkModule([fn]));
-            expect(result).toBeDefined();
-            expect(result.errors).toBeDefined();
+            expect(result.errors).toHaveLength(1);
+            expect(result.errors[0]!.error).toBe("contract_failure");
+            expect((result.errors[0] as any).semanticAssertion).toBe("sum_preserved");
         });
 
-        it("subset_of: translates and produces a verifier result", async () => {
+        it("subset_of: translates and reports contract_failure with semanticAssertion", async () => {
             const fn = mkFn({
                 params: [mkParam("input", "Int")],
                 contracts: [mkSemanticPost({ assertion: "subset_of", target: "result", args: ["input"] })],
                 body: [mkIdent("input")],
             });
             const result = await contractVerify(mkModule([fn]));
-            expect(result).toBeDefined();
-            expect(result.errors).toBeDefined();
+            expect(result.errors).toHaveLength(1);
+            expect(result.errors[0]!.error).toBe("contract_failure");
+            expect((result.errors[0] as any).semanticAssertion).toBe("subset_of");
         });
 
-        it("permutation_of: translates and produces a verifier result", async () => {
+        it("permutation_of: translates and reports contract_failure with semanticAssertion", async () => {
             const fn = mkFn({
                 params: [mkParam("input", "Int")],
                 contracts: [mkSemanticPost({ assertion: "permutation_of", target: "result", args: ["input"] })],
                 body: [mkIdent("input")],
             });
             const result = await contractVerify(mkModule([fn]));
-            expect(result).toBeDefined();
-            expect(result.errors).toBeDefined();
+            expect(result.errors).toHaveLength(1);
+            expect(result.errors[0]!.error).toBe("contract_failure");
+            expect((result.errors[0] as any).semanticAssertion).toBe("permutation_of");
         });
     });
 
@@ -172,10 +179,8 @@ describe("Semantic Assertions", () => {
             });
             const result = await contractVerify(mkModule([fn]));
             const failures = result.errors.filter(e => e.error === "contract_failure");
-            // If Z3 produced a contract_failure, it must have the semanticAssertion field
-            for (const f of failures) {
-                expect((f as any).semanticAssertion).toBe("sorted");
-            }
+            expect(failures).toHaveLength(1);
+            expect((failures[0] as any).semanticAssertion).toBe("sorted");
         });
 
         it("contract_failure from bounded includes semanticAssertion='bounded'", async () => {
@@ -185,9 +190,8 @@ describe("Semantic Assertions", () => {
             });
             const result = await contractVerify(mkModule([fn]));
             const failures = result.errors.filter(e => e.error === "contract_failure");
-            for (const f of failures) {
-                expect((f as any).semanticAssertion).toBe("bounded");
-            }
+            expect(failures).toHaveLength(1);
+            expect((failures[0] as any).semanticAssertion).toBe("bounded");
         });
 
         it("contract_failure from no_duplicates includes semanticAssertion='no_duplicates'", async () => {
@@ -197,9 +201,8 @@ describe("Semantic Assertions", () => {
             });
             const result = await contractVerify(mkModule([fn]));
             const failures = result.errors.filter(e => e.error === "contract_failure");
-            for (const f of failures) {
-                expect((f as any).semanticAssertion).toBe("no_duplicates");
-            }
+            expect(failures).toHaveLength(1);
+            expect((failures[0] as any).semanticAssertion).toBe("no_duplicates");
         });
 
         it("errors array only contains contract_failure, verification_timeout, or undecidable_predicate", async () => {
@@ -208,6 +211,7 @@ describe("Semantic Assertions", () => {
                 body: [mkLit(0)],
             });
             const result = await contractVerify(mkModule([fn]));
+            expect(result.errors.length).toBeGreaterThan(0);
             for (const e of result.errors) {
                 expect(["contract_failure", "verification_timeout", "undecidable_predicate"]).toContain(e.error);
             }
@@ -315,10 +319,8 @@ describe("Semantic Assertions", () => {
                 body: [mkIdent("input")],
             });
             const result = await contractVerify(mkModule([fn]));
-            expect(result).toBeDefined();
-            // Both assertions should produce errors (contract_failure, timeout, or undecidable)
-            // The key is that both are processed — at least 1 error per assertion or 0 if both proven
-            expect(result.errors.length).toBeGreaterThanOrEqual(0);
+            expect(result.errors).toHaveLength(2);
+            expect(result.errors.map(e => (e as any).semanticAssertion)).toEqual(["sorted", "no_duplicates"]);
         });
     });
 });

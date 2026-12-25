@@ -32,8 +32,6 @@ export interface RuntimeState {
     strReadCache?: Map<number, string>;
     /** Fast flat-array cache for static data-segment strings (ptr < heapStart). */
     staticStrCache?: (string | undefined)[];
-    /** Per-execution cache: WASM string ptr → 32-bit FNV-1a hash (paired with strReadCache). */
-    strHashCache?: Map<number, number>;
     /** Per-execution intern table: short JS string → WASM string ptr (avoids duplicate heap allocations). */
     strWriteCache?: Map<string, number>;
     /** Cached __get_heap_start() constant (never changes after WASM instantiation). */
@@ -168,7 +166,6 @@ export function resetHeap(state: RuntimeState): void {
         heapReset();
     }
     state.strReadCache?.clear();
-    state.strHashCache?.clear();
     state.strWriteCache?.clear();
 }
 
@@ -204,16 +201,6 @@ export function withTemporaryHeap<T>(state: RuntimeState, fn: () => T): T {
 }
 
 const MAX_INTERN_STR_LEN = 48;
-
-/** Fast 32-bit FNV-1a hash for string keys. */
-export function hashStringFnv1a(str: string): number {
-    let h = 0x811C9DC5;
-    for (let i = 0; i < str.length; i++) {
-        h ^= str.charCodeAt(i);
-        h = Math.imul(h, 0x01000193);
-    }
-    return h >>> 0;
-}
 
 /**
  * Read a length-prefixed string from WASM memory.
@@ -281,34 +268,6 @@ export function readString(state: RuntimeState, ptr: number, decoder: TextDecode
         }
     }
     return str;
-}
-
-/**
- * Read a string from WASM memory together with its cached 32-bit FNV-1a hash.
- * Eliminates repeated hashing of interned/cached map keys across lookups.
- */
-export function readStringWithHash(
-    state: RuntimeState,
-    ptr: number,
-    decoder: TextDecoder,
-): { str: string; hash: number } {
-    const str = readString(state, ptr, decoder);
-    const hs = state.heapStart ?? 0;
-    const isGrowable = ptr >= hs + 8 && state.memDV !== undefined && state.memDV.getInt32(ptr - 8, true) === STRING_MAGIC;
-    if (!isGrowable) {
-        let hcache = state.strHashCache;
-        if (hcache) {
-            const h = hcache.get(ptr);
-            if (h !== undefined) return { str, hash: h };
-        } else {
-            hcache = new Map();
-            state.strHashCache = hcache;
-        }
-        const hash = hashStringFnv1a(str);
-        hcache.set(ptr, hash);
-        return { str, hash };
-    }
-    return { str, hash: hashStringFnv1a(str) };
 }
 
 /**
