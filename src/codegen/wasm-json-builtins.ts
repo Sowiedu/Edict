@@ -1,10 +1,15 @@
 // =============================================================================
 // WASM-Native RFC 8259 JSON Builtins (Zero JS Host Calls)
 // =============================================================================
-// Self-contained pure-WASM generators for all 15 JSON builtins:
-//   jsonParse, jsonStringify, json_parse, json_kind, json_bool, json_int,
-//   json_float, json_is_int, json_str, json_len, json_at, json_has,
-//   json_field, json_field_str, json_keys.
+// Self-contained pure-WASM generators for all 26 JSON builtins:
+//   Parsing & inspection (15):
+//     jsonParse, jsonStringify, json_parse, json_kind, json_bool, json_int,
+//     json_float, json_is_int, json_str, json_len, json_at, json_has,
+//     json_field, json_field_str, json_keys.
+//   Structured DOM builders & serializer (11):
+//     json_null, json_from_bool, json_from_int, json_from_int64,
+//     json_from_float, json_from_str, json_arr_new, json_arr_push,
+//     json_obj_new, json_obj_set, json_to_string.
 //
 // Stage 2 extraction invariant:
 //   Every exported generator adds exactly one WASM function and ONLY calls
@@ -95,6 +100,23 @@ function emitAllocAsciiString(
         );
     }
     return mod.block(null, stmts, binaryen.none);
+}
+
+/** Allocate and initialize a 16-byte JSON DOM node on the heap into `dstLocal`. */
+function emitAllocJsonNode(
+    mod: binaryen.Module,
+    dstLocal: number,
+    tagExpr: binaryen.ExpressionRef,
+    auxExpr: binaryen.ExpressionRef,
+    f64Expr: binaryen.ExpressionRef,
+): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    return mod.block(null, [
+        mod.local.set(dstLocal, mod.call("__alloc", [mod.i32.const(16)], i32)),
+        mod.i32.store(0, 0, mod.local.get(dstLocal, i32), tagExpr),
+        mod.i32.store(4, 0, mod.local.get(dstLocal, i32), auxExpr),
+        mod.f64.store(8, 0, mod.local.get(dstLocal, i32), f64Expr),
+    ], binaryen.none);
 }
 
 /**
@@ -1416,24 +1438,27 @@ export function generateJsonParse(mod: binaryen.Module): void {
 }
 
 // =============================================================================
-// 3. jsonStringify(strPtr: i32) -> i32 (String)
+// Shared Iterative RFC 8259 JSON DOM Serializer
 // =============================================================================
+// Used by both `jsonStringify` and `json_to_string`. Serializes any linear-
+// memory JSON DOM node (built via builders or parsed via `json_parse`) to a
+// compact RFC 8259 JSON string using an explicit heap-allocated traversal
+// stack (zero WASM recursion) and geometric 2x output buffer growth.
 
-/**
- * Generate the pure-WASM `jsonStringify(strPtr: i32) -> i32` builtin.
- * Parses an RFC 8259 JSON string and canonically re-serializes it (compact
- * whitespace, RFC 8259 string escaping, shortest round-trip IEEE-754 numbers,
- * unique object keys in insertion order with last-key-wins semantics).
- * Returns `strPtr` unchanged if the input is not valid JSON.
- */
-export function generateJsonStringify(mod: binaryen.Module): void {
+interface SerializedCoreResult {
+    expr: binaryen.ExpressionRef;
+    outPtrLocal: number;
+}
+
+function emitJsonSerializerCore(
+    mod: binaryen.Module,
+    L: LocalAlloc,
+    rootNodeExpr: binaryen.ExpressionRef,
+    initialCapExpr: binaryen.ExpressionRef,
+): SerializedCoreResult {
     const i32 = binaryen.i32;
     const i64 = binaryen.i64;
     const f64 = binaryen.f64;
-    const strPtr = 0;
-    const L = new LocalAlloc(1);
-
-    const parsed = emitJsonParserCore(mod, L, strPtr, "dom", "js");
 
     // Output buffer locals
     const outPtr = L.i32();
@@ -1442,7 +1467,6 @@ export function generateJsonStringify(mod: binaryen.Module): void {
     const newOutCap = L.i32();
     const newOutPtr = L.i32();
     const needExtra = L.i32();
-    const resPtr = L.i32();
 
     // Iterative serializer stack locals (16 bytes/frame: +0 kind, +4 bufPtr, +8 count, +12 idx)
     const serStackPtr = L.i32();
@@ -1897,7 +1921,11 @@ export function generateJsonStringify(mod: binaryen.Module): void {
 
     /** Escape Edict string at `escStrPtr` into `outPtr` wrapped in double quotes. */
     const emitEscapeStringBranch = mod.block(null, [
-        mod.local.set(escLen, mod.i32.load(0, 0, mod.local.get(escStrPtr, i32))),
+        mod.if(
+            mod.i32.le_s(mod.local.get(escStrPtr, i32), mod.i32.const(0)),
+            mod.local.set(escLen, mod.i32.const(0)),
+            mod.local.set(escLen, mod.i32.load(0, 0, mod.local.get(escStrPtr, i32))),
+        ),
         emitAppendByte(mod.i32.const(0x22)), // '"'
         mod.local.set(escIdx, mod.i32.const(0)),
         mod.block("__js_esc_done", [
@@ -1974,76 +2002,90 @@ export function generateJsonStringify(mod: binaryen.Module): void {
         ),
     ], binaryen.none);
 
-    const emitNodeBranch = mod.block(null, [
-        mod.local.set(nodeTag, mod.i32.load(0, 0, mod.local.get(curNode, i32))),
-        mod.local.set(nodeAux, mod.i32.load(4, 0, mod.local.get(curNode, i32))),
-        mod.if(
-            mod.i32.eq(mod.local.get(nodeTag, i32), mod.i32.const(JSON_TAG_NULL)),
-            mod.block(null, [
-                emitAppendAscii("null"),
-                mod.local.set(serMode, mod.i32.const(1)),
-            ], binaryen.none),
+    const emitNodeBranch = mod.if(
+        mod.i32.le_s(mod.local.get(curNode, i32), mod.i32.const(0)),
+        mod.block(null, [
+            emitAppendAscii("null"),
+            mod.local.set(serMode, mod.i32.const(1)),
+        ], binaryen.none),
+        mod.block(null, [
+            mod.local.set(nodeTag, mod.i32.load(0, 0, mod.local.get(curNode, i32))),
+            mod.local.set(nodeAux, mod.i32.load(4, 0, mod.local.get(curNode, i32))),
             mod.if(
-                mod.i32.eq(mod.local.get(nodeTag, i32), mod.i32.const(JSON_TAG_BOOL)),
+                mod.i32.eq(mod.local.get(nodeTag, i32), mod.i32.const(JSON_TAG_NULL)),
                 mod.block(null, [
-                    mod.if(mod.local.get(nodeAux, i32), emitAppendAscii("true"), emitAppendAscii("false")),
+                    emitAppendAscii("null"),
                     mod.local.set(serMode, mod.i32.const(1)),
                 ], binaryen.none),
                 mod.if(
-                    mod.i32.eq(mod.local.get(nodeTag, i32), mod.i32.const(JSON_TAG_NUMBER)),
+                    mod.i32.eq(mod.local.get(nodeTag, i32), mod.i32.const(JSON_TAG_BOOL)),
                     mod.block(null, [
-                        mod.local.set(fx, mod.f64.load(8, 0, mod.local.get(curNode, i32))),
-                        emitAppendF64(),
+                        mod.if(mod.local.get(nodeAux, i32), emitAppendAscii("true"), emitAppendAscii("false")),
                         mod.local.set(serMode, mod.i32.const(1)),
                     ], binaryen.none),
                     mod.if(
-                        mod.i32.eq(mod.local.get(nodeTag, i32), mod.i32.const(JSON_TAG_STRING)),
+                        mod.i32.eq(mod.local.get(nodeTag, i32), mod.i32.const(JSON_TAG_NUMBER)),
                         mod.block(null, [
-                            mod.local.set(escStrPtr, mod.local.get(nodeAux, i32)),
-                            mod.local.set(afterEscMode, mod.i32.const(1)),
-                            mod.local.set(serMode, mod.i32.const(2)), // ESCAPE_STRING
+                            mod.local.set(fx, mod.f64.load(8, 0, mod.local.get(curNode, i32))),
+                            emitAppendF64(),
+                            mod.local.set(serMode, mod.i32.const(1)),
                         ], binaryen.none),
                         mod.if(
-                            mod.i32.eq(mod.local.get(nodeTag, i32), mod.i32.const(JSON_TAG_ARRAY)),
+                            mod.i32.eq(mod.local.get(nodeTag, i32), mod.i32.const(JSON_TAG_STRING)),
                             mod.block(null, [
-                                emitAppendByte(mod.i32.const(0x5B)), // '['
+                                mod.local.set(escStrPtr, mod.local.get(nodeAux, i32)),
+                                mod.local.set(afterEscMode, mod.i32.const(1)),
+                                mod.local.set(serMode, mod.i32.const(2)), // ESCAPE_STRING
+                            ], binaryen.none),
+                            mod.if(
+                                mod.i32.eq(mod.local.get(nodeTag, i32), mod.i32.const(JSON_TAG_ARRAY)),
+                                mod.block(null, [
+                                    emitAppendByte(mod.i32.const(0x5B)), // '['
+                                    mod.if(
+                                        mod.i32.le_s(mod.local.get(nodeAux, i32), mod.i32.const(0)),
+                                        emitAppendByte(mod.i32.const(0x5D)), // ']'
+                                        mod.block(null, [
+                                            mod.local.set(fCount, mod.i32.load(0, 0, mod.local.get(nodeAux, i32))),
+                                            mod.if(
+                                                mod.i32.le_s(mod.local.get(fCount, i32), mod.i32.const(0)),
+                                                emitAppendByte(mod.i32.const(0x5D)),
+                                                emitPushSerFrame(JSON_TAG_ARRAY, mod.local.get(nodeAux, i32), mod.local.get(fCount, i32)),
+                                            ),
+                                        ], binaryen.none),
+                                    ),
+                                    mod.local.set(serMode, mod.i32.const(1)),
+                                ], binaryen.none),
                                 mod.if(
-                                    mod.i32.eqz(mod.local.get(nodeAux, i32)),
-                                    emitAppendByte(mod.i32.const(0x5D)), // ']'
+                                    mod.i32.eq(mod.local.get(nodeTag, i32), mod.i32.const(JSON_TAG_OBJECT)),
                                     mod.block(null, [
-                                        mod.local.set(fCount, mod.i32.load(0, 0, mod.local.get(nodeAux, i32))),
+                                        emitAppendByte(mod.i32.const(0x7B)), // '{'
                                         mod.if(
-                                            mod.i32.eqz(mod.local.get(fCount, i32)),
-                                            emitAppendByte(mod.i32.const(0x5D)),
-                                            emitPushSerFrame(JSON_TAG_ARRAY, mod.local.get(nodeAux, i32), mod.local.get(fCount, i32)),
+                                            mod.i32.le_s(mod.local.get(nodeAux, i32), mod.i32.const(0)),
+                                            emitAppendByte(mod.i32.const(0x7D)), // '}'
+                                            mod.block(null, [
+                                                mod.local.set(fCount, mod.i32.load(0, 0, mod.local.get(nodeAux, i32))),
+                                                mod.if(
+                                                    mod.i32.le_s(mod.local.get(fCount, i32), mod.i32.const(0)),
+                                                    emitAppendByte(mod.i32.const(0x7D)),
+                                                    emitPushSerFrame(JSON_TAG_OBJECT, mod.local.get(nodeAux, i32), mod.local.get(fCount, i32)),
+                                                ),
+                                            ], binaryen.none),
                                         ),
+                                        mod.local.set(serMode, mod.i32.const(1)),
+                                    ], binaryen.none),
+                                    // Unknown tag fallback -> "null"
+                                    mod.block(null, [
+                                        emitAppendAscii("null"),
+                                        mod.local.set(serMode, mod.i32.const(1)),
                                     ], binaryen.none),
                                 ),
-                                mod.local.set(serMode, mod.i32.const(1)),
-                            ], binaryen.none),
-                            // JSON_TAG_OBJECT
-                            mod.block(null, [
-                                emitAppendByte(mod.i32.const(0x7B)), // '{'
-                                mod.if(
-                                    mod.i32.eqz(mod.local.get(nodeAux, i32)),
-                                    emitAppendByte(mod.i32.const(0x7D)), // '}'
-                                    mod.block(null, [
-                                        mod.local.set(fCount, mod.i32.load(0, 0, mod.local.get(nodeAux, i32))),
-                                        mod.if(
-                                            mod.i32.eqz(mod.local.get(fCount, i32)),
-                                            emitAppendByte(mod.i32.const(0x7D)),
-                                            emitPushSerFrame(JSON_TAG_OBJECT, mod.local.get(nodeAux, i32), mod.local.get(fCount, i32)),
-                                        ),
-                                    ], binaryen.none),
-                                ),
-                                mod.local.set(serMode, mod.i32.const(1)),
-                            ], binaryen.none),
+                            ),
                         ),
                     ),
                 ),
             ),
-        ),
-    ], binaryen.none);
+        ], binaryen.none),
+    );
 
     const stepContainerBranch = mod.block(null, [
         mod.br("__js_ser_done", mod.i32.eqz(mod.local.get(serDepth, i32))),
@@ -2099,44 +2141,73 @@ export function generateJsonStringify(mod: binaryen.Module): void {
         ),
     ], binaryen.none);
 
+    const expr = mod.block(null, [
+        mod.local.set(outCap, initialCapExpr),
+        mod.local.set(outPtr, mod.call("__alloc", [mod.i32.add(mod.i32.const(4), mod.local.get(outCap, i32))], i32)),
+        mod.local.set(outLen, mod.i32.const(0)),
+        mod.local.set(digScratch, mod.call("__alloc", [mod.i32.const(32)], i32)),
+        mod.local.set(serStackPtr, mod.i32.const(0)),
+        mod.local.set(serStackCap, mod.i32.const(0)),
+        mod.local.set(serDepth, mod.i32.const(0)),
+        mod.local.set(curNode, rootNodeExpr),
+        mod.local.set(serMode, mod.i32.const(0)),
+        mod.block("__js_ser_done", [
+            mod.loop("__js_ser_lp", mod.block(null, [
+                mod.if(
+                    mod.i32.eqz(mod.local.get(serMode, i32)),
+                    emitNodeBranch,
+                    mod.if(
+                        mod.i32.eq(mod.local.get(serMode, i32), mod.i32.const(1)),
+                        stepContainerBranch,
+                        emitEscapeStringBranch,
+                    ),
+                ),
+                mod.br("__js_ser_lp"),
+            ], binaryen.none)),
+        ], binaryen.none),
+        mod.i32.store(0, 0, mod.local.get(outPtr, i32), mod.local.get(outLen, i32)),
+    ], binaryen.none);
+
+    return { expr, outPtrLocal: outPtr };
+}
+
+// =============================================================================
+// 3. jsonStringify(strPtr: i32) -> i32 (String)
+// =============================================================================
+
+/**
+ * Generate the pure-WASM `jsonStringify(strPtr: i32) -> i32` builtin.
+ * Parses an RFC 8259 JSON string and canonically re-serializes it (compact
+ * whitespace, RFC 8259 string escaping, shortest round-trip IEEE-754 numbers,
+ * unique object keys in insertion order with last-key-wins semantics).
+ * Returns `strPtr` unchanged if the input is not valid JSON.
+ */
+export function generateJsonStringify(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const strPtr = 0;
+    const L = new LocalAlloc(1);
+
+    const parsed = emitJsonParserCore(mod, L, strPtr, "dom", "js");
+    const serialized = emitJsonSerializerCore(
+        mod,
+        L,
+        mod.local.get(parsed.rootNodeLocal, i32),
+        mod.if(
+            mod.i32.gt_s(mod.local.get(parsed.inputLenLocal, i32), mod.i32.const(48)),
+            mod.i32.add(mod.local.get(parsed.inputLenLocal, i32), mod.i32.const(16)),
+            mod.i32.const(64),
+        ),
+    );
+    const resPtr = L.i32();
+
     const body = mod.block(null, [
         parsed.expr,
         mod.if(
             mod.i32.eqz(mod.local.get(parsed.okLocal, i32)),
             mod.local.set(resPtr, mod.local.get(strPtr, i32)),
             mod.block(null, [
-                mod.local.set(
-                    outCap,
-                    mod.if(
-                        mod.i32.gt_s(mod.local.get(parsed.inputLenLocal, i32), mod.i32.const(48)),
-                        mod.i32.add(mod.local.get(parsed.inputLenLocal, i32), mod.i32.const(16)),
-                        mod.i32.const(64),
-                    ),
-                ),
-                mod.local.set(outPtr, mod.call("__alloc", [mod.i32.add(mod.i32.const(4), mod.local.get(outCap, i32))], i32)),
-                mod.local.set(outLen, mod.i32.const(0)),
-                mod.local.set(digScratch, mod.call("__alloc", [mod.i32.const(32)], i32)),
-                mod.local.set(serStackPtr, mod.i32.const(0)),
-                mod.local.set(serStackCap, mod.i32.const(0)),
-                mod.local.set(serDepth, mod.i32.const(0)),
-                mod.local.set(curNode, mod.local.get(parsed.rootNodeLocal, i32)),
-                mod.local.set(serMode, mod.i32.const(0)),
-                mod.block("__js_ser_done", [
-                    mod.loop("__js_ser_lp", mod.block(null, [
-                        mod.if(
-                            mod.i32.eqz(mod.local.get(serMode, i32)),
-                            emitNodeBranch,
-                            mod.if(
-                                mod.i32.eq(mod.local.get(serMode, i32), mod.i32.const(1)),
-                                stepContainerBranch,
-                                emitEscapeStringBranch,
-                            ),
-                        ),
-                        mod.br("__js_ser_lp"),
-                    ], binaryen.none)),
-                ], binaryen.none),
-                mod.i32.store(0, 0, mod.local.get(outPtr, i32), mod.local.get(outLen, i32)),
-                mod.local.set(resPtr, mod.local.get(outPtr, i32)),
+                serialized.expr,
+                mod.local.set(resPtr, mod.local.get(serialized.outPtrLocal, i32)),
             ], binaryen.none),
         ),
         mod.local.get(resPtr, i32),
@@ -2622,12 +2693,489 @@ export function generateJsonKeys(mod: binaryen.Module): void {
 }
 
 // =============================================================================
-// Combined Registry Export for Stage 2 Extraction & Testing
+// 16-26. Pure-WASM Structured JSON DOM Builders & Node Serializer
+// =============================================================================
+// All 11 generators share the exact 16-byte JSON DOM node layout produced by
+// `json_parse` and ONLY call `__alloc`, preserving 100% Stage 2 extraction
+// compatibility and interchangeability with all inspection accessors.
+
+/**
+ * Generate the pure-WASM `json_null() -> i32` builtin.
+ * Allocates a 16-byte JSON DOM `null` node (`tag=0`).
+ */
+export function generateJsonNull(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const L = new LocalAlloc(0);
+    const nodePtr = L.i32();
+
+    const body = mod.block(null, [
+        emitAllocJsonNode(mod, nodePtr, mod.i32.const(JSON_TAG_NULL), mod.i32.const(0), mod.f64.const(0.0)),
+        mod.local.get(nodePtr, i32),
+    ], i32);
+
+    mod.addFunction("json_null", binaryen.none, i32, L.vars, body);
+}
+
+/**
+ * Generate the pure-WASM `json_from_bool(b: i32) -> i32` builtin.
+ * Allocates a 16-byte JSON DOM boolean node (`tag=1`, `aux = b != 0 ? 1 : 0`).
+ */
+export function generateJsonFromBool(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const b = 0;
+    const L = new LocalAlloc(1);
+    const nodePtr = L.i32();
+
+    const body = mod.block(null, [
+        emitAllocJsonNode(
+            mod,
+            nodePtr,
+            mod.i32.const(JSON_TAG_BOOL),
+            mod.i32.ne(mod.local.get(b, i32), mod.i32.const(0)),
+            mod.f64.const(0.0),
+        ),
+        mod.local.get(nodePtr, i32),
+    ], i32);
+
+    mod.addFunction("json_from_bool", binaryen.createType([i32]), i32, L.vars, body);
+}
+
+/**
+ * Generate the pure-WASM `json_from_int(n: i32) -> i32` builtin.
+ * Allocates a 16-byte JSON DOM number node (`tag=2`, `aux=1 [isInt]`,
+ * `f64 = f64.convert_s.i32(n)`).
+ */
+export function generateJsonFromInt(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const n = 0;
+    const L = new LocalAlloc(1);
+    const nodePtr = L.i32();
+
+    const body = mod.block(null, [
+        emitAllocJsonNode(
+            mod,
+            nodePtr,
+            mod.i32.const(JSON_TAG_NUMBER),
+            mod.i32.const(1),
+            mod.f64.convert_s.i32(mod.local.get(n, i32)),
+        ),
+        mod.local.get(nodePtr, i32),
+    ], i32);
+
+    mod.addFunction("json_from_int", binaryen.createType([i32]), i32, L.vars, body);
+}
+
+/**
+ * Generate the pure-WASM `json_from_int64(n: i64) -> i32` builtin.
+ * Allocates a 16-byte JSON DOM number node (`tag=2`, `aux=1 [isInt]`,
+ * `f64 = f64.convert_s.i64(n)`).
+ */
+export function generateJsonFromInt64(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const i64 = binaryen.i64;
+    const n = 0;
+    const L = new LocalAlloc(1);
+    const nodePtr = L.i32();
+
+    const body = mod.block(null, [
+        emitAllocJsonNode(
+            mod,
+            nodePtr,
+            mod.i32.const(JSON_TAG_NUMBER),
+            mod.i32.const(1),
+            mod.f64.convert_s.i64(mod.local.get(n, i64)),
+        ),
+        mod.local.get(nodePtr, i32),
+    ], i32);
+
+    mod.addFunction("json_from_int64", binaryen.createType([i64]), i32, L.vars, body);
+}
+
+/**
+ * Generate the pure-WASM `json_from_float(x: f64) -> i32` builtin.
+ * Returns a `null` node (`tag=0`) for `NaN` or `±Infinity` (matching RFC 8259
+ * and JS `JSON.stringify`); otherwise allocates a number node (`tag=2`,
+ * `aux = floor(x) == x ? 1 : 0`, `f64 = x`).
+ */
+export function generateJsonFromFloat(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const f64 = binaryen.f64;
+    const x = 0;
+    const L = new LocalAlloc(1);
+    const nodePtr = L.i32();
+
+    const body = mod.block(null, [
+        mod.if(
+            mod.f64.le(mod.f64.abs(mod.local.get(x, f64)), mod.f64.const(MAX_FINITE_F64)),
+            emitAllocJsonNode(
+                mod,
+                nodePtr,
+                mod.i32.const(JSON_TAG_NUMBER),
+                mod.f64.eq(mod.f64.floor(mod.local.get(x, f64)), mod.local.get(x, f64)),
+                mod.local.get(x, f64),
+            ),
+            emitAllocJsonNode(
+                mod,
+                nodePtr,
+                mod.i32.const(JSON_TAG_NULL),
+                mod.i32.const(0),
+                mod.f64.const(0.0),
+            ),
+        ),
+        mod.local.get(nodePtr, i32),
+    ], i32);
+
+    mod.addFunction("json_from_float", binaryen.createType([f64]), i32, L.vars, body);
+}
+
+/**
+ * Generate the pure-WASM `json_from_str(strPtr: i32) -> i32` builtin.
+ * Allocates a 16-byte JSON DOM string node (`tag=3`, `aux = strPtr`).
+ * Falls back to an empty Edict string if `strPtr <= 0`.
+ */
+export function generateJsonFromStr(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const strPtr = 0;
+    const L = new LocalAlloc(1);
+    const safeStrPtr = L.i32();
+    const nodePtr = L.i32();
+
+    const body = mod.block(null, [
+        mod.if(
+            mod.i32.gt_s(mod.local.get(strPtr, i32), mod.i32.const(0)),
+            mod.local.set(safeStrPtr, mod.local.get(strPtr, i32)),
+            mod.block(null, [
+                mod.local.set(safeStrPtr, mod.call("__alloc", [mod.i32.const(4)], i32)),
+                mod.i32.store(0, 0, mod.local.get(safeStrPtr, i32), mod.i32.const(0)),
+            ], binaryen.none),
+        ),
+        emitAllocJsonNode(
+            mod,
+            nodePtr,
+            mod.i32.const(JSON_TAG_STRING),
+            mod.local.get(safeStrPtr, i32),
+            mod.f64.const(0.0),
+        ),
+        mod.local.get(nodePtr, i32),
+    ], i32);
+
+    mod.addFunction("json_from_str", binaryen.createType([i32]), i32, L.vars, body);
+}
+
+/**
+ * Generate the pure-WASM `json_arr_new() -> i32` builtin.
+ * Allocates an empty JSON DOM array node (`tag=4`, `aux` pointing to a
+ * fresh `[count=0]` elements buffer).
+ */
+export function generateJsonArrNew(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const L = new LocalAlloc(0);
+    const bufPtr = L.i32();
+    const nodePtr = L.i32();
+
+    const body = mod.block(null, [
+        mod.local.set(bufPtr, mod.call("__alloc", [mod.i32.const(4)], i32)),
+        mod.i32.store(0, 0, mod.local.get(bufPtr, i32), mod.i32.const(0)),
+        emitAllocJsonNode(
+            mod,
+            nodePtr,
+            mod.i32.const(JSON_TAG_ARRAY),
+            mod.local.get(bufPtr, i32),
+            mod.f64.const(0.0),
+        ),
+        mod.local.get(nodePtr, i32),
+    ], i32);
+
+    mod.addFunction("json_arr_new", binaryen.none, i32, L.vars, body);
+}
+
+/**
+ * Generate the pure-WASM `json_arr_push(arrNode: i32, valNode: i32) -> i32` builtin.
+ * Pure and immutable: allocates a fresh elements buffer of `count + 1` (copying
+ * existing elements via `memory.copy`) and a fresh 16-byte array node without
+ * mutating `arrNode`. If `arrNode` is invalid (`<= 0`) or not an array node,
+ * returns a 1-element array containing `valNode`.
+ */
+export function generateJsonArrPush(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const arrNode = 0, valNode = 1;
+    const L = new LocalAlloc(2);
+    const oldAux = L.i32();
+    const oldCount = L.i32();
+    const newCount = L.i32();
+    const newBuf = L.i32();
+    const newNode = L.i32();
+
+    const body = mod.block(null, [
+        mod.local.set(oldAux, mod.i32.const(0)),
+        mod.local.set(oldCount, mod.i32.const(0)),
+        mod.if(
+            mod.i32.gt_s(mod.local.get(arrNode, i32), mod.i32.const(0)),
+            mod.if(
+                mod.i32.eq(mod.i32.load(0, 0, mod.local.get(arrNode, i32)), mod.i32.const(JSON_TAG_ARRAY)),
+                mod.block(null, [
+                    mod.local.set(oldAux, mod.i32.load(4, 0, mod.local.get(arrNode, i32))),
+                    mod.if(
+                        mod.i32.gt_s(mod.local.get(oldAux, i32), mod.i32.const(0)),
+                        mod.block(null, [
+                            mod.local.set(oldCount, mod.i32.load(0, 0, mod.local.get(oldAux, i32))),
+                            mod.if(
+                                mod.i32.lt_s(mod.local.get(oldCount, i32), mod.i32.const(0)),
+                                mod.local.set(oldCount, mod.i32.const(0)),
+                            ),
+                        ], binaryen.none),
+                    ),
+                ], binaryen.none),
+            ),
+        ),
+        mod.local.set(newCount, mod.i32.add(mod.local.get(oldCount, i32), mod.i32.const(1))),
+        mod.local.set(
+            newBuf,
+            mod.call("__alloc", [
+                mod.i32.add(mod.i32.const(4), mod.i32.shl(mod.local.get(newCount, i32), mod.i32.const(2))),
+            ], i32),
+        ),
+        mod.i32.store(0, 0, mod.local.get(newBuf, i32), mod.local.get(newCount, i32)),
+        mod.if(
+            mod.i32.gt_s(mod.local.get(oldCount, i32), mod.i32.const(0)),
+            mod.mem.copy(
+                mod.i32.add(mod.local.get(newBuf, i32), mod.i32.const(4)),
+                mod.i32.add(mod.local.get(oldAux, i32), mod.i32.const(4)),
+                mod.i32.shl(mod.local.get(oldCount, i32), mod.i32.const(2)),
+            ),
+        ),
+        mod.i32.store(
+            4, 0,
+            mod.i32.add(mod.local.get(newBuf, i32), mod.i32.shl(mod.local.get(oldCount, i32), mod.i32.const(2))),
+            mod.local.get(valNode, i32),
+        ),
+        emitAllocJsonNode(
+            mod,
+            newNode,
+            mod.i32.const(JSON_TAG_ARRAY),
+            mod.local.get(newBuf, i32),
+            mod.f64.const(0.0),
+        ),
+        mod.local.get(newNode, i32),
+    ], i32);
+
+    mod.addFunction("json_arr_push", binaryen.createType([i32, i32]), i32, L.vars, body);
+}
+
+/**
+ * Generate the pure-WASM `json_obj_new() -> i32` builtin.
+ * Allocates an empty JSON DOM object node (`tag=5`, `aux` pointing to a
+ * fresh `[count=0]` entries buffer).
+ */
+export function generateJsonObjNew(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const L = new LocalAlloc(0);
+    const bufPtr = L.i32();
+    const nodePtr = L.i32();
+
+    const body = mod.block(null, [
+        mod.local.set(bufPtr, mod.call("__alloc", [mod.i32.const(4)], i32)),
+        mod.i32.store(0, 0, mod.local.get(bufPtr, i32), mod.i32.const(0)),
+        emitAllocJsonNode(
+            mod,
+            nodePtr,
+            mod.i32.const(JSON_TAG_OBJECT),
+            mod.local.get(bufPtr, i32),
+            mod.f64.const(0.0),
+        ),
+        mod.local.get(nodePtr, i32),
+    ], i32);
+
+    mod.addFunction("json_obj_new", binaryen.none, i32, L.vars, body);
+}
+
+/**
+ * Generate the pure-WASM `json_obj_set(objNode: i32, keyPtr: i32, valNode: i32) -> i32` builtin.
+ * Pure and immutable: copies existing entries into a fresh buffer without mutating
+ * `objNode`. If `keyPtr` matches an existing key (exact UTF-8 byte equality),
+ * updates that entry's value in-place in the new buffer (preserving insertion order
+ * with no duplicate keys); otherwise appends `[keyPtr, valNode]` at the end.
+ * If `objNode` is invalid (`<= 0`) or not an object node, returns a 1-entry object
+ * containing `{ [key]: valNode }`.
+ */
+export function generateJsonObjSet(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const objNode = 0, keyPtr = 1, valNode = 2;
+    const L = new LocalAlloc(3);
+    const safeKeyPtr = L.i32();
+    const oldAux = L.i32();
+    const oldCount = L.i32();
+    const foundIdx = L.i32();
+    const scanIdx = L.i32();
+    const entryKey = L.i32();
+    const eq = L.i32();
+    const eqLen = L.i32();
+    const eqIdx = L.i32();
+    const newCount = L.i32();
+    const newBuf = L.i32();
+    const newNode = L.i32();
+
+    const body = mod.block(null, [
+        mod.if(
+            mod.i32.gt_s(mod.local.get(keyPtr, i32), mod.i32.const(0)),
+            mod.local.set(safeKeyPtr, mod.local.get(keyPtr, i32)),
+            mod.block(null, [
+                mod.local.set(safeKeyPtr, mod.call("__alloc", [mod.i32.const(4)], i32)),
+                mod.i32.store(0, 0, mod.local.get(safeKeyPtr, i32), mod.i32.const(0)),
+            ], binaryen.none),
+        ),
+        mod.local.set(oldAux, mod.i32.const(0)),
+        mod.local.set(oldCount, mod.i32.const(0)),
+        mod.local.set(foundIdx, mod.i32.const(-1)),
+        mod.if(
+            mod.i32.gt_s(mod.local.get(objNode, i32), mod.i32.const(0)),
+            mod.if(
+                mod.i32.eq(mod.i32.load(0, 0, mod.local.get(objNode, i32)), mod.i32.const(JSON_TAG_OBJECT)),
+                mod.block(null, [
+                    mod.local.set(oldAux, mod.i32.load(4, 0, mod.local.get(objNode, i32))),
+                    mod.if(
+                        mod.i32.gt_s(mod.local.get(oldAux, i32), mod.i32.const(0)),
+                        mod.block(null, [
+                            mod.local.set(oldCount, mod.i32.load(0, 0, mod.local.get(oldAux, i32))),
+                            mod.if(
+                                mod.i32.lt_s(mod.local.get(oldCount, i32), mod.i32.const(0)),
+                                mod.local.set(oldCount, mod.i32.const(0)),
+                            ),
+                            mod.local.set(scanIdx, mod.i32.const(0)),
+                            mod.block("__jos_scan_done", [
+                                mod.loop("__jos_scan_lp", mod.block(null, [
+                                    mod.br("__jos_scan_done", mod.i32.ge_s(mod.local.get(scanIdx, i32), mod.local.get(oldCount, i32))),
+                                    mod.local.set(
+                                        entryKey,
+                                        mod.i32.load(
+                                            4, 0,
+                                            mod.i32.add(mod.local.get(oldAux, i32), mod.i32.shl(mod.local.get(scanIdx, i32), mod.i32.const(3))),
+                                        ),
+                                    ),
+                                    emitStringEquals(mod, entryKey, safeKeyPtr, eq, eqLen, eqIdx, "jos"),
+                                    mod.if(
+                                        mod.local.get(eq, i32),
+                                        mod.block(null, [
+                                            mod.local.set(foundIdx, mod.local.get(scanIdx, i32)),
+                                            mod.br("__jos_scan_done"),
+                                        ], binaryen.none),
+                                    ),
+                                    mod.local.set(scanIdx, mod.i32.add(mod.local.get(scanIdx, i32), mod.i32.const(1))),
+                                    mod.br("__jos_scan_lp"),
+                                ], binaryen.none)),
+                            ], binaryen.none),
+                        ], binaryen.none),
+                    ),
+                ], binaryen.none),
+            ),
+        ),
+        mod.if(
+            mod.i32.ge_s(mod.local.get(foundIdx, i32), mod.i32.const(0)),
+            // Overwrite existing key in fresh copied buffer (preserving insertion order)
+            mod.block(null, [
+                mod.local.set(
+                    newBuf,
+                    mod.call("__alloc", [
+                        mod.i32.add(mod.i32.const(4), mod.i32.shl(mod.local.get(oldCount, i32), mod.i32.const(3))),
+                    ], i32),
+                ),
+                mod.i32.store(0, 0, mod.local.get(newBuf, i32), mod.local.get(oldCount, i32)),
+                mod.mem.copy(
+                    mod.i32.add(mod.local.get(newBuf, i32), mod.i32.const(4)),
+                    mod.i32.add(mod.local.get(oldAux, i32), mod.i32.const(4)),
+                    mod.i32.shl(mod.local.get(oldCount, i32), mod.i32.const(3)),
+                ),
+                mod.i32.store(
+                    8, 0,
+                    mod.i32.add(mod.local.get(newBuf, i32), mod.i32.shl(mod.local.get(foundIdx, i32), mod.i32.const(3))),
+                    mod.local.get(valNode, i32),
+                ),
+            ], binaryen.none),
+            // Append new [key, val] entry to fresh copied buffer
+            mod.block(null, [
+                mod.local.set(newCount, mod.i32.add(mod.local.get(oldCount, i32), mod.i32.const(1))),
+                mod.local.set(
+                    newBuf,
+                    mod.call("__alloc", [
+                        mod.i32.add(mod.i32.const(4), mod.i32.shl(mod.local.get(newCount, i32), mod.i32.const(3))),
+                    ], i32),
+                ),
+                mod.i32.store(0, 0, mod.local.get(newBuf, i32), mod.local.get(newCount, i32)),
+                mod.if(
+                    mod.i32.gt_s(mod.local.get(oldCount, i32), mod.i32.const(0)),
+                    mod.mem.copy(
+                        mod.i32.add(mod.local.get(newBuf, i32), mod.i32.const(4)),
+                        mod.i32.add(mod.local.get(oldAux, i32), mod.i32.const(4)),
+                        mod.i32.shl(mod.local.get(oldCount, i32), mod.i32.const(3)),
+                    ),
+                ),
+                mod.i32.store(
+                    4, 0,
+                    mod.i32.add(mod.local.get(newBuf, i32), mod.i32.shl(mod.local.get(oldCount, i32), mod.i32.const(3))),
+                    mod.local.get(safeKeyPtr, i32),
+                ),
+                mod.i32.store(
+                    8, 0,
+                    mod.i32.add(mod.local.get(newBuf, i32), mod.i32.shl(mod.local.get(oldCount, i32), mod.i32.const(3))),
+                    mod.local.get(valNode, i32),
+                ),
+            ], binaryen.none),
+        ),
+        emitAllocJsonNode(
+            mod,
+            newNode,
+            mod.i32.const(JSON_TAG_OBJECT),
+            mod.local.get(newBuf, i32),
+            mod.f64.const(0.0),
+        ),
+        mod.local.get(newNode, i32),
+    ], i32);
+
+    mod.addFunction("json_obj_set", binaryen.createType([i32, i32, i32]), i32, L.vars, body);
+}
+
+/**
+ * Generate the pure-WASM `json_to_string(nodePtr: i32) -> i32` builtin.
+ * Serializes any JSON DOM node (built via builders or parsed via `json_parse`)
+ * to a compact RFC 8259 JSON string in linear memory using an explicit heap-
+ * allocated traversal stack (zero WASM recursion) and geometric 2x output
+ * buffer growth. Invalid handles (`<= 0`) serialize to `"null"`.
+ */
+export function generateJsonToString(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const nodePtr = 0;
+    const L = new LocalAlloc(1);
+
+    const serialized = emitJsonSerializerCore(
+        mod,
+        L,
+        mod.local.get(nodePtr, i32),
+        mod.i32.const(64),
+    );
+    const resPtr = L.i32();
+
+    const body = mod.block(null, [
+        mod.if(
+            mod.i32.le_s(mod.local.get(nodePtr, i32), mod.i32.const(0)),
+            emitAllocAsciiString(mod, resPtr, "null"),
+            mod.block(null, [
+                serialized.expr,
+                mod.local.set(resPtr, mod.local.get(serialized.outPtrLocal, i32)),
+            ], binaryen.none),
+        ),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction("json_to_string", binaryen.createType([i32]), i32, L.vars, body);
+}
+
+// =============================================================================
+// Combined Registry Exports for Stage 2 Extraction & Testing
 // =============================================================================
 
 /**
- * Combined registry of all 15 zero-import pure-WASM JSON builtin generators
- * for Stage 2 self-hosted compiler extraction and parity testing.
+ * Combined registry of all 15 zero-import pure-WASM JSON parsing & inspection
+ * builtin generators for Stage 2 self-hosted compiler extraction and parity testing.
  */
 export const WASM_NATIVE_JSON_GENERATORS: Readonly<Record<string, (mod: binaryen.Module) => void>> = {
     jsonParse: generateJsonParse,
@@ -2645,4 +3193,22 @@ export const WASM_NATIVE_JSON_GENERATORS: Readonly<Record<string, (mod: binaryen
     json_field: generateJsonField,
     json_field_str: generateJsonFieldStr,
     json_keys: generateJsonKeys,
+};
+
+/**
+ * Combined registry of all 11 zero-import pure-WASM structured JSON DOM builder
+ * and node serializer builtin generators for Stage 2 extraction and parity testing.
+ */
+export const WASM_NATIVE_JSON_BUILDER_GENERATORS: Readonly<Record<string, (mod: binaryen.Module) => void>> = {
+    json_null: generateJsonNull,
+    json_from_bool: generateJsonFromBool,
+    json_from_int: generateJsonFromInt,
+    json_from_int64: generateJsonFromInt64,
+    json_from_float: generateJsonFromFloat,
+    json_from_str: generateJsonFromStr,
+    json_arr_new: generateJsonArrNew,
+    json_arr_push: generateJsonArrPush,
+    json_obj_new: generateJsonObjNew,
+    json_obj_set: generateJsonObjSet,
+    json_to_string: generateJsonToString,
 };
