@@ -225,7 +225,8 @@ const FN_V3_VAL_TYPE = fnDef("v3_val_type", [["t", TInt]], TStr, [
                 let_("nm", TStr, call("json_field_str", id("t"), lit("name"))),
                 if_(
                     bin("or", bin("==", id("nm"), lit("Int")), bin("or", bin("==", id("nm"), lit("Int64")),
-                        bin("or", bin("==", id("nm"), lit("Float")), bin("or", bin("==", id("nm"), lit("String")), bin("==", id("nm"), lit("Bool")))))),
+                        bin("or", bin("==", id("nm"), lit("Float")), bin("or", bin("==", id("nm"), lit("String")),
+                            bin("or", bin("==", id("nm"), lit("Bool")), bin("or", bin("==", id("nm"), lit("Void")), bin("==", id("nm"), lit("Bytes")))))))),
                     [lit("")],
                     [strCat(lit("{\"error\":\"invalid_basic_type_name\",\"received\":\""), id("nm"), lit("\"}") )],
                 ),
@@ -613,6 +614,58 @@ const FN_V3_REG_IMPS = fnDef("v3_reg_imps", [["impMap", TInt], ["i", TInt], ["le
         let_("ns", TInt, call("json_field", id("imp"), lit("names"))),
         let_("m2", TInt, call("v3_reg_imps_names", id("ns"), lit(0), call("json_len", id("ns")), id("m"))),
         call("v3_reg_imps", id("impMap"), bin("+", id("i"), lit(1)), id("len"), id("m2")),
+    ]),
+]);
+
+const FN_V3_REG_FNTYPE_PARAMS = fnDef("v3_reg_fntype_params", [["fname", TStr], ["ps", TInt], ["i", TInt], ["len", TInt], ["m", TInt], ["am", TInt]], TInt, [
+    if_(bin(">=", id("i"), id("len")), [id("m")], [
+        let_("pt", TStr, call("v3_type_str", call("json_at", id("ps"), id("i")), id("am"))),
+        call("v3_reg_fntype_params", id("fname"), id("ps"), bin("+", id("i"), lit(1)), id("len"),
+            call("map_set", id("m"), strCat(id("fname"), lit("#"), call("intToString", id("i"))), id("pt")), id("am")),
+    ]),
+]);
+
+const FN_V3_REG_TYPED_IMP_NAMES = fnDef("v3_reg_typed_imp_names", [
+    ["names", TInt], ["typesObj", TInt], ["i", TInt], ["len", TInt], ["env", TV3Env],
+], TV3Env, [
+    if_(bin(">=", id("i"), id("len")), [id("env")], [
+        let_("nm", TStr, call("json_str", call("json_at", id("names"), id("i")))),
+        let_("e2", TV3Env, if_(bin("and", bin(">=", id("typesObj"), lit(0)), call("json_has", id("typesObj"), id("nm"))), [
+            let_("ft", TInt, call("json_field", id("typesObj"), id("nm"))),
+            let_("ftk", TStr, call("json_field_str", id("ft"), lit("kind"))),
+            if_(bin("==", id("ftk"), lit("fn_type")), [
+                let_("ps", TInt, call("json_field", id("ft"), lit("params"))),
+                let_("plen", TInt, call("json_len", id("ps"))),
+                let_("rt", TStr, call("v3_type_str", call("json_field", id("ft"), lit("returnType")), acc(id("env"), "aliasMap"))),
+                let_("em", TInt, if_(call("json_has", id("ft"), lit("effects")), [
+                    let_("effs", TInt, call("json_field", id("ft"), lit("effects"))),
+                    call("v3_eff_mask", id("effs"), lit(0), call("json_len", id("effs")), lit(0)),
+                ], [lit(0)])),
+                updEnv("env", {
+                    fnArity: call("map_set", acc(id("env"), "fnArity"), id("nm"), id("plen")),
+                    fnParamT: call("v3_reg_fntype_params", id("nm"), id("ps"), lit(0), id("plen"), acc(id("env"), "fnParamT"), acc(id("env"), "aliasMap")),
+                    fnRetT: call("map_set", acc(id("env"), "fnRetT"), id("nm"), id("rt")),
+                    fnEffMask: call("map_set", acc(id("env"), "fnEffMask"), id("nm"), id("em")),
+                }),
+            ], [
+                updEnv("env", {
+                    constTypes: call("map_set", acc(id("env"), "constTypes"), id("nm"), call("v3_type_str", id("ft"), acc(id("env"), "aliasMap"))),
+                }),
+            ]),
+        ], [id("env")])),
+        call("v3_reg_typed_imp_names", id("names"), id("typesObj"), bin("+", id("i"), lit(1)), id("len"), id("e2")),
+    ]),
+]);
+
+const FN_V3_REG_TYPED_IMPS = fnDef("v3_reg_typed_imps", [["impMap", TInt], ["i", TInt], ["len", TInt], ["env", TV3Env]], TV3Env, [
+    if_(bin(">=", id("i"), id("len")), [id("env")], [
+        let_("imp", TInt, call("map_get", id("impMap"), call("intToString", id("i")), lit(-1))),
+        let_("e2", TV3Env, if_(call("json_has", id("imp"), lit("types")), [
+            let_("ns", TInt, call("json_field", id("imp"), lit("names"))),
+            let_("tys", TInt, call("json_field", id("imp"), lit("types"))),
+            call("v3_reg_typed_imp_names", id("ns"), id("tys"), lit(0), call("json_len", id("ns")), id("env")),
+        ], [id("env")])),
+        call("v3_reg_typed_imps", id("impMap"), bin("+", id("i"), lit(1)), id("len"), id("e2")),
     ]),
 ]);
 
@@ -1103,11 +1156,17 @@ const FN_V3_TC_EXPR = fnDef("v3_tc_expr", [["e", TInt], ["locals", TInt], ["env"
                     let_("canFltCoerce", TBool, bin("and", un("not", id("isLog")), bin("!=", id("op"), lit("%")))),
                     let_("lt", TStr, if_(bin("and", id("canFltCoerce"), bin("and", bin("==", id("rt0"), lit("Float")), bin("and", bin("==", id("lt0"), lit("Int")), call("v3_is_float_coercible", id("lNode"))))), [lit("Float")], [id("lt0")])),
                     let_("rt", TStr, if_(bin("and", id("canFltCoerce"), bin("and", bin("==", id("lt0"), lit("Float")), bin("and", bin("==", id("rt0"), lit("Int")), call("v3_is_float_coercible", id("rNode"))))), [lit("Float")], [id("rt0")])),
+                    if_(bin("or", bin("==", id("lt"), lit("Void")), bin("==", id("rt"), lit("Void"))), [
+                        recExpr("V3TC", { typ: lit("Any"), locals: id("locals"), err: strCat(lit("{\"error\":\"type_mismatch\",\"nodeId\":\""), call("v3_json_id", id("e")), lit("\",\"expected\":\"value\",\"actual\":\"Void\"}") ) }),
+                    ], [
                     if_(id("isLog"), [
                         if_(bin("and", call("v3_types_compat", lit("Bool"), id("lt")), call("v3_types_compat", lit("Bool"), id("rt"))),
                             [recExpr("V3TC", { typ: lit("Bool"), locals: id("locals"), err: lit("") })],
                             [recExpr("V3TC", { typ: lit("Bool"), locals: id("locals"), err: strCat(lit("{\"error\":\"type_mismatch\",\"nodeId\":\""), call("v3_json_id", id("e")), lit("\",\"expected\":\"Bool\"}") ) })]),
                     ], [
+                        if_(bin("and", bin("and", bin("!=", id("op"), lit("==")), bin("!=", id("op"), lit("!="))), bin("or", bin("==", id("lt"), lit("Bytes")), bin("==", id("rt"), lit("Bytes")))), [
+                            recExpr("V3TC", { typ: lit("Any"), locals: id("locals"), err: strCat(lit("{\"error\":\"type_mismatch\",\"nodeId\":\""), call("v3_json_id", id("e")), lit("\",\"expected\":\"numeric\",\"actual\":\"Bytes\"}") ) }),
+                        ], [
                         if_(bin("!=", id("lt"), id("rt")), [
                             if_(bin("or", call("v3_is_unit", id("lt")), call("v3_is_unit", id("rt"))), [
                                 recExpr("V3TC", { typ: lit("Any"), locals: id("locals"), err: strCat(lit("{\"error\":\"unit_mismatch\",\"nodeId\":\""), call("v3_json_id", id("e")), lit("\",\"expected\":\""), id("lt"), lit("\",\"actual\":\""), id("rt"), lit("\"}") ) }),
@@ -1123,6 +1182,8 @@ const FN_V3_TC_EXPR = fnDef("v3_tc_expr", [["e", TInt], ["locals", TInt], ["env"
                             let_("outT", TStr, if_(id("isCmp"), [lit("Bool")], [id("lt")])),
                             recExpr("V3TC", { typ: id("outT"), locals: id("locals"), err: lit("") }),
                         ]),
+                        ]),
+                    ]),
                     ]),
                 ]),
             ]),
@@ -1135,13 +1196,20 @@ const FN_V3_TC_EXPR = fnDef("v3_tc_expr", [["e", TInt], ["locals", TInt], ["env"
                     if_(call("v3_types_compat", lit("Bool"), acc(id("r"), "typ")),
                         [recExpr("V3TC", { typ: lit("Bool"), locals: id("locals"), err: lit("") })],
                         [recExpr("V3TC", { typ: lit("Bool"), locals: id("locals"), err: strCat(lit("{\"error\":\"type_mismatch\",\"nodeId\":\""), call("v3_json_id", id("e")), lit("\",\"expected\":\"Bool\"}") ) })]),
-                ], [id("r")]),
+                ], [
+                    if_(bin("or", bin("==", acc(id("r"), "typ"), lit("Void")), bin("==", acc(id("r"), "typ"), lit("Bytes"))),
+                        [recExpr("V3TC", { typ: lit("Any"), locals: id("locals"), err: strCat(lit("{\"error\":\"type_mismatch\",\"nodeId\":\""), call("v3_json_id", id("e")), lit("\",\"expected\":\"numeric\",\"actual\":\""), acc(id("r"), "typ"), lit("\"}") ) })],
+                        [id("r")]),
+                ]),
             ]),
         )),
         arm(litPat("let"), blk(
             let_("valN", TInt, call("json_field", id("e"), lit("value"))),
             let_("vr", TV3TC, call("v3_tc_expr", id("valN"), id("locals"), id("env"))),
             if_(bin("!=", acc(id("vr"), "err"), lit("")), [id("vr")], [
+                if_(bin("==", acc(id("vr"), "typ"), lit("Void")), [
+                    recExpr("V3TC", { typ: lit("Any"), locals: id("locals"), err: strCat(lit("{\"error\":\"type_mismatch\",\"nodeId\":\""), call("v3_json_id", id("e")), lit("\",\"expected\":\"value\",\"actual\":\"Void\"}") ) }),
+                ], [
                 let_("vnm", TStr, call("json_field_str", id("e"), lit("name"))),
                 let_("tf", TInt, call("json_field", id("e"), lit("type"))),
                 if_(bin(">=", id("tf"), lit(0)), [
@@ -1155,6 +1223,7 @@ const FN_V3_TC_EXPR = fnDef("v3_tc_expr", [["e", TInt], ["locals", TInt], ["env"
                     ]),
                 ], [
                     recExpr("V3TC", { typ: acc(id("vr"), "typ"), locals: call("map_set", id("locals"), id("vnm"), acc(id("vr"), "typ")), err: lit("") }),
+                ]),
                 ]),
             ]),
         )),
@@ -1183,7 +1252,9 @@ const FN_V3_TC_EXPR = fnDef("v3_tc_expr", [["e", TInt], ["locals", TInt], ["env"
                                 ]),
                             ]),
                         ], [
-                            recExpr("V3TC", { typ: bin("+", lit("Opt:"), acc(id("tr"), "typ")), locals: id("locals"), err: lit("") }),
+                            if_(bin("==", acc(id("tr"), "typ"), lit("Void")),
+                                [recExpr("V3TC", { typ: lit("Void"), locals: id("locals"), err: lit("") })],
+                                [recExpr("V3TC", { typ: bin("+", lit("Opt:"), acc(id("tr"), "typ")), locals: id("locals"), err: lit("") })]),
                         ]),
                     ]),
                 ]),
@@ -1402,10 +1473,14 @@ const FN_V3_TC_DEFS = fnDef("v3_tc_defs", [["defMap", TInt], ["i", TInt], ["len"
             let_("cVal", TInt, call("json_field", id("d"), lit("value"))),
             let_("r", TV3TC, call("v3_tc_expr", id("cVal"), call("map_new"), id("env"))),
             if_(bin("!=", acc(id("r"), "err"), lit("")), [acc(id("r"), "err")], [
+                if_(bin("==", acc(id("r"), "typ"), lit("Void")), [
+                    strCat(lit("{\"error\":\"type_mismatch\",\"nodeId\":\""), call("v3_json_id", id("d")), lit("\",\"expected\":\"value\",\"actual\":\"Void\"}") ),
+                ], [
                 let_("expT", TStr, call("v3_type_str", call("json_field", id("d"), lit("type")), acc(id("env"), "aliasMap"))),
                 if_(un("not", call("v3_compat_with_expr", id("expT"), acc(id("r"), "typ"), id("cVal"))),
                     [strCat(lit("{\"error\":\"type_mismatch\",\"nodeId\":\""), call("v3_json_id", id("d")), lit("\"}") )],
                     [lit("")]),
+                ]),
             ]),
         ], [lit("")])])),
         if_(bin("!=", id("err"), lit("")), [id("err")], [call("v3_tc_defs", id("defMap"), bin("+", id("i"), lit(1)), id("len"), id("env"))]),
@@ -2160,7 +2235,8 @@ const FN_CHECK_MODULE_V3_POST = fnDef("check_module_v3_post", [
     if_(bin("!=", id("cplxErr"), lit("")), [id("cplxErr")], [
         // Pass 2: Build type environment + Full Resolver & Type Checker
         let_("bmetaTC", TInt, call("unwrapOkOr", call("json_parse", lit(V3_BUILTIN_TC_JSON)), lit(-1))),
-        let_("am", TInt, call("v3_collect_aliases", id("defMap"), lit(0), id("dlen"), call("map_new"))),
+        let_("am0", TInt, call("v3_collect_aliases", id("defMap"), lit(0), id("dlen"), call("map_new"))),
+        let_("am", TInt, call("v3_collect_aliases", id("defMap"), lit(0), id("dlen"), id("am0"))),
         let_("eEx0", TInt, call("map_set", call("map_set", call("map_new"), lit("Option"), lit(1)), lit("Result"), lit(1))),
         let_("eVr0", TInt, call("map_set", call("map_set", call("map_set", call("map_set",
             call("map_set", call("map_set", call("map_set", call("map_set", call("map_new"),
@@ -2188,7 +2264,8 @@ const FN_CHECK_MODULE_V3_POST = fnDef("check_module_v3_post", [
             allNames: id("allNames"),
             allNameCnt: id("allNameCnt"),
         })),
-        let_("env", TV3Env, call("v3_build_env", id("defMap"), lit(0), id("dlen"), id("env0"))),
+        let_("env1", TV3Env, call("v3_reg_typed_imps", id("impMap"), lit(0), id("ilen"), id("env0"))),
+        let_("env", TV3Env, call("v3_build_env", id("defMap"), lit(0), id("dlen"), id("env1"))),
         let_("tcErr", TStr, call("v3_tc_defs", id("defMap"), lit(0), id("dlen"), id("env"))),
         if_(bin("!=", id("tcErr"), lit("")), [id("tcErr")], [
             // Pass 3: O(callEdges) multi-effect & approval propagation checker
@@ -2234,6 +2311,9 @@ export const CHECKER_DEFINITIONS: Definition[] = [
     FN_V3_COLLECT_ALIASES,
     FN_V3_REG_IMPS_NAMES,
     FN_V3_REG_IMPS,
+    FN_V3_REG_FNTYPE_PARAMS,
+    FN_V3_REG_TYPED_IMP_NAMES,
+    FN_V3_REG_TYPED_IMPS,
     FN_V3_BUILD_ENV,
     FN_V3_ARMS_FLOAT_COERCIBLE,
     FN_V3_IS_FLOAT_COERCIBLE,
