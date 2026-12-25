@@ -3,7 +3,7 @@
 // =============================================================================
 
 import type { BuiltinDef } from "../builtin-types.js";
-import { INT_TYPE, STRING_TYPE, BOOL_TYPE } from "../../ast/type-constants.js";
+import { INT_TYPE, STRING_TYPE, BOOL_TYPE, ARRAY_STRING_TYPE } from "../../ast/type-constants.js";
 import { readString, writeStringResult, type HostContext } from "../host-helpers.js";
 import {
     generateStringConcat,
@@ -21,6 +21,8 @@ import {
     generateStringContainsCi,
     generateStringGlobMatch,
     generateStringCompareLocale,
+    generateStringSplit,
+    generateUriEncode,
 } from "../../codegen/wasm-runtime-builtins.js";
 
 export const STRING_BUILTINS: BuiltinDef[] = [
@@ -109,5 +111,15 @@ export const STRING_BUILTINS: BuiltinDef[] = [
         name: "string_compare_locale",
         type: { kind: "fn_type", params: [STRING_TYPE, STRING_TYPE], effects: ["pure"], returnType: INT_TYPE },
         impl: { kind: "wasm", generator: generateStringCompareLocale },
+    },
+    {
+        name: "string_split",
+        type: { kind: "fn_type", params: [STRING_TYPE, STRING_TYPE], effects: ["pure"], returnType: ARRAY_STRING_TYPE },
+        impl: { kind: "wasm", generator: generateStringSplit },
+    },
+    {
+        name: "uri_encode",
+        type: { kind: "fn_type", params: [STRING_TYPE], effects: ["pure"], returnType: STRING_TYPE },
+        impl: { kind: "wasm", generator: generateUriEncode },
     },
 ];
