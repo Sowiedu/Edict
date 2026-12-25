@@ -1,0 +1,43 @@
+import { z } from "zod";
+import type { EdictMcpTool } from "../tool-types.js";
+import { handleEmitBridge } from "../handlers.js";
+
+export const emitBridgeTool: EdictMcpTool = {
+    name: "edict_emit_bridge",
+    description: "Check an Edict AST and generate a zero-dependency TypeScript bridge with embedded ABI hash and export drift guards, plus the structured ABI manifest.",
+    schema: {
+        ast: z.any().describe("The Edict JSON AST (full or compact format) to emit a TypeScript bridge for"),
+        defaultAutoResetHeap: z.boolean().optional().describe("Default value for autoResetHeap in generated bridge (default: true)"),
+        bridgeInterfaceName: z.string().optional().describe("Name of the generated TypeScript bridge interface (default: EdictBridge)"),
+    },
+    handler: async ({ ast, defaultAutoResetHeap, bridgeInterfaceName }) => {
+        const result = await handleEmitBridge(ast, {
+            ...(defaultAutoResetHeap !== undefined ? { defaultAutoResetHeap } : {}),
+            ...(bridgeInterfaceName !== undefined ? { bridgeInterfaceName } : {}),
+        });
+        if (result.ok) {
+            return {
+                content: [
+                    {
+                        type: "text" as const,
+                        text: JSON.stringify(
+                            {
+                                ok: true,
+                                bridgeTs: result.bridgeTs,
+                                abiManifest: result.abiManifest,
+                            },
+                            null,
+                            2,
+                        ),
+                    },
+                ],
+            };
+        }
+        return {
+            content: [
+                { type: "text" as const, text: JSON.stringify({ errors: result.errors }, null, 2) },
+            ],
+            isError: true,
+        };
+    },
+};

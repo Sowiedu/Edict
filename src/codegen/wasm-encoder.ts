@@ -30,16 +30,19 @@ export const none: Type = 0x40;
 // Composite type handles (≥ 0x100) — outside single-valtype range
 let nextCompositeHandle = 0x100;
 const compositeTypeRegistry = new Map<number, Type[]>();
+const compositeTypeByKey = new Map<string, Type>();
+const TEXT_ENCODER = new TextEncoder();
 
 /** Pack multiple types into a single Type handle (for function params). */
 export function createType(types: Type[]): Type {
-    for (const [handle, existing] of Array.from(compositeTypeRegistry.entries())) {
-        if (existing.length === types.length && existing.every((t, i) => t === types[i])) {
-            return handle;
-        }
+    const key = types.join(",");
+    const existing = compositeTypeByKey.get(key);
+    if (existing !== undefined) {
+        return existing;
     }
     const handle = nextCompositeHandle++;
     compositeTypeRegistry.set(handle, [...types]);
+    compositeTypeByKey.set(key, handle);
     return handle;
 }
 
@@ -125,7 +128,7 @@ function encodeF64(value: number): number[] {
 }
 
 function encodeString(s: string): number[] {
-    const encoded = new TextEncoder().encode(s);
+    const encoded = TEXT_ENCODER.encode(s);
     return [...encodeU32(encoded.length), ...Array.from(encoded)];
 }
 

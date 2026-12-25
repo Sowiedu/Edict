@@ -48,6 +48,112 @@ export interface TsBridgeOptions {
     bridgeInterfaceName?: string;
 }
 
+/** WASM signature entry for a single exported function in an ABI manifest. */
+export interface AbiExportEntry {
+    /** Exported WASM function name. */
+    name: string;
+    /** Parameter WASM value types in declaration order (excluding internal `__env`). */
+    params: ("i32" | "i64" | "f64")[];
+    /** Return WASM value type (`"void"` for empty-body functions without returnType). */
+    returnType: "i32" | "i64" | "f64" | "void";
+}
+
+/** Versioned ABI manifest describing all exported WASM functions of an Edict module. */
+export interface AbiManifest {
+    /** Edict WASM ABI format version (`2` = clean `__env`-free trampolines + `__alloc`). */
+    abiVersion: 2;
+    /** Deterministic signed 32-bit FNV-1a hash over export names, param types, and return types. */
+    abiHash: number;
+    /** Exported functions sorted deterministically by name. */
+    exports: AbiExportEntry[];
+}
+
+const ABI_TEXT_ENCODER = new TextEncoder();
+
+/**
+ * Compute a deterministic signed 32-bit FNV-1a hash over an ABI manifest's
+ * version and exported function signatures (export names, parameter WASM types,
+ * and return WASM types).
+ *
+ * The returned signed 32-bit integer matches the exact JS number returned by
+ * WebAssembly's exported `i32` `__abi_hash()` function.
+ *
+ * @param manifest - ABI manifest fields excluding `abiHash`
+ * @returns Signed 32-bit FNV-1a hash (`-2147483648` to `2147483647`)
+ */
+export function computeAbiHash(manifest: Omit<AbiManifest, "abiHash">): number {
+    const sorted = [...manifest.exports].sort((a, b) =>
+        a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+    );
+    let canonical = `v${manifest.abiVersion}|`;
+    for (const entry of sorted) {
+        canonical += `${JSON.stringify(entry.name)}(${entry.params.join(",")})->${entry.returnType};`;
+    }
+    const bytes = ABI_TEXT_ENCODER.encode(canonical);
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < bytes.length; i++) {
+        hash ^= bytes[i]!;
+        hash = Math.imul(hash, 0x01000193);
+    }
+    return hash | 0;
+}
+
+/**
+ * Build a versioned {@link AbiManifest} from an Edict module AST.
+ *
+ * Includes `'main'` (if present) and every `FunctionDef` marked with
+ * `export: true`, resolving module type aliases and zero-cost wrapper types to
+ * their exact WASM scalar kinds (`"i32"`, `"i64"`, `"f64"`, or `"void"`).
+ *
+ * @param module - The Edict module AST to inspect
+ * @returns Versioned ABI manifest with computed signed 32-bit `abiHash`
+ */
+export function buildAbiManifest(module: EdictModule): AbiManifest {
+    const index: ModuleTypeIndex = {
+        records: new Map(),
+        enums: new Map(),
+        aliases: new Map(),
+    };
+    const exportedFns: FunctionDef[] = [];
+    const seenExports = new Set<string>();
+
+    for (const def of module.definitions) {
+        switch (def.kind) {
+            case "record":
+                index.records.set(def.name, def);
+                break;
+            case "enum":
+                index.enums.set(def.name, def);
+                break;
+            case "type":
+                index.aliases.set(def.name, def);
+                break;
+            case "fn":
+                if (isExportedFunction(def) && !seenExports.has(def.name)) {
+                    seenExports.add(def.name);
+                    exportedFns.push(def);
+                }
+                break;
+        }
+    }
+
+    const exports: AbiExportEntry[] = exportedFns
+        .map((fn) => {
+            const params = fn.params.map((p) =>
+                slotWasmKind(p.type ?? DEFAULT_INT_TYPE, index),
+            );
+            const isVoid = fn.body.length === 0 && !fn.returnType;
+            const returnType: AbiExportEntry["returnType"] = isVoid
+                ? "void"
+                : slotWasmKind(fn.returnType ?? DEFAULT_INT_TYPE, index);
+            return { name: fn.name, params, returnType };
+        })
+        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+    const abiHash = computeAbiHash({ abiVersion: 2, exports });
+    return { abiVersion: 2, abiHash, exports };
+}
+
 // =============================================================================
 // Internal Helpers & Type Analysis
 // =============================================================================
@@ -172,7 +278,6 @@ function typeToTs(type: TypeExpr, index: ModuleTypeIndex): string {
                 case "String":
                     return "string";
             }
-            return "number";
         case "named":
             return type.name;
         case "array":
@@ -355,7 +460,6 @@ function emitDecodeWasmValue(
                 case "String":
                     return `__readString(${rawExpr})`;
             }
-            return rawExpr;
         case "named":
             if (index.records.has(rt.name)) {
                 return `__readRecord_${rt.name}(${rawExpr})`;
@@ -449,7 +553,6 @@ function emitEncodeWasmValue(
                 case "String":
                     return `__writeString(${valExpr})`;
             }
-            return valExpr;
         case "named":
             if (index.records.has(rt.name)) {
                 return `__writeRecord_${rt.name}(${valExpr})`;
@@ -759,10 +862,18 @@ export function generateTsBridge(
         }
     }
 
+    const abiManifest = buildAbiManifest(module);
     const lines: string[] = [];
 
     lines.push(`// Auto-generated standalone TypeScript bridge for Edict module "${module.name}"`);
     lines.push(`// Zero external dependencies — safe for Node.js, browsers, Deno, Bun, and Workers.`);
+    lines.push(``);
+
+    // --- ABI Drift Guard Constants ---
+    lines.push(`/** Expected signed 32-bit FNV-1a ABI hash for module "${module.name}". */`);
+    lines.push(`export const EXPECTED_ABI_HASH: number = ${abiManifest.abiHash};`);
+    lines.push(`/** Expected exported WASM function names for module "${module.name}". */`);
+    lines.push(`export const EXPECTED_EXPORTS: readonly string[] = ${JSON.stringify(abiManifest.exports.map((e) => e.name))};`);
     lines.push(``);
 
     // --- Shared utility types ---
@@ -842,6 +953,17 @@ export function generateTsBridge(
     lines.push(`    options?: BridgeOptions,`);
     lines.push(`): ${bridgeInterfaceName} {`);
     lines.push(`    const __exports = instance.exports as Record<string, unknown>;`);
+    lines.push(`    if (typeof __exports.__abi_hash === "function") {`);
+    lines.push(`        const __actualAbiHash = (__exports.__abi_hash as () => number)() | 0;`);
+    lines.push(`        if (__actualAbiHash !== EXPECTED_ABI_HASH) {`);
+    lines.push(`            throw new Error(\`ABI hash mismatch for module ${JSON.stringify(module.name)}: expected \${EXPECTED_ABI_HASH}, got \${__actualAbiHash}\`);`);
+    lines.push(`        }`);
+    lines.push(`    }`);
+    lines.push(`    for (const __exportName of EXPECTED_EXPORTS) {`);
+    lines.push(`        if (typeof __exports[__exportName] !== "function") {`);
+    lines.push(`            throw new Error(\`ABI mismatch for module ${JSON.stringify(module.name)}: missing required WASM export "\${__exportName}"\`);`);
+    lines.push(`        }`);
+    lines.push(`    }`);
     if (exportedFns.length > 0) {
         lines.push(`    const __autoResetHeap = options?.autoResetHeap ?? ${defaultAutoResetHeap};`);
     } else {

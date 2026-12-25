@@ -17,8 +17,15 @@ export interface InternedString {
     length: number;
 }
 
+const TEXT_ENCODER = new TextEncoder();
+
+interface CachedInternedString {
+    info: InternedString;
+    bytes: Uint8Array;
+}
+
 export class StringTable {
-    private strings: Map<string, InternedString> = new Map();
+    private strings: Map<string, CachedInternedString> = new Map();
     private nextOffset: number;
 
     /**
@@ -36,16 +43,16 @@ export class StringTable {
      */
     intern(str: string): InternedString {
         const existing = this.strings.get(str);
-        if (existing) return existing;
+        if (existing) return existing.info;
 
-        const encoded = new TextEncoder().encode(str);
-        const entry: InternedString = {
+        const bytes = TEXT_ENCODER.encode(str);
+        const info: InternedString = {
             offset: this.nextOffset,
-            length: encoded.length,
+            length: bytes.length,
         };
-        this.strings.set(str, entry);
-        this.nextOffset += 4 + encoded.length; // 4-byte header + data
-        return entry;
+        this.strings.set(str, { info, bytes });
+        this.nextOffset += 4 + bytes.length; // 4-byte header + data
+        return info;
     }
 
     /**
@@ -68,13 +75,12 @@ export class StringTable {
      */
     toMemorySegments(mod: binaryen.Module): binaryen.MemorySegment[] {
         const segments: binaryen.MemorySegment[] = [];
-        for (const [str, info] of this.strings) {
-            const encoded = new TextEncoder().encode(str);
+        for (const { info, bytes } of this.strings.values()) {
             // Build [len:i32 LE][data:bytes]
-            const buf = new Uint8Array(4 + encoded.length);
+            const buf = new Uint8Array(4 + bytes.length);
             const view = new DataView(buf.buffer);
-            view.setInt32(0, encoded.length, true); // little-endian length header
-            buf.set(encoded, 4);
+            view.setInt32(0, bytes.length, true); // little-endian length header
+            buf.set(bytes, 4);
             segments.push({
                 offset: mod.i32.const(info.offset),
                 data: buf,

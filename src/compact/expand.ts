@@ -235,6 +235,21 @@ const DEFAULT_ARRAYS: Record<string, string[]> = {
 };
 
 /**
+ * Additional default empty arrays auto-injected only on compact-format nodes
+ * (where `"k"` is present instead of `"kind"`). Kept separate from
+ * {@link DEFAULT_ARRAYS} so full-format structural validation still rejects
+ * accidentally omitted required fields like `module.imports`.
+ */
+const COMPACT_DEFAULT_ARRAYS: Record<string, string[]> = {
+    module: ["imports"],
+    fragment: ["imports"],
+    fn: ["params"],
+    call: ["args"],
+    lambda: ["params"],
+    enum_constructor: ["fields"],
+};
+
+/**
  * Default scalar values for node kinds where omitting a field has an obvious
  * safe default.  Auto-injected during expansion to save agent tokens.
  *
@@ -302,12 +317,16 @@ function nodeNeedsAutoId(
     return !("id" in obj) || obj.id === undefined;
 }
 
-function assignMissingIdsInternal(ast: unknown, skipRootArrayId: boolean): unknown {
+function assignMissingIdsInternal(
+    ast: unknown,
+    skipRootArrayId: boolean,
+    reservedIds?: ReadonlySet<string>,
+): unknown {
     if (ast === null || ast === undefined || typeof ast !== "object") {
         return ast;
     }
 
-    const existingIds = new Set<string>();
+    const existingIds = new Set<string>(reservedIds);
     collectExistingIds(ast, existingIds);
 
     let counter = 0;
@@ -376,8 +395,8 @@ function assignMissingIdsInternal(ast: unknown, skipRootArrayId: boolean): unkno
  * @param ast - Any JSON value (canonical AST or subtree)
  * @returns An AST with all omitted required node IDs filled deterministically
  */
-export function assignMissingIds(ast: unknown): unknown {
-    return assignMissingIdsInternal(ast, false);
+export function assignMissingIds(ast: unknown, reservedIds?: ReadonlySet<string>): unknown {
+    return assignMissingIdsInternal(ast, false, reservedIds);
 }
 
 // =============================================================================
@@ -400,8 +419,8 @@ export function assignMissingIds(ast: unknown): unknown {
  * @param ast - Any JSON value (compact or full format)
  * @returns The same AST with all compact abbreviations expanded to canonical form
  */
-export function expandCompact(ast: unknown): unknown {
-    const existingIds = new Set<string>();
+export function expandCompact(ast: unknown, reservedIds?: ReadonlySet<string>): unknown {
+    const existingIds = new Set<string>(reservedIds);
     collectExistingIds(ast, existingIds);
 
     let autoIdCounter = 0;
@@ -493,6 +512,13 @@ export function expandCompact(ast: unknown): unknown {
                 }
             }
         }
+        if (hasCompactKind && kind && Object.hasOwn(COMPACT_DEFAULT_ARRAYS, kind)) {
+            for (const field of COMPACT_DEFAULT_ARRAYS[kind]!) {
+                if (!(field in expanded)) {
+                    expanded[field] = [];
+                }
+            }
+        }
 
         // --- Step 5b: Auto-inject default scalar values ---
         if (kind && Object.hasOwn(DEFAULT_VALUES, kind)) {
@@ -515,7 +541,147 @@ export function expandCompact(ast: unknown): unknown {
     }
 
     const expanded = expand(ast);
-    return assignMissingIdsInternal(expanded, true);
+    return assignMissingIdsInternal(expanded, true, reservedIds);
+}
+
+// =============================================================================
+// Compact AST Serialization — canonical → compact format
+// =============================================================================
+
+/** Inverse of {@link KIND_MAP}: canonical kind → compact kind abbreviation. */
+const REVERSE_KIND_MAP: Record<string, string> = {};
+for (const [shortKind, fullKind] of Object.entries(KIND_MAP)) {
+    if (!(fullKind in REVERSE_KIND_MAP)) {
+        REVERSE_KIND_MAP[fullKind] = shortKind;
+    }
+}
+
+/** Inverse of {@link KEY_MAP}: canonical field name → compact key abbreviation. */
+const REVERSE_KEY_MAP: Record<string, string> = {};
+for (const [shortKey, fullKey] of Object.entries(KEY_MAP)) {
+    if (!(fullKey in REVERSE_KEY_MAP)) {
+        REVERSE_KEY_MAP[fullKey] = shortKey;
+    }
+}
+
+/** Empty array fields that {@link expandCompact} restores on compact nodes. */
+const OMITTABLE_EMPTY_ARRAYS: Record<string, ReadonlySet<string>> = {};
+for (const source of [DEFAULT_ARRAYS, COMPACT_DEFAULT_ARRAYS]) {
+    for (const [kind, fields] of Object.entries(source)) {
+        const set = (OMITTABLE_EMPTY_ARRAYS[kind] as Set<string> | undefined) ?? new Set<string>();
+        for (const f of fields) set.add(f);
+        OMITTABLE_EMPTY_ARRAYS[kind] = set;
+    }
+}
+
+/** Options controlling {@link compactAst} serialization. */
+export interface CompactAstOptions {
+    /**
+     * Strip auto-assignable node `id` fields so {@link expandCompact} can
+     * regenerate deterministic IDs on expansion. Defaults to `true`.
+     */
+    stripIds?: boolean;
+}
+
+/**
+ * Convert a canonical Edict AST (or already-compact AST) into token-efficient
+ * compact format.
+ *
+ * - Abbreviates `kind` values using the inverse of {@link KIND_MAP}
+ * - Abbreviates AST node field keys using the inverse of {@link KEY_MAP}
+ *   (plain dictionary objects such as `import.types` keep their keys verbatim)
+ * - Omits empty default arrays (such as `contracts: []`, `imports: []`,
+ *   `params: []`, `fields: []` on unit variants, `args: []`) that
+ *   {@link expandCompact} restores automatically
+ * - Strips auto-assignable node `id` fields when `options?.stripIds !== false`
+ * - Does not mutate the input and round-trips cleanly through
+ *   {@link expandCompact}
+ *
+ * @param ast - Any Edict AST JSON value
+ * @param options - Optional serialization settings (`stripIds` defaults to `true`)
+ * @returns Compact-format representation of `ast`
+ */
+export function compactAst(ast: unknown, options?: CompactAstOptions): unknown {
+    const stripIds = options?.stripIds ?? true;
+
+    function visit(value: unknown, depth: number): unknown {
+        if (value === null || value === undefined) {
+            return value;
+        }
+        if (Array.isArray(value)) {
+            return value.map((item) => visit(item, depth + 1));
+        }
+        if (typeof value !== "object") {
+            return value;
+        }
+
+        const obj = value as Record<string, unknown>;
+
+        // Canonical AST node (has string `kind`)
+        if (typeof obj.kind === "string") {
+            const fullKind = obj.kind;
+            const compactKind = Object.hasOwn(REVERSE_KIND_MAP, fullKind)
+                ? REVERSE_KIND_MAP[fullKind]!
+                : fullKind;
+            const omittable = OMITTABLE_EMPTY_ARRAYS[fullKind];
+            const isArrayType = fullKind === "array" && "element" in obj && !("elements" in obj);
+            const canStripId = stripIds
+                && NEEDS_ID_KINDS.has(fullKind)
+                && !isArrayType
+                && !(fullKind === "array" && depth === 0);
+
+            const out: Record<string, unknown> = { k: compactKind };
+            for (const [key, val] of Object.entries(obj)) {
+                if (key === "kind" || val === undefined) continue;
+                if (key === "id" && canStripId) continue;
+                if (Array.isArray(val) && val.length === 0 && omittable?.has(key)) continue;
+
+                const compactKey = Object.hasOwn(REVERSE_KEY_MAP, key)
+                    ? REVERSE_KEY_MAP[key]!
+                    : key;
+                out[compactKey] = visit(val, depth + 1);
+            }
+            return out;
+        }
+
+        // Already-compact AST node (has string `k` without `kind`) — keep idempotent
+        if (typeof obj.k === "string" && !("kind" in obj)) {
+            const fullKind = Object.hasOwn(KIND_MAP, obj.k) ? KIND_MAP[obj.k]! : obj.k;
+            const compactKind = Object.hasOwn(REVERSE_KIND_MAP, fullKind)
+                ? REVERSE_KIND_MAP[fullKind]!
+                : obj.k;
+            const omittable = OMITTABLE_EMPTY_ARRAYS[fullKind];
+            const isArrayType = fullKind === "array" && "element" in obj && !("es" in obj) && !("elements" in obj);
+            const canStripId = stripIds
+                && NEEDS_ID_KINDS.has(fullKind)
+                && !isArrayType
+                && !(fullKind === "array" && depth === 0);
+
+            const out: Record<string, unknown> = { k: compactKind };
+            for (const [key, val] of Object.entries(obj)) {
+                if (key === "k" || val === undefined) continue;
+                const fullKey = Object.hasOwn(KEY_MAP, key) ? KEY_MAP[key]! : key;
+                if (fullKey === "id" && canStripId) continue;
+                if (Array.isArray(val) && val.length === 0 && omittable?.has(fullKey)) continue;
+
+                const compactKey = Object.hasOwn(REVERSE_KEY_MAP, fullKey)
+                    ? REVERSE_KEY_MAP[fullKey]!
+                    : key;
+                out[compactKey] = visit(val, depth + 1);
+            }
+            return out;
+        }
+
+        // Plain dictionary / non-AST object (e.g., import.types) — preserve keys verbatim
+        const out: Record<string, unknown> = {};
+        for (const [key, val] of Object.entries(obj)) {
+            if (val === undefined) continue;
+            out[key] = visit(val, depth + 1);
+        }
+        return out;
+    }
+
+    return visit(ast, 0);
 }
 
 // =============================================================================

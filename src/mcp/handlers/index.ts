@@ -10,3 +10,4 @@ export * from "./patch.js";
 export * from "./compose.js";
 export * from "./debug.js";
 export * from "./invoke.js";
+export * from "./bridge.js";

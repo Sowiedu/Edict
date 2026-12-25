@@ -11,14 +11,18 @@ import {
     patchIndexOutOfRange,
     patchDeleteNotInArray,
 } from "../errors/structured-errors.js";
+import { expandCompact } from "../compact/expand.js";
 
 // =============================================================================
 // Types
 // =============================================================================
 
 export interface AstPatch {
-    nodeId: string;
-    op: "replace" | "delete" | "insert";
+    /** Target AST node ID (required for replace/delete/insert; optional for upsert_def/delete_def). */
+    nodeId?: string;
+    op: "replace" | "delete" | "insert" | "upsert_def" | "delete_def";
+    /** Definition name (for module-level upsert_def/delete_def operations). */
+    name?: string;
     field?: string;
     value?: unknown;
     index?: number;
@@ -65,7 +69,7 @@ export function applyPatches(ast: unknown, patches: AstPatch[]): PatchApplyResul
 
     for (let i = 0; i < patches.length; i++) {
         const patch = patches[i]!;
-        const err = applySinglePatch(index, patch, i);
+        const err = applySinglePatch(cloned, index, patch, i);
         if (err) {
             errors.push(err);
         }
@@ -113,7 +117,11 @@ function cloneForPatches(ast: unknown, patches: AstPatch[]): unknown {
         && Array.isArray((ast as Record<string, unknown>)["definitions"])
     ) {
         const mod = ast as Record<string, unknown>;
-        const targetIds = new Set(patches.map(p => p.nodeId));
+        const targetIds = new Set(
+            patches
+                .map(p => p.nodeId)
+                .filter((id): id is string => typeof id === "string"),
+        );
         // If any patch targets the module root itself (e.g. insert/delete in definitions),
         // shallow-clone the definitions array and clone any directly touched definitions.
         const origDefs = mod["definitions"] as unknown[];
@@ -134,13 +142,22 @@ function cloneForPatches(ast: unknown, patches: AstPatch[]): unknown {
 // =============================================================================
 
 function applySinglePatch(
+    root: unknown,
     index: Map<string, NodeEntry>,
     patch: AstPatch,
     patchIndex: number,
 ): StructuredError | null {
-    const entry = index.get(patch.nodeId);
+    if (patch.op === "upsert_def") {
+        return applyUpsertDef(root, index, patch, patchIndex);
+    }
+    if (patch.op === "delete_def") {
+        return applyDeleteDef(root, index, patch, patchIndex);
+    }
+
+    const nodeId = patch.nodeId ?? "";
+    const entry = index.get(nodeId);
     if (!entry) {
-        return patchNodeNotFound(patch.nodeId, patchIndex);
+        return patchNodeNotFound(nodeId, patchIndex);
     }
 
     switch (patch.op) {
@@ -155,18 +172,218 @@ function applySinglePatch(
     }
 }
 
+/** Collect all string `id` fields within a subtree into `out`. */
+function collectSubtreeIds(value: unknown, out: Set<string>): void {
+    if (value === null || value === undefined || typeof value !== "object") return;
+    if (Array.isArray(value)) {
+        for (const item of value) collectSubtreeIds(item, out);
+        return;
+    }
+    const obj = value as Record<string, unknown>;
+    if (typeof obj.id === "string") {
+        out.add(obj.id);
+    }
+    for (const val of Object.values(obj)) {
+        collectSubtreeIds(val, out);
+    }
+}
+
+/** Remove every indexed node in `subtree` from `index`. */
+function unindexSubtree(subtree: unknown, index: Map<string, NodeEntry>): void {
+    const ids = new Set<string>();
+    collectSubtreeIds(subtree, ids);
+    for (const id of ids) {
+        index.delete(id);
+    }
+}
+
+/**
+ * Ensure no string `id` in `subtree` collides with `reservedIds` or duplicates
+ * another node inside `subtree`, reassigning colliding IDs deterministically to
+ * fresh `auto_<N>` identifiers.
+ */
+function ensureCollisionFreeSubtreeIds(
+    subtree: unknown,
+    reservedIds: ReadonlySet<string>,
+): void {
+    const usedIds = new Set<string>(reservedIds);
+    let counter = 0;
+
+    function nextFreeId(): string {
+        while (usedIds.has(`auto_${counter}`)) {
+            counter++;
+        }
+        const id = `auto_${counter}`;
+        usedIds.add(id);
+        counter++;
+        return id;
+    }
+
+    function visit(value: unknown): void {
+        if (value === null || value === undefined || typeof value !== "object") return;
+        if (Array.isArray(value)) {
+            for (const item of value) visit(item);
+            return;
+        }
+        const obj = value as Record<string, unknown>;
+        if (typeof obj.id === "string") {
+            if (usedIds.has(obj.id)) {
+                obj.id = nextFreeId();
+            } else {
+                usedIds.add(obj.id);
+            }
+        }
+        for (const val of Object.values(obj)) {
+            visit(val);
+        }
+    }
+
+    visit(subtree);
+}
+
+function applyUpsertDef(
+    root: unknown,
+    index: Map<string, NodeEntry>,
+    patch: AstPatch,
+    patchIndex: number,
+): StructuredError | null {
+    if (
+        root === null
+        || typeof root !== "object"
+        || Array.isArray(root)
+        || !Array.isArray((root as Record<string, unknown>).definitions)
+    ) {
+        return patchNodeNotFound(patch.name ?? "", patchIndex);
+    }
+
+    if (
+        patch.value === null
+        || patch.value === undefined
+        || typeof patch.value !== "object"
+        || Array.isArray(patch.value)
+    ) {
+        return patchInvalidField(patch.name ?? "", "value", ["object"], patchIndex);
+    }
+
+    const modObj = root as Record<string, unknown>;
+    const defs = modObj.definitions as unknown[];
+
+    const rawVal = patch.value as Record<string, unknown>;
+    const targetName = typeof patch.name === "string" && patch.name.length > 0
+        ? patch.name
+        : typeof rawVal.name === "string" && rawVal.name.length > 0
+            ? rawVal.name
+            : typeof rawVal.n === "string" && rawVal.n.length > 0
+                ? rawVal.n
+                : "";
+
+    if (!targetName) {
+        return patchInvalidField("", "name", ["name"], patchIndex);
+    }
+
+    const existingIdx = defs.findIndex(
+        (d) => d !== null && typeof d === "object" && !Array.isArray(d)
+            && (d as Record<string, unknown>).name === targetName,
+    );
+
+    // Build reserved IDs from everything currently in the module except the
+    // definition being replaced (if any).
+    const oldDefIds = new Set<string>();
+    if (existingIdx !== -1) {
+        collectSubtreeIds(defs[existingIdx], oldDefIds);
+    }
+    const reservedIds = new Set<string>();
+    for (const id of index.keys()) {
+        if (!oldDefIds.has(id)) {
+            reservedIds.add(id);
+        }
+    }
+
+    // Clone and expand compact value against reservedIds for collision-free auto-IDs
+    const clonedVal = structuredClone(patch.value);
+    const expanded = expandCompact(clonedVal, reservedIds);
+    if (expanded === null || typeof expanded !== "object" || Array.isArray(expanded)) {
+        return patchInvalidField(targetName, "value", ["object"], patchIndex);
+    }
+
+    const defObj = expanded as Record<string, unknown>;
+    if (!("name" in defObj) || defObj.name === undefined) {
+        defObj.name = targetName;
+    }
+
+    ensureCollisionFreeSubtreeIds(defObj, reservedIds);
+
+    if (existingIdx !== -1) {
+        unindexSubtree(defs[existingIdx], index);
+        defs[existingIdx] = defObj;
+        indexNode(defObj, modObj, "definitions", existingIdx, index);
+    } else {
+        const newIdx = defs.length;
+        defs.push(defObj);
+        indexNode(defObj, modObj, "definitions", newIdx, index);
+    }
+
+    return null;
+}
+
+function applyDeleteDef(
+    root: unknown,
+    index: Map<string, NodeEntry>,
+    patch: AstPatch,
+    patchIndex: number,
+): StructuredError | null {
+    const targetName = patch.name ?? "";
+    if (
+        !targetName
+        || root === null
+        || typeof root !== "object"
+        || Array.isArray(root)
+        || !Array.isArray((root as Record<string, unknown>).definitions)
+    ) {
+        return patchNodeNotFound(targetName, patchIndex);
+    }
+
+    const modObj = root as Record<string, unknown>;
+    const defs = modObj.definitions as unknown[];
+    const existingIdx = defs.findIndex(
+        (d) => d !== null && typeof d === "object" && !Array.isArray(d)
+            && (d as Record<string, unknown>).name === targetName,
+    );
+
+    if (existingIdx === -1) {
+        return patchNodeNotFound(targetName, patchIndex);
+    }
+
+    unindexSubtree(defs[existingIdx], index);
+    defs.splice(existingIdx, 1);
+
+    // Update arrayIndex of subsequent definitions so subsequent nodeId deletes work
+    for (let i = existingIdx; i < defs.length; i++) {
+        const sibling = defs[i] as Record<string, unknown> | undefined;
+        if (sibling && typeof sibling === "object" && typeof sibling.id === "string") {
+            const siblingEntry = index.get(sibling.id);
+            if (siblingEntry) {
+                siblingEntry.arrayIndex = i;
+            }
+        }
+    }
+
+    return null;
+}
+
 function applyReplace(
     entry: NodeEntry,
     patch: AstPatch,
     patchIndex: number,
 ): StructuredError | null {
+    const nodeId = patch.nodeId ?? "";
     if (!patch.field) {
-        return patchInvalidField(patch.nodeId, "", Object.keys(entry.node), patchIndex);
+        return patchInvalidField(nodeId, "", Object.keys(entry.node), patchIndex);
     }
 
     if (!(patch.field in entry.node)) {
         return patchInvalidField(
-            patch.nodeId,
+            nodeId,
             patch.field,
             Object.keys(entry.node),
             patchIndex,
@@ -183,21 +400,22 @@ function applyDelete(
     patchIndex: number,
     index: Map<string, NodeEntry>,
 ): StructuredError | null {
+    const nodeId = patch.nodeId ?? "";
     // The node must be inside a parent array
     if (!entry.parent || entry.parentKey === null || entry.arrayIndex === null) {
-        return patchDeleteNotInArray(patch.nodeId, patchIndex);
+        return patchDeleteNotInArray(nodeId, patchIndex);
     }
 
     const parentArray = entry.parent[entry.parentKey];
     if (!Array.isArray(parentArray)) {
-        return patchDeleteNotInArray(patch.nodeId, patchIndex);
+        return patchDeleteNotInArray(nodeId, patchIndex);
     }
 
     // Remove the node from the parent array
     parentArray.splice(entry.arrayIndex, 1);
 
     // Remove deleted node from index
-    index.delete(patch.nodeId);
+    index.delete(nodeId);
 
     // Update arrayIndex of subsequent siblings so future patches find them correctly
     for (let i = entry.arrayIndex; i < parentArray.length; i++) {
@@ -219,13 +437,14 @@ function applyInsert(
     patchIndex: number,
     index: Map<string, NodeEntry>,
 ): StructuredError | null {
+    const nodeId = patch.nodeId ?? "";
     if (!patch.field) {
-        return patchInvalidField(patch.nodeId, "", Object.keys(entry.node), patchIndex);
+        return patchInvalidField(nodeId, "", Object.keys(entry.node), patchIndex);
     }
 
     if (!(patch.field in entry.node)) {
         return patchInvalidField(
-            patch.nodeId,
+            nodeId,
             patch.field,
             Object.keys(entry.node),
             patchIndex,
@@ -235,7 +454,7 @@ function applyInsert(
     const targetArray = entry.node[patch.field];
     if (!Array.isArray(targetArray)) {
         return patchInvalidField(
-            patch.nodeId,
+            nodeId,
             patch.field,
             Object.keys(entry.node).filter(k => Array.isArray(entry.node[k])),
             patchIndex,
@@ -245,7 +464,7 @@ function applyInsert(
     const insertIndex = patch.index ?? targetArray.length;
     if (insertIndex < 0 || insertIndex > targetArray.length) {
         return patchIndexOutOfRange(
-            patch.nodeId,
+            nodeId,
             patch.field,
             insertIndex,
             targetArray.length,

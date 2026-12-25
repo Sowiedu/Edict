@@ -8,6 +8,7 @@ import type { StructuredError } from "../errors/structured-errors.js";
 import type { StringTable } from "./string-table.js";
 import type { TypeExpr } from "../ast/types.js";
 import type { TypedModuleInfo } from "../checker/check.js";
+import type { AbiManifest } from "./ts-bridge.js";
 
 // =============================================================================
 // Edict → WASM type mapping
@@ -64,9 +65,6 @@ export function edictTypeToWasm(type: TypeExpr): binaryen.Type {
  * Bundles the compile-wide state shared across all expression compilers.
  * Created once per `compile()` call. `FunctionContext` is separate because
  * it changes per function/lambda scope.
- *
- * `lambdaCounter` is scoped here (not module-global) so multiple
- * `compile()` calls in the same process don't leak state.
  */
 export interface CompilationContext {
     readonly mod: binaryen.Module;
@@ -78,11 +76,8 @@ export interface CompilationContext {
     readonly enumLayouts: Map<string, EnumLayout>;
     readonly fnTableIndices: Map<string, number>;
     readonly tableFunctions: string[];
-    /** Side-table of inferred types from type checker (optional for backward compat) */
-    readonly typeInfo?: TypedModuleInfo;
     /** AST node IDs statically proven safe (e.g., bounds-check-free `array_get` calls) */
     readonly provenSafeNodes?: ReadonlySet<string>;
-    lambdaCounter: number;
 }
 
 // =============================================================================
@@ -92,6 +87,8 @@ export interface CompilationContext {
 export interface CompileSuccess {
     ok: true;
     wasm: Uint8Array;
+    /** Versioned ABI manifest describing all exported WASM functions and their ABI hash. */
+    abiManifest?: AbiManifest;
     wat?: string; // WAT text for debugging — only emitted if CompileOptions.emitWat is true
     /** Debug metadata — maps WASM function names to AST nodeIds. Only present when debugMode is true. */
     debugMetadata?: DebugMetadata;
