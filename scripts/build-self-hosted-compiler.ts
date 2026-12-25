@@ -43,6 +43,9 @@ import {
     generateArraySetCowHelper,
     generateArrayPopCowHelper,
     generateStringConcatCowHelper,
+    generateSubstring,
+    generateIntToString,
+    generateStringCharCodeAt,
 } from "../src/codegen/wasm-runtime-builtins.js";
 import { CHECKER_DEFINITIONS } from "./self-hosted-checker.js";
 
@@ -290,6 +293,7 @@ const RECORDS: RecordDef[] = [
     ]),
     recDef("ScanRes", [
         ["bmeta", TInt],
+        ["fnRetMap", TInt],
         ["strTable", TStrTable],
         ["seenIds", TInt],
         ["builtins", TInt],
@@ -421,7 +425,7 @@ const RECORDS: RecordDef[] = [
 // =============================================================================
 
 const SCAN_FIELDS = [
-    "bmeta", "strTable", "seenIds", "builtins", "builtinList", "builtinCount", "hofs",
+    "bmeta", "fnRetMap", "strTable", "seenIds", "builtins", "builtinList", "builtinCount", "hofs",
     "extImps", "extImpMod", "extImpParams", "extImpRetW", "extImpRetE", "extImpList", "extImpCount",
     "lamIdMap", "lamNodes", "lamNames", "lamCapCount", "lamCapName", "lamCapWasm", "lamCapEdict", "lamCount",
     "indSigs", "indSigList", "indSigRet", "indSigCount",
@@ -1145,6 +1149,54 @@ const FN_SCAN_IDS_LIST = fnDef("scan_ids_list", [
     ),
 ]);
 
+const FN_MIGHT_BE_STRING = fnDef("might_be_string", [
+    ["expr", TInt], ["sc", TScopeInfo], ["bmeta", TInt], ["fnRetMap", TInt],
+], TBool, [
+    if_(bin("<", id("expr"), lit(0)), [lit(false)], [
+        let_("k", TStr, call("json_field_str", id("expr"), lit("kind"))),
+        match_(
+            id("k"),
+            arm(litPat("literal"), bin("==", call("json_kind", call("json_field", id("expr"), lit("value"))), lit("string"))),
+            arm(litPat("ident"), blk(
+                let_("nm", TStr, call("json_field_str", id("expr"), lit("name"))),
+                if_(call("map_has", acc(id("sc"), "edictTypes"), id("nm")), [
+                    bin("==", call("map_get", acc(id("sc"), "edictTypes"), id("nm"), lit("")), lit("String")),
+                ], [if_(call("map_has", id("fnRetMap"), id("nm")), [
+                    bin("==", call("map_get", id("fnRetMap"), id("nm"), lit("")), lit("String")),
+                ], [lit(true)])]),
+            )),
+            arm(litPat("call"), blk(
+                let_("fnN", TInt, call("json_field", id("expr"), lit("fn"))),
+                if_(bin("==", call("json_field_str", id("fnN"), lit("kind")), lit("ident")), [
+                    let_("cn", TStr, call("json_field_str", id("fnN"), lit("name"))),
+                    if_(call("map_has", id("fnRetMap"), id("cn")), [
+                        bin("==", call("map_get", id("fnRetMap"), id("cn"), lit("")), lit("String")),
+                    ], [
+                        let_("bs", TBuiltinSig, call("builtin_sig", id("bmeta"), id("cn"))),
+                        if_(acc(id("bs"), "found"), [bin("==", acc(id("bs"), "retEdict"), lit("String"))], [lit(true)]),
+                    ]),
+                ], [lit(true)]),
+            )),
+            arm(litPat("binop"), if_(
+                bin("==", call("json_field_str", id("expr"), lit("op")), lit("+")),
+                [bin("or",
+                    call("might_be_string", call("json_field", id("expr"), lit("left")), id("sc"), id("bmeta"), id("fnRetMap")),
+                    call("might_be_string", call("json_field", id("expr"), lit("right")), id("sc"), id("bmeta"), id("fnRetMap")),
+                )],
+                [lit(false)],
+            )),
+            arm(litPat("unop"), lit(false)),
+            arm(litPat("string_interp"), lit(true)),
+            arm(litPat("array"), lit(false)),
+            arm(litPat("tuple_expr"), lit(false)),
+            arm(litPat("record_expr"), lit(false)),
+            arm(litPat("enum_constructor"), lit(false)),
+            arm(litPat("lambda"), lit(false)),
+            arm(wildPat(), lit(true)),
+        ),
+    ]),
+]);
+
 const FN_SCAN_EXPR = fnDef("scan_expr", [
     ["res", TScanRes], ["expr", TInt], ["caller", TStr], ["sc", TScopeInfo],
 ], TScanRes, [
@@ -1246,13 +1298,21 @@ const FN_SCAN_EXPR = fnDef("scan_expr", [
                     if_(un("not", id("opOk")), [
                         updateScan("r0", { err: bin("+", bin("+", bin("+", bin("+", lit("{\"error\":\"invalid_operator\",\"nodeId\":\""), call("v3_json_id", id("expr"))), lit("\",\"received\":\"")), id("op")), lit("\"}")) }),
                     ], [
+                        let_("lhs", TInt, call("json_field", id("expr"), lit("left"))),
+                        let_("rhs", TInt, call("json_field", id("expr"), lit("right"))),
                         let_("r1", TScanRes, if_(
-                            bin("==", id("op"), lit("+")),
+                            bin("and",
+                                bin("==", id("op"), lit("+")),
+                                bin("or",
+                                    call("might_be_string", id("lhs"), id("sc"), acc(id("r0"), "bmeta"), acc(id("r0"), "fnRetMap")),
+                                    call("might_be_string", id("rhs"), id("sc"), acc(id("r0"), "bmeta"), acc(id("r0"), "fnRetMap")),
+                                ),
+                            ),
                             [call("scan_add_builtin", id("r0"), lit("string_concat"))],
                             [id("r0")],
                         )),
-                        let_("r2", TScanRes, call("scan_expr", id("r1"), call("json_field", id("expr"), lit("left")), id("caller"), id("sc"))),
-                        call("scan_expr", id("r2"), call("json_field", id("expr"), lit("right")), id("caller"), id("sc")),
+                        let_("r2", TScanRes, call("scan_expr", id("r1"), id("lhs"), id("caller"), id("sc"))),
+                        call("scan_expr", id("r2"), id("rhs"), id("caller"), id("sc")),
                     ]),
                 )),
                 arm(litPat("if"), blk(
@@ -1514,6 +1574,24 @@ const FN_COPY_ARR_TO_MAP = fnDef("copy_arr_to_map", [
     ]),
 ]);
 
+const FN_COLLECT_FN_RETS = fnDef("collect_fn_rets", [
+    ["m", TInt], ["defMap", TInt], ["idx", TInt], ["len", TInt],
+], TInt, [
+    if_(bin(">=", id("idx"), id("len")), [id("m")], [
+        let_("d", TInt, call("map_get", id("defMap"), call("intToString", id("idx")), lit(-1))),
+        let_("k", TStr, call("json_field_str", id("d"), lit("kind"))),
+        let_("nm", TStr, call("json_field_str", id("d"), lit("name"))),
+        let_("mNext", TInt, if_(bin("==", id("k"), lit("fn")), [
+            if_(call("json_has", id("d"), lit("returnType")),
+                [call("map_set", id("m"), id("nm"), call("type_to_edict", call("json_field", id("d"), lit("returnType"))))],
+                [id("m")]),
+        ], [if_(bin("==", id("k"), lit("const")), [
+            call("map_set", id("m"), id("nm"), call("type_to_edict", call("json_field", id("d"), lit("type")))),
+        ], [id("m")])])),
+        call("collect_fn_rets", id("mNext"), id("defMap"), bin("+", id("idx"), lit(1)), id("len")),
+    ]),
+]);
+
 const FN_COLLECT_DEF_NAMES = fnDef("collect_def_names", [
     ["m", TInt], ["defMap", TInt], ["idx", TInt], ["len", TInt],
 ], TInt, [
@@ -1524,7 +1602,47 @@ const FN_COLLECT_DEF_NAMES = fnDef("collect_def_names", [
     ]),
 ]);
 
-// Reachability DFS from main (Dead-Function Elimination!)
+const FN_IS_EXPORTED_FN = fnDef("is_exported_fn", [["d", TInt]], TBool, [
+    if_(bin("!=", call("json_field_str", id("d"), lit("kind")), lit("fn")), [lit(false)], [
+        let_("fnm", TStr, call("json_field_str", id("d"), lit("name"))),
+        bin("or",
+            bin("==", id("fnm"), lit("main")),
+            bin("or",
+                bin("==", id("fnm"), lit("compile_checked")),
+                bin("and",
+                    call("json_has", id("d"), lit("export")),
+                    bin("and",
+                        bin("==", call("json_kind", call("json_field", id("d"), lit("export"))), lit("bool")),
+                        call("json_bool", call("json_field", id("d"), lit("export"))),
+                    ),
+                ),
+            ),
+        ),
+    ]),
+]);
+
+const FN_HAS_EXPORT_ROOTS = fnDef("has_export_roots", [["defMap", TInt], ["idx", TInt], ["len", TInt]], TBool, [
+    if_(bin(">=", id("idx"), id("len")), [lit(false)], [
+        let_("d", TInt, call("map_get", id("defMap"), call("intToString", id("idx")), lit(-1))),
+        if_(call("is_exported_fn", id("d")), [lit(true)], [
+            call("has_export_roots", id("defMap"), bin("+", id("idx"), lit(1)), id("len")),
+        ]),
+    ]),
+]);
+
+const FN_MARK_REACHABLE_EXPORTS = fnDef("mark_reachable_exports", [
+    ["defMap", TInt], ["idx", TInt], ["len", TInt], ["visited", TInt], ["edges", TInt], ["edgeCnt", TInt],
+], TInt, [
+    if_(bin(">=", id("idx"), id("len")), [id("visited")], [
+        let_("d", TInt, call("map_get", id("defMap"), call("intToString", id("idx")), lit(-1))),
+        let_("vNext", TInt, if_(call("is_exported_fn", id("d")), [
+            call("mark_reachable", id("visited"), call("json_field_str", id("d"), lit("name")), id("edges"), id("edgeCnt")),
+        ], [id("visited")])),
+        call("mark_reachable_exports", id("defMap"), bin("+", id("idx"), lit(1)), id("len"), id("vNext"), id("edges"), id("edgeCnt")),
+    ]),
+]);
+
+// Reachability DFS from exported roots (Dead-Function Elimination!)
 const FN_MARK_REACHABLE = fnDef("mark_reachable", [
     ["visited", TInt], ["fnName", TStr], ["edges", TInt], ["edgeCnt", TInt],
 ], TInt, [
@@ -1840,6 +1958,7 @@ const FN_REG_HOF_ONE = fnDef("reg_hof_one", [
             fnIsUser: call("map_set", acc(id("c1"), "fnIsUser"), id("hname"), lit(0)),
             fnIsIo: call("map_set", acc(id("c1"), "fnIsIo"), id("hname"), lit(0)),
             strConcatFnIdx: if_(bin("==", id("hname"), lit("string_concat")), [id("fIdx")], [acc(id("c1"), "strConcatFnIdx")]),
+            intToStrFnIdx: if_(bin("==", id("hname"), lit("intToString")), [id("fIdx")], [acc(id("c1"), "intToStrFnIdx")]),
             nextFnIdx: bin("+", id("fIdx"), lit(1)),
         }),
     ]),
@@ -2095,6 +2214,95 @@ const FN_POOL_ADD_LAMBDAS = fnDef("pool_add_lambdas", [
             call("type_pool_add", id("pool"), id("pstr"), id("retW")),
         ], [id("pool")])),
         call("pool_add_lambdas", id("pNext"), id("scan"), id("ctx"), bin("+", id("idx"), lit(1)), id("len")),
+    ]),
+]);
+
+const FN_COUNT_EXPORT_TRAMPS = fnDef("count_export_tramps", [
+    ["defMap", TInt], ["ctx", TModCtx], ["idx", TInt], ["len", TInt], ["acc", TInt],
+], TInt, [
+    if_(bin(">=", id("idx"), id("len")), [id("acc")], [
+        let_("d", TInt, call("map_get", id("defMap"), call("intToString", id("idx")), lit(-1))),
+        let_("inc", TInt, if_(
+            bin("and", call("is_exported_fn", id("d")), call("map_has", acc(id("ctx"), "fnIdx"), call("json_field_str", id("d"), lit("name")))),
+            [lit(1)], [lit(0)],
+        )),
+        call("count_export_tramps", id("defMap"), id("ctx"), bin("+", id("idx"), lit(1)), id("len"), bin("+", id("acc"), id("inc"))),
+    ]),
+]);
+
+const FN_POOL_ADD_EXPORT_TRAMPS = fnDef("pool_add_export_tramps", [
+    ["pool", TTypePool], ["defMap", TInt], ["ctx", TModCtx], ["idx", TInt], ["len", TInt],
+], TTypePool, [
+    if_(bin(">=", id("idx"), id("len")), [id("pool")], [
+        let_("d", TInt, call("map_get", id("defMap"), call("intToString", id("idx")), lit(-1))),
+        let_("pNext", TTypePool, if_(call("is_exported_fn", id("d")), [
+            let_("fname", TStr, call("json_field_str", id("d"), lit("name"))),
+            if_(call("map_has", acc(id("ctx"), "fnIdx"), id("fname")), [
+                let_("pstr", TStr, call("map_get", acc(id("ctx"), "fnParams"), id("fname"), lit(""))),
+                let_("retW", TInt, call("map_get", acc(id("ctx"), "fnRetWasm"), id("fname"), lit(0x7F))),
+                call("type_pool_add", id("pool"), id("pstr"), id("retW")),
+            ], [id("pool")]),
+        ], [id("pool")])),
+        call("pool_add_export_tramps", id("pNext"), id("defMap"), id("ctx"), bin("+", id("idx"), lit(1)), id("len")),
+    ]),
+]);
+
+const FN_BUILD_FN_SEC_TRAMPS = fnDef("build_fn_sec_tramps", [
+    ["b", TInt], ["defMap", TInt], ["ctx", TModCtx], ["idx", TInt], ["len", TInt],
+], TInt, [
+    if_(bin(">=", id("idx"), id("len")), [id("b")], [
+        let_("d", TInt, call("map_get", id("defMap"), call("intToString", id("idx")), lit(-1))),
+        let_("bNext", TInt, if_(call("is_exported_fn", id("d")), [
+            let_("fname", TStr, call("json_field_str", id("d"), lit("name"))),
+            if_(call("map_has", acc(id("ctx"), "fnIdx"), id("fname")), [
+                let_("pstr", TStr, call("map_get", acc(id("ctx"), "fnParams"), id("fname"), lit(""))),
+                let_("retW", TInt, call("map_get", acc(id("ctx"), "fnRetWasm"), id("fname"), lit(0x7F))),
+                call("encode_u32", id("b"), call("type_pool_get", acc(id("ctx"), "typeSigMap"), id("pstr"), id("retW"))),
+            ], [id("b")]),
+        ], [id("b")])),
+        call("build_fn_sec_tramps", id("bNext"), id("defMap"), id("ctx"), bin("+", id("idx"), lit(1)), id("len")),
+    ]),
+]);
+
+const FN_BUILD_EXPORT_TRAMPS = fnDef("build_export_tramps", [
+    ["b", TInt], ["defMap", TInt], ["ctx", TModCtx], ["idx", TInt], ["len", TInt], ["trampIdx", TInt],
+], TInt, [
+    if_(bin(">=", id("idx"), id("len")), [id("b")], [
+        let_("d", TInt, call("map_get", id("defMap"), call("intToString", id("idx")), lit(-1))),
+        if_(call("is_exported_fn", id("d")), [
+            let_("fname", TStr, call("json_field_str", id("d"), lit("name"))),
+            if_(call("map_has", acc(id("ctx"), "fnIdx"), id("fname")), [
+                let_("b1", TInt, call("add_export", id("b"), id("fname"), lit(0), id("trampIdx"))),
+                call("build_export_tramps", id("b1"), id("defMap"), id("ctx"), bin("+", id("idx"), lit(1)), id("len"), bin("+", id("trampIdx"), lit(1))),
+            ], [call("build_export_tramps", id("b"), id("defMap"), id("ctx"), bin("+", id("idx"), lit(1)), id("len"), id("trampIdx"))]),
+        ], [call("build_export_tramps", id("b"), id("defMap"), id("ctx"), bin("+", id("idx"), lit(1)), id("len"), id("trampIdx"))]),
+    ]),
+]);
+
+const FN_EMIT_TRAMP_GETS = fnDef("emit_tramp_gets", [["b", TInt], ["i", TInt], ["plen", TInt]], TInt, [
+    if_(bin(">=", id("i"), id("plen")), [id("b")], [
+        call("emit_tramp_gets", call("emit_local_get", id("b"), id("i")), bin("+", id("i"), lit(1)), id("plen")),
+    ]),
+]);
+
+const FN_BUILD_TRAMP_BODIES = fnDef("build_tramp_bodies", [
+    ["b", TInt], ["defMap", TInt], ["ctx", TModCtx], ["idx", TInt], ["len", TInt],
+], TInt, [
+    if_(bin(">=", id("idx"), id("len")), [id("b")], [
+        let_("d", TInt, call("map_get", id("defMap"), call("intToString", id("idx")), lit(-1))),
+        let_("bNext", TInt, if_(call("is_exported_fn", id("d")), [
+            let_("fname", TStr, call("json_field_str", id("d"), lit("name"))),
+            if_(call("map_has", acc(id("ctx"), "fnIdx"), id("fname")), [
+                let_("intIdx", TInt, call("map_get", acc(id("ctx"), "fnIdx"), id("fname"), lit(0))),
+                let_("pstr", TStr, call("map_get", acc(id("ctx"), "fnParams"), id("fname"), lit(""))),
+                let_("plen", TInt, call("string_length", id("pstr"))),
+                let_("t0", TInt, pushBytes(call("bytes_new"), 0x00, 0x41, 0x00)),
+                let_("t1", TInt, call("emit_tramp_gets", id("t0"), lit(0), id("plen"))),
+                let_("t2", TInt, call("bytes_push", call("emit_call_op", id("t1"), id("intIdx")), lit(0x0B))),
+                call("bytes_concat", id("b"), call("wrap_func_body", id("t2"))),
+            ], [id("b")]),
+        ], [id("b")])),
+        call("build_tramp_bodies", id("bNext"), id("defMap"), id("ctx"), bin("+", id("idx"), lit(1)), id("len")),
     ]),
 ]);
 
@@ -2525,7 +2733,7 @@ function extractSingleBodyBytes(wasm: Uint8Array): Uint8Array {
     throw new Error("Code section not found in COW helper module");
 }
 
-function buildCowEmitterFn(fnName: string, genFn: (mod: binaryen.Module) => void): FunctionDef {
+function buildWasmHelperEmitter(fnName: string, genFn: (mod: binaryen.Module) => void, needsAlloc = true): FunctionDef {
     const compileWithAllocAt = (allocIdx: number): Uint8Array => {
         const m = new binaryen.Module();
         m.setMemory(1, 256, "memory");
@@ -2563,17 +2771,27 @@ function buildCowEmitterFn(fnName: string, genFn: (mod: binaryen.Module) => void
     }
     chunks.push(Buffer.from(bA.subarray(start)).toString("base64"));
 
+    if (needsAlloc && chunks.length < 2) {
+        throw new Error(`${fnName}: expected at least 1 __alloc call site, found 0`);
+    }
+    if (!needsAlloc && chunks.length > 1) {
+        throw new Error(`${fnName}: unexpected __alloc call sites (${chunks.length - 1})`);
+    }
+
     let expr: Expression = call("bytes_from_base64", lit(chunks[0]!));
     for (let k = 1; k < chunks.length; k++) {
         expr = call("bytes_concat", call("encode_u32", expr, id("allocIdx")), call("bytes_from_base64", lit(chunks[k]!)));
     }
-    return fnDef(fnName, [["allocIdx", TInt]], TInt, [call("wrap_func_body", expr)]);
+    return fnDef(fnName, needsAlloc ? [["allocIdx", TInt]] : [], TInt, [call("wrap_func_body", expr)]);
 }
 
-const FN_EMIT_ARR_PUSH_COW = buildCowEmitterFn("emit_arr_push_cow", generateArrayPushCowHelper);
-const FN_EMIT_ARR_SET_COW = buildCowEmitterFn("emit_arr_set_cow", generateArraySetCowHelper);
-const FN_EMIT_ARR_POP_COW = buildCowEmitterFn("emit_arr_pop_cow", generateArrayPopCowHelper);
-const FN_EMIT_STR_CONCAT_COW = buildCowEmitterFn("emit_str_concat_cow", generateStringConcatCowHelper);
+const FN_EMIT_ARR_PUSH_COW = buildWasmHelperEmitter("emit_arr_push_cow", generateArrayPushCowHelper);
+const FN_EMIT_ARR_SET_COW = buildWasmHelperEmitter("emit_arr_set_cow", generateArraySetCowHelper);
+const FN_EMIT_ARR_POP_COW = buildWasmHelperEmitter("emit_arr_pop_cow", generateArrayPopCowHelper);
+const FN_EMIT_STR_CONCAT_COW = buildWasmHelperEmitter("emit_str_concat_cow", generateStringConcatCowHelper);
+const FN_EMIT_SUBSTRING = buildWasmHelperEmitter("emit_substring", generateSubstring);
+const FN_EMIT_INT_TO_STR = buildWasmHelperEmitter("emit_int_to_str", generateIntToString);
+const FN_EMIT_STR_CHAR_CODE_AT = buildWasmHelperEmitter("emit_str_char_code_at", generateStringCharCodeAt, false);
 
 const FN_EMIT_STR_LEN = fnDef("emit_str_len", [], TInt, [
     // params: p=0; locals: blen=1, i=2, chars=3, b=4
@@ -4437,7 +4655,10 @@ const FN_ADD_HOF_FN_TYPES = fnDef("add_hof_fn_types", [["b", TInt], ["hofs", TIn
     let_("b10", TInt, if_(call("map_has", id("hofs"), lit("array_reverse")), [call("encode_u32", id("b09"), call("type_pool_get", id("sigMap"), lit("i"), lit(0x7F)))], [id("b09")])),
     let_("b11", TInt, if_(call("map_has", id("hofs"), lit("string_concat")), [call("encode_u32", id("b10"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("b10")])),
     let_("b12", TInt, if_(call("map_has", id("hofs"), lit("string_length")), [call("encode_u32", id("b11"), call("type_pool_get", id("sigMap"), lit("i"), lit(0x7F)))], [id("b11")])),
-    let_("bC1", TInt, if_(call("map_has", id("hofs"), lit("__array_push_cow")), [call("encode_u32", id("b12"), call("type_pool_get", id("sigMap"), lit("iii"), lit(0x7F)))], [id("b12")])),
+    let_("b13", TInt, if_(call("map_has", id("hofs"), lit("substring")), [call("encode_u32", id("b12"), call("type_pool_get", id("sigMap"), lit("iii"), lit(0x7F)))], [id("b12")])),
+    let_("b14", TInt, if_(call("map_has", id("hofs"), lit("intToString")), [call("encode_u32", id("b13"), call("type_pool_get", id("sigMap"), lit("i"), lit(0x7F)))], [id("b13")])),
+    let_("b15", TInt, if_(call("map_has", id("hofs"), lit("string_charCodeAt")), [call("encode_u32", id("b14"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("b14")])),
+    let_("bC1", TInt, if_(call("map_has", id("hofs"), lit("__array_push_cow")), [call("encode_u32", id("b15"), call("type_pool_get", id("sigMap"), lit("iii"), lit(0x7F)))], [id("b15")])),
     let_("bC2", TInt, if_(call("map_has", id("hofs"), lit("__array_set_cow")), [call("encode_u32", id("bC1"), call("type_pool_get", id("sigMap"), lit("iiii"), lit(0x7F)))], [id("bC1")])),
     let_("bC3", TInt, if_(call("map_has", id("hofs"), lit("__array_pop_cow")), [call("encode_u32", id("bC2"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("bC2")])),
     let_("bC4", TInt, if_(call("map_has", id("hofs"), lit("__string_concat_cow")), [call("encode_u32", id("bC3"), call("type_pool_get", id("sigMap"), lit("iii"), lit(0x7F)))], [id("bC3")])),
@@ -4461,7 +4682,10 @@ const FN_EMIT_HOF_BODIES = fnDef("emit_hof_bodies", [["b", TInt], ["hofs", TInt]
     let_("b10", TInt, if_(call("map_has", id("hofs"), lit("array_reverse")), [call("bytes_concat", id("b09"), call("emit_arr_reverse", id("allocIdx")))], [id("b09")])),
     let_("b11", TInt, if_(call("map_has", id("hofs"), lit("string_concat")), [call("bytes_concat", id("b10"), call("emit_str_concat", id("allocIdx")))], [id("b10")])),
     let_("b12", TInt, if_(call("map_has", id("hofs"), lit("string_length")), [call("bytes_concat", id("b11"), call("emit_str_len"))], [id("b11")])),
-    let_("bC1", TInt, if_(call("map_has", id("hofs"), lit("__array_push_cow")), [call("bytes_concat", id("b12"), call("emit_arr_push_cow", id("allocIdx")))], [id("b12")])),
+    let_("b13", TInt, if_(call("map_has", id("hofs"), lit("substring")), [call("bytes_concat", id("b12"), call("emit_substring", id("allocIdx")))], [id("b12")])),
+    let_("b14", TInt, if_(call("map_has", id("hofs"), lit("intToString")), [call("bytes_concat", id("b13"), call("emit_int_to_str", id("allocIdx")))], [id("b13")])),
+    let_("b15", TInt, if_(call("map_has", id("hofs"), lit("string_charCodeAt")), [call("bytes_concat", id("b14"), call("emit_str_char_code_at"))], [id("b14")])),
+    let_("bC1", TInt, if_(call("map_has", id("hofs"), lit("__array_push_cow")), [call("bytes_concat", id("b15"), call("emit_arr_push_cow", id("allocIdx")))], [id("b15")])),
     let_("bC2", TInt, if_(call("map_has", id("hofs"), lit("__array_set_cow")), [call("bytes_concat", id("bC1"), call("emit_arr_set_cow", id("allocIdx")))], [id("bC1")])),
     let_("bC3", TInt, if_(call("map_has", id("hofs"), lit("__array_pop_cow")), [call("bytes_concat", id("bC2"), call("emit_arr_pop_cow", id("allocIdx")))], [id("bC2")])),
     let_("bC4", TInt, if_(call("map_has", id("hofs"), lit("__string_concat_cow")), [call("bytes_concat", id("bC3"), call("emit_str_concat_cow", id("allocIdx")))], [id("bC3")])),
@@ -4621,6 +4845,7 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                         [recExpr("CompileOut", { ok: lit(false), wasmBytes: call("bytes_new"), err: id("preErr") })],
                         [
                     let_("definedNames", TInt, call("collect_def_names", call("map_new"), id("defMap"), lit(0), id("dlen"))),
+                    let_("fnRetMap0", TInt, call("collect_fn_rets", call("map_new"), id("defMap"), lit(0), id("dlen"))),
                     let_("stInit", TStrTable, recExpr("StrTable", {
                         offsets: call("map_new"),
                         data: call("pad_zero", call("bytes_new"), lit(8)),
@@ -4629,6 +4854,7 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                     let_("bmetaParsed", TInt, call("unwrapOkOr", call("json_parse", lit(BUILTIN_META_JSON)), lit(-1))),
                     let_("scanBase", TScanRes, recExpr("ScanRes", {
                         bmeta: id("bmetaParsed"),
+                        fnRetMap: id("fnRetMap0"),
                         strTable: id("stInit"),
                         seenIds: call("map_new"),
                         builtins: call("map_new"),
@@ -4674,10 +4900,11 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                 bin("!=", id("contractErr"), lit("")),
                                 [recExpr("CompileOut", { ok: lit(false), wasmBytes: call("bytes_new"), err: id("contractErr") })],
                                 [
-                                    // Pass 3: Reachability tree-shaking (DCE from main + compile_checked when present!)
-                                    let_("hasMainDef", TBool, call("map_has", id("definedNames"), lit("main"))),
-                                    let_("reach0", TInt, if_(id("hasMainDef"), [call("mark_reachable", call("map_new"), lit("main"), acc(id("scan2"), "callEdges"), acc(id("scan2"), "callEdgeCnt"))], [call("map_new")])),
-                                    let_("reachable", TInt, if_(bin("and", id("hasMainDef"), call("map_has", id("definedNames"), lit("compile_checked"))), [call("mark_reachable", id("reach0"), lit("compile_checked"), acc(id("scan2"), "callEdges"), acc(id("scan2"), "callEdgeCnt"))], [id("reach0")])),
+                                    // Pass 3: Reachability tree-shaking (DCE from main + compile_checked + export: true!)
+                                    let_("hasExportRoot", TBool, call("has_export_roots", id("defMap"), lit(0), id("dlen"))),
+                                    let_("reachable", TInt, if_(id("hasExportRoot"), [
+                                        call("mark_reachable_exports", id("defMap"), lit(0), id("dlen"), call("map_new"), acc(id("scan2"), "callEdges"), acc(id("scan2"), "callEdgeCnt")),
+                                    ], [call("map_new")])),
 
                                     // Pass 4: Build ModCtx
                                     let_("eTag0", TInt, call("map_set", call("map_set", call("map_set", call("map_set", call("map_new"),
@@ -4755,7 +4982,10 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                     let_("cR10", TModCtx, call("reg_hof_one", id("cR09"), id("scan2"), lit("array_reverse"), lit("i"), lit("Array"))),
                                     let_("cR11", TModCtx, call("reg_hof_one", id("cR10"), id("scan2"), lit("string_concat"), lit("ii"), lit("String"))),
                                     let_("cR12", TModCtx, call("reg_hof_one", id("cR11"), id("scan2"), lit("string_length"), lit("i"), lit("Int"))),
-                                    let_("cC1", TModCtx, call("reg_hof_one", id("cR12"), id("scan2"), lit("__array_push_cow"), lit("iii"), lit("Array"))),
+                                    let_("cR13", TModCtx, call("reg_hof_one", id("cR12"), id("scan2"), lit("substring"), lit("iii"), lit("String"))),
+                                    let_("cR14", TModCtx, call("reg_hof_one", id("cR13"), id("scan2"), lit("intToString"), lit("i"), lit("String"))),
+                                    let_("cR15", TModCtx, call("reg_hof_one", id("cR14"), id("scan2"), lit("string_charCodeAt"), lit("ii"), lit("Int"))),
+                                    let_("cC1", TModCtx, call("reg_hof_one", id("cR15"), id("scan2"), lit("__array_push_cow"), lit("iii"), lit("Array"))),
                                     let_("cC2", TModCtx, call("reg_hof_one", id("cC1"), id("scan2"), lit("__array_set_cow"), lit("iiii"), lit("Array"))),
                                     let_("cC3", TModCtx, call("reg_hof_one", id("cC2"), id("scan2"), lit("__array_pop_cow"), lit("ii"), lit("Array"))),
                                     let_("cC4", TModCtx, call("reg_hof_one", id("cC3"), id("scan2"), lit("__string_concat_cow"), lit("iii"), lit("String"))),
@@ -4764,8 +4994,8 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                     let_("cH3", TModCtx, call("reg_hof_one", id("cH2"), id("scan2"), lit("array_reduce"), lit("iii"), lit("Int"))),
                                     let_("cH4", TModCtx, call("reg_hof_one", id("cH3"), id("scan2"), lit("array_find"), lit("ii"), lit("Option"))),
                                     let_("cH5", TModCtx, call("reg_hof_one", id("cH4"), id("scan2"), lit("array_sort"), lit("ii"), lit("Array"))),
-                                    let_("ctx4", TModCtx, call("reg_defs", id("cH5"), id("defMap"), lit(0), id("dlen"), id("hasMainDef"), id("reachable"))),
-                                    let_("ctx5", TModCtx, call("reg_lambdas", id("ctx4"), id("scan2"), lit(0), acc(id("scan2"), "lamCount"), id("hasMainDef"), id("reachable"))),
+                                    let_("ctx4", TModCtx, call("reg_defs", id("cH5"), id("defMap"), lit(0), id("dlen"), id("hasExportRoot"), id("reachable"))),
+                                    let_("ctx5", TModCtx, call("reg_lambdas", id("ctx4"), id("scan2"), lit(0), acc(id("scan2"), "lamCount"), id("hasExportRoot"), id("reachable"))),
 
                                     // Pass 4b: Full v3 static checking (skipped in compile_checked)
                                     let_("v3Err", TStr, if_(id("runChecks"), [call("check_module_v3_post", id("root"), id("isMulti"), id("defMap"), id("dlen"), id("impMap"), id("ilen"), acc(id("ctx5"), "allNames"), acc(id("ctx5"), "allNameCnt"), acc(id("scan2"), "callEdges"), acc(id("scan2"), "callEdgeCnt"))], [lit("")])),
@@ -4784,13 +5014,18 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                     let_("pool0", TTypePool, recExpr("TypePool", { sigMap: call("map_new"), entries: call("bytes_new"), count: lit(0) })),
                                     let_("pool1", TTypePool, call("pool_add_imps", id("pool0"), acc(id("scan2"), "builtinList"), id("ctx5"), lit(0), id("bCount"))),
                                     let_("pool2", TTypePool, call("pool_add_imps", id("pool1"), acc(id("scan2"), "extImpList"), id("ctx5"), lit(0), id("extCount"))),
-                                    // Helpers + HOF callback + COW sigs: (i)->i, (ii)->i, (iii)->i, (iiii)->i, ()->i, (i)->void, ()->void
-                                    let_("pool3", TTypePool, call("type_pool_add", call("type_pool_add", call("type_pool_add", call("type_pool_add", call("type_pool_add", call("type_pool_add", call("type_pool_add",
-                                        id("pool2"), lit("i"), lit(0x7F)), lit("ii"), lit(0x7F)), lit("iii"), lit(0x7F)), lit("iiii"), lit(0x7F)), lit(""), lit(0x7F)), lit("i"), lit(0x40)), lit(""), lit(0x40))),
+                                    // Helpers sigs: (i)->i, (ii)->i, ()->i, (i)->void, ()->void (+ (iii)->i, (iiii)->i when WASM runtime/HOF helpers used)
+                                    let_("hofCntPre", TInt, call("count_hofs", acc(id("scan2"), "hofs"))),
+                                    let_("pool3a", TTypePool, call("type_pool_add", call("type_pool_add", call("type_pool_add", call("type_pool_add", call("type_pool_add",
+                                        id("pool2"), lit("i"), lit(0x7F)), lit("ii"), lit(0x7F)), lit(""), lit(0x7F)), lit("i"), lit(0x40)), lit(""), lit(0x40))),
+                                    let_("pool3", TTypePool, if_(bin(">", id("hofCntPre"), lit(0)), [
+                                        call("type_pool_add", call("type_pool_add", id("pool3a"), lit("iii"), lit(0x7F)), lit("iiii"), lit(0x7F)),
+                                    ], [id("pool3a")])),
                                     let_("pool4", TTypePool, call("pool_add_user_fns", id("pool3"), id("defMap"), id("ctx5"), lit(0), id("dlen"))),
                                     let_("pool5", TTypePool, call("pool_add_lambdas", id("pool4"), id("scan2"), id("ctx5"), lit(0), acc(id("scan2"), "lamCount"))),
                                     let_("pool6", TTypePool, call("pool_add_ind", id("pool5"), id("scan2"), lit(0), acc(id("scan2"), "indSigCount"))),
-                                    let_("ctx6", TModCtx, updateModCtx("ctx5", { typeSigMap: acc(id("pool6"), "sigMap") })),
+                                    let_("pool7", TTypePool, call("pool_add_export_tramps", id("pool6"), id("defMap"), id("ctx5"), lit(0), id("dlen"))),
+                                    let_("ctx6", TModCtx, updateModCtx("ctx5", { typeSigMap: acc(id("pool7"), "sigMap") })),
 
                                     // Pass 6: Compile all reachable user functions + lifted lambdas
                                     let_("userBodies", TCompileOut, call("compile_all_fns", id("defMap"), lit(0), id("dlen"), id("ctx6"), call("bytes_new"))),
@@ -4807,7 +5042,7 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                                     let_("w0", TInt, pushBytes(call("bytes_new"), 0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00)),
 
                                                     // Section 1: Type
-                                                    let_("secType", TInt, call("bytes_concat", call("encode_u32", call("bytes_new"), acc(id("pool6"), "count")), acc(id("pool6"), "entries"))),
+                                                    let_("secType", TInt, call("bytes_concat", call("encode_u32", call("bytes_new"), acc(id("pool7"), "count")), acc(id("pool7"), "entries"))),
                                                     let_("w1", TInt, call("encode_section", id("w0"), lit(1), id("secType"))),
 
                                                     // Section 2: Import (host builtins + external module imports)
@@ -4822,10 +5057,11 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                                         [id("w1")],
                                                     )),
 
-                                                    // Section 3: Function (6 helpers + hofs + reachable user fns + reachable lambdas)
+                                                    // Section 3: Function (6 helpers + hofs + reachable user fns + reachable lambdas + clean export trampolines)
                                                     let_("hofCnt", TInt, call("count_hofs", acc(id("scan2"), "hofs"))),
                                                     let_("tblCnt", TInt, acc(id("ctx6"), "nextTableIdx")),
-                                                    let_("totLocalFns", TInt, bin("+", bin("+", lit(6), id("hofCnt")), id("tblCnt"))),
+                                                    let_("expFnCnt", TInt, call("count_export_tramps", id("defMap"), id("ctx6"), lit(0), id("dlen"), lit(0))),
+                                                    let_("totLocalFns", TInt, bin("+", bin("+", bin("+", lit(6), id("hofCnt")), id("tblCnt")), id("expFnCnt"))),
                                                     let_("sigM", TInt, acc(id("ctx6"), "typeSigMap")),
                                                     let_("fs0", TInt, call("encode_u32", call("bytes_new"), id("totLocalFns"))),
                                                     let_("fs1", TInt, call("encode_u32", id("fs0"), call("type_pool_get", id("sigM"), lit("i"), lit(0x7F)))),
@@ -4837,7 +5073,8 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                                     let_("fs7", TInt, call("add_hof_fn_types", id("fs6"), acc(id("scan2"), "hofs"), id("sigM"))),
                                                     let_("fs8", TInt, call("build_fn_sec_user", id("fs7"), id("defMap"), id("ctx6"), lit(0), id("dlen"))),
                                                     let_("fs9", TInt, call("build_fn_sec_lams", id("fs8"), id("scan2"), id("ctx6"), lit(0), acc(id("scan2"), "lamCount"))),
-                                                    let_("w3", TInt, call("encode_section", id("w2"), lit(3), id("fs9"))),
+                                                    let_("fs10", TInt, call("build_fn_sec_tramps", id("fs9"), id("defMap"), id("ctx6"), lit(0), id("dlen"))),
+                                                    let_("w3", TInt, call("encode_section", id("w2"), lit(3), id("fs10"))),
 
                                                     // Section 4: Table (when any functions/lambdas exist)
                                                     let_("w4", TInt, if_(
@@ -4866,19 +5103,18 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                                     let_("gs3", TInt, call("build_const_globals", id("gs2"), id("defMap"), id("ctx6"), lit(0), id("dlen"))),
                                                     let_("w6", TInt, call("encode_section", id("w5"), lit(6), id("gs3"))),
 
-                                                    // Section 7: Export
-                                                    let_("hasMain", TBool, call("map_has", acc(id("ctx6"), "fnIdx"), lit("main"))),
-                                                    let_("hasCC", TBool, call("map_has", acc(id("ctx6"), "fnIdx"), lit("compile_checked"))),
-                                                    let_("expCnt", TInt, bin("+", bin("+", lit(5), if_(id("hasMain"), [lit(1)], [lit(0)])), if_(id("hasCC"), [lit(1)], [lit(0)]))),
+                                                    // Section 7: Export (memory + __alloc + 4 heap helpers + clean __env-free user trampolines)
+                                                    let_("trampBase", TInt, acc(id("ctx6"), "nextFnIdx")),
+                                                    let_("expCnt", TInt, bin("+", lit(6), id("expFnCnt"))),
                                                     let_("es0", TInt, call("encode_u32", call("bytes_new"), id("expCnt"))),
                                                     let_("es1", TInt, call("add_export", id("es0"), lit("memory"), lit(2), lit(0))),
-                                                    let_("es2", TInt, call("add_export", id("es1"), lit("__get_heap_ptr"), lit(0), bin("+", id("totImports"), lit(2)))),
+                                                    let_("es1a", TInt, call("add_export", id("es1"), lit("__alloc"), lit(0), id("totImports"))),
+                                                    let_("es2", TInt, call("add_export", id("es1a"), lit("__get_heap_ptr"), lit(0), bin("+", id("totImports"), lit(2)))),
                                                     let_("es3", TInt, call("add_export", id("es2"), lit("__set_heap_ptr"), lit(0), bin("+", id("totImports"), lit(3)))),
                                                     let_("es4", TInt, call("add_export", id("es3"), lit("__heap_reset"), lit(0), bin("+", id("totImports"), lit(4)))),
                                                     let_("es5", TInt, call("add_export", id("es4"), lit("__get_heap_start"), lit(0), bin("+", id("totImports"), lit(5)))),
-                                                    let_("es6", TInt, if_(id("hasMain"), [call("add_export", id("es5"), lit("main"), lit(0), call("map_get", acc(id("ctx6"), "fnIdx"), lit("main"), lit(0)))], [id("es5")])),
-                                                    let_("es7", TInt, if_(id("hasCC"), [call("add_export", id("es6"), lit("compile_checked"), lit(0), call("map_get", acc(id("ctx6"), "fnIdx"), lit("compile_checked"), lit(0)))], [id("es6")])),
-                                                    let_("w7", TInt, call("encode_section", id("w6"), lit(7), id("es7"))),
+                                                    let_("es6", TInt, call("build_export_tramps", id("es5"), id("defMap"), id("ctx6"), lit(0), id("dlen"), id("trampBase"))),
+                                                    let_("w7", TInt, call("encode_section", id("w6"), lit(7), id("es6"))),
 
                                                     // Section 9: Element (populates table 0 with user fns + lifted lambdas)
                                                     let_("w9", TInt, if_(
@@ -4901,12 +5137,15 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                                     let_("cs3", TInt, call("bytes_concat", id("cs2"), call("emit_heap_helpers"))),
                                                     let_("cs4", TInt, call("emit_hof_bodies", id("cs3"), acc(id("scan2"), "hofs"), acc(id("ctx6"), "allocFnIdx"), id("cb1Type"), id("cb2Type"))),
                                                     let_("cs5", TInt, call("bytes_concat", id("cs4"), acc(id("lamBodies"), "wasmBytes"))),
-                                                    let_("w10", TInt, call("encode_section", id("w9"), lit(10), id("cs5"))),
+                                                    let_("cs6", TInt, call("build_tramp_bodies", id("cs5"), id("defMap"), id("ctx6"), lit(0), id("dlen"))),
+                                                    let_("w10", TInt, call("encode_section", id("w9"), lit(10), id("cs6"))),
 
-                                                    // Section 11: Data
-                                                    let_("ds0", TInt, pushBytes(call("bytes_new"), 0x01, 0x00, 0x41, 0x00, 0x0B)),
-                                                    let_("ds1", TInt, call("bytes_concat", call("encode_u32", id("ds0"), id("dataLen")), id("dataBytes"))),
-                                                    let_("w11", TInt, call("encode_section", id("w10"), lit(11), id("ds1"))),
+                                                    // Section 11: Data (omit when no strings were interned; WASM memory is zero-initialized)
+                                                    let_("w11", TInt, if_(bin(">", id("dataLen"), lit(8)), [
+                                                        let_("ds0", TInt, pushBytes(call("bytes_new"), 0x01, 0x00, 0x41, 0x00, 0x0B)),
+                                                        let_("ds1", TInt, call("bytes_concat", call("encode_u32", id("ds0"), id("dataLen")), id("dataBytes"))),
+                                                        call("encode_section", id("w10"), lit(11), id("ds1")),
+                                                    ], [id("w10")])),
 
                                                     recExpr("CompileOut", { ok: lit(true), wasmBytes: id("w11"), err: lit("") }),
                                                 ],
@@ -5015,6 +5254,7 @@ const ALL_DEFINITIONS: Definition[] = [
     FN_SCAN_FIELD_INITS,
     FN_SCAN_MATCH_ARMS,
     FN_SCAN_IDS_LIST,
+    FN_MIGHT_BE_STRING,
     FN_SCAN_EXPR,
     FN_SCAN_VARIANTS,
     FN_SCAN_DEF_MAP,
@@ -5024,7 +5264,11 @@ const ALL_DEFINITIONS: Definition[] = [
     FN_SCAN_IMP_NAMES,
     FN_SCAN_IMP_MAP,
     FN_COPY_ARR_TO_MAP,
+    FN_COLLECT_FN_RETS,
     FN_COLLECT_DEF_NAMES,
+    FN_IS_EXPORTED_FN,
+    FN_HAS_EXPORT_ROOTS,
+    FN_MARK_REACHABLE_EXPORTS,
     FN_MARK_REACHABLE,
     FN_MARK_REACH_EDGES,
     FN_GET_VAR_LO,
@@ -5049,6 +5293,12 @@ const ALL_DEFINITIONS: Definition[] = [
     FN_POOL_ADD_IND,
     FN_POOL_ADD_USER_FNS,
     FN_POOL_ADD_LAMBDAS,
+    FN_COUNT_EXPORT_TRAMPS,
+    FN_POOL_ADD_EXPORT_TRAMPS,
+    FN_BUILD_FN_SEC_TRAMPS,
+    FN_BUILD_EXPORT_TRAMPS,
+    FN_EMIT_TRAMP_GETS,
+    FN_BUILD_TRAMP_BODIES,
     FN_BUILD_HOST_IMPORTS,
     FN_BUILD_FN_SEC_USER,
     FN_BUILD_FN_SEC_LAMS,
@@ -5074,6 +5324,9 @@ const ALL_DEFINITIONS: Definition[] = [
     FN_EMIT_ARR_SET_COW,
     FN_EMIT_ARR_POP_COW,
     FN_EMIT_STR_CONCAT_COW,
+    FN_EMIT_SUBSTRING,
+    FN_EMIT_INT_TO_STR,
+    FN_EMIT_STR_CHAR_CODE_AT,
     FN_EMIT_STR_LEN,
     FN_EMIT_HOF_MAP,
     FN_EMIT_HOF_FILTER,

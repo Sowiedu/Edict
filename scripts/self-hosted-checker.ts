@@ -307,18 +307,20 @@ const FN_V3_VAL_DEFS = fnDef("v3_val_defs", [["defMap", TInt], ["i", TInt], ["le
                                             [strCat(lit("{\"error\":\"missing_field\",\"nodeId\":\""), id("nid"), lit("\",\"field\":\"effects\"}") )],
                                             [if_(un("not", call("json_has", id("d"), lit("body"))),
                                                 [strCat(lit("{\"error\":\"missing_field\",\"nodeId\":\""), id("nid"), lit("\",\"field\":\"body\"}") )],
-                                                [
-                                                    let_("effs", TInt, call("json_field", id("d"), lit("effects"))),
-                                                    let_("ee", TStr, call("v3_val_effects", id("effs"), lit(0), call("json_len", id("effs")), id("nid"), lit(false))),
-                                                    if_(bin("!=", id("ee"), lit("")), [id("ee")], [
-                                                        let_("ps", TInt, call("json_field", id("d"), lit("params"))),
-                                                        let_("pe", TStr, call("v3_val_params", id("ps"), lit(0), call("json_len", id("ps")))),
-                                                        if_(bin("!=", id("pe"), lit("")), [id("pe")], [
-                                                            let_("rf", TInt, call("json_field", id("d"), lit("returnType"))),
-                                                            if_(bin(">=", id("rf"), lit(0)), [call("v3_val_type", id("rf"))], [lit("")]),
+                                                [if_(bin("and", call("json_has", id("d"), lit("export")), bin("!=", call("json_kind", call("json_field", id("d"), lit("export"))), lit("bool"))),
+                                                    [strCat(lit("{\"error\":\"invalid_field_type\",\"nodeId\":\""), id("nid"), lit("\",\"field\":\"export\",\"expectedFormat\":\"boolean\",\"actualFormat\":\""), call("json_kind", call("json_field", id("d"), lit("export"))), lit("\"}") )],
+                                                    [
+                                                        let_("effs", TInt, call("json_field", id("d"), lit("effects"))),
+                                                        let_("ee", TStr, call("v3_val_effects", id("effs"), lit(0), call("json_len", id("effs")), id("nid"), lit(false))),
+                                                        if_(bin("!=", id("ee"), lit("")), [id("ee")], [
+                                                            let_("ps", TInt, call("json_field", id("d"), lit("params"))),
+                                                            let_("pe", TStr, call("v3_val_params", id("ps"), lit(0), call("json_len", id("ps")))),
+                                                            if_(bin("!=", id("pe"), lit("")), [id("pe")], [
+                                                                let_("rf", TInt, call("json_field", id("d"), lit("returnType"))),
+                                                                if_(bin(">=", id("rf"), lit(0)), [call("v3_val_type", id("rf"))], [lit("")]),
+                                                            ]),
                                                         ]),
-                                                    ]),
-                                                ])])])],
+                                                    ])])])])],
                                     [if_(bin("==", id("k"), lit("const")), [
                                         call("v3_val_type", call("json_field", id("d"), lit("type"))),
                                     ], [lit("")])],
@@ -1204,6 +1206,38 @@ const FN_V3_BIND_EVAL_ARGS = fnDef("v3_bind_eval_args", [
     ]),
 ]);
 
+const FN_V3_EVAL_MATCH_ARMS = fnDef("v3_eval_match_arms", [
+    ["arms", TInt], ["i", TInt], ["len", TInt], ["tval", TInt], ["vals", TInt], ["fnNodes", TInt], ["depth", TInt],
+], TV3Eval, [
+    if_(bin(">=", id("i"), id("len")), [recExpr("V3Eval", { ok: lit(false), ival: lit(0), bval: lit(false) })], [
+        let_("a", TInt, call("json_at", id("arms"), id("i"))),
+        let_("pat", TInt, call("json_field", id("a"), lit("pattern"))),
+        let_("pk", TStr, call("json_field_str", id("pat"), lit("kind"))),
+        let_("bd", TInt, call("json_field", id("a"), lit("body"))),
+        match_(
+            id("pk"),
+            arm(litPat("wildcard"), call("v3_eval_list", id("bd"), lit(0), call("json_len", id("bd")), id("vals"), id("fnNodes"), id("depth"))),
+            arm(litPat("binding"), blk(
+                let_("v2", TInt, call("map_set", id("vals"), call("json_field_str", id("pat"), lit("name")), id("tval"))),
+                call("v3_eval_list", id("bd"), lit(0), call("json_len", id("bd")), id("v2"), id("fnNodes"), id("depth")),
+            )),
+            arm(litPat("literal_pattern"), blk(
+                let_("pv", TInt, call("json_field", id("pat"), lit("value"))),
+                let_("pvk", TStr, call("json_kind", id("pv"))),
+                let_("matched", TBool, if_(bin("and", bin("==", id("pvk"), lit("number")), call("json_is_int", id("pv"))),
+                    [bin("==", call("json_int", id("pv")), id("tval"))],
+                    [if_(bin("==", id("pvk"), lit("bool")),
+                        [bin("==", if_(call("json_bool", id("pv")), [lit(1)], [lit(0)]), id("tval"))],
+                        [lit(false)])])),
+                if_(id("matched"),
+                    [call("v3_eval_list", id("bd"), lit(0), call("json_len", id("bd")), id("vals"), id("fnNodes"), id("depth"))],
+                    [call("v3_eval_match_arms", id("arms"), bin("+", id("i"), lit(1)), id("len"), id("tval"), id("vals"), id("fnNodes"), id("depth"))]),
+            )),
+            arm(wildPat(), recExpr("V3Eval", { ok: lit(false), ival: lit(0), bval: lit(false) })),
+        ),
+    ]),
+]);
+
 const FN_V3_EVAL_EXPR = fnDef("v3_eval_expr", [["e", TInt], ["vals", TInt], ["fnNodes", TInt], ["depth", TInt]], TV3Eval, [
     let_("k", TStr, call("json_field_str", id("e"), lit("kind"))),
     match_(
@@ -1211,7 +1245,7 @@ const FN_V3_EVAL_EXPR = fnDef("v3_eval_expr", [["e", TInt], ["vals", TInt], ["fn
         arm(litPat("literal"), blk(
             let_("v", TInt, call("json_field", id("e"), lit("value"))),
             let_("vk", TStr, call("json_kind", id("v"))),
-            if_(bin("==", id("vk"), lit("number")), [
+            if_(bin("and", bin("==", id("vk"), lit("number")), call("json_is_int", id("v"))), [
                 let_("iv", TInt, call("json_int", id("v"))),
                 recExpr("V3Eval", { ok: lit(true), ival: id("iv"), bval: bin("!=", id("iv"), lit(0)) }),
             ], [if_(bin("==", id("vk"), lit("bool")), [
@@ -1226,6 +1260,7 @@ const FN_V3_EVAL_EXPR = fnDef("v3_eval_expr", [["e", TInt], ["vals", TInt], ["fn
                 recExpr("V3Eval", { ok: lit(true), ival: id("iv"), bval: bin("!=", id("iv"), lit(0)) }),
             ], [recExpr("V3Eval", { ok: lit(false), ival: lit(0), bval: lit(false) })]),
         )),
+        arm(litPat("let"), call("v3_eval_expr", call("json_field", id("e"), lit("value")), id("vals"), id("fnNodes"), id("depth"))),
         arm(litPat("unop"), blk(
             let_("r", TV3Eval, call("v3_eval_expr", call("json_field", id("e"), lit("operand")), id("vals"), id("fnNodes"), id("depth"))),
             if_(un("not", acc(id("r"), "ok")), [id("r")], [
@@ -1235,32 +1270,40 @@ const FN_V3_EVAL_EXPR = fnDef("v3_eval_expr", [["e", TInt], ["vals", TInt], ["fn
             ]),
         )),
         arm(litPat("binop"), blk(
+            let_("op", TStr, call("json_field_str", id("e"), lit("op"))),
             let_("l", TV3Eval, call("v3_eval_expr", call("json_field", id("e"), lit("left")), id("vals"), id("fnNodes"), id("depth"))),
             if_(un("not", acc(id("l"), "ok")), [id("l")], [
-                let_("r", TV3Eval, call("v3_eval_expr", call("json_field", id("e"), lit("right")), id("vals"), id("fnNodes"), id("depth"))),
-                if_(un("not", acc(id("r"), "ok")), [id("r")], [
-                    let_("lv", TInt, acc(id("l"), "ival")),
-                    let_("rv", TInt, acc(id("r"), "ival")),
-                    let_("op", TStr, call("json_field_str", id("e"), lit("op"))),
-                    match_(
-                        id("op"),
-                        arm(litPat("+"), recExpr("V3Eval", { ok: lit(true), ival: bin("+", id("lv"), id("rv")), bval: lit(false) })),
-                        arm(litPat("-"), recExpr("V3Eval", { ok: lit(true), ival: bin("-", id("lv"), id("rv")), bval: lit(false) })),
-                        arm(litPat("*"), recExpr("V3Eval", { ok: lit(true), ival: bin("*", id("lv"), id("rv")), bval: lit(false) })),
-                        arm(litPat("/"), if_(bin("==", id("rv"), lit(0)), [recExpr("V3Eval", { ok: lit(false), ival: lit(0), bval: lit(false) })], [recExpr("V3Eval", { ok: lit(true), ival: bin("/", id("lv"), id("rv")), bval: lit(false) })])),
-                        arm(litPat("%"), if_(bin("==", id("rv"), lit(0)), [recExpr("V3Eval", { ok: lit(false), ival: lit(0), bval: lit(false) })], [recExpr("V3Eval", { ok: lit(true), ival: bin("%", id("lv"), id("rv")), bval: lit(false) })])),
-                        arm(litPat("=="), recExpr("V3Eval", { ok: lit(true), ival: if_(bin("==", id("lv"), id("rv")), [lit(1)], [lit(0)]), bval: bin("==", id("lv"), id("rv")) })),
-                        arm(litPat("!="), recExpr("V3Eval", { ok: lit(true), ival: if_(bin("!=", id("lv"), id("rv")), [lit(1)], [lit(0)]), bval: bin("!=", id("lv"), id("rv")) })),
-                        arm(litPat("<"), recExpr("V3Eval", { ok: lit(true), ival: if_(bin("<", id("lv"), id("rv")), [lit(1)], [lit(0)]), bval: bin("<", id("lv"), id("rv")) })),
-                        arm(litPat("<="), recExpr("V3Eval", { ok: lit(true), ival: if_(bin("<=", id("lv"), id("rv")), [lit(1)], [lit(0)]), bval: bin("<=", id("lv"), id("rv")) })),
-                        arm(litPat(">"), recExpr("V3Eval", { ok: lit(true), ival: if_(bin(">", id("lv"), id("rv")), [lit(1)], [lit(0)]), bval: bin(">", id("lv"), id("rv")) })),
-                        arm(litPat(">="), recExpr("V3Eval", { ok: lit(true), ival: if_(bin(">=", id("lv"), id("rv")), [lit(1)], [lit(0)]), bval: bin(">=", id("lv"), id("rv")) })),
-                        arm(litPat("and"), recExpr("V3Eval", { ok: lit(true), ival: if_(bin("and", acc(id("l"), "bval"), acc(id("r"), "bval")), [lit(1)], [lit(0)]), bval: bin("and", acc(id("l"), "bval"), acc(id("r"), "bval")) })),
-                        arm(litPat("or"), recExpr("V3Eval", { ok: lit(true), ival: if_(bin("or", acc(id("l"), "bval"), acc(id("r"), "bval")), [lit(1)], [lit(0)]), bval: bin("or", acc(id("l"), "bval"), acc(id("r"), "bval")) })),
-                        arm(litPat("implies"), recExpr("V3Eval", { ok: lit(true), ival: if_(bin("or", un("not", acc(id("l"), "bval")), acc(id("r"), "bval")), [lit(1)], [lit(0)]), bval: bin("or", un("not", acc(id("l"), "bval")), acc(id("r"), "bval")) })),
-                        arm(wildPat(), recExpr("V3Eval", { ok: lit(false), ival: lit(0), bval: lit(false) })),
-                    ),
-                ]),
+                if_(bin("and", bin("==", id("op"), lit("and")), un("not", acc(id("l"), "bval"))), [
+                    recExpr("V3Eval", { ok: lit(true), ival: lit(0), bval: lit(false) }),
+                ], [if_(bin("and", bin("==", id("op"), lit("or")), acc(id("l"), "bval")), [
+                    recExpr("V3Eval", { ok: lit(true), ival: lit(1), bval: lit(true) }),
+                ], [if_(bin("and", bin("==", id("op"), lit("implies")), un("not", acc(id("l"), "bval"))), [
+                    recExpr("V3Eval", { ok: lit(true), ival: lit(1), bval: lit(true) }),
+                ], [
+                    let_("r", TV3Eval, call("v3_eval_expr", call("json_field", id("e"), lit("right")), id("vals"), id("fnNodes"), id("depth"))),
+                    if_(un("not", acc(id("r"), "ok")), [id("r")], [
+                        let_("lv", TInt, acc(id("l"), "ival")),
+                        let_("rv", TInt, acc(id("r"), "ival")),
+                        match_(
+                            id("op"),
+                            arm(litPat("+"), recExpr("V3Eval", { ok: lit(true), ival: bin("+", id("lv"), id("rv")), bval: lit(false) })),
+                            arm(litPat("-"), recExpr("V3Eval", { ok: lit(true), ival: bin("-", id("lv"), id("rv")), bval: lit(false) })),
+                            arm(litPat("*"), recExpr("V3Eval", { ok: lit(true), ival: bin("*", id("lv"), id("rv")), bval: lit(false) })),
+                            arm(litPat("/"), if_(bin("==", id("rv"), lit(0)), [recExpr("V3Eval", { ok: lit(false), ival: lit(0), bval: lit(false) })], [recExpr("V3Eval", { ok: lit(true), ival: bin("/", id("lv"), id("rv")), bval: lit(false) })])),
+                            arm(litPat("%"), if_(bin("==", id("rv"), lit(0)), [recExpr("V3Eval", { ok: lit(false), ival: lit(0), bval: lit(false) })], [recExpr("V3Eval", { ok: lit(true), ival: bin("%", id("lv"), id("rv")), bval: lit(false) })])),
+                            arm(litPat("=="), recExpr("V3Eval", { ok: lit(true), ival: if_(bin("==", id("lv"), id("rv")), [lit(1)], [lit(0)]), bval: bin("==", id("lv"), id("rv")) })),
+                            arm(litPat("!="), recExpr("V3Eval", { ok: lit(true), ival: if_(bin("!=", id("lv"), id("rv")), [lit(1)], [lit(0)]), bval: bin("!=", id("lv"), id("rv")) })),
+                            arm(litPat("<"), recExpr("V3Eval", { ok: lit(true), ival: if_(bin("<", id("lv"), id("rv")), [lit(1)], [lit(0)]), bval: bin("<", id("lv"), id("rv")) })),
+                            arm(litPat("<="), recExpr("V3Eval", { ok: lit(true), ival: if_(bin("<=", id("lv"), id("rv")), [lit(1)], [lit(0)]), bval: bin("<=", id("lv"), id("rv")) })),
+                            arm(litPat(">"), recExpr("V3Eval", { ok: lit(true), ival: if_(bin(">", id("lv"), id("rv")), [lit(1)], [lit(0)]), bval: bin(">", id("lv"), id("rv")) })),
+                            arm(litPat(">="), recExpr("V3Eval", { ok: lit(true), ival: if_(bin(">=", id("lv"), id("rv")), [lit(1)], [lit(0)]), bval: bin(">=", id("lv"), id("rv")) })),
+                            arm(litPat("and"), recExpr("V3Eval", { ok: lit(true), ival: if_(bin("and", acc(id("l"), "bval"), acc(id("r"), "bval")), [lit(1)], [lit(0)]), bval: bin("and", acc(id("l"), "bval"), acc(id("r"), "bval")) })),
+                            arm(litPat("or"), recExpr("V3Eval", { ok: lit(true), ival: if_(bin("or", acc(id("l"), "bval"), acc(id("r"), "bval")), [lit(1)], [lit(0)]), bval: bin("or", acc(id("l"), "bval"), acc(id("r"), "bval")) })),
+                            arm(litPat("implies"), recExpr("V3Eval", { ok: lit(true), ival: if_(bin("or", un("not", acc(id("l"), "bval")), acc(id("r"), "bval")), [lit(1)], [lit(0)]), bval: bin("or", un("not", acc(id("l"), "bval")), acc(id("r"), "bval")) })),
+                            arm(wildPat(), recExpr("V3Eval", { ok: lit(false), ival: lit(0), bval: lit(false) })),
+                        ),
+                    ]),
+                ])])]),
             ]),
         )),
         arm(litPat("if"), blk(
@@ -1272,7 +1315,9 @@ const FN_V3_EVAL_EXPR = fnDef("v3_eval_expr", [["e", TInt], ["vals", TInt], ["fn
                 ], [
                     if_(call("json_has", id("e"), lit("else")), [
                         let_("el", TInt, call("json_field", id("e"), lit("else"))),
-                        call("v3_eval_list", id("el"), lit(0), call("json_len", id("el")), id("vals"), id("fnNodes"), id("depth")),
+                        if_(bin(">", call("json_len", id("el")), lit(0)), [
+                            call("v3_eval_list", id("el"), lit(0), call("json_len", id("el")), id("vals"), id("fnNodes"), id("depth")),
+                        ], [recExpr("V3Eval", { ok: lit(false), ival: lit(0), bval: lit(false) })]),
                     ], [recExpr("V3Eval", { ok: lit(false), ival: lit(0), bval: lit(false) })]),
                 ]),
             ]),
@@ -1281,9 +1326,16 @@ const FN_V3_EVAL_EXPR = fnDef("v3_eval_expr", [["e", TInt], ["vals", TInt], ["fn
             let_("bd", TInt, call("json_field", id("e"), lit("body"))),
             call("v3_eval_list", id("bd"), lit(0), call("json_len", id("bd")), id("vals"), id("fnNodes"), id("depth")),
         )),
+        arm(litPat("match"), blk(
+            let_("tr", TV3Eval, call("v3_eval_expr", call("json_field", id("e"), lit("target")), id("vals"), id("fnNodes"), id("depth"))),
+            if_(un("not", acc(id("tr"), "ok")), [id("tr")], [
+                let_("arms", TInt, call("json_field", id("e"), lit("arms"))),
+                call("v3_eval_match_arms", id("arms"), lit(0), call("json_len", id("arms")), acc(id("tr"), "ival"), id("vals"), id("fnNodes"), id("depth")),
+            ]),
+        )),
         arm(litPat("call"), blk(
             let_("fnN", TInt, call("json_field", id("e"), lit("fn"))),
-            if_(bin("and", bin("<", id("depth"), lit(4)), bin("==", call("json_field_str", id("fnN"), lit("kind")), lit("ident"))), [
+            if_(bin("and", bin("<", id("depth"), lit(8)), bin("==", call("json_field_str", id("fnN"), lit("kind")), lit("ident"))), [
                 let_("cn", TStr, call("json_field_str", id("fnN"), lit("name"))),
                 if_(call("map_has", id("fnNodes"), id("cn")), [
                     let_("cfn", TInt, call("map_get", id("fnNodes"), id("cn"), lit(-1))),
@@ -1304,33 +1356,97 @@ const FN_V3_EVAL_EXPR = fnDef("v3_eval_expr", [["e", TInt], ["vals", TInt], ["fn
     ),
 ]);
 
-const FN_V3_CHECK_PRE_ALL = fnDef("v3_check_pre_all", [
+// Classify parameter type for concrete testing: 1 = Int, 2 = Bool, 0 = unsupported
+const FN_V3_TYPE_EVAL_KIND = fnDef("v3_type_eval_kind", [["t", TInt]], TInt, [
+    if_(bin("<", id("t"), lit(0)), [lit(1)], [
+        let_("k", TStr, call("json_field_str", id("t"), lit("kind"))),
+        match_(
+            id("k"),
+            arm(litPat("basic"), blk(
+                let_("nm", TStr, call("json_field_str", id("t"), lit("name"))),
+                if_(bin("==", id("nm"), lit("Int")), [lit(1)], [
+                    if_(bin("==", id("nm"), lit("Bool")), [lit(2)], [lit(0)]),
+                ]),
+            )),
+            arm(litPat("refined"), call("v3_type_eval_kind", call("json_field", id("t"), lit("base")))),
+            arm(litPat("confidence"), call("v3_type_eval_kind", call("json_field", id("t"), lit("base")))),
+            arm(litPat("provenance"), call("v3_type_eval_kind", call("json_field", id("t"), lit("base")))),
+            arm(litPat("fresh"), call("v3_type_eval_kind", call("json_field", id("t"), lit("base")))),
+            arm(wildPat(), lit(0)),
+        ),
+    ]),
+]);
+
+const FN_V3_ALL_PARAMS_EVAL = fnDef("v3_all_params_eval", [["ps", TInt], ["i", TInt], ["len", TInt]], TBool, [
+    if_(bin(">=", id("i"), id("len")), [lit(true)], [
+        let_("p", TInt, call("json_at", id("ps"), id("i"))),
+        let_("pk", TInt, if_(call("json_has", id("p"), lit("type")), [call("v3_type_eval_kind", call("json_field", id("p"), lit("type")))], [lit(1)])),
+        if_(bin("==", id("pk"), lit(0)), [lit(false)], [
+            call("v3_all_params_eval", id("ps"), bin("+", id("i"), lit(1)), id("len")),
+        ]),
+    ]),
+]);
+
+// Returns true ONLY if EVERY `pre` contract evaluates concretely to true
+const FN_V3_PRE_HOLDS = fnDef("v3_pre_holds", [
     ["cs", TInt], ["i", TInt], ["len", TInt], ["vals", TInt], ["fnNodes", TInt],
 ], TBool, [
     if_(bin(">=", id("i"), id("len")), [lit(true)], [
         let_("c", TInt, call("json_at", id("cs"), id("i"))),
         if_(bin("and", bin("==", call("json_field_str", id("c"), lit("kind")), lit("pre")), call("json_has", id("c"), lit("condition"))), [
             let_("r", TV3Eval, call("v3_eval_expr", call("json_field", id("c"), lit("condition")), id("vals"), id("fnNodes"), lit(0))),
-            if_(bin("and", acc(id("r"), "ok"), un("not", acc(id("r"), "bval"))), [lit(false)], [
-                call("v3_check_pre_all", id("cs"), bin("+", id("i"), lit(1)), id("len"), id("vals"), id("fnNodes")),
+            if_(bin("and", acc(id("r"), "ok"), acc(id("r"), "bval")), [
+                call("v3_pre_holds", id("cs"), bin("+", id("i"), lit(1)), id("len"), id("vals"), id("fnNodes")),
+            ], [lit(false)]),
+        ], [call("v3_pre_holds", id("cs"), bin("+", id("i"), lit(1)), id("len"), id("vals"), id("fnNodes"))]),
+    ]),
+]);
+
+// Returns true if ANY `pre` contract evaluates concretely to false
+const FN_V3_PRE_VIOLATED = fnDef("v3_pre_violated", [
+    ["cs", TInt], ["i", TInt], ["len", TInt], ["vals", TInt], ["fnNodes", TInt],
+], TBool, [
+    if_(bin(">=", id("i"), id("len")), [lit(false)], [
+        let_("c", TInt, call("json_at", id("cs"), id("i"))),
+        if_(bin("and", bin("==", call("json_field_str", id("c"), lit("kind")), lit("pre")), call("json_has", id("c"), lit("condition"))), [
+            let_("r", TV3Eval, call("v3_eval_expr", call("json_field", id("c"), lit("condition")), id("vals"), id("fnNodes"), lit(0))),
+            if_(bin("and", acc(id("r"), "ok"), un("not", acc(id("r"), "bval"))), [lit(true)], [
+                call("v3_pre_violated", id("cs"), bin("+", id("i"), lit(1)), id("len"), id("vals"), id("fnNodes")),
             ]),
-        ], [call("v3_check_pre_all", id("cs"), bin("+", id("i"), lit(1)), id("len"), id("vals"), id("fnNodes"))]),
+        ], [call("v3_pre_violated", id("cs"), bin("+", id("i"), lit(1)), id("len"), id("vals"), id("fnNodes"))]),
+    ]),
+]);
+
+const FN_V3_FORMAT_CE = fnDef("v3_format_ce", [
+    ["ps", TInt], ["i", TInt], ["len", TInt], ["vals", TInt], ["accStr", TStr],
+], TStr, [
+    if_(bin(">=", id("i"), id("len")), [id("accStr")], [
+        let_("p", TInt, call("json_at", id("ps"), id("i"))),
+        let_("pnm", TStr, call("json_field_str", id("p"), lit("name"))),
+        let_("pk", TInt, if_(call("json_has", id("p"), lit("type")), [call("v3_type_eval_kind", call("json_field", id("p"), lit("type")))], [lit(1)])),
+        let_("iv", TInt, call("map_get", id("vals"), id("pnm"), lit(0))),
+        let_("vs", TStr, if_(bin("==", id("pk"), lit(2)), [if_(bin("!=", id("iv"), lit(0)), [lit("true")], [lit("false")])], [call("intToString", id("iv"))])),
+        let_("sep", TStr, if_(bin(">", id("i"), lit(0)), [lit(",")], [lit("")])),
+        call("v3_format_ce", id("ps"), bin("+", id("i"), lit(1)), id("len"), id("vals"),
+            strCat(id("accStr"), id("sep"), lit("\""), id("pnm"), lit("\":"), id("vs"))),
     ]),
 ]);
 
 const FN_V3_CHECK_POST_ALL = fnDef("v3_check_post_all", [
-    ["cs", TInt], ["i", TInt], ["len", TInt], ["vals", TInt], ["fnNodes", TInt], ["fnId", TStr], ["fnName", TStr], ["pName", TStr], ["pVal", TInt], ["resVal", TInt],
+    ["cs", TInt], ["i", TInt], ["len", TInt], ["vals", TInt], ["fnNodes", TInt], ["fnId", TStr], ["fnName", TStr], ["ps", TInt], ["resVal", TInt],
 ], TStr, [
     if_(bin(">=", id("i"), id("len")), [lit("")], [
         let_("c", TInt, call("json_at", id("cs"), id("i"))),
         if_(bin("and", bin("==", call("json_field_str", id("c"), lit("kind")), lit("post")), call("json_has", id("c"), lit("condition"))), [
             let_("r", TV3Eval, call("v3_eval_expr", call("json_field", id("c"), lit("condition")), id("vals"), id("fnNodes"), lit(0))),
             if_(bin("and", acc(id("r"), "ok"), un("not", acc(id("r"), "bval"))), [
+                let_("ceParams", TStr, call("v3_format_ce", id("ps"), lit(0), call("json_len", id("ps")), id("vals"), lit(""))),
+                let_("ceSep", TStr, if_(bin("!=", id("ceParams"), lit("")), [lit(",")], [lit("")])),
                 strCat(lit("{\"error\":\"contract_failure\",\"nodeId\":\""), id("fnId"), lit("\",\"contractId\":\""), call("v3_json_id", id("c")),
-                    lit("\",\"functionName\":\""), id("fnName"), lit("\",\"counterexample\":{\""), id("pName"), lit("\":"), call("intToString", id("pVal")),
-                    lit(",\"result\":"), call("intToString", id("resVal")), lit("}}")),
-            ], [call("v3_check_post_all", id("cs"), bin("+", id("i"), lit(1)), id("len"), id("vals"), id("fnNodes"), id("fnId"), id("fnName"), id("pName"), id("pVal"), id("resVal"))]),
-        ], [call("v3_check_post_all", id("cs"), bin("+", id("i"), lit(1)), id("len"), id("vals"), id("fnNodes"), id("fnId"), id("fnName"), id("pName"), id("pVal"), id("resVal"))]),
+                    lit("\",\"functionName\":\""), id("fnName"), lit("\",\"counterexample\":{"), id("ceParams"), id("ceSep"),
+                    lit("\"result\":"), call("intToString", id("resVal")), lit("}}")),
+            ], [call("v3_check_post_all", id("cs"), bin("+", id("i"), lit(1)), id("len"), id("vals"), id("fnNodes"), id("fnId"), id("fnName"), id("ps"), id("resVal"))]),
+        ], [call("v3_check_post_all", id("cs"), bin("+", id("i"), lit(1)), id("len"), id("vals"), id("fnNodes"), id("fnId"), id("fnName"), id("ps"), id("resVal"))]),
     ]),
 ]);
 
@@ -1350,47 +1466,120 @@ const FN_V3_TEST_VAL_AT = fnDef("v3_test_val_at", [["idx", TInt]], TInt, [
     ),
 ]);
 
-const FN_V3_TEST_FN_POST_LOOP = fnDef("v3_test_fn_post_loop", [
-    ["fnNode", TInt], ["pName", TStr], ["idx", TInt], ["fnNodes", TInt],
-], TStr, [
-    if_(bin(">=", id("idx"), lit(10)), [lit("")], [
-        let_("v", TInt, call("v3_test_val_at", id("idx"))),
-        let_("vals", TInt, call("map_set", call("map_new"), id("pName"), id("v"))),
-        let_("cs", TInt, call("json_field", id("fnNode"), lit("contracts"))),
-        let_("clen", TInt, call("json_len", id("cs"))),
-        if_(call("v3_check_pre_all", id("cs"), lit(0), id("clen"), id("vals"), id("fnNodes")), [
-            let_("bd", TInt, call("json_field", id("fnNode"), lit("body"))),
-            let_("br", TV3Eval, call("v3_eval_list", id("bd"), lit(0), call("json_len", id("bd")), id("vals"), id("fnNodes"), lit(0))),
-            let_("vals2", TInt, if_(acc(id("br"), "ok"), [call("map_set", id("vals"), lit("result"), acc(id("br"), "ival"))], [id("vals")])),
-            let_("pe", TStr, call("v3_check_post_all", id("cs"), lit(0), id("clen"), id("vals2"), id("fnNodes"),
-                call("v3_json_id", id("fnNode")), call("json_field_str", id("fnNode"), lit("name")), id("pName"), id("v"), acc(id("br"), "ival"))),
-            if_(bin("!=", id("pe"), lit("")), [id("pe")], [call("v3_test_fn_post_loop", id("fnNode"), id("pName"), bin("+", id("idx"), lit(1)), id("fnNodes"))]),
-        ], [call("v3_test_fn_post_loop", id("fnNode"), id("pName"), bin("+", id("idx"), lit(1)), id("fnNodes"))]),
+const FN_V3_GRID_VAL_AT = fnDef("v3_grid_val_at", [["pKind", TInt], ["plen", TInt], ["idx", TInt]], TInt, [
+    if_(bin("==", id("pKind"), lit(2)), [id("idx")], [
+        if_(bin("<=", id("plen"), lit(1)), [call("v3_test_val_at", id("idx"))], [
+            if_(bin("==", id("plen"), lit(2)), [
+                match_(
+                    id("idx"),
+                    arm(litPat(0), lit(0)),
+                    arm(litPat(1), lit(1)),
+                    arm(litPat(2), lit(-1)),
+                    arm(litPat(3), lit(2)),
+                    arm(litPat(4), lit(3)),
+                    arm(litPat(5), lit(5)),
+                    arm(wildPat(), lit(10)),
+                ),
+            ], [if_(bin("==", id("plen"), lit(3)), [
+                match_(
+                    id("idx"),
+                    arm(litPat(0), lit(0)),
+                    arm(litPat(1), lit(1)),
+                    arm(litPat(2), lit(-1)),
+                    arm(litPat(3), lit(2)),
+                    arm(wildPat(), lit(5)),
+                ),
+            ], [if_(bin("==", id("plen"), lit(4)), [
+                match_(
+                    id("idx"),
+                    arm(litPat(0), lit(0)),
+                    arm(litPat(1), lit(1)),
+                    arm(wildPat(), lit(2)),
+                ),
+            ], [id("idx")])])]),
+        ]),
     ]),
 ]);
 
-// Callsite precondition checker (checks calls to functions that have `pre` contracts!)
-const FN_V3_CHECK_CS_PRE_LOOP = fnDef("v3_check_cs_pre_loop", [
-    ["callerFn", TInt], ["calleeFn", TInt], ["callArgs", TInt], ["callId", TStr], ["pName", TStr], ["idx", TInt], ["fnNodes", TInt],
+const FN_V3_GRID_CNT = fnDef("v3_grid_cnt", [["pKind", TInt], ["plen", TInt], ["isCallsite", TBool]], TInt, [
+    if_(bin("==", id("pKind"), lit(2)), [lit(2)], [
+        if_(id("isCallsite"), [
+            if_(bin("<=", id("plen"), lit(1)), [lit(6)], [
+                if_(bin("==", id("plen"), lit(2)), [lit(4)], [
+                    if_(bin("==", id("plen"), lit(3)), [lit(3)], [lit(2)]),
+                ]),
+            ]),
+        ], [
+            if_(bin("<=", id("plen"), lit(1)), [lit(10)], [
+                if_(bin("==", id("plen"), lit(2)), [lit(7)], [
+                    if_(bin("==", id("plen"), lit(3)), [lit(5)], [
+                        if_(bin("==", id("plen"), lit(4)), [lit(3)], [lit(2)]),
+                    ]),
+                ]),
+            ]),
+        ]),
+    ]),
+]);
+
+const FN_V3_BUILD_UNIFORM_VALS = fnDef("v3_build_uniform_vals", [
+    ["ps", TInt], ["i", TInt], ["len", TInt], ["v", TInt], ["vals", TInt],
+], TInt, [
+    if_(bin(">=", id("i"), id("len")), [id("vals")], [
+        let_("p", TInt, call("json_at", id("ps"), id("i"))),
+        let_("pnm", TStr, call("json_field_str", id("p"), lit("name"))),
+        let_("pk", TInt, if_(call("json_has", id("p"), lit("type")), [call("v3_type_eval_kind", call("json_field", id("p"), lit("type")))], [lit(1)])),
+        let_("pv", TInt, if_(bin("==", id("pk"), lit(2)), [if_(bin("!=", id("v"), lit(0)), [lit(1)], [lit(0)])], [id("v")])),
+        call("v3_build_uniform_vals", id("ps"), bin("+", id("i"), lit(1)), id("len"), id("v"), call("map_set", id("vals"), id("pnm"), id("pv"))),
+    ]),
+]);
+
+const FN_V3_TEST_POST_ONE = fnDef("v3_test_post_one", [
+    ["fnNode", TInt], ["ps", TInt], ["vals", TInt], ["fnNodes", TInt],
 ], TStr, [
-    if_(bin(">=", id("idx"), lit(6)), [lit("")], [
-        let_("v", TInt, call("v3_test_val_at", id("idx"))),
-        let_("cVals", TInt, if_(bin("!=", id("pName"), lit("")), [call("map_set", call("map_new"), id("pName"), id("v"))], [call("map_new")])),
-        let_("callerCs", TInt, call("json_field", id("callerFn"), lit("contracts"))),
-        if_(call("v3_check_pre_all", id("callerCs"), lit(0), call("json_len", id("callerCs")), id("cVals"), id("fnNodes")), [
-            let_("calleePs", TInt, call("json_field", id("calleeFn"), lit("params"))),
-            let_("plen", TInt, call("json_len", id("calleePs"))),
-            let_("bVals", TInt, call("v3_bind_eval_args", id("calleePs"), id("callArgs"), lit(0), id("plen"), id("cVals"), call("map_new"), id("fnNodes"), lit(0))),
-            if_(bin("!=", id("bVals"), lit(-1)), [
-                let_("calleeCs", TInt, call("json_field", id("calleeFn"), lit("contracts"))),
-                if_(un("not", call("v3_check_pre_all", id("calleeCs"), lit(0), call("json_len", id("calleeCs")), id("bVals"), id("fnNodes"))), [
-                    strCat(lit("{\"error\":\"precondition_not_met\",\"nodeId\":\""), call("v3_json_id", id("callerFn")),
-                        lit("\",\"callSiteId\":\""), id("callId"),
-                        lit("\",\"callerName\":\""), call("json_field_str", id("callerFn"), lit("name")),
-                        lit("\",\"calleeName\":\""), call("json_field_str", id("calleeFn"), lit("name")), lit("\"}") ),
-                ], [call("v3_check_cs_pre_loop", id("callerFn"), id("calleeFn"), id("callArgs"), id("callId"), id("pName"), bin("+", id("idx"), lit(1)), id("fnNodes"))]),
-            ], [call("v3_check_cs_pre_loop", id("callerFn"), id("calleeFn"), id("callArgs"), id("callId"), id("pName"), bin("+", id("idx"), lit(1)), id("fnNodes"))]),
-        ], [call("v3_check_cs_pre_loop", id("callerFn"), id("calleeFn"), id("callArgs"), id("callId"), id("pName"), bin("+", id("idx"), lit(1)), id("fnNodes"))]),
+    let_("cs", TInt, call("json_field", id("fnNode"), lit("contracts"))),
+    let_("clen", TInt, call("json_len", id("cs"))),
+    if_(call("v3_pre_holds", id("cs"), lit(0), id("clen"), id("vals"), id("fnNodes")), [
+        let_("bd", TInt, call("json_field", id("fnNode"), lit("body"))),
+        let_("br", TV3Eval, call("v3_eval_list", id("bd"), lit(0), call("json_len", id("bd")), id("vals"), id("fnNodes"), lit(0))),
+        if_(acc(id("br"), "ok"), [
+            let_("vals2", TInt, call("map_set", id("vals"), lit("result"), acc(id("br"), "ival"))),
+            call("v3_check_post_all", id("cs"), lit(0), id("clen"), id("vals2"), id("fnNodes"),
+                call("v3_json_id", id("fnNode")), call("json_field_str", id("fnNode"), lit("name")), id("ps"), acc(id("br"), "ival")),
+        ], [lit("")]),
+    ], [lit("")]),
+]);
+
+const FN_V3_TEST_POST_UNIFORM = fnDef("v3_test_post_uniform", [
+    ["fnNode", TInt], ["ps", TInt], ["plen", TInt], ["uIdx", TInt], ["fnNodes", TInt],
+], TStr, [
+    if_(bin(">=", id("uIdx"), lit(10)), [lit("")], [
+        let_("v", TInt, call("v3_test_val_at", id("uIdx"))),
+        let_("vals", TInt, call("v3_build_uniform_vals", id("ps"), lit(0), id("plen"), id("v"), call("map_new"))),
+        let_("e", TStr, call("v3_test_post_one", id("fnNode"), id("ps"), id("vals"), id("fnNodes"))),
+        if_(bin("!=", id("e"), lit("")), [id("e")], [
+            call("v3_test_post_uniform", id("fnNode"), id("ps"), id("plen"), bin("+", id("uIdx"), lit(1)), id("fnNodes")),
+        ]),
+    ]),
+]);
+
+const FN_V3_TEST_POST_GRID = fnDef("v3_test_post_grid", [
+    ["fnNode", TInt], ["ps", TInt], ["pIdx", TInt], ["plen", TInt], ["vals", TInt], ["fnNodes", TInt], ["sIdx", TInt],
+], TStr, [
+    if_(bin(">=", id("pIdx"), id("plen")), [
+        call("v3_test_post_one", id("fnNode"), id("ps"), id("vals"), id("fnNodes")),
+    ], [
+        let_("p", TInt, call("json_at", id("ps"), id("pIdx"))),
+        let_("pnm", TStr, call("json_field_str", id("p"), lit("name"))),
+        let_("pk", TInt, if_(call("json_has", id("p"), lit("type")), [call("v3_type_eval_kind", call("json_field", id("p"), lit("type")))], [lit(1)])),
+        let_("cnt", TInt, call("v3_grid_cnt", id("pk"), id("plen"), lit(false))),
+        if_(bin(">=", id("sIdx"), id("cnt")), [lit("")], [
+            let_("v", TInt, call("v3_grid_val_at", id("pk"), id("plen"), id("sIdx"))),
+            let_("v2", TInt, call("map_set", id("vals"), id("pnm"), id("v"))),
+            let_("e", TStr, call("v3_test_post_grid", id("fnNode"), id("ps"), bin("+", id("pIdx"), lit(1)), id("plen"), id("v2"), id("fnNodes"), lit(0))),
+            if_(bin("!=", id("e"), lit("")), [id("e")], [
+                call("v3_test_post_grid", id("fnNode"), id("ps"), id("pIdx"), id("plen"), id("vals"), id("fnNodes"), bin("+", id("sIdx"), lit(1))),
+            ]),
+        ]),
     ]),
 ]);
 
@@ -1402,49 +1591,178 @@ const FN_V3_HAS_PRE_CONTRACTS = fnDef("v3_has_pre_contracts", [["cs", TInt], ["i
     ]),
 ]);
 
+const FN_V3_HAS_POST_CONTRACTS = fnDef("v3_has_post_contracts", [["cs", TInt], ["i", TInt], ["len", TInt]], TBool, [
+    if_(bin(">=", id("i"), id("len")), [lit(false)], [
+        if_(bin("==", call("json_field_str", call("json_at", id("cs"), id("i")), lit("kind")), lit("post")),
+            [lit(true)],
+            [call("v3_has_post_contracts", id("cs"), bin("+", id("i"), lit(1)), id("len"))]),
+    ]),
+]);
+
+const FN_V3_HAS_ANY_PRE = fnDef("v3_has_any_pre", [["defMap", TInt], ["i", TInt], ["len", TInt]], TBool, [
+    if_(bin(">=", id("i"), id("len")), [lit(false)], [
+        let_("d", TInt, call("map_get", id("defMap"), call("intToString", id("i")), lit(-1))),
+        if_(bin("and", bin("==", call("json_field_str", id("d"), lit("kind")), lit("fn")),
+            bin("and", call("json_has", id("d"), lit("contracts")),
+                call("v3_has_pre_contracts", call("json_field", id("d"), lit("contracts")), lit(0), call("json_len", call("json_field", id("d"), lit("contracts")))))),
+            [lit(true)],
+            [call("v3_has_any_pre", id("defMap"), bin("+", id("i"), lit(1)), id("len"))]),
+    ]),
+]);
+
+// Concrete callsite precondition scanner (evaluates `let` bindings and follows taken `if` branch!)
 const FN_V3_SCAN_CS_LIST = fnDef("v3_scan_cs_list", [
-    ["arr", TInt], ["i", TInt], ["len", TInt], ["callerFn", TInt], ["pName", TStr], ["fnNodes", TInt],
+    ["arr", TInt], ["i", TInt], ["len", TInt], ["vals", TInt], ["callerFn", TInt], ["fnNodes", TInt],
 ], TStr, [
     if_(bin(">=", id("i"), id("len")), [lit("")], [
-        let_("e", TStr, call("v3_scan_cs_expr", call("json_at", id("arr"), id("i")), id("callerFn"), id("pName"), id("fnNodes"))),
-        if_(bin("!=", id("e"), lit("")), [id("e")], [
-            call("v3_scan_cs_list", id("arr"), bin("+", id("i"), lit(1)), id("len"), id("callerFn"), id("pName"), id("fnNodes")),
+        let_("el", TInt, call("json_at", id("arr"), id("i"))),
+        let_("err", TStr, call("v3_scan_cs_expr", id("el"), id("vals"), id("callerFn"), id("fnNodes"))),
+        if_(bin("!=", id("err"), lit("")), [id("err")], [
+            let_("vNext", TInt, if_(bin("==", call("json_field_str", id("el"), lit("kind")), lit("let")), [
+                let_("lr", TV3Eval, call("v3_eval_expr", call("json_field", id("el"), lit("value")), id("vals"), id("fnNodes"), lit(0))),
+                if_(acc(id("lr"), "ok"), [call("map_set", id("vals"), call("json_field_str", id("el"), lit("name")), acc(id("lr"), "ival"))], [id("vals")]),
+            ], [id("vals")])),
+            call("v3_scan_cs_list", id("arr"), bin("+", id("i"), lit(1)), id("len"), id("vNext"), id("callerFn"), id("fnNodes")),
+        ]),
+    ]),
+]);
+
+const FN_V3_SCAN_CS_FIELDS = fnDef("v3_scan_cs_fields", [
+    ["fs", TInt], ["i", TInt], ["len", TInt], ["vals", TInt], ["callerFn", TInt], ["fnNodes", TInt],
+], TStr, [
+    if_(bin(">=", id("i"), id("len")), [lit("")], [
+        let_("err", TStr, call("v3_scan_cs_expr", call("json_field", call("json_at", id("fs"), id("i")), lit("value")), id("vals"), id("callerFn"), id("fnNodes"))),
+        if_(bin("!=", id("err"), lit("")), [id("err")], [
+            call("v3_scan_cs_fields", id("fs"), bin("+", id("i"), lit(1)), id("len"), id("vals"), id("callerFn"), id("fnNodes")),
         ]),
     ]),
 ]);
 
 const FN_V3_SCAN_CS_EXPR = fnDef("v3_scan_cs_expr", [
-    ["e", TInt], ["callerFn", TInt], ["pName", TStr], ["fnNodes", TInt],
+    ["e", TInt], ["vals", TInt], ["callerFn", TInt], ["fnNodes", TInt],
 ], TStr, [
     let_("k", TStr, call("json_field_str", id("e"), lit("kind"))),
     match_(
         id("k"),
         arm(litPat("call"), blk(
-            let_("fnN", TInt, call("json_field", id("e"), lit("fn"))),
-            if_(bin("==", call("json_field_str", id("fnN"), lit("kind")), lit("ident")), [
-                let_("cn", TStr, call("json_field_str", id("fnN"), lit("name"))),
-                if_(call("map_has", id("fnNodes"), id("cn")), [
-                    let_("cfn", TInt, call("map_get", id("fnNodes"), id("cn"), lit(-1))),
-                    let_("ccs", TInt, call("json_field", id("cfn"), lit("contracts"))),
-                    if_(call("v3_has_pre_contracts", id("ccs"), lit(0), call("json_len", id("ccs"))), [
-                        call("v3_check_cs_pre_loop", id("callerFn"), id("cfn"), call("json_field", id("e"), lit("args")), call("v3_json_id", id("e")), id("pName"), lit(0), id("fnNodes")),
+            let_("args", TInt, call("json_field", id("e"), lit("args"))),
+            let_("alen", TInt, call("json_len", id("args"))),
+            let_("argErr", TStr, call("v3_scan_cs_list", id("args"), lit(0), id("alen"), id("vals"), id("callerFn"), id("fnNodes"))),
+            if_(bin("!=", id("argErr"), lit("")), [id("argErr")], [
+                let_("fnN", TInt, call("json_field", id("e"), lit("fn"))),
+                if_(bin("==", call("json_field_str", id("fnN"), lit("kind")), lit("ident")), [
+                    let_("cn", TStr, call("json_field_str", id("fnN"), lit("name"))),
+                    if_(call("map_has", id("fnNodes"), id("cn")), [
+                        let_("cfn", TInt, call("map_get", id("fnNodes"), id("cn"), lit(-1))),
+                        let_("ccs", TInt, call("json_field", id("cfn"), lit("contracts"))),
+                        let_("cclen", TInt, call("json_len", id("ccs"))),
+                        if_(call("v3_has_pre_contracts", id("ccs"), lit(0), id("cclen")), [
+                            let_("cps", TInt, call("json_field", id("cfn"), lit("params"))),
+                            let_("cplen", TInt, call("json_len", id("cps"))),
+                            if_(bin("==", id("cplen"), id("alen")), [
+                                let_("bVals", TInt, call("v3_bind_eval_args", id("cps"), id("args"), lit(0), id("cplen"), id("vals"), call("map_new"), id("fnNodes"), lit(0))),
+                                if_(bin("and", bin("!=", id("bVals"), lit(-1)), call("v3_pre_violated", id("ccs"), lit(0), id("cclen"), id("bVals"), id("fnNodes"))), [
+                                    strCat(lit("{\"error\":\"precondition_not_met\",\"nodeId\":\""), call("v3_json_id", id("callerFn")),
+                                        lit("\",\"callSiteId\":\""), call("v3_json_id", id("e")),
+                                        lit("\",\"callerName\":\""), call("json_field_str", id("callerFn"), lit("name")),
+                                        lit("\",\"calleeName\":\""), call("json_field_str", id("cfn"), lit("name")), lit("\"}") ),
+                                ], [lit("")]),
+                            ], [lit("")]),
+                        ], [lit("")]),
                     ], [lit("")]),
                 ], [lit("")]),
-            ], [lit("")]),
+            ]),
         )),
-        arm(litPat("let"), call("v3_scan_cs_expr", call("json_field", id("e"), lit("value")), id("callerFn"), id("pName"), id("fnNodes"))),
+        arm(litPat("let"), call("v3_scan_cs_expr", call("json_field", id("e"), lit("value")), id("vals"), id("callerFn"), id("fnNodes"))),
         arm(litPat("block"), blk(
             let_("bd", TInt, call("json_field", id("e"), lit("body"))),
-            call("v3_scan_cs_list", id("bd"), lit(0), call("json_len", id("bd")), id("callerFn"), id("pName"), id("fnNodes")),
+            call("v3_scan_cs_list", id("bd"), lit(0), call("json_len", id("bd")), id("vals"), id("callerFn"), id("fnNodes")),
+        )),
+        arm(litPat("if"), blk(
+            let_("cond", TInt, call("json_field", id("e"), lit("condition"))),
+            let_("ce", TStr, call("v3_scan_cs_expr", id("cond"), id("vals"), id("callerFn"), id("fnNodes"))),
+            if_(bin("!=", id("ce"), lit("")), [id("ce")], [
+                let_("cr", TV3Eval, call("v3_eval_expr", id("cond"), id("vals"), id("fnNodes"), lit(0))),
+                if_(un("not", acc(id("cr"), "ok")), [lit("")], [
+                    if_(acc(id("cr"), "bval"), [
+                        let_("th", TInt, call("json_field", id("e"), lit("then"))),
+                        call("v3_scan_cs_list", id("th"), lit(0), call("json_len", id("th")), id("vals"), id("callerFn"), id("fnNodes")),
+                    ], [if_(call("json_has", id("e"), lit("else")), [
+                        let_("el", TInt, call("json_field", id("e"), lit("else"))),
+                        call("v3_scan_cs_list", id("el"), lit(0), call("json_len", id("el")), id("vals"), id("callerFn"), id("fnNodes")),
+                    ], [lit("")])]),
+                ]),
+            ]),
         )),
         arm(litPat("binop"), blk(
-            let_("e1", TStr, call("v3_scan_cs_expr", call("json_field", id("e"), lit("left")), id("callerFn"), id("pName"), id("fnNodes"))),
+            let_("e1", TStr, call("v3_scan_cs_expr", call("json_field", id("e"), lit("left")), id("vals"), id("callerFn"), id("fnNodes"))),
             if_(bin("!=", id("e1"), lit("")), [id("e1")], [
-                call("v3_scan_cs_expr", call("json_field", id("e"), lit("right")), id("callerFn"), id("pName"), id("fnNodes")),
+                call("v3_scan_cs_expr", call("json_field", id("e"), lit("right")), id("vals"), id("callerFn"), id("fnNodes")),
             ]),
+        )),
+        arm(litPat("unop"), call("v3_scan_cs_expr", call("json_field", id("e"), lit("operand")), id("vals"), id("callerFn"), id("fnNodes"))),
+        arm(litPat("array"), blk(
+            let_("els", TInt, call("json_field", id("e"), lit("elements"))),
+            call("v3_scan_cs_list", id("els"), lit(0), call("json_len", id("els")), id("vals"), id("callerFn"), id("fnNodes")),
+        )),
+        arm(litPat("tuple_expr"), blk(
+            let_("els", TInt, call("json_field", id("e"), lit("elements"))),
+            call("v3_scan_cs_list", id("els"), lit(0), call("json_len", id("els")), id("vals"), id("callerFn"), id("fnNodes")),
+        )),
+        arm(litPat("record_expr"), blk(
+            let_("fs", TInt, call("json_field", id("e"), lit("fields"))),
+            call("v3_scan_cs_fields", id("fs"), lit(0), call("json_len", id("fs")), id("vals"), id("callerFn"), id("fnNodes")),
+        )),
+        arm(litPat("enum_constructor"), blk(
+            let_("fs", TInt, call("json_field", id("e"), lit("fields"))),
+            call("v3_scan_cs_fields", id("fs"), lit(0), call("json_len", id("fs")), id("vals"), id("callerFn"), id("fnNodes")),
         )),
         arm(wildPat(), lit("")),
     ),
+]);
+
+const FN_V3_TEST_CS_ONE = fnDef("v3_test_cs_one", [
+    ["callerFn", TInt], ["vals", TInt], ["fnNodes", TInt],
+], TStr, [
+    let_("callerCs", TInt, call("json_field", id("callerFn"), lit("contracts"))),
+    if_(call("v3_pre_holds", id("callerCs"), lit(0), call("json_len", id("callerCs")), id("vals"), id("fnNodes")), [
+        let_("bd", TInt, call("json_field", id("callerFn"), lit("body"))),
+        call("v3_scan_cs_list", id("bd"), lit(0), call("json_len", id("bd")), id("vals"), id("callerFn"), id("fnNodes")),
+    ], [lit("")]),
+]);
+
+const FN_V3_TEST_CS_UNIFORM = fnDef("v3_test_cs_uniform", [
+    ["callerFn", TInt], ["ps", TInt], ["plen", TInt], ["uIdx", TInt], ["fnNodes", TInt],
+], TStr, [
+    if_(bin(">=", id("uIdx"), lit(6)), [lit("")], [
+        let_("v", TInt, call("v3_test_val_at", id("uIdx"))),
+        let_("vals", TInt, call("v3_build_uniform_vals", id("ps"), lit(0), id("plen"), id("v"), call("map_new"))),
+        let_("e", TStr, call("v3_test_cs_one", id("callerFn"), id("vals"), id("fnNodes"))),
+        if_(bin("!=", id("e"), lit("")), [id("e")], [
+            call("v3_test_cs_uniform", id("callerFn"), id("ps"), id("plen"), bin("+", id("uIdx"), lit(1)), id("fnNodes")),
+        ]),
+    ]),
+]);
+
+const FN_V3_TEST_CS_GRID = fnDef("v3_test_cs_grid", [
+    ["callerFn", TInt], ["ps", TInt], ["pIdx", TInt], ["plen", TInt], ["vals", TInt], ["fnNodes", TInt], ["sIdx", TInt],
+], TStr, [
+    if_(bin(">=", id("pIdx"), id("plen")), [
+        call("v3_test_cs_one", id("callerFn"), id("vals"), id("fnNodes")),
+    ], [
+        let_("p", TInt, call("json_at", id("ps"), id("pIdx"))),
+        let_("pnm", TStr, call("json_field_str", id("p"), lit("name"))),
+        let_("pk", TInt, if_(call("json_has", id("p"), lit("type")), [call("v3_type_eval_kind", call("json_field", id("p"), lit("type")))], [lit(1)])),
+        let_("cnt", TInt, call("v3_grid_cnt", id("pk"), id("plen"), lit(true))),
+        if_(bin(">=", id("sIdx"), id("cnt")), [lit("")], [
+            let_("v", TInt, call("v3_grid_val_at", id("pk"), id("plen"), id("sIdx"))),
+            let_("v2", TInt, call("map_set", id("vals"), id("pnm"), id("v"))),
+            let_("e", TStr, call("v3_test_cs_grid", id("callerFn"), id("ps"), bin("+", id("pIdx"), lit(1)), id("plen"), id("v2"), id("fnNodes"), lit(0))),
+            if_(bin("!=", id("e"), lit("")), [id("e")], [
+                call("v3_test_cs_grid", id("callerFn"), id("ps"), id("pIdx"), id("plen"), id("vals"), id("fnNodes"), bin("+", id("sIdx"), lit(1))),
+            ]),
+        ]),
+    ]),
 ]);
 
 const FN_V3_HAS_ANY_CONTRACTS = fnDef("v3_has_any_contracts", [["defMap", TInt], ["i", TInt], ["len", TInt]], TBool, [
@@ -1457,29 +1775,58 @@ const FN_V3_HAS_ANY_CONTRACTS = fnDef("v3_has_any_contracts", [["defMap", TInt],
     ]),
 ]);
 
+const FN_V3_FIRST_CONTRACTED_ERR = fnDef("v3_first_contracted_err", [["defMap", TInt], ["i", TInt], ["len", TInt]], TStr, [
+    if_(bin(">=", id("i"), id("len")), [lit("")], [
+        let_("d", TInt, call("map_get", id("defMap"), call("intToString", id("i")), lit(-1))),
+        if_(bin("and", bin("==", call("json_field_str", id("d"), lit("kind")), lit("fn")),
+            bin("and", call("json_has", id("d"), lit("contracts")), bin(">", call("json_len", call("json_field", id("d"), lit("contracts"))), lit(0)))),
+            [strCat(
+                lit("{\"error\":\"contract_verification_unsupported\",\"nodeId\":\""),
+                call("v3_json_id", id("d")),
+                lit("\",\"functionName\":\""),
+                call("json_field_str", id("d"), lit("name")),
+                lit("\",\"message\":\"Stage 2 self-hosted checker cannot formally prove symbolic contracts; run check() + compile() for full SMT/Z3 verification\"}"),
+            )],
+            [call("v3_first_contracted_err", id("defMap"), bin("+", id("i"), lit(1)), id("len"))]),
+    ]),
+]);
+
 const FN_V3_CHECK_CONTRACTS_LOOP = fnDef("v3_check_contracts_loop", [
-    ["defMap", TInt], ["i", TInt], ["len", TInt], ["fnNodes", TInt],
+    ["defMap", TInt], ["i", TInt], ["len", TInt], ["fnNodes", TInt], ["hasAnyPre", TBool],
 ], TStr, [
     if_(bin(">=", id("i"), id("len")), [lit("")], [
         let_("d", TInt, call("map_get", id("defMap"), call("intToString", id("i")), lit(-1))),
         let_("err", TStr, if_(bin("==", call("json_field_str", id("d"), lit("kind")), lit("fn")), [
             let_("ps", TInt, call("json_field", id("d"), lit("params"))),
             let_("plen", TInt, call("json_len", id("ps"))),
-            let_("pName", TStr, if_(bin(">", id("plen"), lit(0)), [call("json_field_str", call("json_at", id("ps"), lit(0)), lit("name"))], [lit("")])),
+            let_("canEval", TBool, call("v3_all_params_eval", id("ps"), lit(0), id("plen"))),
             let_("cs", TInt, call("json_field", id("d"), lit("contracts"))),
-            let_("postErr", TStr, if_(bin("and", bin("==", id("plen"), lit(1)), bin(">", call("json_len", id("cs")), lit(0))), [
-                call("v3_test_fn_post_loop", id("d"), id("pName"), lit(0), id("fnNodes")),
+            let_("clen", TInt, call("json_len", id("cs"))),
+            let_("postErr", TStr, if_(bin("and", id("canEval"), call("v3_has_post_contracts", id("cs"), lit(0), id("clen"))), [
+                let_("uErr", TStr, if_(bin(">", id("plen"), lit(1)), [
+                    call("v3_test_post_uniform", id("d"), id("ps"), id("plen"), lit(0), id("fnNodes")),
+                ], [lit("")])),
+                if_(bin("!=", id("uErr"), lit("")), [id("uErr")], [
+                    if_(bin("<=", id("plen"), lit(7)), [
+                        call("v3_test_post_grid", id("d"), id("ps"), lit(0), id("plen"), call("map_new"), id("fnNodes"), lit(0)),
+                    ], [lit("")]),
+                ]),
             ], [lit("")])),
             if_(bin("!=", id("postErr"), lit("")), [id("postErr")], [
-                // Check callsite preconditions when module has any precondition-bearing callees
-                if_(bin("<=", id("plen"), lit(1)), [
-                    let_("bd", TInt, call("json_field", id("d"), lit("body"))),
-                    call("v3_scan_cs_list", id("bd"), lit(0), call("json_len", id("bd")), id("d"), id("pName"), id("fnNodes")),
+                if_(bin("and", id("hasAnyPre"), id("canEval")), [
+                    let_("cuErr", TStr, if_(bin(">", id("plen"), lit(1)), [
+                        call("v3_test_cs_uniform", id("d"), id("ps"), id("plen"), lit(0), id("fnNodes")),
+                    ], [lit("")])),
+                    if_(bin("!=", id("cuErr"), lit("")), [id("cuErr")], [
+                        if_(bin("<=", id("plen"), lit(5)), [
+                            call("v3_test_cs_grid", id("d"), id("ps"), lit(0), id("plen"), call("map_new"), id("fnNodes"), lit(0)),
+                        ], [lit("")]),
+                    ]),
                 ], [lit("")]),
             ]),
         ], [lit("")])),
         if_(bin("!=", id("err"), lit("")), [id("err")], [
-            call("v3_check_contracts_loop", id("defMap"), bin("+", id("i"), lit(1)), id("len"), id("fnNodes")),
+            call("v3_check_contracts_loop", id("defMap"), bin("+", id("i"), lit(1)), id("len"), id("fnNodes"), id("hasAnyPre")),
         ]),
     ]),
 ]);
@@ -1543,9 +1890,13 @@ const FN_CHECK_MODULE_V3_POST = fnDef("check_module_v3_post", [
             // Pass 3: O(callEdges) multi-effect & approval propagation checker
             let_("effErr", TStr, call("v3_check_eff_defs", id("defMap"), lit(0), id("dlen"), id("env"), id("callEdges"), id("callEdgeCnt"))),
             if_(bin("!=", id("effErr"), lit("")), [id("effErr")], [
-                // Pass 4: Contract & callsite precondition checker (skip in O(defs) if no contracts exist)
+                // Pass 4: Contract & callsite precondition checker (fail closed when symbolic proof required)
                 if_(call("v3_has_any_contracts", id("defMap"), lit(0), id("dlen")), [
-                    call("v3_check_contracts_loop", id("defMap"), lit(0), id("dlen"), acc(id("env"), "fnNodes")),
+                    let_("hasPre", TBool, call("v3_has_any_pre", id("defMap"), lit(0), id("dlen"))),
+                    let_("cErr", TStr, call("v3_check_contracts_loop", id("defMap"), lit(0), id("dlen"), acc(id("env"), "fnNodes"), id("hasPre"))),
+                    if_(bin("!=", id("cErr"), lit("")), [id("cErr")], [
+                        call("v3_first_contracted_err", id("defMap"), lit(0), id("dlen")),
+                    ]),
                 ], [lit("")]),
             ]),
         ]),
@@ -1595,16 +1946,32 @@ export const CHECKER_DEFINITIONS: Definition[] = [
     FN_V3_CHECK_EFF_DEFS,
     FN_V3_EVAL_LIST,
     FN_V3_BIND_EVAL_ARGS,
+    FN_V3_EVAL_MATCH_ARMS,
     FN_V3_EVAL_EXPR,
-    FN_V3_CHECK_PRE_ALL,
+    FN_V3_TYPE_EVAL_KIND,
+    FN_V3_ALL_PARAMS_EVAL,
+    FN_V3_PRE_HOLDS,
+    FN_V3_PRE_VIOLATED,
+    FN_V3_FORMAT_CE,
     FN_V3_CHECK_POST_ALL,
     FN_V3_TEST_VAL_AT,
-    FN_V3_TEST_FN_POST_LOOP,
-    FN_V3_CHECK_CS_PRE_LOOP,
+    FN_V3_GRID_VAL_AT,
+    FN_V3_GRID_CNT,
+    FN_V3_BUILD_UNIFORM_VALS,
+    FN_V3_TEST_POST_ONE,
+    FN_V3_TEST_POST_UNIFORM,
+    FN_V3_TEST_POST_GRID,
     FN_V3_HAS_PRE_CONTRACTS,
+    FN_V3_HAS_POST_CONTRACTS,
+    FN_V3_HAS_ANY_PRE,
     FN_V3_SCAN_CS_LIST,
+    FN_V3_SCAN_CS_FIELDS,
     FN_V3_SCAN_CS_EXPR,
+    FN_V3_TEST_CS_ONE,
+    FN_V3_TEST_CS_UNIFORM,
+    FN_V3_TEST_CS_GRID,
     FN_V3_HAS_ANY_CONTRACTS,
+    FN_V3_FIRST_CONTRACTED_ERR,
     FN_V3_CHECK_CONTRACTS_LOOP,
     FN_CHECK_MODULE_V3_PRE,
     FN_CHECK_MODULE_V3_POST,
