@@ -174,10 +174,10 @@ beforeEach(() => {
 describe("P1: coverage.contracts.proven with contract-free skipped callers", () => {
     /**
      * Build a module with:
-     * - 1 contracted function `requireNonEmptyArr(a: Array<Int>)` whose precondition
-     *   references `array_length(a) > 0` (cannot translate because `a` is Array<Int>)
+     * - 1 contracted function `requirePositiveHead(a: Array<Int>)` whose precondition
+     *   references `array_get(a, 0) > 0` (cannot translate because element access on Array<Int> is unmodeled)
      * - 1 contracted function `incPositive(x: Int)` that IS proven
-     * - 5 contract-free callers that call `requireNonEmptyArr(a)` and therefore
+     * - 5 contract-free callers that call `requirePositiveHead(a)` and therefore
      *   emit `contract_skipped_unsupported_params` diagnostics during callsite checking
      */
     function buildModuleWithFiveSkippedCallers(): EdictModule {
@@ -185,7 +185,7 @@ describe("P1: coverage.contracts.proven with contract-free skipped callers", () 
             name: "requireNonEmptyArr",
             params: [param("a", ARR_INT)],
             returnType: INT,
-            contracts: [pre(binop(">", call("array_length", [ident("a")]), lit(0)))],
+            contracts: [pre(binop(">", call("array_get", [ident("a"), lit(0)]), lit(0)))],
             body: [lit(1)],
         });
 
@@ -277,7 +277,7 @@ describe("P1: coverage.contracts.proven with contract-free skipped callers", () 
             name: "checkArr",
             params: [param("a", ARR_INT)],
             returnType: INT,
-            contracts: [post(binop(">", call("array_length", [ident("a")]), lit(0)))],
+            contracts: [post(binop(">", call("array_get", [ident("a"), lit(0)]), lit(0)))],
             body: [lit(1)],
         });
         const mod = mkModule([fn]);
@@ -677,7 +677,7 @@ describe("P2: Uninterpreted Record/Array params do not disable Z3 for scalar con
             params: [param("arr", ARR_INT), param("x", INT)],
             returnType: INT,
             contracts: [
-                post(binop(">", call("array_length", [ident("arr")]), lit(0))), // skipped (unsupported)
+                post(binop(">", call("array_get", [ident("arr"), lit(0)]), lit(0))), // skipped (unsupported)
                 post(binop(">", ident("result"), lit(100))),                   // fails!
             ],
             body: [ident("x")],

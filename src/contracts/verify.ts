@@ -27,12 +27,14 @@ import { getZ3 } from "./z3-context.js";
 import { createSoundBuiltinSolver } from "./solver/sound-solver.js";
 import { walkExpression } from "../ast/walk.js";
 import {
+    applyLetBinding,
     createParamVariables,
     findEnumDef,
     findUniqueEnumForVariant,
     resolveParamType,
     translateExpr,
     translateExprList,
+    type LetBindingInput,
     type TranslationContext,
 } from "./translate.js";
 import { translateSemanticAssertion } from "./translate-semantic.js";
@@ -527,8 +529,9 @@ interface PreparedFunctionVerification {
 }
 
 /**
- * Find unsupported/string parameter names referenced in an expression.
- * `string_length(s)` on a known String param is supported and excluded.
+ * Find unsupported/string/array parameter names referenced in an expression.
+ * `string_length(s)` on a known String param and `array_length(a)` on a known
+ * Array param are supported and excluded.
  */
 function findReferencedUnsupportedParams(
     expr: Expression,
@@ -536,7 +539,12 @@ function findReferencedUnsupportedParams(
 ): string[] {
     const unsupported = tctx.unsupportedParams;
     const strParams = tctx.stringParams;
-    if ((!unsupported || unsupported.size === 0) && (!strParams || strParams.size === 0)) {
+    const arrParams = tctx.arrayParams;
+    if (
+        (!unsupported || unsupported.size === 0) &&
+        (!strParams || strParams.size === 0) &&
+        (!arrParams || arrParams.size === 0)
+    ) {
         return [];
     }
 
@@ -545,7 +553,7 @@ function findReferencedUnsupportedParams(
     function walk(node: Expression): void {
         switch (node.kind) {
             case "ident":
-                if (unsupported?.has(node.name) || strParams?.has(node.name)) {
+                if (unsupported?.has(node.name) || strParams?.has(node.name) || arrParams?.has(node.name)) {
                     found.add(node.name);
                 }
                 break;
@@ -556,6 +564,15 @@ function findReferencedUnsupportedParams(
                     node.args.length === 1 &&
                     node.args[0]!.kind === "ident" &&
                     strParams?.has(node.args[0]!.name)
+                ) {
+                    return;
+                }
+                if (
+                    node.fn.kind === "ident" &&
+                    node.fn.name === "array_length" &&
+                    node.args.length === 1 &&
+                    node.args[0]!.kind === "ident" &&
+                    arrParams?.has(node.args[0]!.name)
                 ) {
                     return;
                 }
@@ -638,7 +655,7 @@ function isUnsupportedReturnType(fn: FunctionDef, module: EdictModule): boolean 
     const ret = resolveParamType(fn.returnType, module);
     if (!ret) return false;
     if (ret.kind === "basic") {
-        return ret.name !== "Int" && ret.name !== "Float" && ret.name !== "Bool";
+        return ret.name !== "Int" && ret.name !== "Int64" && ret.name !== "Float" && ret.name !== "Bool";
     }
     if (ret.kind === "named") {
         const enumDef = findEnumDef(module, ret.name);
@@ -694,6 +711,16 @@ function extractCounterexample(
                     counterexample[`string_length(${p.name})`] = val.toString();
                 } catch {
                     counterexample[`string_length(${p.name})`] = "?";
+                }
+            }
+        } else if (tctx.arrayParams?.has(p.name)) {
+            const lenVar = tctx.variables.get(`__arr_len_${p.name}`);
+            if (lenVar) {
+                try {
+                    const val = model.eval(lenVar, true);
+                    counterexample[`array_length(${p.name})`] = val.toString();
+                } catch {
+                    counterexample[`array_length(${p.name})`] = "?";
                 }
             }
         }
@@ -970,7 +997,7 @@ interface CallSiteInfo {
     /** Path conditions from enclosing if/match branches that are known true at this call site */
     pathConditions: Expression[];
     /** In-scope let bindings active at this call site (in declaration order) */
-    letBindings: { name: string; value: Expression }[];
+    letBindings: LetBindingInput[];
 }
 
 /**
@@ -984,13 +1011,13 @@ function collectCallSites(exprs: Expression[], module?: EdictModule): CallSiteIn
     function walkList(
         list: Expression[],
         conditions: Expression[],
-        letBindings: { name: string; value: Expression }[],
+        letBindings: LetBindingInput[],
     ): void {
         const currentLets = [...letBindings];
         for (const expr of list) {
             walk(expr, conditions, currentLets);
             if (expr.kind === "let") {
-                currentLets.push({ name: expr.name, value: expr.value });
+                currentLets.push({ name: expr.name, type: expr.type, value: expr.value });
             }
         }
     }
@@ -998,7 +1025,7 @@ function collectCallSites(exprs: Expression[], module?: EdictModule): CallSiteIn
     function walk(
         expr: Expression,
         conditions: Expression[],
-        letBindings: { name: string; value: Expression }[],
+        letBindings: LetBindingInput[],
     ): void {
         switch (expr.kind) {
             case "call":
@@ -1172,6 +1199,7 @@ function prepareCallSiteChecks(
 
     const baseVars = new Map(tctx.variables);
     const baseEnumTypes = tctx.enumVarTypes ? new Map(tctx.enumVarTypes) : new Map<string, EnumDef>();
+    const baseParamConstraintCount = tctx.paramConstraints?.length ?? 0;
     const checks: PreparedCallSitePreCheck[] = [];
 
     for (const site of relevantSites) {
@@ -1181,40 +1209,26 @@ function prepareCallSiteChecks(
         // Apply enclosing let bindings in a scoped copy of caller variables
         tctx.variables = new Map(baseVars);
         tctx.enumVarTypes = new Map(baseEnumTypes);
+        const z3PathConds: any[] = [];
         for (const lb of site.letBindings) {
-            if (lb.value.kind === "literal" && typeof lb.value.value === "string") {
-                tctx.variables.set(`__str_len_${lb.name}`, ctx.Int.val(lb.value.value.length));
-                tctx.variables.delete(lb.name);
-            } else if (
-                lb.value.kind === "ident" &&
-                !tctx.variables.has(lb.value.name) &&
-                tctx.variables.has(`__str_len_${lb.value.name}`)
-            ) {
-                tctx.variables.set(`__str_len_${lb.name}`, tctx.variables.get(`__str_len_${lb.value.name}`));
-                tctx.variables.delete(lb.name);
-            } else {
-                const val = translateExpr(tctx, lb.value, "callsite", callerFn.name);
-                tctx.errors = [];
-                if (val !== null) {
-                    tctx.variables.set(lb.name, val);
-                    if (lb.value.kind === "enum_constructor") {
-                        const enumDef = findEnumDef(module, lb.value.enumName);
-                        if (enumDef) tctx.enumVarTypes.set(lb.name, enumDef);
-                    } else if (lb.value.kind === "ident" && tctx.enumVarTypes.has(lb.value.name)) {
-                        tctx.enumVarTypes.set(lb.name, tctx.enumVarTypes.get(lb.value.name)!);
-                    }
-                } else {
-                    tctx.variables.delete(lb.name);
-                    tctx.enumVarTypes.delete(lb.name);
-                }
+            const beforeLen = tctx.paramConstraints?.length ?? 0;
+            applyLetBinding(tctx, lb, "callsite", callerFn.name, z3PathConds);
+            tctx.errors = [];
+            if (tctx.paramConstraints && tctx.paramConstraints.length > beforeLen) {
+                z3PathConds.push(...tctx.paramConstraints.slice(beforeLen));
+                tctx.paramConstraints.length = beforeLen;
             }
         }
 
         // Translate call-site path conditions in caller's scoped context
-        const z3PathConds: any[] = [];
         for (const pathCond of site.pathConditions) {
+            const beforeLen = tctx.paramConstraints?.length ?? 0;
             const z3PathCond = translateExpr(tctx, pathCond, "callsite", callerFn.name);
             tctx.errors = [];
+            if (tctx.paramConstraints && tctx.paramConstraints.length > beforeLen) {
+                z3PathConds.push(...tctx.paramConstraints.slice(beforeLen));
+                tctx.paramConstraints.length = beforeLen;
+            }
             if (z3PathCond !== null) {
                 z3PathConds.push(z3PathCond);
             }
@@ -1224,6 +1238,7 @@ function prepareCallSiteChecks(
         const calleeVars = new Map<string, any>();
         const calleeEnumTypes = new Map<string, EnumDef>();
         const calleeStringParams = new Set<string>();
+        const calleeArrayParams = new Set<string>();
         const calleeUnsupportedParams = new Set<string>();
         const argUnsupportedSources = new Map<string, string[]>();
 
@@ -1245,9 +1260,27 @@ function prepareCallSiteChecks(
                 continue;
             }
 
+            if (resolvedType?.kind === "array") {
+                calleeArrayParams.add(calleeParam.name);
+                if (arg.kind === "array") {
+                    calleeVars.set(`__arr_len_${calleeParam.name}`, ctx.Int.val(arg.elements.length));
+                } else if (arg.kind === "ident" && tctx.variables.has(`__arr_len_${arg.name}`)) {
+                    calleeVars.set(`__arr_len_${calleeParam.name}`, tctx.variables.get(`__arr_len_${arg.name}`));
+                } else {
+                    const refs = findReferencedUnsupportedParams(arg, tctx);
+                    if (refs.length > 0) argUnsupportedSources.set(calleeParam.name, refs);
+                }
+                continue;
+            }
+
+            const beforeLen = tctx.paramConstraints?.length ?? 0;
             const z3Arg = translateExpr(tctx, arg, "callsite", callerFn.name);
             const argErrors = [...tctx.errors];
             tctx.errors = [];
+            if (tctx.paramConstraints && tctx.paramConstraints.length > beforeLen) {
+                z3PathConds.push(...tctx.paramConstraints.slice(beforeLen));
+                tctx.paramConstraints.length = beforeLen;
+            }
 
             if (z3Arg !== null) {
                 calleeVars.set(calleeParam.name, z3Arg);
@@ -1272,6 +1305,7 @@ function prepareCallSiteChecks(
         const savedVars = tctx.variables;
         const savedEnumTypes = tctx.enumVarTypes;
         const savedStringParams = tctx.stringParams;
+        const savedArrayParams = tctx.arrayParams;
         const savedUnsupportedParams = tctx.unsupportedParams;
 
         for (const pre of calleePres) {
@@ -1280,6 +1314,7 @@ function prepareCallSiteChecks(
             tctx.variables = new Map(calleeVars);
             tctx.enumVarTypes = new Map(calleeEnumTypes);
             tctx.stringParams = new Set(calleeStringParams);
+            tctx.arrayParams = new Set(calleeArrayParams);
             tctx.unsupportedParams = new Set(calleeUnsupportedParams);
             tctx.errors = [];
 
@@ -1292,6 +1327,7 @@ function prepareCallSiteChecks(
             tctx.variables = savedVars;
             tctx.enumVarTypes = savedEnumTypes;
             tctx.stringParams = savedStringParams;
+            tctx.arrayParams = savedArrayParams;
             tctx.unsupportedParams = savedUnsupportedParams;
             tctx.errors = [];
 
@@ -1330,6 +1366,7 @@ function prepareCallSiteChecks(
     // Restore base caller variables for counterexample extraction
     tctx.variables = baseVars;
     tctx.enumVarTypes = baseEnumTypes;
+    if (tctx.paramConstraints) tctx.paramConstraints.length = baseParamConstraintCount;
 
     return { tctx, callerPres, checks };
 }
