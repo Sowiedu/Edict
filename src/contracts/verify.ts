@@ -28,6 +28,7 @@ import { createSoundBuiltinSolver } from "./solver/sound-solver.js";
 import { walkExpression } from "../ast/walk.js";
 import {
     applyLetBinding,
+    assertRecordInvariants,
     createParamVariables,
     findEnumDef,
     findRecordDef,
@@ -138,14 +139,25 @@ export async function contractVerify(
     type UncachedWork = { fn: FunctionDef; hash: string; phase: "post" | "callsite" };
     const uncachedWork: UncachedWork[] = [];
 
-    // Include enum variant signatures in cache keys so enum edits invalidate cached proofs
+    // Include enum variant signatures and record invariants in cache keys so
+    // type/invariant edits invalidate cached proofs
     const enumDefs = module.definitions.filter((d): d is EnumDef => d.kind === "enum");
-    const enumKeySuffix = enumDefs.length > 0
-        ? ":enums:" + enumDefs
-            .map(e => `${e.name}(${e.variants.map(v => `${v.name}:${v.fields.length}`).join(",")})`)
-            .sort()
-            .join("|")
-        : "";
+    const recordDefsWithInv = module.definitions.filter(
+        (d): d is RecordDef => d.kind === "record" && d.invariants !== undefined && d.invariants.length > 0,
+    );
+    const enumKeySuffix =
+        (enumDefs.length > 0
+            ? ":enums:" + enumDefs
+                .map(e => `${e.name}(${e.variants.map(v => `${v.name}:${v.fields.length}`).join(",")})`)
+                .sort()
+                .join("|")
+            : "") +
+        (recordDefsWithInv.length > 0
+            ? ":recinvs:" + recordDefsWithInv
+                .map(r => `${r.name}:${JSON.stringify(r.invariants)}`)
+                .sort()
+                .join("|")
+            : "");
 
     // Phase 1: Check postcondition cache for functions with contracts
     for (const fn of fnsWithContracts) {
@@ -956,7 +968,9 @@ export async function verifyFunction(
     const { tctx, postconds, translatedPres, resultBinding } = prep;
 
     // Verify each postcondition
+    const baseParamConstraintLen = tctx.paramConstraints?.length ?? 0;
     for (const post of postconds) {
+        if (tctx.paramConstraints) tctx.paramConstraints.length = baseParamConstraintLen;
         let z3Post: any | null = null;
         if (post.semantic) {
             z3Post = translateSemanticAssertion(tctx, post.semantic);
@@ -964,6 +978,7 @@ export async function verifyFunction(
             z3Post = translateExpr(tctx, post.condition, post.id, fn.name);
         }
         if (z3Post === null) {
+            if (tctx.paramConstraints) tctx.paramConstraints.length = baseParamConstraintLen;
             handleNullPostTranslation(fn, post, prep, errors, diagnostics);
             continue;
         }
@@ -1229,6 +1244,7 @@ function prepareCallSiteChecks(
     const baseVars = new Map(tctx.variables);
     const baseEnumTypes = tctx.enumVarTypes ? new Map(tctx.enumVarTypes) : new Map<string, EnumDef>();
     const baseRecordTypes = tctx.recordVarTypes ? new Map(tctx.recordVarTypes) : new Map<string, RecordDef>();
+    const baseRecordPrefixes = tctx.recordVarSmtPrefix ? new Map(tctx.recordVarSmtPrefix) : new Map<string, string>();
     const baseArrayElemTypes = tctx.arrayElementTypes ? new Map(tctx.arrayElementTypes) : new Map<string, TypeExpr>();
     const baseParamConstraintCount = tctx.paramConstraints?.length ?? 0;
     const checks: PreparedCallSitePreCheck[] = [];
@@ -1241,6 +1257,7 @@ function prepareCallSiteChecks(
         tctx.variables = new Map(baseVars);
         tctx.enumVarTypes = new Map(baseEnumTypes);
         tctx.recordVarTypes = new Map(baseRecordTypes);
+        tctx.recordVarSmtPrefix = new Map(baseRecordPrefixes);
         tctx.arrayElementTypes = new Map(baseArrayElemTypes);
         tctx.inContractPredicate = false;
         const z3PathConds: any[] = [];
@@ -1274,11 +1291,13 @@ function prepareCallSiteChecks(
         const calleeVars = new Map<string, any>();
         const calleeEnumTypes = new Map<string, EnumDef>();
         const calleeRecordTypes = new Map<string, RecordDef>();
+        const calleeRecordPrefixes = new Map<string, string>();
         const calleeArrayElemTypes = new Map<string, TypeExpr>();
         const calleeStringParams = new Set<string>();
         const calleeArrayParams = new Set<string>();
         const calleeUnsupportedParams = new Set<string>();
         const argUnsupportedSources = new Map<string, string[]>();
+        const freshCalleeRecordParamsToAssume: { paramName: string; recDef: RecordDef }[] = [];
 
         for (let i = 0; i < callee.params.length; i++) {
             const calleeParam = callee.params[i]!;
@@ -1333,6 +1352,8 @@ function prepareCallSiteChecks(
                     if (recDef) {
                         calleeRecordTypes.set(calleeParam.name, recDef);
                         if (arg.kind === "ident" && tctx.recordVarTypes?.get(arg.name) === recDef) {
+                            const srcPrefix = tctx.recordVarSmtPrefix?.get(arg.name) ?? arg.name;
+                            calleeRecordPrefixes.set(calleeParam.name, srcPrefix);
                             for (const f of recDef.fields) {
                                 const srcKey = `${arg.name}.${f.name}`;
                                 const dstKey = `${calleeParam.name}.${f.name}`;
@@ -1349,6 +1370,26 @@ function prepareCallSiteChecks(
                                     calleeVars.set(`__arr_len_${dstKey}`, tctx.variables.get(`__arr_len_${srcKey}`));
                                 }
                             }
+                        } else if (arg.kind === "record_expr") {
+                            for (const f of recDef.fields) {
+                                const init = arg.fields.find(fi => fi.name === f.name)?.value ?? f.defaultValue;
+                                if (!init) continue;
+                                const fBeforeLen = tctx.paramConstraints?.length ?? 0;
+                                const z3Field = translateExpr(tctx, init, "callsite", callerFn.name);
+                                tctx.errors = [];
+                                if (tctx.paramConstraints && tctx.paramConstraints.length > fBeforeLen) {
+                                    z3PathConds.push(...tctx.paramConstraints.slice(fBeforeLen));
+                                    tctx.paramConstraints.length = fBeforeLen;
+                                }
+                                if (z3Field !== null) {
+                                    calleeVars.set(`${calleeParam.name}.${f.name}`, z3Field);
+                                }
+                            }
+                        } else {
+                            const seq = tctx.letCounter ?? 0;
+                            tctx.letCounter = seq + 1;
+                            calleeRecordPrefixes.set(calleeParam.name, `__csarg_${calleeParam.name}_${seq}`);
+                            freshCalleeRecordParamsToAssume.push({ paramName: calleeParam.name, recDef });
                         }
                     }
                 }
@@ -1368,10 +1409,34 @@ function prepareCallSiteChecks(
         const savedVars = tctx.variables;
         const savedEnumTypes = tctx.enumVarTypes;
         const savedRecordTypes = tctx.recordVarTypes;
+        const savedRecordPrefixes = tctx.recordVarSmtPrefix;
         const savedArrayElemTypes = tctx.arrayElementTypes;
         const savedStringParams = tctx.stringParams;
         const savedArrayParams = tctx.arrayParams;
         const savedUnsupportedParams = tctx.unsupportedParams;
+
+        // Assume record invariants for freshly-abstracted record arguments (e.g. array_get passed directly)
+        if (freshCalleeRecordParamsToAssume.length > 0) {
+            tctx.variables = calleeVars;
+            tctx.enumVarTypes = calleeEnumTypes;
+            tctx.recordVarTypes = calleeRecordTypes;
+            tctx.recordVarSmtPrefix = calleeRecordPrefixes;
+            tctx.arrayElementTypes = calleeArrayElemTypes;
+            tctx.stringParams = calleeStringParams;
+            tctx.arrayParams = calleeArrayParams;
+            tctx.unsupportedParams = calleeUnsupportedParams;
+            for (const { paramName, recDef } of freshCalleeRecordParamsToAssume) {
+                assertRecordInvariants(tctx, paramName, recDef, "callsite", callerFn.name, z3PathConds);
+            }
+            tctx.variables = savedVars;
+            tctx.enumVarTypes = savedEnumTypes;
+            tctx.recordVarTypes = savedRecordTypes;
+            tctx.recordVarSmtPrefix = savedRecordPrefixes;
+            tctx.arrayElementTypes = savedArrayElemTypes;
+            tctx.stringParams = savedStringParams;
+            tctx.arrayParams = savedArrayParams;
+            tctx.unsupportedParams = savedUnsupportedParams;
+        }
 
         for (const pre of calleePres) {
             if (!pre.condition) continue;
@@ -1379,6 +1444,7 @@ function prepareCallSiteChecks(
             tctx.variables = new Map(calleeVars);
             tctx.enumVarTypes = new Map(calleeEnumTypes);
             tctx.recordVarTypes = new Map(calleeRecordTypes);
+            tctx.recordVarSmtPrefix = new Map(calleeRecordPrefixes);
             tctx.arrayElementTypes = new Map(calleeArrayElemTypes);
             tctx.stringParams = new Set(calleeStringParams);
             tctx.arrayParams = new Set(calleeArrayParams);
@@ -1386,15 +1452,21 @@ function prepareCallSiteChecks(
             tctx.inContractPredicate = true;
             tctx.errors = [];
 
+            const preBeforeLen = tctx.paramConstraints?.length ?? 0;
             const z3Pre = translateExpr(tctx, pre.condition, pre.id, callerFn.name);
             const preErrors = [...tctx.errors];
             const preRefsUnsupported = z3Pre === null
                 ? findReferencedUnsupportedParams(pre.condition, tctx)
                 : [];
+            const extraPreConds =
+                tctx.paramConstraints && tctx.paramConstraints.length > preBeforeLen
+                    ? tctx.paramConstraints.splice(preBeforeLen)
+                    : [];
 
             tctx.variables = savedVars;
             tctx.enumVarTypes = savedEnumTypes;
             tctx.recordVarTypes = savedRecordTypes;
+            tctx.recordVarSmtPrefix = savedRecordPrefixes;
             tctx.arrayElementTypes = savedArrayElemTypes;
             tctx.stringParams = savedStringParams;
             tctx.arrayParams = savedArrayParams;
@@ -1429,7 +1501,13 @@ function prepareCallSiteChecks(
                 continue;
             }
 
-            checks.push({ site, callee, pre, z3Pre, z3PathConds });
+            checks.push({
+                site,
+                callee,
+                pre,
+                z3Pre,
+                z3PathConds: extraPreConds.length > 0 ? [...z3PathConds, ...extraPreConds] : z3PathConds,
+            });
         }
     }
 
@@ -1437,6 +1515,7 @@ function prepareCallSiteChecks(
     tctx.variables = baseVars;
     tctx.enumVarTypes = baseEnumTypes;
     tctx.recordVarTypes = baseRecordTypes;
+    tctx.recordVarSmtPrefix = baseRecordPrefixes;
     tctx.arrayElementTypes = baseArrayElemTypes;
     if (tctx.paramConstraints) tctx.paramConstraints.length = baseParamConstraintCount;
 
@@ -1588,7 +1667,9 @@ function verifyFunctionSync(
 
     const { tctx, postconds, translatedPres, resultBinding } = prep;
 
+    const baseParamConstraintLen = tctx.paramConstraints?.length ?? 0;
     for (const post of postconds) {
+        if (tctx.paramConstraints) tctx.paramConstraints.length = baseParamConstraintLen;
         let z3Post: any | null = null;
         if (post.semantic) {
             z3Post = translateSemanticAssertion(tctx, post.semantic);
@@ -1596,6 +1677,7 @@ function verifyFunctionSync(
             z3Post = translateExpr(tctx, post.condition, post.id, fn.name);
         }
         if (z3Post === null) {
+            if (tctx.paramConstraints) tctx.paramConstraints.length = baseParamConstraintLen;
             handleNullPostTranslation(fn, post, prep, errors, diagnostics);
             continue;
         }

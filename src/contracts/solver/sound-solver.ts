@@ -382,14 +382,24 @@ function runFourierMotzkin(initial: LinIneq[], sorts: Map<string, Sort>): FMResu
             return { status: "feasible", trace, singleVarIneqs };
         }
 
-        // Pick variable minimizing pos * neg growth
+        // Pick variable to eliminate: prefer Real variables before Int variables
+        // (LIRA real-first elimination projects onto pure Int constraints for exact
+        // integer tightening and guarantees dense Real back-substitution), breaking
+        // ties by minimum pos * neg growth.
         let bestVar = "";
+        let bestIsReal = false;
         let bestCost = Infinity;
         for (const [v, cnt] of varCounts) {
+            const isReal = sorts.get(v) === "Real";
             const cost = cnt.pos * cnt.neg;
-            if (cost < bestCost) {
-                bestCost = cost;
+            if (
+                bestVar === "" ||
+                (isReal && !bestIsReal) ||
+                (isReal === bestIsReal && cost < bestCost)
+            ) {
                 bestVar = v;
+                bestIsReal = isReal;
+                bestCost = cost;
             }
         }
 
@@ -664,9 +674,10 @@ function ivMul(a: Interval, b: Interval): Interval {
 function ivDiv(a: Interval, b: Interval, isInt: boolean): Interval {
     if (ivIsStrictlyPos(b)) {
         if (isInt) {
-            // Integer floor division: a >= 0, b > 0 => floor(a / b) >= 0; a < 0, b > 0 => floor(a / b) <= -1
+            // Truncated-toward-zero integer division (matches Edict/WASM i32.div_s / i64.div_s):
+            // a >= 0, b > 0 => trunc(a / b) >= 0; a <= 0, b > 0 => trunc(a / b) <= 0
             if (ivIsNonNeg(a)) return { lo: RAT_ZERO, loOpen: false, hi: a.hi && b.lo && b.lo.n > 0n ? mkRat(ratFloor(ratDiv(a.hi, b.lo))) : null, hiOpen: !(a.hi && b.lo && b.lo.n > 0n) };
-            if (ivIsStrictlyNeg(a)) return { lo: null, loOpen: true, hi: RAT_NEG_ONE, hiOpen: false };
+            if (ivIsNonPos(a)) return { lo: null, loOpen: true, hi: RAT_ZERO, hiOpen: false };
             return IV_ALL;
         }
         // Real division: b > 0
@@ -675,7 +686,12 @@ function ivDiv(a: Interval, b: Interval, isInt: boolean): Interval {
         if (ivIsStrictlyNeg(a)) return { lo: null, loOpen: true, hi: RAT_ZERO, hiOpen: true };
         if (ivIsNonPos(a)) return { lo: null, loOpen: true, hi: RAT_ZERO, hiOpen: false };
     }
-    if (ivIsStrictlyNeg(b) && !isInt) {
+    if (ivIsStrictlyNeg(b)) {
+        if (isInt) {
+            if (ivIsNonNeg(a)) return { lo: null, loOpen: true, hi: RAT_ZERO, hiOpen: false };
+            if (ivIsNonPos(a)) return { lo: RAT_ZERO, loOpen: false, hi: null, hiOpen: true };
+            return IV_ALL;
+        }
         if (ivIsStrictlyPos(a)) return { lo: null, loOpen: true, hi: RAT_ZERO, hiOpen: true };
         if (ivIsNonNeg(a)) return { lo: null, loOpen: true, hi: RAT_ZERO, hiOpen: false };
         if (ivIsStrictlyNeg(a)) return { lo: RAT_ZERO, loOpen: true, hi: null, hiOpen: true };
@@ -1200,9 +1216,8 @@ function evalExact(expr: Expr, env: Map<string, ExactVal>): ExactVal | null {
                     if (r.n === 0n) return null;
                     if (expr.sort === "Int") {
                         if (l.d !== 1n || r.d !== 1n) return null;
-                        // Z3 Euclidean integer division: a = q*b + rem with 0 <= rem < |b|
-                        const q = r.n > 0n ? ratFloor(mkRat(l.n, r.n)) : ratCeil(mkRat(l.n, r.n));
-                        return mkRat(q);
+                        // Exact truncated-toward-zero BigInt integer division (matches Edict/WASM i32.div_s / i64.div_s)
+                        return mkRat(l.n / r.n);
                     }
                     return ratDiv(l, r);
                 }
@@ -1294,6 +1309,546 @@ function verifyModelAgainstAll(
 }
 
 // =============================================================================
+// Constant-Divisor Integer Division Linearization & Bounded-ITE Range Abstraction
+// =============================================================================
+
+const MIN_SAFE_BIG = BigInt(Number.MIN_SAFE_INTEGER);
+const MAX_SAFE_BIG = BigInt(Number.MAX_SAFE_INTEGER);
+const INT_ZERO_EXPR: Expr = { tag: "int_const", value: 0 };
+
+function exprKey(e: Expr): string {
+    switch (e.tag) {
+        case "int_const": return `i:${e.value}`;
+        case "real_const": return `r:${e.value}`;
+        case "bool_const": return `b:${e.value}`;
+        case "int_var": return `iv:${e.name}`;
+        case "real_var": return `rv:${e.name}`;
+        case "bool_var": return `bv:${e.name}`;
+        case "unop": return `(-${e.sort}:${exprKey(e.operand)})`;
+        case "binop": return `(${e.op}:${e.sort}:${exprKey(e.left)},${exprKey(e.right)})`;
+        case "cmp": return `(${e.op}:${exprKey(e.left)},${exprKey(e.right)})`;
+        case "eq": return `(eq:${exprKey(e.left)},${exprKey(e.right)})`;
+        case "neq": return `(neq:${exprKey(e.left)},${exprKey(e.right)})`;
+        case "bool_not": return `(!${exprKey(e.operand)})`;
+        case "bool_binop": return `(${e.op}:${e.args.map(exprKey).join(",")})`;
+        case "ite": return `(ite:${exprKey(e.cond)}?${exprKey(e.thenExpr)}:${exprKey(e.elseExpr)})`;
+    }
+}
+
+/** Check whether an expression is guaranteed total and integer-valued (no variable div/mod). */
+function isTotalIntExpr(e: Expr): boolean {
+    switch (e.tag) {
+        case "int_const":
+        case "int_var":
+            return true;
+        case "unop":
+            return e.sort === "Int" && isTotalIntExpr(e.operand);
+        case "binop":
+            return (
+                e.sort === "Int" &&
+                (e.op === "add" || e.op === "sub" || e.op === "mul") &&
+                isTotalIntExpr(e.left) &&
+                isTotalIntExpr(e.right)
+            );
+        case "ite":
+            return isTotalIntExpr(e.thenExpr) && isTotalIntExpr(e.elseExpr);
+        default:
+            return false;
+    }
+}
+
+function atomToLinIneqs(atom: Expr): LinIneq[] {
+    if (atom.tag === "cmp") {
+        const l = toLinear(atom.left);
+        const r = toLinear(atom.right);
+        if (!l || !r) return [];
+        const diff = (atom.op === "lt" || atom.op === "le") ? linAdd(l, r, -1) : linAdd(r, l, -1);
+        const strict = atom.op === "lt" || atom.op === "gt";
+        return [{ coeffs: diff.coeffs, bound: ratNeg(diff.constant), strict }];
+    }
+    if (atom.tag === "eq") {
+        const l = toLinear(atom.left);
+        const r = toLinear(atom.right);
+        if (!l || !r) return [];
+        const d1 = linAdd(l, r, -1);
+        const d2 = linAdd(r, l, -1);
+        return [
+            { coeffs: d1.coeffs, bound: ratNeg(d1.constant), strict: false },
+            { coeffs: d2.coeffs, bound: ratNeg(d2.constant), strict: false },
+        ];
+    }
+    return [];
+}
+
+/**
+ * Exact linear encoding of constant-divisor integer division `expr / K` (truncation
+ * toward zero, matching Edict/WASM `i32.div_s` / `i64.div_s`).
+ *
+ * For non-zero integer constant `K` with `P = |K|`:
+ *   `(expr >= 0 && K*q <= expr && expr <= K*q + (P - 1)) ||
+ *    (expr < 0  && K*q - (P - 1) <= expr && expr <= K*q)`
+ *
+ * When top-level linear constraints already imply `expr >= 0` or `expr < 0`, emits
+ * only the implied linear branch directly without introducing a disjunction.
+ */
+function rewriteConstIntDiv(
+    rawWorking: Expr[],
+    solverSorts: Map<string, Sort>,
+): Expr[] {
+    const topLinIneqs: LinIneq[] = [];
+    for (const c of rawWorking) {
+        if ((c.tag === "cmp" || c.tag === "eq") && !findFirstIte(c)) {
+            topLinIneqs.push(...atomToLinIneqs(c));
+        }
+    }
+
+    const checkSign = (lin: LinExpr): "nonneg" | "neg" | "unknown" => {
+        // Test whether `lin < 0` is UNSAT => `lin >= 0` is implied
+        const ltZero: LinIneq = { coeffs: lin.coeffs, bound: ratNeg(lin.constant), strict: true };
+        if (runFourierMotzkin([...topLinIneqs, ltZero], solverSorts).status === "unsat") {
+            return "nonneg";
+        }
+        // Test whether `lin >= 0` (i.e. `-lin <= 0`) is UNSAT => `lin < 0` is implied
+        const negLin = linScale(lin, RAT_NEG_ONE);
+        const geZero: LinIneq = { coeffs: negLin.coeffs, bound: lin.constant, strict: false };
+        if (runFourierMotzkin([...topLinIneqs, geZero], solverSorts).status === "unsat") {
+            return "neg";
+        }
+        return "unknown";
+    };
+
+    const divMap = new Map<string, string>();
+    const divConstraints: Expr[] = [];
+    let divCounter = 0;
+
+    const rewrite = (e: Expr): Expr => {
+        switch (e.tag) {
+            case "binop": {
+                const left = rewrite(e.left);
+                const right = rewrite(e.right);
+                if (e.op === "div" && e.sort === "Int") {
+                    const rLin = toLinear(right);
+                    if (rLin && rLin.coeffs.size === 0 && rLin.constant.d === 1n && rLin.constant.n !== 0n) {
+                        const K = rLin.constant.n;
+                        const lLin = toLinear(left);
+                        if (lLin && lLin.coeffs.size === 0 && lLin.constant.d === 1n) {
+                            const folded = lLin.constant.n / K;
+                            if (folded >= MIN_SAFE_BIG && folded <= MAX_SAFE_BIG) {
+                                return { tag: "int_const", value: Number(folded) };
+                            }
+                        }
+                        if (K === 1n) return left;
+                        if (K === -1n) return { tag: "unop", op: "neg", operand: left, sort: "Int" };
+
+                        const P = K < 0n ? -K : K;
+                        if (K >= MIN_SAFE_BIG && K <= MAX_SAFE_BIG && P <= MAX_SAFE_BIG && isTotalIntExpr(left)) {
+                            const key = `${exprKey(left)}/${K.toString()}`;
+                            const existing = divMap.get(key);
+                            if (existing !== undefined) {
+                                return { tag: "int_var", name: existing };
+                            }
+
+                            const qName = `__div_${divCounter++}`;
+                            divMap.set(key, qName);
+                            solverSorts.set(qName, "Int");
+
+                            const qVar: Expr = { tag: "int_var", name: qName };
+                            const kExpr: Expr = { tag: "int_const", value: Number(K) };
+                            const kq: Expr = { tag: "binop", op: "mul", left: kExpr, right: qVar, sort: "Int" };
+                            const pMinus1: Expr = { tag: "int_const", value: Number(P - 1n) };
+
+                            const posLo: Expr = { tag: "cmp", op: "le", left: kq, right: left };
+                            const posHi: Expr = {
+                                tag: "cmp",
+                                op: "le",
+                                left,
+                                right: { tag: "binop", op: "add", left: kq, right: pMinus1, sort: "Int" },
+                            };
+                            const negLo: Expr = {
+                                tag: "cmp",
+                                op: "le",
+                                left: { tag: "binop", op: "sub", left: kq, right: pMinus1, sort: "Int" },
+                                right: left,
+                            };
+                            const negHi: Expr = { tag: "cmp", op: "le", left, right: kq };
+
+                            const sign = lLin ? checkSign(lLin) : "unknown";
+                            if (sign === "nonneg") {
+                                divConstraints.push(posLo, posHi);
+                                topLinIneqs.push(...atomToLinIneqs(posLo), ...atomToLinIneqs(posHi));
+                            } else if (sign === "neg") {
+                                divConstraints.push(negLo, negHi);
+                                topLinIneqs.push(...atomToLinIneqs(negLo), ...atomToLinIneqs(negHi));
+                            } else {
+                                const nonNegBranch = mkBoolAnd([
+                                    { tag: "cmp", op: "ge", left, right: INT_ZERO_EXPR },
+                                    posLo,
+                                    posHi,
+                                ]);
+                                const negBranch = mkBoolAnd([
+                                    { tag: "cmp", op: "lt", left, right: INT_ZERO_EXPR },
+                                    negLo,
+                                    negHi,
+                                ]);
+                                divConstraints.push(mkBoolOr([nonNegBranch, negBranch]));
+                            }
+                            return qVar;
+                        }
+                    }
+                }
+                return left === e.left && right === e.right ? e : { ...e, left, right };
+            }
+            case "unop": {
+                const operand = rewrite(e.operand);
+                return operand === e.operand ? e : { ...e, operand };
+            }
+            case "cmp":
+            case "eq":
+            case "neq": {
+                const left = rewrite(e.left);
+                const right = rewrite(e.right);
+                return left === e.left && right === e.right ? e : { ...e, left, right };
+            }
+            case "bool_not": {
+                const operand = rewrite(e.operand);
+                return operand === e.operand ? e : { ...e, operand };
+            }
+            case "bool_binop": {
+                let changed = false;
+                const args = e.args.map(a => {
+                    const na = rewrite(a);
+                    if (na !== a) changed = true;
+                    return na;
+                });
+                return changed ? { ...e, args } : e;
+            }
+            case "ite": {
+                const cond = rewrite(e.cond);
+                const thenExpr = rewrite(e.thenExpr);
+                const elseExpr = rewrite(e.elseExpr);
+                return cond === e.cond && thenExpr === e.thenExpr && elseExpr === e.elseExpr
+                    ? e
+                    : { ...e, cond, thenExpr, elseExpr };
+            }
+            default:
+                return e;
+        }
+    };
+
+    const rewritten = rawWorking.map(rewrite);
+    return divConstraints.length > 0 ? [...rewritten, ...divConstraints] : rewritten;
+}
+
+interface BoundedRange {
+    readonly min: Rat;
+    readonly max: Rat;
+    readonly allInt: boolean;
+}
+
+/**
+ * Compute exact finite constant bounds `[min, max]` for a numeric expression whose
+ * leaves are all finite numeric constants (e.g. multi-branch helper ITEs returning
+ * constant scores/codes). Returns null if any leaf depends on a variable.
+ */
+function getBoundedNumericRange(e: Expr): BoundedRange | null {
+    switch (e.tag) {
+        case "int_const": {
+            const r = numToRat(e.value);
+            return r ? { min: r, max: r, allInt: true } : null;
+        }
+        case "real_const": {
+            const r = numToRat(e.value);
+            return r ? { min: r, max: r, allInt: false } : null;
+        }
+        case "unop": {
+            const inner = getBoundedNumericRange(e.operand);
+            return inner ? { min: ratNeg(inner.max), max: ratNeg(inner.min), allInt: inner.allInt } : null;
+        }
+        case "binop": {
+            const l = getBoundedNumericRange(e.left);
+            const r = getBoundedNumericRange(e.right);
+            if (!l || !r) return null;
+            const allInt = l.allInt && r.allInt;
+            if (e.op === "add") {
+                return { min: ratAdd(l.min, r.min), max: ratAdd(l.max, r.max), allInt };
+            }
+            if (e.op === "sub") {
+                return { min: ratSub(l.min, r.max), max: ratSub(l.max, r.min), allInt };
+            }
+            if (e.op === "mul") {
+                const corners = [
+                    ratMul(l.min, r.min),
+                    ratMul(l.min, r.max),
+                    ratMul(l.max, r.min),
+                    ratMul(l.max, r.max),
+                ];
+                let min = corners[0]!;
+                let max = corners[0]!;
+                for (let i = 1; i < corners.length; i++) {
+                    if (ratCmp(corners[i]!, min) < 0) min = corners[i]!;
+                    if (ratCmp(corners[i]!, max) > 0) max = corners[i]!;
+                }
+                return { min, max, allInt };
+            }
+            return null;
+        }
+        case "ite": {
+            const t = getBoundedNumericRange(e.thenExpr);
+            const f = getBoundedNumericRange(e.elseExpr);
+            if (!t || !f) return null;
+            return {
+                min: ratCmp(t.min, f.min) <= 0 ? t.min : f.min,
+                max: ratCmp(t.max, f.max) >= 0 ? t.max : f.max,
+                allInt: t.allInt && f.allInt,
+            };
+        }
+        default:
+            return null;
+    }
+}
+
+function mkRatBoundExpr(vExpr: Expr, bound: Rat, op: "ge" | "le"): Expr | null {
+    if (bound.n < MIN_SAFE_BIG || bound.n > MAX_SAFE_BIG || bound.d > MAX_SAFE_BIG) {
+        return null;
+    }
+    if (bound.d === 1n) {
+        const cExpr: Expr = vExpr.tag === "int_var"
+            ? { tag: "int_const", value: Number(bound.n) }
+            : { tag: "real_const", value: Number(bound.n) };
+        return { tag: "cmp", op, left: vExpr, right: cExpr };
+    }
+    // Clear positive denominator exactly: d * v >(=) n or d * v <(=) n
+    const dExpr: Expr = { tag: "real_const", value: Number(bound.d) };
+    const nExpr: Expr = { tag: "real_const", value: Number(bound.n) };
+    return {
+        tag: "cmp",
+        op,
+        left: { tag: "binop", op: "mul", left: dExpr, right: vExpr, sort: "Real" },
+        right: nExpr,
+    };
+}
+
+const MAX_ABS_LEAVES = 64;
+const MAX_ABS_STEPS = 512;
+
+/**
+ * 100% SOUND over-approximation fast path for sums/combinations of bounded ITEs:
+ * Replaces every maximal numeric ITE whose leaves are all finite constants with a
+ * fresh variable constrained to `[minLeaf, maxLeaf]`.
+ *
+ * Returns `true` ONLY when the over-approximated system is proven UNSAT (which
+ * mathematically guarantees the original system is UNSAT). Returns `false` on any
+ * feasible or unknown branch so the caller falls through to the exact solver.
+ */
+function tryBoundedIteRangeUnsat(
+    working: Expr[],
+    baseSorts: Map<string, Sort>,
+): boolean {
+    const absSorts = new Map(baseSorts);
+    const iteVarMap = new Map<string, Expr>();
+    const absBounds: Expr[] = [];
+    let absCounter = 0;
+
+    const abstractExpr = (e: Expr): Expr => {
+        if (e.tag === "ite" && isNumericExpr(e)) {
+            const range = getBoundedNumericRange(e);
+            if (range !== null) {
+                const key = exprKey(e);
+                const existing = iteVarMap.get(key);
+                if (existing) return existing;
+
+                const tName = `__ite_rng_${absCounter++}`;
+                const tSort: Sort = range.allInt ? "Int" : "Real";
+                const tVar: Expr = tSort === "Int"
+                    ? { tag: "int_var", name: tName }
+                    : { tag: "real_var", name: tName };
+                const loBound = mkRatBoundExpr(tVar, range.min, "ge");
+                const hiBound = mkRatBoundExpr(tVar, range.max, "le");
+                if (loBound && hiBound) {
+                    absSorts.set(tName, tSort);
+                    iteVarMap.set(key, tVar);
+                    absBounds.push(loBound, hiBound);
+                    return tVar;
+                }
+            }
+        }
+        switch (e.tag) {
+            case "binop": {
+                const left = abstractExpr(e.left);
+                const right = abstractExpr(e.right);
+                return left === e.left && right === e.right ? e : { ...e, left, right };
+            }
+            case "unop": {
+                const operand = abstractExpr(e.operand);
+                return operand === e.operand ? e : { ...e, operand };
+            }
+            case "cmp":
+            case "eq":
+            case "neq": {
+                const left = abstractExpr(e.left);
+                const right = abstractExpr(e.right);
+                return left === e.left && right === e.right ? e : { ...e, left, right };
+            }
+            case "bool_not": {
+                const operand = abstractExpr(e.operand);
+                return operand === e.operand ? e : { ...e, operand };
+            }
+            case "bool_binop": {
+                let changed = false;
+                const args = e.args.map(a => {
+                    const na = abstractExpr(a);
+                    if (na !== a) changed = true;
+                    return na;
+                });
+                return changed ? { ...e, args } : e;
+            }
+            case "ite": {
+                const cond = abstractExpr(e.cond);
+                const thenExpr = abstractExpr(e.thenExpr);
+                const elseExpr = abstractExpr(e.elseExpr);
+                return cond === e.cond && thenExpr === e.thenExpr && elseExpr === e.elseExpr
+                    ? e
+                    : { ...e, cond, thenExpr, elseExpr };
+            }
+            default:
+                return e;
+        }
+    };
+
+    const abstracted = working.map(abstractExpr);
+    if (iteVarMap.size === 0) return false;
+
+    let absLeaves = 0;
+    let absSteps = 0;
+    let aborted = false;
+
+    const proveAllUnsat = (queue: Expr[], state: BranchState): boolean => {
+        if (aborted) return false;
+        absSteps++;
+        if (absSteps > MAX_ABS_STEPS) {
+            aborted = true;
+            return false;
+        }
+
+        const pending: Expr[] = [];
+        const work = [...queue];
+        for (let wi = 0; wi < work.length; wi++) {
+            const c = work[wi]!;
+            if (c.tag === "bool_const") {
+                if (!c.value) return true;
+                continue;
+            }
+            if (c.tag === "bool_binop" && c.op === "and") {
+                for (const sub of c.args) work.push(sub);
+                continue;
+            }
+            if (c.tag === "bool_var" || (c.tag === "bool_not" && c.operand.tag === "bool_var")) {
+                if (addAtomToBranch(state, c, absSorts) === "unsat") return true;
+                continue;
+            }
+            if (c.tag === "cmp" || c.tag === "eq") {
+                if (!findFirstIte(c)) {
+                    if (addAtomToBranch(state, c, absSorts) === "unsat") return true;
+                    continue;
+                }
+                pending.push(c);
+                continue;
+            }
+            if (c.tag === "neq") {
+                if (!findFirstIte(c) && isNumericExpr(c.left) && isNumericExpr(c.right)) {
+                    const neqStatus = checkNumericNeq(state, c, absSorts);
+                    if (neqStatus === "unsat") return true;
+                    if (neqStatus === "tautology") continue;
+                    pending.push(c);
+                    continue;
+                }
+                if (!findFirstIte(c)) {
+                    if (addAtomToBranch(state, c, absSorts) === "unsat") return true;
+                    continue;
+                }
+                pending.push(c);
+                continue;
+            }
+            if (c.tag === "bool_binop" && c.op === "or") {
+                pending.push(c);
+                continue;
+            }
+            if (addAtomToBranch(state, c, absSorts) === "unsat") return true;
+        }
+
+        if (pending.length === 0) {
+            absLeaves++;
+            if (absLeaves > MAX_ABS_LEAVES) {
+                aborted = true;
+                return false;
+            }
+            const linIneqs: LinIneq[] = [...state.linBounds.values()].map(e => e.ineq);
+            const fm = runFourierMotzkin(linIneqs, absSorts);
+            if (fm.status === "unsat") return true;
+            if (state.hasNonLinear && checkIntervalUnsat(state.atoms, fm.singleVarIneqs)) {
+                return true;
+            }
+            aborted = true;
+            return false;
+        }
+
+        let pickIdx = -1;
+        let pickKind: "ite" | "or" | "neq" = "neq";
+        let bestOrSize = Infinity;
+        for (let i = 0; i < pending.length; i++) {
+            const p = pending[i]!;
+            if ((p.tag === "cmp" || p.tag === "eq" || p.tag === "neq") && findFirstIte(p)) {
+                pickIdx = i;
+                pickKind = "ite";
+                break;
+            }
+            if (p.tag === "bool_binop" && p.op === "or" && p.args.length < bestOrSize) {
+                bestOrSize = p.args.length;
+                pickIdx = i;
+                pickKind = "or";
+            } else if (pickIdx === -1) {
+                pickIdx = i;
+                pickKind = "neq";
+            }
+        }
+
+        const chosen = pending[pickIdx]!;
+        const rest = pending.slice(0, pickIdx).concat(pending.slice(pickIdx + 1));
+
+        if (pickKind === "ite") {
+            const ite = findFirstIte(chosen)!;
+            const thenAtom = replaceFirstIte(chosen, ite, ite.thenExpr);
+            const elseAtom = replaceFirstIte(chosen, ite, ite.elseExpr);
+            if (!proveAllUnsat([toNNF(ite.cond, false), toNNF(thenAtom, false), ...rest], cloneBranchState(state))) {
+                return false;
+            }
+            return proveAllUnsat([toNNF(ite.cond, true), toNNF(elseAtom, false), ...rest], state);
+        }
+
+        if (pickKind === "or") {
+            const orExpr = chosen as Extract<Expr, { tag: "bool_binop" }>;
+            for (let i = 0; i < orExpr.args.length; i++) {
+                const nextState = i === orExpr.args.length - 1 ? state : cloneBranchState(state);
+                if (!proveAllUnsat([orExpr.args[i]!, ...rest], nextState)) return false;
+            }
+            return true;
+        }
+
+        const neqExpr = chosen as Extract<Expr, { tag: "neq" }>;
+        const recheck = checkNumericNeq(state, neqExpr, absSorts);
+        if (recheck === "unsat") return true;
+        if (recheck === "tautology") return proveAllUnsat(rest, state);
+
+        if (!proveAllUnsat([{ tag: "cmp", op: "lt", left: neqExpr.left, right: neqExpr.right }, ...rest], cloneBranchState(state))) {
+            return false;
+        }
+        return proveAllUnsat([{ tag: "cmp", op: "gt", left: neqExpr.left, right: neqExpr.right }, ...rest], state);
+    };
+
+    return proveAllUnsat([...absBounds, ...abstracted], createEmptyBranchState()) && !aborted;
+}
+
+// =============================================================================
 // Sound Solver Implementation
 // =============================================================================
 
@@ -1378,10 +1933,11 @@ export class SoundBuiltinSolver implements SmtSolver {
         }
 
         // Collect sorts of all variables in original constraints
-        const sorts = new Map<string, Sort>();
+        const origSorts = new Map<string, Sort>();
         for (const c of this.constraints) {
-            for (const [k, s] of collectVariables(c)) sorts.set(k, s);
+            for (const [k, s] of collectVariables(c)) origSorts.set(k, s);
         }
+        const sorts = new Map<string, Sort>(origSorts);
 
         // Step 1: Flatten top-level `and`s and eliminate top-level defining equalities
         // (e.g. `result == body` for Int, Real, AND Bool) BEFORE `toNNF` expands Bool `eq`.
@@ -1437,8 +1993,17 @@ export class SoundBuiltinSolver implements SmtSolver {
             }
         }
 
+        // Step 1b: Linearize constant-divisor integer divisions (`expr / K`, truncated toward zero)
+        rawWorking = rewriteConstIntDiv(rawWorking, sorts);
+
         // Convert remaining constraints to NNF (desugaring implies, Bool eq/neq, Bool ITEs)
         const working = rawWorking.map(c => toNNF(c, false));
+
+        // Step 1c: Fast 100%-sound bounded-ITE range-abstraction UNSAT check (avoids DNF explosion
+        // on sums of independent multi-branch constant-leaf helper ITEs)
+        if (tryBoundedIteRangeUnsat(working, sorts)) {
+            return { status: "unsat" };
+        }
 
         // Step 2: Priority-staged DFS branch exploration with incremental pruning
         let leafCount = 0;
@@ -1509,7 +2074,7 @@ export class SoundBuiltinSolver implements SmtSolver {
                     hasUnknownBranch = true;
                     return null;
                 }
-                const leafRes = this.solveLeaf(state, sorts, substitutions);
+                const leafRes = this.solveLeaf(state, sorts, origSorts, substitutions);
                 if (leafRes.status === "sat" && leafRes.model) {
                     return { status: "sat", model: leafRes.model };
                 }
@@ -1593,7 +2158,7 @@ export class SoundBuiltinSolver implements SmtSolver {
         if (satHit) return satHit;
 
         if (hasUnknownBranch) {
-            const quick = this.tryConcreteSearch(sorts, substitutions, working);
+            const quick = this.tryConcreteSearch(origSorts, substitutions, working);
             return quick ?? { status: "unknown" };
         }
         return { status: "unsat" };
@@ -1602,6 +2167,7 @@ export class SoundBuiltinSolver implements SmtSolver {
     private solveLeaf(
         state: BranchState,
         sorts: Map<string, Sort>,
+        origSorts: Map<string, Sort>,
         substitutions: [string, Expr][],
     ): { status: "sat" | "unsat" | "unknown"; model?: Map<string, ExactVal> } {
         const { boolAssign, atoms } = state;
@@ -1633,12 +2199,12 @@ export class SoundBuiltinSolver implements SmtSolver {
             const [firstBool] = remainingBoolVars;
             const trueState = cloneBranchState(state);
             trueState.boolAssign.set(firstBool!, true);
-            const bTrue = this.solveLeaf(trueState, sorts, substitutions);
+            const bTrue = this.solveLeaf(trueState, sorts, origSorts, substitutions);
             if (bTrue.status === "sat") return bTrue;
 
             const falseState = cloneBranchState(state);
             falseState.boolAssign.set(firstBool!, false);
-            const bFalse = this.solveLeaf(falseState, sorts, substitutions);
+            const bFalse = this.solveLeaf(falseState, sorts, origSorts, substitutions);
             if (bFalse.status === "sat") return bFalse;
 
             if (bTrue.status === "unsat" && bFalse.status === "unsat") return { status: "unsat" };
@@ -1673,7 +2239,7 @@ export class SoundBuiltinSolver implements SmtSolver {
         }
 
         // Try targeted concrete witness search (fast SAT detection for failing non-linear contracts)
-        const concrete = this.tryConcreteSearch(sorts, substitutions, substAtoms, boolAssign);
+        const concrete = this.tryConcreteSearch(origSorts, substitutions, substAtoms, boolAssign);
         if (concrete) return concrete;
 
         // Uncertain → hand off safely to Z3!

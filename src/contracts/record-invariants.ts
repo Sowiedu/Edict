@@ -467,6 +467,7 @@ async function checkSingleInvariant(
     const invVars = new Map<string, any>();
     const invEnumTypes = new Map<string, EnumDef>();
     const invRecordTypes = new Map<string, RecordDef>();
+    const invRecordSmtPrefix = new Map<string, string>();
     const invArrayElemTypes = new Map<string, TypeExpr>();
     const invStringParams = new Set<string>();
     const invArrayParams = new Set<string>();
@@ -474,6 +475,17 @@ async function checkSingleInvariant(
     const fieldZ3Exprs = new Map<string, any>();
     const fieldStrLens = new Map<string, any>();
     const fieldArrLens = new Map<string, any>();
+
+    const accessKey = (expr: Expression): string | null => {
+        if (expr.kind !== "access") return null;
+        const parts: string[] = [expr.field];
+        let cur: Expression = expr.target;
+        while (cur.kind === "access") {
+            parts.unshift(cur.field);
+            cur = cur.target;
+        }
+        return cur.kind === "ident" ? `${cur.name}.${parts.join(".")}` : null;
+    };
 
     for (const fieldDef of site.recDef.fields) {
         const init = site.recExpr.fields.find(f => f.name === fieldDef.name)?.value ?? fieldDef.defaultValue;
@@ -493,6 +505,30 @@ async function checkSingleInvariant(
                 const lenVal = enclosingTctx.variables.get(`__str_len_${init.name}`);
                 invVars.set(`__str_len_${fieldDef.name}`, lenVal);
                 fieldStrLens.set(fieldDef.name, lenVal);
+            } else if (init.kind === "access") {
+                const key = accessKey(init);
+                if (key) {
+                    let lenVal = enclosingTctx.variables.get(`__str_len_${key}`);
+                    if (lenVal === undefined) {
+                        lenVal = translateExpr(
+                            enclosingTctx,
+                            {
+                                kind: "call",
+                                id: "synth-recinv-strlen",
+                                fn: { kind: "ident", id: "synth-recinv-strlen-fn", name: "string_length" },
+                                args: [init],
+                            },
+                            inv.id,
+                            site.enclosingName,
+                        );
+                        enclosingTctx.errors = [];
+                        syncNewParamConstraints();
+                    }
+                    if (lenVal !== null && lenVal !== undefined) {
+                        invVars.set(`__str_len_${fieldDef.name}`, lenVal);
+                        fieldStrLens.set(fieldDef.name, lenVal);
+                    }
+                }
             }
             continue;
         }
@@ -508,6 +544,30 @@ async function checkSingleInvariant(
                 const lenVal = enclosingTctx.variables.get(`__arr_len_${init.name}`);
                 invVars.set(`__arr_len_${fieldDef.name}`, lenVal);
                 fieldArrLens.set(fieldDef.name, lenVal);
+            } else if (init.kind === "access") {
+                const key = accessKey(init);
+                if (key) {
+                    let lenVal = enclosingTctx.variables.get(`__arr_len_${key}`);
+                    if (lenVal === undefined) {
+                        lenVal = translateExpr(
+                            enclosingTctx,
+                            {
+                                kind: "call",
+                                id: "synth-recinv-arrlen",
+                                fn: { kind: "ident", id: "synth-recinv-arrlen-fn", name: "array_length" },
+                                args: [init],
+                            },
+                            inv.id,
+                            site.enclosingName,
+                        );
+                        enclosingTctx.errors = [];
+                        syncNewParamConstraints();
+                    }
+                    if (lenVal !== null && lenVal !== undefined) {
+                        invVars.set(`__arr_len_${fieldDef.name}`, lenVal);
+                        fieldArrLens.set(fieldDef.name, lenVal);
+                    }
+                }
             }
             continue;
         }
@@ -525,7 +585,32 @@ async function checkSingleInvariant(
         } else {
             if (resolvedFieldType?.kind === "named") {
                 const nestedRec = findRecordDef(module, resolvedFieldType.name);
-                if (nestedRec) invRecordTypes.set(fieldDef.name, nestedRec);
+                if (nestedRec) {
+                    invRecordTypes.set(fieldDef.name, nestedRec);
+                    if (init.kind === "ident" && enclosingTctx.recordVarTypes?.get(init.name) === nestedRec) {
+                        const srcPrefix = enclosingTctx.recordVarSmtPrefix?.get(init.name) ?? init.name;
+                        invRecordSmtPrefix.set(fieldDef.name, srcPrefix);
+                        const srcDot = `${init.name}.`;
+                        const srcStr = `__str_len_${init.name}.`;
+                        const srcArr = `__arr_len_${init.name}.`;
+                        for (const [k, v] of enclosingTctx.variables) {
+                            if (k.startsWith(srcDot)) {
+                                invVars.set(`${fieldDef.name}.${k.slice(srcDot.length)}`, v);
+                            } else if (k.startsWith(srcStr)) {
+                                invVars.set(`__str_len_${fieldDef.name}.${k.slice(srcStr.length)}`, v);
+                            } else if (k.startsWith(srcArr)) {
+                                invVars.set(`__arr_len_${fieldDef.name}.${k.slice(srcArr.length)}`, v);
+                            }
+                        }
+                        if (enclosingTctx.enumVarTypes) {
+                            for (const [k, v] of enclosingTctx.enumVarTypes) {
+                                if (k.startsWith(srcDot)) {
+                                    invEnumTypes.set(`${fieldDef.name}.${k.slice(srcDot.length)}`, v);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             invUnsupportedParams.add(fieldDef.name);
         }
@@ -539,10 +624,15 @@ async function checkSingleInvariant(
         module,
         enumVarTypes: invEnumTypes,
         recordVarTypes: invRecordTypes,
+        recordVarSmtPrefix: invRecordSmtPrefix,
         arrayElementTypes: invArrayElemTypes,
         stringParams: invStringParams,
         arrayParams: invArrayParams,
         unsupportedParams: invUnsupportedParams,
+        paramConstraints: [],
+        builtinCounter: enclosingTctx.builtinCounter ?? 0,
+        letCounter: enclosingTctx.letCounter ?? 0,
+        condCounter: enclosingTctx.condCounter ?? 0,
         inContractPredicate: true,
     };
 
@@ -562,6 +652,16 @@ async function checkSingleInvariant(
             solver.add(fact);
         } catch {
             // Skip malformed non-boolean enclosing fact (sound: weakening facts)
+        }
+    }
+
+    if (invTctx.paramConstraints) {
+        for (const pc of invTctx.paramConstraints) {
+            try {
+                solver.add(pc);
+            } catch {
+                // Skip malformed non-boolean constraint (sound: weakening facts)
+            }
         }
     }
 
