@@ -28,7 +28,7 @@ describe("True Self-Hosting Bootstrap (Edict compiling Edict)", () => {
         compilerJson = readFileSync(COMPILER_PATH, "utf8");
         const checkRes = await check(JSON.parse(compilerJson));
         expect(checkRes.ok).toBe(true);
-        const compRes = compile(checkRes.module!, { typeInfo: checkRes.typeInfo });
+        const compRes = compile(checkRes.module!, { typeInfo: checkRes.typeInfo, backend: "typescript", maxMemoryPages: 1024 });
         expect(compRes.ok).toBe(true);
         if (!compRes.ok) throw new Error("Stage 0 compile failed");
         stage1 = compRes.wasm;
@@ -95,7 +95,7 @@ describe("True Self-Hosting Bootstrap (Edict compiling Edict)", () => {
             // Cross-check parity directly against Stage 0 TypeScript compiler
             const ck0 = await check(JSON.parse(src));
             expect(ck0.ok, c.file).toBe(true);
-            const c0 = compile(ck0.module!, { typeInfo: ck0.typeInfo });
+            const c0 = compile(ck0.module!, { typeInfo: ck0.typeInfo, backend: "typescript" });
             expect(c0.ok, c.file).toBe(true);
             if (c0.ok) {
                 const exec0 = await runDirect(c0.wasm, "main");

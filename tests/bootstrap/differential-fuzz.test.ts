@@ -54,7 +54,7 @@ describe("Differential Fuzzing — TypeScript vs Self-Hosted Compiler", () => {
         const compilerJson = readFileSync(COMPILER_PATH, "utf8");
         const ck = await check(JSON.parse(compilerJson));
         expect(ck.ok).toBe(true);
-        const comp = compile(ck.module!, { typeInfo: ck.typeInfo });
+        const comp = compile(ck.module!, { typeInfo: ck.typeInfo, backend: "typescript", maxMemoryPages: 1024 });
         expect(comp.ok).toBe(true);
         if (!comp.ok) throw new Error("Failed to compile self-hosted compiler");
         compilerMod = await WebAssembly.compile(comp.wasm);
@@ -83,7 +83,7 @@ describe("Differential Fuzzing — TypeScript vs Self-Hosted Compiler", () => {
     async function assertEquivalent(ast: unknown, label: string): Promise<void> {
         const ck = await check(ast);
         expect(ck.ok, `${label}: check failed`).toBe(true);
-        const tsComp = compile(ck.module!, { typeInfo: ck.typeInfo });
+        const tsComp = compile(ck.module!, { typeInfo: ck.typeInfo, backend: "typescript" });
         expect(tsComp.ok, `${label}: ts compile failed`).toBe(true);
         if (!tsComp.ok) return;
 

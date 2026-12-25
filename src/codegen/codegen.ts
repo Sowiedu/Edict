@@ -35,6 +35,7 @@ import {
 import { inferImportSignatures } from "./imports.js";
 import { compileIRExpr } from "./compile-ir-expr.js";
 import { findUniqueTcoParams } from "./ownership.js";
+import { compileWithSelfHosted } from "./self-hosted-compiler.js";
 import { lowerModule } from "../ir/lower.js";
 import { optimize } from "../ir/optimize.js";
 import type { IRFunction, IRModule as IRModuleType, IRExpr } from "../ir/types.js";
@@ -63,6 +64,22 @@ export type { FieldLayout, EnumVariantLayout, EnumLayout, RecordLayout };
  * @returns `{ ok: true, wasm }` on success, or `{ ok: false, errors }` on failure
  */
 export function compile(module: EdictModule, options?: CompileOptions): CompileResult {
+    // Default to the self-hosted Stage 2 WASM compiler unless TypeScript-specific
+    // options (emitWat, debugMode, custom maxMemoryPages) or backend: "typescript"
+    // are requested.
+    const envBackend = typeof process !== "undefined" ? process.env?.EDICT_COMPILER : undefined;
+    const useSelfHosted =
+        options?.backend !== "typescript"
+        && envBackend !== "typescript"
+        && !options?.emitWat
+        && !options?.debugMode
+        && options?.maxMemoryPages === undefined;
+
+    if (useSelfHosted) {
+        const sh = compileWithSelfHosted(module);
+        if (sh) return sh;
+    }
+
     const mod = new binaryen.Module();
     const strings = new StringTable();
     const errors: StructuredError[] = [];

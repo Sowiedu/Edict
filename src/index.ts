@@ -284,6 +284,11 @@ export {
 // Phase 5 — Code Generation: WASM compilation via pure-JS encoder
 // ---------------------------------------------------------------------------
 export { compile } from "./codegen/codegen.js";
+export {
+    compileWithSelfHosted,
+    checkAndCompileWithSelfHosted,
+    isSelfHostedCompilerAvailable,
+} from "./codegen/self-hosted-compiler.js";
 export type {
     CompileResult,
     CompileSuccess,

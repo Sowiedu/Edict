@@ -71,7 +71,8 @@
   },
   "scripts": {
     "prepare": "git config core.hooksPath .githooks",
-    "build": "npm run generate-schema && npm run sync-server-json && tsc && npm run build:browser && npm run build:quickjs",
+    "build": "npm run generate-schema && npm run sync-server-json && tsc && npm run build:compiler && npm run build:browser && npm run build:quickjs",
+    "build:compiler": "tsx scripts/build-compiler-wasm.ts",
     "build:browser": "tsx scripts/build-browser.ts",
     "sync-server-json": "tsx scripts/sync-server-json.ts",
     "test": "vitest run",

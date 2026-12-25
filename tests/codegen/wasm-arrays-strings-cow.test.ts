@@ -5,6 +5,8 @@
 import { describe, it, expect } from "vitest";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
+import { findUniqueTcoParams } from "../../src/codegen/ownership.js";
+import { lowerModule } from "../../src/ir/lower.js";
 import { runDirect } from "../../src/codegen/runner.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { createHostImports } from "../../src/builtins/registry.js";
@@ -48,11 +50,20 @@ function makeHelpers() {
 async function compileAndExec(ast: unknown) {
     const ck = await check(ast);
     expect(ck.ok, JSON.stringify(ck.errors)).toBe(true);
+    // Verify default (self-hosted Stage 2) backend
     const comp = compile(ck.module!, { typeInfo: ck.typeInfo });
     expect(comp.ok).toBe(true);
     if (!comp.ok) throw new Error("compile failed");
     const res = await runDirect(comp.wasm, "main");
     expect(res.exitCode, res.error).toBe(0);
+
+    // Verify Stage 0 TypeScript backend produces identical runtime results
+    const tsComp = compile(ck.module!, { typeInfo: ck.typeInfo, backend: "typescript" });
+    expect(tsComp.ok).toBe(true);
+    if (!tsComp.ok) throw new Error("ts compile failed");
+    const tsRes = await runDirect(tsComp.wasm, "main");
+    expect(tsRes.exitCode, tsRes.error).toBe(0);
+    expect(tsRes.returnValue).toBe(res.returnValue);
     return { wasm: comp.wasm, res };
 }
 
@@ -274,5 +285,138 @@ describe("WASM-Native Arrays & Strings with COW Linear Reuse", () => {
         const interp = wasmInstantiate(wasm, createHostImports(state, new NodeHostAdapter()));
         state.instance = interp.instance;
         expect((interp.instance.exports.main as () => number)()).toBe(11);
+    });
+
+    it("ownership analysis soundly approves linear match/block/tuple/record/interp uses and rejects aliased or captured params", async () => {
+        const h = makeHelpers();
+        // Safe function using match, block, let, tuple, array, string_interp without aliasing `acc`
+        const safeMod = {
+            kind: "module",
+            id: "own-mod",
+            name: "own_test",
+            imports: [],
+            definitions: [
+                {
+                    kind: "record",
+                    id: "own-rec",
+                    name: "Box",
+                    fields: [{ kind: "field", id: "own-rf", name: "v", type: I }],
+                },
+                {
+                    kind: "fn",
+                    id: "own-f1",
+                    name: "safeLoop",
+                    params: [
+                        { kind: "param", id: "own-p1", name: "n", type: I },
+                        { kind: "param", id: "own-p2", name: "acc", type: A },
+                    ],
+                    effects: ["pure"],
+                    returnType: A,
+                    contracts: [],
+                    body: [
+                        {
+                            kind: "let",
+                            id: "own-l1",
+                            name: "tmp",
+                            type: I,
+                            value: {
+                                kind: "block",
+                                id: "own-b1",
+                                body: [
+                                    { kind: "let", id: "own-l2", name: "bx", type: { kind: "named", name: "Box" }, value: { kind: "record_expr", id: "own-re1", name: "Box", fields: [{ kind: "field_init", name: "v", value: h.call("array_length", h.id("acc")) }] } },
+                                    { kind: "let", id: "own-l3", name: "tp", type: { kind: "tuple", elements: [I, S] }, value: { kind: "tuple_expr", id: "own-tp1", elements: [h.lit(1), { kind: "string_interp", id: "own-si1", parts: [h.lit("len="), h.id("n")] }] } },
+                                    { kind: "access", id: "own-ac1", target: h.id("bx"), field: "v" },
+                                ],
+                            },
+                        },
+                        {
+                            kind: "match",
+                            id: "own-m1",
+                            target: h.id("n"),
+                            arms: [
+                                { kind: "arm", id: "own-a1", pattern: { kind: "literal_pattern", value: 0 }, body: [h.id("acc")] },
+                                {
+                                    kind: "arm",
+                                    id: "own-a2",
+                                    pattern: { kind: "wildcard" },
+                                    body: [
+                                        h.call("safeLoop", h.bin("-", h.id("n"), h.lit(1)), h.call("array_push", h.id("acc"), h.id("tmp"))),
+                                    ],
+                                },
+                            ],
+                        },
+                    ],
+                },
+                // Unsafe function: aliases `acc` in a let binding and in a later arg after mutation slot
+                {
+                    kind: "fn",
+                    id: "own-f2",
+                    name: "unsafeAlias",
+                    params: [
+                        { kind: "param", id: "own-p3", name: "acc", type: A },
+                        { kind: "param", id: "own-p4", name: "n", type: I },
+                    ],
+                    effects: ["pure"],
+                    returnType: A,
+                    contracts: [],
+                    body: [
+                        h.iff(
+                            h.bin("<=", h.id("n"), h.lit(0)),
+                            [h.id("acc")],
+                            [
+                                h.call(
+                                    "unsafeAlias",
+                                    h.call("array_push", h.id("acc"), h.id("n")),
+                                    h.call("array_length", h.id("acc")),
+                                ),
+                            ],
+                        ),
+                    ],
+                },
+                // Unsafe function: captures `acc` in a lambda
+                {
+                    kind: "fn",
+                    id: "own-f3",
+                    name: "unsafeCapture",
+                    params: [
+                        { kind: "param", id: "own-p5", name: "n", type: I },
+                        { kind: "param", id: "own-p6", name: "acc", type: A },
+                    ],
+                    effects: ["pure"],
+                    returnType: A,
+                    contracts: [],
+                    body: [
+                        {
+                            kind: "let",
+                            id: "own-lcap",
+                            name: "f",
+                            type: { kind: "fn_type", params: [I], effects: ["pure"], returnType: I },
+                            value: {
+                                kind: "lambda",
+                                id: "own-lam1",
+                                params: [{ kind: "param", id: "own-lp1", name: "x", type: I }],
+                                body: [h.bin("+", h.id("x"), h.call("array_length", h.id("acc")))],
+                            },
+                        },
+                        h.iff(
+                            h.bin("<=", h.id("n"), h.lit(0)),
+                            [h.id("acc")],
+                            [h.call("unsafeCapture", h.bin("-", h.id("n"), h.lit(1)), h.call("array_push", h.id("acc"), h.id("n")))],
+                        ),
+                    ],
+                },
+            ],
+        };
+
+        const ck = await check(safeMod);
+        expect(ck.ok, JSON.stringify(ck.errors)).toBe(true);
+        const ir = lowerModule(ck.module!, ck.typeInfo!);
+        const safeFn = ir.functions.find(f => f.name === "safeLoop")!;
+        const aliasFn = ir.functions.find(f => f.name === "unsafeAlias")!;
+        const capFn = ir.functions.find(f => f.name === "unsafeCapture")!;
+
+        expect(findUniqueTcoParams(safeFn).has(1)).toBe(true);
+        expect(findUniqueTcoParams(aliasFn).has(0)).toBe(false);
+        expect(findUniqueTcoParams(capFn).has(1)).toBe(false);
     });
 });

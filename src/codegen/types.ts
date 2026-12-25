@@ -117,6 +117,8 @@ export interface CompileOptions {
     typeInfo?: TypedModuleInfo;
     /** Enable debug instrumentation — injects __trace_enter/__trace_exit calls for call stack tracking */
     debugMode?: boolean;
+    /** Compiler backend selection. Defaults to "self-hosted" (Stage 2 WASM) when available. */
+    backend?: "self-hosted" | "typescript";
 }
 
 /** Context for automatic self-tail-call optimization (TCO). */
