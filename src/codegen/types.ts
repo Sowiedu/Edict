@@ -7,6 +7,7 @@ import * as binaryen from "./wasm-encoder.js";
 import type { StructuredError } from "../errors/structured-errors.js";
 import type { StringTable } from "./string-table.js";
 import type { TypeExpr } from "../ast/types.js";
+import type { IRExpr } from "../ir/types.js";
 import type { TypedModuleInfo } from "../checker/check.js";
 import type { AbiManifest } from "./ts-bridge.js";
 
@@ -27,6 +28,10 @@ export function edictTypeToWasm(type: TypeExpr): binaryen.Type {
                 return binaryen.i32;
             case "String":
                 // Strings are (ptr, len) → we use i32 for the pointer.
+                return binaryen.i32;
+            case "Void":
+                return binaryen.none;
+            case "Bytes":
                 return binaryen.i32;
         }
     }
@@ -55,6 +60,20 @@ export function edictTypeToWasm(type: TypeExpr): binaryen.Type {
     }
     // Fallback for anything else
     return binaryen.i32;
+}
+
+/**
+ * Return true if an IR expression leaves no value on the WASM operand stack
+ * (e.g., `let` bindings, `Void`-typed expressions, or calls to `binaryen.none`
+ * functions/imports) and therefore must NOT be wrapped in `mod.drop(...)`.
+ */
+export function isVoidWasmExpr(expr: IRExpr, cc: CompilationContext): boolean {
+    if (expr.kind === "ir_let") return true;
+    if (edictTypeToWasm(expr.resolvedType) === binaryen.none) return true;
+    if (expr.kind === "ir_call" && expr.callKind !== "indirect" && expr.fn.kind === "ir_ident") {
+        return cc.fnSigs.get(expr.fn.name)?.returnType === binaryen.none;
+    }
+    return false;
 }
 
 // =============================================================================

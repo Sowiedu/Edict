@@ -315,10 +315,12 @@
         "name": {
           "enum": [
             "Bool",
+            "Bytes",
             "Float",
             "Int",
             "Int64",
-            "String"
+            "String",
+            "Void"
           ],
           "type": "string"
         }
@@ -675,6 +677,13 @@
           "type": "array",
           "items": {
             "$ref": "#/definitions/TypeExpr"
+          }
+        },
+        "paramNames": {
+          "description": "Optional parameter names matching `params` by index (e.g. for typed external host imports).",
+          "type": "array",
+          "items": {
+            "type": "string"
           }
         },
         "effects": {

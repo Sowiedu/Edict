@@ -25,6 +25,7 @@ import {
     type TcoContext,
     FunctionContext,
     edictTypeToWasm,
+    isVoidWasmExpr,
 } from "./types.js";
 import { allocClosurePair } from "./closures.js";
 import { compileIRExpr, irExprWasmType } from "./compile-ir-expr.js";
@@ -319,15 +320,18 @@ export function compileIRIf(
     const cond = compileIRExpr(expr.condition, cc, ctx);
 
     // Use pre-resolved result type from IR
-    const resultType = expr.then.length > 0
-        ? irExprWasmType(expr.then[expr.then.length - 1]!)
+    const lastThen = expr.then.length > 0 ? expr.then[expr.then.length - 1]! : undefined;
+    const resultType = lastThen
+        ? (isVoidWasmExpr(lastThen, cc) && lastThen.kind !== "ir_let"
+            ? binaryen.none
+            : irExprWasmType(lastThen))
         : binaryen.i32;
 
     const compileBranch = (branch: typeof expr.then, branchTco?: TcoContext): binaryen.ExpressionRef => {
         const compiled = branch.map((e, i) => {
             const isLast = i === branch.length - 1;
             const c = compileIRExpr(e, cc, ctx, isLast ? branchTco : undefined);
-            if (!isLast && e.kind !== "ir_let") {
+            if (!isLast && !isVoidWasmExpr(e, cc)) {
                 return mod.drop(c);
             }
             return c;
@@ -357,21 +361,24 @@ export function compileIRIf(
     const optSize = someVariant?.totalSize ?? 16;
     const optPtrIdx = ctx.addLocal(`__opt_${expr.sourceId}`, binaryen.i32);
 
-    const thenValueType = expr.then.length > 0
-        ? irExprWasmType(expr.then[expr.then.length - 1]!)
-        : binaryen.i32;
+    const thenValueType = resultType;
 
-    const storeValue = thenValueType === binaryen.f64
-        ? mod.f64.store(8, 0, mod.local.get(optPtrIdx, binaryen.i32), thenBody)
-        : thenValueType === binaryen.i64
-            ? i64Store(mod, 8, 0, mod.local.get(optPtrIdx, binaryen.i32), thenBody)
-            : mod.i32.store(8, 0, mod.local.get(optPtrIdx, binaryen.i32), thenBody);
-
-    const someBranch = mod.block(null, [
-        mod.local.set(optPtrIdx, mod.call("__alloc", [mod.i32.const(optSize)], binaryen.i32)),
-        mod.i32.store(0, 0, mod.local.get(optPtrIdx, binaryen.i32), mod.i32.const(1)),
-        storeValue,
-    ], binaryen.none);
+    const someBranch = thenValueType === binaryen.none
+        ? mod.block(null, [
+            thenBody,
+            mod.local.set(optPtrIdx, mod.call("__alloc", [mod.i32.const(optSize)], binaryen.i32)),
+            mod.i32.store(0, 0, mod.local.get(optPtrIdx, binaryen.i32), mod.i32.const(1)),
+            mod.i32.store(8, 0, mod.local.get(optPtrIdx, binaryen.i32), mod.i32.const(0)),
+        ], binaryen.none)
+        : mod.block(null, [
+            mod.local.set(optPtrIdx, mod.call("__alloc", [mod.i32.const(optSize)], binaryen.i32)),
+            mod.i32.store(0, 0, mod.local.get(optPtrIdx, binaryen.i32), mod.i32.const(1)),
+            thenValueType === binaryen.f64
+                ? mod.f64.store(8, 0, mod.local.get(optPtrIdx, binaryen.i32), thenBody)
+                : thenValueType === binaryen.i64
+                    ? i64Store(mod, 8, 0, mod.local.get(optPtrIdx, binaryen.i32), thenBody)
+                    : mod.i32.store(8, 0, mod.local.get(optPtrIdx, binaryen.i32), thenBody),
+        ], binaryen.none);
 
     const noneBranch = mod.block(null, [
         mod.local.set(optPtrIdx, mod.call("__alloc", [mod.i32.const(optSize)], binaryen.i32)),
@@ -422,7 +429,7 @@ export function compileIRBlock(
     const bodyExprs = expr.body.map((e, i) => {
         const isLast = i === expr.body.length - 1;
         const c = compileIRExpr(e, cc, ctx, isLast ? tco : undefined);
-        if (!isLast && e.kind !== "ir_let") {
+        if (!isLast && !isVoidWasmExpr(e, cc)) {
             return mod.drop(c);
         }
         return c;
@@ -445,7 +452,9 @@ export function compileIRBlock(
     }
 
     const lastBodyExpr = expr.body[expr.body.length - 1]!;
-    let blockType = irExprWasmType(lastBodyExpr);
+    let blockType = lastBodyExpr.kind !== "ir_let" && isVoidWasmExpr(lastBodyExpr, cc)
+        ? binaryen.none
+        : irExprWasmType(lastBodyExpr);
 
     // Fixup: if the last expression is `let`, its codegen is void (local.set),
     // but the block may need to produce its value. Append local.get read-back.

@@ -277,6 +277,11 @@ function checkConst(
     typeInfo: TypedModuleInfo,
 ): void {
     let valType = inferExpr(def.value, env, errors, typeInfo);
+    if (isVoid(valType, env)) {
+        const expected = !isVoid(def.type, env) ? def.type : UNKNOWN_TYPE;
+        errors.push(typeMismatch(def.id, expected, valType));
+        return;
+    }
     valType = coerceExpectedFloat(def.value, valType, def.type, env, typeInfo);
     checkExpectedType(valType, def.type, def.id, env, errors);
 }
@@ -576,6 +581,24 @@ function inferBinop(
 
     // Comparison operators: ==, !=, <, >, <=, >= → Bool (no provenance propagation)
     if (op === "==" || op === "!=" || op === "<" || op === ">" || op === "<=" || op === ">=") {
+        if (isVoid(leftType, env)) {
+            errors.push(typeMismatch(expr.id, UNKNOWN_TYPE, leftType));
+            return BOOL_TYPE;
+        }
+        if (isVoid(rightType, env)) {
+            errors.push(typeMismatch(expr.id, UNKNOWN_TYPE, rightType));
+            return BOOL_TYPE;
+        }
+        if (op !== "==" && op !== "!=") {
+            if (isBytes(leftType, env)) {
+                errors.push(typeMismatch(expr.id, UNKNOWN_TYPE, leftType));
+                return BOOL_TYPE;
+            }
+            if (isBytes(rightType, env)) {
+                errors.push(typeMismatch(expr.id, UNKNOWN_TYPE, rightType));
+                return BOOL_TYPE;
+            }
+        }
         if (!typesEqual(leftType, rightType, env)) {
             emitNumericMismatch(expr.id, leftType, rightType, errors);
         }
@@ -848,6 +871,12 @@ function inferLet(
     typeInfo: TypedModuleInfo,
 ): TypeExpr {
     let valType = inferExpr(expr.value, env, errors, typeInfo);
+
+    if (isVoid(valType, env)) {
+        const expected = expr.type && !isVoid(expr.type, env) ? expr.type : UNKNOWN_TYPE;
+        errors.push(typeMismatch(expr.id, expected, valType));
+        return expr.type ?? UNKNOWN_TYPE;
+    }
 
     if (expr.type) {
         valType = coerceExpectedFloat(expr.value, valType, expr.type, env, typeInfo);
@@ -1595,6 +1624,16 @@ function isBool(type: TypeExpr): boolean {
 
 function isString(type: TypeExpr): boolean {
     return type.kind === "basic" && type.name === "String";
+}
+
+function isVoid(type: TypeExpr, env: TypeEnv): boolean {
+    const resolved = resolveType(type, env);
+    return resolved.kind === "basic" && resolved.name === "Void";
+}
+
+function isBytes(type: TypeExpr, env: TypeEnv): boolean {
+    const resolved = resolveType(type, env);
+    return resolved.kind === "basic" && resolved.name === "Bytes";
 }
 
 function isNumeric(type: TypeExpr, env: TypeEnv): boolean {
