@@ -8,6 +8,8 @@ import {
     generateMathAbs,
     generateMathMin,
     generateMathMax,
+    generateMathPow,
+    generateMathSqrt,
     generateMathFloor,
     generateMathCeil,
     generateMathRound,
@@ -32,12 +34,12 @@ export const MATH_BUILTINS: BuiltinDef[] = [
     {
         name: "pow",
         type: { kind: "fn_type", params: [INT_TYPE, INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
-        impl: { kind: "host", factory: () => (base: number, exp: number): number => (Math.pow(base, exp) | 0) },
+        impl: { kind: "wasm", generator: generateMathPow },
     },
     {
         name: "sqrt",
         type: { kind: "fn_type", params: [FLOAT_TYPE], effects: ["pure"], returnType: FLOAT_TYPE },
-        impl: { kind: "host", factory: () => (x: number): number => Math.sqrt(x) },
+        impl: { kind: "wasm", generator: generateMathSqrt },
     },
     {
         name: "floor",

@@ -10,6 +10,7 @@ import {
     generateStringLength,
     generateSubstring,
     generateStringCharCodeAt,
+    generateStringFromCharCode,
     generateStringTrim,
     generateToUpperCase,
     generateToLowerCase,
@@ -19,6 +20,7 @@ import {
     generateStringIndexOf,
     generateStringContainsCi,
     generateStringGlobMatch,
+    generateStringCompareLocale,
 } from "../../codegen/wasm-runtime-builtins.js";
 
 export const STRING_BUILTINS: BuiltinDef[] = [
@@ -101,11 +103,11 @@ export const STRING_BUILTINS: BuiltinDef[] = [
     {
         name: "string_fromCharCode",
         type: { kind: "fn_type", params: [INT_TYPE], effects: ["pure"], returnType: STRING_TYPE },
-        impl: {
-            kind: "host",
-            factory: (ctx: HostContext) => (code: number): number => {
-                return writeStringResult(ctx.state, String.fromCharCode(code), ctx.encoder);
-            },
-        },
+        impl: { kind: "wasm", generator: generateStringFromCharCode },
+    },
+    {
+        name: "string_compare_locale",
+        type: { kind: "fn_type", params: [STRING_TYPE, STRING_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: { kind: "wasm", generator: generateStringCompareLocale },
     },
 ];
