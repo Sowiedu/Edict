@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.32.0](https://github.com/Sowiedu/Edict/compare/v1.31.0...v1.32.0) (2026-12-25)
+
+
+### Features
+
+* **codegen,checker:** typed host effect adapters in TS bridge and Stage 2 match constructor soundness ([2f012b3](https://github.com/Sowiedu/Edict/commit/2f012b33ab0c3e6d1faaca11444a57ddbdcb6666))
+* **codegen:** add pure-WASM hmac_hex_key and optional ISO-8601 seconds (p6-2, p6-3) ([49630de](https://github.com/Sowiedu/Edict/commit/49630dedc75185c50d9ebda700500dae4802952e))
+* **codegen:** zero-import pure-WASM PikeVM regex builtins and regexCaptures ([1ea2f1b](https://github.com/Sowiedu/Edict/commit/1ea2f1b502774885e0a42796329ab82fdc05cb28))
+* **stage2,resolver:** wire Round 6 pure-WASM regex/crypto builtins into Stage 2 and resolve local import types ([df9f83a](https://github.com/Sowiedu/Edict/commit/df9f83a23b8c16bbf11e909ddaab7ec261bdb95f))
+
+
+### Bug Fixes
+
+* **checker,contracts:** enforce match constructor soundness, model array/record/helper contracts, and decompose termination guards ([718ceb7](https://github.com/Sowiedu/Edict/commit/718ceb70b45f63d3fbbdeccc1e1aee20e66a5f11))
+
 ## [1.31.0](https://github.com/Sowiedu/Edict/compare/v1.30.0...v1.31.0) (2026-12-25)
 
 
