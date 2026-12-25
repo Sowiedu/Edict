@@ -184,23 +184,23 @@ export const KIND_SYNONYMS: Record<string, string> = {
  * For `fields`, the child kind depends on the parent node's kind —
  * see FIELD_PARENT_KIND_MAP below.
  */
-const FIELD_TO_KIND: Record<string, string> = {
+const FIELD_TO_KIND: Record<string, string> = Object.assign(Object.create(null), {
     variants: "variant",
     params: "param",
     arms: "arm",
-};
+});
 
 /**
  * For the `fields` array, the child kind depends on the parent node's kind.
  * Record/variant-owned fields are `"field"` (with id).
  * Expression-owned fields are `"field_init"` (no id).
  */
-const FIELD_PARENT_KIND_MAP: Record<string, string> = {
+const FIELD_PARENT_KIND_MAP: Record<string, string> = Object.assign(Object.create(null), {
     record: "field",
     variant: "field",
     record_expr: "field_init",
     enum_constructor: "field_init",
-};
+});
 
 /** Kinds that require an `id` field per the schema. */
 const NEEDS_ID_KINDS = new Set([
@@ -229,10 +229,10 @@ const NEEDS_ID_KINDS = new Set([
  *   error is more actionable than "missing_field")
  * - fn.contracts: no contracts is the common case
  */
-const DEFAULT_ARRAYS: Record<string, string[]> = {
+const DEFAULT_ARRAYS: Record<string, string[]> = Object.assign(Object.create(null), {
     variant: ["fields"],
     fn: ["effects", "contracts"],
-};
+});
 
 /**
  * Additional default empty arrays auto-injected only on compact-format nodes
@@ -240,14 +240,14 @@ const DEFAULT_ARRAYS: Record<string, string[]> = {
  * {@link DEFAULT_ARRAYS} so full-format structural validation still rejects
  * accidentally omitted required fields like `module.imports`.
  */
-const COMPACT_DEFAULT_ARRAYS: Record<string, string[]> = {
+const COMPACT_DEFAULT_ARRAYS: Record<string, string[]> = Object.assign(Object.create(null), {
     module: ["imports"],
     fragment: ["imports"],
     fn: ["params"],
     call: ["args"],
     lambda: ["params"],
     enum_constructor: ["fields"],
-};
+});
 
 /**
  * Default scalar values for node kinds where omitting a field has an obvious
@@ -258,10 +258,24 @@ const COMPACT_DEFAULT_ARRAYS: Record<string, string[]> = {
  * - arm.pattern: defaults to `{ kind: "wildcard" }` — a bare arm with only a
  *   body acts as a catch-all.
  */
-const DEFAULT_VALUES: Record<string, Record<string, unknown>> = {
+const DEFAULT_VALUES: Record<string, Record<string, unknown>> = Object.assign(Object.create(null), {
     fn: { returnType: { kind: "basic", name: "Int" } },
     arm: { pattern: { kind: "wildcard" } },
-};
+});
+
+/** Safely assign an own data property, even for keys like `"__proto__"`. */
+function setOwnProp(obj: Record<string, unknown>, key: string, value: unknown): void {
+    if (key === "__proto__") {
+        Object.defineProperty(obj, key, {
+            value,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+        });
+    } else {
+        obj[key] = value;
+    }
+}
 
 // =============================================================================
 // Auto-ID Assignment — deterministic, collision-free IDs for omitted node IDs
@@ -374,7 +388,7 @@ function assignMissingIdsInternal(
                 continue;
             }
             const nextVal = visit(val, depth + 1);
-            result[key] = nextVal;
+            setOwnProp(result, key, nextVal);
             if (nextVal !== val) changed = true;
         }
 
@@ -478,7 +492,7 @@ export function expandCompact(ast: unknown, reservedIds?: ReadonlySet<string>): 
                 expandedValue = val;
             }
 
-            expanded[fullKey] = expandedValue;
+            setOwnProp(expanded, fullKey, expandedValue);
         }
 
         // --- Step 2: Apply kind synonyms ---
@@ -492,9 +506,13 @@ export function expandCompact(ast: unknown, reservedIds?: ReadonlySet<string>): 
             let inferredKind: string | undefined;
 
             if (parentFieldName === "fields" && parentKind) {
-                inferredKind = FIELD_PARENT_KIND_MAP[parentKind];
+                inferredKind = Object.hasOwn(FIELD_PARENT_KIND_MAP, parentKind)
+                    ? FIELD_PARENT_KIND_MAP[parentKind]
+                    : undefined;
             } else {
-                inferredKind = FIELD_TO_KIND[parentFieldName];
+                inferredKind = Object.hasOwn(FIELD_TO_KIND, parentFieldName)
+                    ? FIELD_TO_KIND[parentFieldName]
+                    : undefined;
             }
 
             // Only inject if the object looks like a real node
@@ -516,14 +534,14 @@ export function expandCompact(ast: unknown, reservedIds?: ReadonlySet<string>): 
         // --- Step 5: Auto-inject default empty arrays ---
         if (kind && Object.hasOwn(DEFAULT_ARRAYS, kind)) {
             for (const field of DEFAULT_ARRAYS[kind]!) {
-                if (!(field in expanded)) {
+                if (!Object.hasOwn(expanded, field)) {
                     expanded[field] = [];
                 }
             }
         }
         if (hasCompactKind && kind && Object.hasOwn(COMPACT_DEFAULT_ARRAYS, kind)) {
             for (const field of COMPACT_DEFAULT_ARRAYS[kind]!) {
-                if (!(field in expanded)) {
+                if (!Object.hasOwn(expanded, field)) {
                     expanded[field] = [];
                 }
             }
@@ -532,7 +550,7 @@ export function expandCompact(ast: unknown, reservedIds?: ReadonlySet<string>): 
         // --- Step 5b: Auto-inject default scalar values ---
         if (kind && Object.hasOwn(DEFAULT_VALUES, kind)) {
             for (const [field, defaultVal] of Object.entries(DEFAULT_VALUES[kind]!)) {
-                if (!(field in expanded)) {
+                if (!Object.hasOwn(expanded, field)) {
                     expanded[field] = defaultVal;
                 }
             }
@@ -543,7 +561,7 @@ export function expandCompact(ast: unknown, reservedIds?: ReadonlySet<string>): 
 
         for (const [key, val] of Object.entries(expanded)) {
             if (key === "kind" || key === "id") continue; // already handled
-            expanded[key] = expand(val, key, currentKind);
+            setOwnProp(expanded, key, expand(val, key, currentKind));
         }
 
         return expanded;
@@ -558,26 +576,28 @@ export function expandCompact(ast: unknown, reservedIds?: ReadonlySet<string>): 
 // =============================================================================
 
 /** Inverse of {@link KIND_MAP}: canonical kind → compact kind abbreviation. */
-const REVERSE_KIND_MAP: Record<string, string> = {};
+const REVERSE_KIND_MAP: Record<string, string> = Object.create(null);
 for (const [shortKind, fullKind] of Object.entries(KIND_MAP)) {
-    if (!(fullKind in REVERSE_KIND_MAP)) {
+    if (!Object.hasOwn(REVERSE_KIND_MAP, fullKind)) {
         REVERSE_KIND_MAP[fullKind] = shortKind;
     }
 }
 
 /** Inverse of {@link KEY_MAP}: canonical field name → compact key abbreviation. */
-const REVERSE_KEY_MAP: Record<string, string> = {};
+const REVERSE_KEY_MAP: Record<string, string> = Object.create(null);
 for (const [shortKey, fullKey] of Object.entries(KEY_MAP)) {
-    if (!(fullKey in REVERSE_KEY_MAP)) {
+    if (!Object.hasOwn(REVERSE_KEY_MAP, fullKey)) {
         REVERSE_KEY_MAP[fullKey] = shortKey;
     }
 }
 
 /** Empty array fields that {@link expandCompact} restores on compact nodes. */
-const OMITTABLE_EMPTY_ARRAYS: Record<string, ReadonlySet<string>> = {};
+const OMITTABLE_EMPTY_ARRAYS: Record<string, ReadonlySet<string>> = Object.create(null);
 for (const source of [DEFAULT_ARRAYS, COMPACT_DEFAULT_ARRAYS]) {
     for (const [kind, fields] of Object.entries(source)) {
-        const set = (OMITTABLE_EMPTY_ARRAYS[kind] as Set<string> | undefined) ?? new Set<string>();
+        const set = (Object.hasOwn(OMITTABLE_EMPTY_ARRAYS, kind)
+            ? OMITTABLE_EMPTY_ARRAYS[kind] as Set<string>
+            : undefined) ?? new Set<string>();
         for (const f of fields) set.add(f);
         OMITTABLE_EMPTY_ARRAYS[kind] = set;
     }
@@ -632,7 +652,9 @@ export function compactAst(ast: unknown, options?: CompactAstOptions): unknown {
             const compactKind = Object.hasOwn(REVERSE_KIND_MAP, fullKind)
                 ? REVERSE_KIND_MAP[fullKind]!
                 : fullKind;
-            const omittable = OMITTABLE_EMPTY_ARRAYS[fullKind];
+            const omittable = Object.hasOwn(OMITTABLE_EMPTY_ARRAYS, fullKind)
+                ? OMITTABLE_EMPTY_ARRAYS[fullKind]
+                : undefined;
             const isArrayType = fullKind === "array" && "element" in obj && !("elements" in obj);
             const canStripId = stripIds
                 && NEEDS_ID_KINDS.has(fullKind)
@@ -648,7 +670,7 @@ export function compactAst(ast: unknown, options?: CompactAstOptions): unknown {
                 const compactKey = Object.hasOwn(REVERSE_KEY_MAP, key)
                     ? REVERSE_KEY_MAP[key]!
                     : key;
-                out[compactKey] = visit(val, depth + 1);
+                setOwnProp(out, compactKey, visit(val, depth + 1));
             }
             return out;
         }
@@ -659,7 +681,9 @@ export function compactAst(ast: unknown, options?: CompactAstOptions): unknown {
             const compactKind = Object.hasOwn(REVERSE_KIND_MAP, fullKind)
                 ? REVERSE_KIND_MAP[fullKind]!
                 : obj.k;
-            const omittable = OMITTABLE_EMPTY_ARRAYS[fullKind];
+            const omittable = Object.hasOwn(OMITTABLE_EMPTY_ARRAYS, fullKind)
+                ? OMITTABLE_EMPTY_ARRAYS[fullKind]
+                : undefined;
             const isArrayType = fullKind === "array" && "element" in obj && !("es" in obj) && !("elements" in obj);
             const canStripId = stripIds
                 && NEEDS_ID_KINDS.has(fullKind)
@@ -676,7 +700,7 @@ export function compactAst(ast: unknown, options?: CompactAstOptions): unknown {
                 const compactKey = Object.hasOwn(REVERSE_KEY_MAP, fullKey)
                     ? REVERSE_KEY_MAP[fullKey]!
                     : key;
-                out[compactKey] = visit(val, depth + 1);
+                setOwnProp(out, compactKey, visit(val, depth + 1));
             }
             return out;
         }
@@ -685,7 +709,7 @@ export function compactAst(ast: unknown, options?: CompactAstOptions): unknown {
         const out: Record<string, unknown> = {};
         for (const [key, val] of Object.entries(obj)) {
             if (val === undefined) continue;
-            out[key] = visit(val, depth + 1);
+            setOwnProp(out, key, visit(val, depth + 1));
         }
         return out;
     }
