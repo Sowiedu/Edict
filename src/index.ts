@@ -408,8 +408,8 @@ export type { ComposeResult } from "./compose/compose.js";
 // ---------------------------------------------------------------------------
 // Multi-Module Compilation: cross-module resolution and linking
 // ---------------------------------------------------------------------------
-export { checkMultiModule } from "./multi-module.js";
-export type { MultiModuleCheckResult } from "./multi-module.js";
+export { checkMultiModule, compileMultiModule } from "./multi-module.js";
+export type { MultiModuleCheckResult, MultiModuleCompileResult } from "./multi-module.js";
 
 // ---------------------------------------------------------------------------
 // Incremental Checking: re-verify only changed definitions

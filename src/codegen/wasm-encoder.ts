@@ -132,6 +132,21 @@ function encodeString(s: string): number[] {
     return [...encodeU32(encoded.length), ...Array.from(encoded)];
 }
 
+/**
+ * Append bytes without spreading onto the JS call stack (avoids RangeError:
+ * Maximum call stack size exceeded on large WASM code/data sections >100KB).
+ */
+function appendBytes(dst: number[], src: ArrayLike<number>): void {
+    for (let i = 0; i < src.length; i++) {
+        dst.push(src[i]!);
+    }
+}
+
+function appendSection(out: number[], sectionId: number, sec: number[]): void {
+    out.push(sectionId, ...encodeU32(sec.length));
+    appendBytes(out, sec);
+}
+
 // =============================================================================
 // WASM Opcodes
 // =============================================================================
@@ -763,7 +778,7 @@ export class Module {
                 sec.push(...encodeU32(sig.results.length));
                 for (const r of sig.results) sec.push(r);
             }
-            out.push(1, ...encodeU32(sec.length), ...sec);
+            appendSection(out, 1, sec);
         }
 
         // ─── Section 2: Import ───────────────────────────────────────
@@ -785,7 +800,7 @@ export class Module {
                 sec.push(0x00); // limits: no max
                 sec.push(...encodeU32(0)); // initial = 0
             }
-            out.push(2, ...encodeU32(sec.length), ...sec);
+            appendSection(out, 2, sec);
         }
 
         // ─── Section 3: Function ─────────────────────────────────────
@@ -795,7 +810,7 @@ export class Module {
             for (const typeIdx of funcTypeIndices) {
                 sec.push(...encodeU32(typeIdx));
             }
-            out.push(3, ...encodeU32(sec.length), ...sec);
+            appendSection(out, 3, sec);
         }
 
         // ─── Section 4: Table ────────────────────────────────────────
@@ -806,7 +821,7 @@ export class Module {
             sec.push(0x01); // limits: has max
             sec.push(...encodeU32(this.table.initial));
             sec.push(...encodeU32(this.table.max));
-            out.push(4, ...encodeU32(sec.length), ...sec);
+            appendSection(out, 4, sec);
         }
 
         // ─── Section 5: Memory ───────────────────────────────────────
@@ -816,7 +831,7 @@ export class Module {
             sec.push(0x01); // limits: has max
             sec.push(...encodeU32(this.memory.initial));
             sec.push(...encodeU32(this.memory.max));
-            out.push(5, ...encodeU32(sec.length), ...sec);
+            appendSection(out, 5, sec);
         }
 
         // ─── Section 6: Global ───────────────────────────────────────
@@ -829,7 +844,7 @@ export class Module {
                 this.emitConstExpr(sec, g.init);
                 sec.push(OP.END);
             }
-            out.push(6, ...encodeU32(sec.length), ...sec);
+            appendSection(out, 6, sec);
         }
 
         // ─── Section 7: Export ───────────────────────────────────────
@@ -847,7 +862,7 @@ export class Module {
                     sec.push(...encodeU32(0));
                 }
             }
-            out.push(7, ...encodeU32(sec.length), ...sec);
+            appendSection(out, 7, sec);
         }
 
         // ─── Section 9: Element ──────────────────────────────────────
@@ -864,7 +879,7 @@ export class Module {
                     sec.push(...encodeU32(idx ?? 0));
                 }
             }
-            out.push(9, ...encodeU32(sec.length), ...sec);
+            appendSection(out, 9, sec);
         }
 
         // ─── Section 10: Code ────────────────────────────────────────
@@ -891,9 +906,10 @@ export class Module {
                 // Emit function body expression
                 this.emitExpr(body, fn.body, funcIndex, globalIndex, callIndirectTypeIndex);
                 body.push(OP.END);
-                sec.push(...encodeU32(body.length), ...body);
+                sec.push(...encodeU32(body.length));
+                appendBytes(sec, body);
             }
-            out.push(10, ...encodeU32(sec.length), ...sec);
+            appendSection(out, 10, sec);
         }
 
         // ─── Section 11: Data ────────────────────────────────────────
@@ -907,9 +923,9 @@ export class Module {
                 const offsetVal = offsetNode?.iVal ?? 0;
                 sec.push(OP.I32_CONST, ...encodeI32(offsetVal), OP.END);
                 sec.push(...encodeU32(seg.data.length));
-                sec.push(...Array.from(seg.data));
+                appendBytes(sec, seg.data);
             }
-            out.push(11, ...encodeU32(sec.length), ...sec);
+            appendSection(out, 11, sec);
         }
 
         return new Uint8Array(out);

@@ -172,65 +172,121 @@ describe("map_delete & map_values builtins", () => {
         expect(res.returnValue).toBe(2);
     });
 
-    it("handles deep branching and REROOT_FORK_LIMIT (>64 diffs) across interleaved sets and deletes", async () => {
-        // Direct host test to exercise >64 diff chains + ping-pong rerooting + invalid handles
-        const mod = new Module();
-        mod.setMemory(1, 8, "memory", []);
-        mod.addGlobal("__heap_ptr", i32, true, mod.i32.const(64));
-        mod.addFunction("__get_heap_ptr", 0x40, i32, [], mod.global.get("__heap_ptr", i32));
-        mod.addFunctionExport("__get_heap_ptr", "__get_heap_ptr");
-        mod.addFunction("__set_heap_ptr", createType([i32]), 0x40, [], mod.global.set("__heap_ptr", mod.local.get(0, i32)));
-        mod.addFunctionExport("__set_heap_ptr", "__set_heap_ptr");
-
-        const state: RuntimeState = { outputParts: [], instance: null };
-        const host = createHostImports(state).host as Record<string, (...args: number[]) => number>;
-        const { instance } = await WebAssembly.instantiate(mod.emitBinary());
-        state.instance = instance;
-        const enc = new TextEncoder();
-        const mkStr = (s: string) => writeStringResult(state, s, enc);
-        const rdArr = (ptr: number): number[] => {
-            const dv = new DataView((instance.exports.memory as WebAssembly.Memory).buffer);
-            const len = dv.getInt32(ptr, true);
-            const out: number[] = [];
-            for (let i = 0; i < len; i++) out.push(dv.getInt32(ptr + 4 + i * 4, true));
-            return out;
+    it("handles deep branching (>64 updates and deletes) purely in zero-import WASM without mutating prior map handles", async () => {
+        // Test deep persistent branching (80 inserts, 70 deletes, ping-pong reads of earlier snapshot
+        // handles, plus invalid/0 handles) through the WASM-native persistent Map implementation.
+        const mod = {
+            kind: "module",
+            id: "mod-map-deep",
+            name: "map_deep",
+            imports: [],
+            definitions: [
+                {
+                    kind: "fn",
+                    id: "fn-insert",
+                    name: "insert_n",
+                    params: [
+                        { kind: "param", id: "p-m", name: "m", type: T_INT },
+                        { kind: "param", id: "p-i", name: "i", type: T_INT },
+                        { kind: "param", id: "p-n", name: "n", type: T_INT },
+                    ],
+                    effects: ["pure"],
+                    returnType: T_INT,
+                    contracts: [],
+                    body: [
+                        {
+                            kind: "if",
+                            id: "if-ins",
+                            condition: binop(">=", ident("i"), ident("n")),
+                            then: [ident("m")],
+                            else: [
+                                call("insert_n", [
+                                    call("map_set", [
+                                        ident("m"),
+                                        call("string_concat", [lit("k"), call("intToString", [ident("i")])]),
+                                        binop("*", ident("i"), lit(10)),
+                                    ]),
+                                    binop("+", ident("i"), lit(1)),
+                                    ident("n"),
+                                ]),
+                            ],
+                        },
+                    ],
+                },
+                {
+                    kind: "fn",
+                    id: "fn-delete",
+                    name: "delete_n",
+                    params: [
+                        { kind: "param", id: "p-dm", name: "m", type: T_INT },
+                        { kind: "param", id: "p-di", name: "i", type: T_INT },
+                        { kind: "param", id: "p-dn", name: "n", type: T_INT },
+                    ],
+                    effects: ["pure"],
+                    returnType: T_INT,
+                    contracts: [],
+                    body: [
+                        {
+                            kind: "if",
+                            id: "if-del",
+                            condition: binop(">=", ident("i"), ident("n")),
+                            then: [ident("m")],
+                            else: [
+                                call("delete_n", [
+                                    call("map_delete", [
+                                        ident("m"),
+                                        call("string_concat", [lit("k"), call("intToString", [ident("i")])]),
+                                    ]),
+                                    binop("+", ident("i"), lit(1)),
+                                    ident("n"),
+                                ]),
+                            ],
+                        },
+                    ],
+                },
+                {
+                    kind: "fn",
+                    id: "fn-main",
+                    name: "main",
+                    params: [],
+                    effects: ["io"],
+                    returnType: T_INT,
+                    contracts: [],
+                    body: [
+                        letBind("empty", call("map_new", []), T_INT),
+                        letBind("delEmpty", call("map_delete", [ident("empty"), lit("x")]), T_INT),
+                        letBind("m40", call("insert_n", [ident("empty"), lit(0), lit(40)]), T_INT),
+                        letBind("m80", call("insert_n", [ident("m40"), lit(40), lit(80)]), T_INT),
+                        letBind("pruned", call("delete_n", [ident("m80"), lit(0), lit(70)]), T_INT),
+                        letBind("vals", call("map_values", [ident("pruned")]), T_ARR_INT),
+                        call("print", [call("intToString", [call("map_size", [ident("delEmpty")])])]),
+                        call("print", [lit(",")]),
+                        call("print", [call("intToString", [call("map_size", [ident("m40")])])]),
+                        call("print", [lit(",")]),
+                        call("print", [call("intToString", [call("map_get", [ident("m40"), lit("k39"), lit(-1)])])]),
+                        call("print", [lit(",")]),
+                        call("print", [call("intToString", [call("map_get", [ident("m40"), lit("k40"), lit(-1)])])]),
+                        call("print", [lit(",")]),
+                        call("print", [call("intToString", [call("map_size", [ident("pruned")])])]),
+                        call("print", [lit(",")]),
+                        call("print", [call("intToString", [call("map_get", [ident("pruned"), lit("k0"), lit(-1)])])]),
+                        call("print", [lit(",")]),
+                        call("print", [call("intToString", [call("map_get", [ident("pruned"), lit("k75"), lit(-1)])])]),
+                        call("print", [lit(",")]),
+                        call("print", [call("intToString", [call("array_length", [ident("vals")])])]),
+                        lit(0),
+                    ],
+                },
+            ],
         };
-
-        // Invalid & empty handles
-        const delInvalid = host.map_delete!(-1, mkStr("x"));
-        expect(host.map_size!(delInvalid)).toBe(0);
-        expect(rdArr(host.map_values!(-1))).toEqual([]);
-        const empty = host.map_new!();
-        expect(host.map_delete!(empty, mkStr("x"))).toBe(empty);
-        expect(rdArr(host.map_values!(empty))).toEqual([]);
-
-        // Build 80-step chain of sets, then branch deletes to exceed REROOT_FORK_LIMIT (64)
-        const handles: number[] = [empty];
-        let cur = empty;
-        for (let i = 0; i < 80; i++) {
-            cur = host.map_set!(cur, mkStr(`k${i}`), i * 10);
-            handles.push(cur);
-        }
-        // Delete 70 keys from the tip
-        let pruned = cur;
-        for (let i = 0; i < 70; i++) {
-            pruned = host.map_delete!(pruned, mkStr(`k${i}`));
-        }
-        expect(host.map_size!(pruned)).toBe(10);
-        expect(host.map_has!(pruned, mkStr("k0"))).toBe(0);
-        expect(host.map_get!(pruned, mkStr("k75"), -1)).toBe(750);
-
-        // Ping-pong back to handle 40 (triggers fork snapshot across >64 diff chain)
-        expect(host.map_size!(handles[40]!)).toBe(40);
-        expect(host.map_get!(handles[40]!, mkStr("k0"), -1)).toBe(0);
-        expect(host.map_get!(handles[40]!, mkStr("k39"), -1)).toBe(390);
-        expect(host.map_has!(handles[40]!, mkStr("k40"))).toBe(0);
-
-        // And pruned handle is still intact after rerooting old branch
-        expect(host.map_size!(pruned)).toBe(10);
-        expect(rdArr(host.map_values!(pruned)).sort((a, b) => a - b)).toEqual([
-            700, 710, 720, 730, 740, 750, 760, 770, 780, 790,
-        ]);
+        const ck = await check(mod);
+        expect(ck.ok).toBe(true);
+        const comp = compile(ck.module!, { typeInfo: ck.typeInfo });
+        expect(comp.ok).toBe(true);
+        if (!comp.ok) return;
+        const res = await runDirect(comp.wasm);
+        expect(res.exitCode).toBe(0);
+        expect(res.output).toBe("0,40,390,-1,10,-1,750,10");
     });
 });
 

@@ -61,6 +61,7 @@ import {
     generateMathFloor,
     generateMathCeil,
     generateMathRound,
+    WASM_NATIVE_ROUND3_GENERATORS,
 } from "../src/codegen/wasm-runtime-builtins.js";
 import { CHECKER_DEFINITIONS } from "./self-hosted-checker.js";
 
@@ -2165,6 +2166,9 @@ const FN_REG_HOF_ONE = fnDef("reg_hof_one", [
             fnIsIo: call("map_set", acc(id("c1"), "fnIsIo"), id("hname"), lit(0)),
             strConcatFnIdx: if_(bin("==", id("hname"), lit("string_concat")), [id("fIdx")], [acc(id("c1"), "strConcatFnIdx")]),
             intToStrFnIdx: if_(bin("==", id("hname"), lit("intToString")), [id("fIdx")], [acc(id("c1"), "intToStrFnIdx")]),
+            floatToStrFnIdx: if_(bin("==", id("hname"), lit("floatToString")), [id("fIdx")], [acc(id("c1"), "floatToStrFnIdx")]),
+            boolToStrFnIdx: if_(bin("==", id("hname"), lit("boolToString")), [id("fIdx")], [acc(id("c1"), "boolToStrFnIdx")]),
+            int64ToStrFnIdx: if_(bin("==", id("hname"), lit("int64ToString")), [id("fIdx")], [acc(id("c1"), "int64ToStrFnIdx")]),
             nextFnIdx: bin("+", id("fIdx"), lit(1)),
         }),
     ]),
@@ -3045,7 +3049,11 @@ function extractSingleBodyBytes(wasm: Uint8Array): Uint8Array {
     throw new Error("Code section not found in COW helper module");
 }
 
-function buildWasmHelperEmitter(fnName: string, genFn: (mod: binaryen.Module) => void, needsAlloc = true): FunctionDef {
+function buildWasmHelperEmitterCore(
+    fnName: string,
+    genFn: (mod: binaryen.Module) => void,
+    needsAlloc: boolean | "auto" = true,
+): { fnDef: FunctionDef; needsAlloc: boolean } {
     const compileWithAllocAt = (allocIdx: number): Uint8Array => {
         const m = new binaryen.Module();
         m.setMemory(1, 256, "memory");
@@ -3083,10 +3091,11 @@ function buildWasmHelperEmitter(fnName: string, genFn: (mod: binaryen.Module) =>
     }
     chunks.push(Buffer.from(bA.subarray(start)).toString("base64"));
 
-    if (needsAlloc && chunks.length < 2) {
+    const actualNeedsAlloc = needsAlloc === "auto" ? chunks.length > 1 : needsAlloc;
+    if (needsAlloc === true && chunks.length < 2) {
         throw new Error(`${fnName}: expected at least 1 __alloc call site, found 0`);
     }
-    if (!needsAlloc && chunks.length > 1) {
+    if (needsAlloc === false && chunks.length > 1) {
         throw new Error(`${fnName}: unexpected __alloc call sites (${chunks.length - 1})`);
     }
 
@@ -3094,8 +3103,41 @@ function buildWasmHelperEmitter(fnName: string, genFn: (mod: binaryen.Module) =>
     for (let k = 1; k < chunks.length; k++) {
         expr = call("bytes_concat", call("encode_u32", expr, id("allocIdx")), call("bytes_from_base64", lit(chunks[k]!)));
     }
-    return fnDef(fnName, needsAlloc ? [["allocIdx", TInt]] : [], TInt, [call("wrap_func_body", expr)]);
+    return {
+        fnDef: fnDef(fnName, actualNeedsAlloc ? [["allocIdx", TInt]] : [], TInt, [call("wrap_func_body", expr)]),
+        needsAlloc: actualNeedsAlloc,
+    };
 }
+
+function buildWasmHelperEmitter(fnName: string, genFn: (mod: binaryen.Module) => void, needsAlloc = true): FunctionDef {
+    return buildWasmHelperEmitterCore(fnName, genFn, needsAlloc).fnDef;
+}
+
+interface Round3Stage2Spec {
+    name: string;
+    emitFnName: string;
+    wasmParams: string;
+    retWasm: number;
+    retEdict: string;
+    needsAlloc: boolean;
+    fnDef: FunctionDef;
+}
+
+const ROUND3_STAGE2_SPECS: Round3Stage2Spec[] = Object.entries(WASM_NATIVE_ROUND3_GENERATORS).map(([name, genFn]) => {
+    const meta = DERIVED_BUILTINS.find(b => b.name === name);
+    if (!meta) throw new Error(`Round 3 Stage 2 builtin '${name}' not found in ALL_BUILTINS`);
+    const emitFnName = `emit_r3_${name}`;
+    const built = buildWasmHelperEmitterCore(emitFnName, genFn, "auto");
+    return {
+        name,
+        emitFnName,
+        wasmParams: meta.params.replace(/s/g, "i"),
+        retWasm: meta.retWasm,
+        retEdict: meta.retEdict,
+        needsAlloc: built.needsAlloc,
+        fnDef: built.fnDef,
+    };
+});
 
 const FN_EMIT_ARR_PUSH_COW = buildWasmHelperEmitter("emit_arr_push_cow", generateArrayPushCowHelper);
 const FN_EMIT_ARR_SET_COW = buildWasmHelperEmitter("emit_arr_set_cow", generateArraySetCowHelper);
@@ -5888,7 +5930,19 @@ const FN_ADD_HOF_FN_TYPES = fnDef("add_hof_fn_types", [["b", TInt], ["hofs", TIn
     let_("bL09", TInt, if_(call("map_has", id("hofs"), lit("array_slice_i64")), [call("encode_u32", id("bL08"), call("type_pool_get", id("sigMap"), lit("iii"), lit(0x7F)))], [id("bL08")])),
     let_("bL10", TInt, if_(call("map_has", id("hofs"), lit("array_reverse_i64")), [call("encode_u32", id("bL09"), call("type_pool_get", id("sigMap"), lit("i"), lit(0x7F)))], [id("bL09")])),
     let_("bL11", TInt, if_(call("map_has", id("hofs"), lit("array_contains_i64")), [call("encode_u32", id("bL10"), call("type_pool_get", id("sigMap"), lit("il"), lit(0x7F)))], [id("bL10")])),
-    if_(call("map_has", id("hofs"), lit("array_sortBy_i64")), [call("encode_u32", id("bL11"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("bL11")]),
+    let_("bL12", TInt, if_(call("map_has", id("hofs"), lit("array_sortBy_i64")), [call("encode_u32", id("bL11"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("bL11")])),
+    ...ROUND3_STAGE2_SPECS.map((spec, idx) =>
+        let_(
+            `bR3_${idx}`,
+            TInt,
+            if_(
+                call("map_has", id("hofs"), lit(spec.name)),
+                [call("encode_u32", id(idx === 0 ? "bL12" : `bR3_${idx - 1}`), call("type_pool_get", id("sigMap"), lit(spec.wasmParams), lit(spec.retWasm)))],
+                [id(idx === 0 ? "bL12" : `bR3_${idx - 1}`)],
+            ),
+        ),
+    ),
+    id(`bR3_${ROUND3_STAGE2_SPECS.length - 1}`),
 ]);
 
 const FN_EMIT_HOF_BODIES = fnDef("emit_hof_bodies", [["b", TInt], ["hofs", TInt], ["allocIdx", TInt], ["cb1Type", TInt], ["cb2Type", TInt], ["cb2F64Type", TInt], ["cb2I64Type", TInt]], TInt, [
@@ -5955,7 +6009,19 @@ const FN_EMIT_HOF_BODIES = fnDef("emit_hof_bodies", [["b", TInt], ["hofs", TInt]
     let_("bL09", TInt, if_(call("map_has", id("hofs"), lit("array_slice_i64")), [call("bytes_concat", id("bL08"), call("emit_arr_slice_i64", id("allocIdx")))], [id("bL08")])),
     let_("bL10", TInt, if_(call("map_has", id("hofs"), lit("array_reverse_i64")), [call("bytes_concat", id("bL09"), call("emit_arr_reverse_i64", id("allocIdx")))], [id("bL09")])),
     let_("bL11", TInt, if_(call("map_has", id("hofs"), lit("array_contains_i64")), [call("bytes_concat", id("bL10"), call("emit_arr_contains_i64"))], [id("bL10")])),
-    if_(call("map_has", id("hofs"), lit("array_sortBy_i64")), [call("bytes_concat", id("bL11"), call("emit_arr_sortby_i64", id("allocIdx"), id("cb2I64Type")))], [id("bL11")]),
+    let_("bL12", TInt, if_(call("map_has", id("hofs"), lit("array_sortBy_i64")), [call("bytes_concat", id("bL11"), call("emit_arr_sortby_i64", id("allocIdx"), id("cb2I64Type")))], [id("bL11")])),
+    ...ROUND3_STAGE2_SPECS.map((spec, idx) =>
+        let_(
+            `bR3_${idx}`,
+            TInt,
+            if_(
+                call("map_has", id("hofs"), lit(spec.name)),
+                [call("bytes_concat", id(idx === 0 ? "bL12" : `bR3_${idx - 1}`), spec.needsAlloc ? call(spec.emitFnName, id("allocIdx")) : call(spec.emitFnName))],
+                [id(idx === 0 ? "bL12" : `bR3_${idx - 1}`)],
+            ),
+        ),
+    ),
+    id(`bR3_${ROUND3_STAGE2_SPECS.length - 1}`),
 ]);
 
 // Flatten array of modules recursively into defMap & impMap
@@ -6300,7 +6366,14 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                     let_("cL10", TModCtx, call("reg_hof_one", id("cL09"), id("scan2"), lit("array_reverse_i64"), lit("i"), lit("Array:Int64"))),
                                     let_("cL11", TModCtx, call("reg_hof_one", id("cL10"), id("scan2"), lit("array_contains_i64"), lit("il"), lit("Bool"))),
                                     let_("cL12", TModCtx, call("reg_hof_one", id("cL11"), id("scan2"), lit("array_sortBy_i64"), lit("ii"), lit("Array:Int64"))),
-                                    let_("ctx4", TModCtx, call("reg_defs", id("cL12"), id("defMap"), lit(0), id("dlen"), id("hasExportRoot"), id("reachable"))),
+                                    ...ROUND3_STAGE2_SPECS.map((spec, idx) =>
+                                        let_(
+                                            `cR3_${idx}`,
+                                            TModCtx,
+                                            call("reg_hof_one", id(idx === 0 ? "cL12" : `cR3_${idx - 1}`), id("scan2"), lit(spec.name), lit(spec.wasmParams), lit(spec.retEdict)),
+                                        ),
+                                    ),
+                                    let_("ctx4", TModCtx, call("reg_defs", id(`cR3_${ROUND3_STAGE2_SPECS.length - 1}`), id("defMap"), lit(0), id("dlen"), id("hasExportRoot"), id("reachable"))),
                                     let_("ctx5", TModCtx, call("reg_lambdas", id("ctx4"), id("scan2"), lit(0), acc(id("scan2"), "lamCount"), id("hasExportRoot"), id("reachable"))),
 
                                     // Pass 4b: Full v3 static checking (skipped in compile_checked)
@@ -6331,10 +6404,22 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                         call("type_pool_add", call("type_pool_add", call("type_pool_add", call("type_pool_add", call("type_pool_add", call("type_pool_add",
                                             id("pool3b"), lit("ii"), lit(0x7C)), lit("if"), lit(0x7F)), lit("ifi"), lit(0x7F)), lit("iif"), lit(0x7F)), lit("iifi"), lit(0x7F)), lit("iff"), lit(0x7F)),
                                     ], [id("pool3b")])),
-                                    let_("pool3", TTypePool, if_(acc(id("scan2"), "hasInt64Arr"), [
+                                    let_("pool3d", TTypePool, if_(acc(id("scan2"), "hasInt64Arr"), [
                                         call("type_pool_add", call("type_pool_add", call("type_pool_add", call("type_pool_add", call("type_pool_add", call("type_pool_add",
                                             id("pool3c"), lit("ii"), lit(0x7E)), lit("il"), lit(0x7F)), lit("ili"), lit(0x7F)), lit("iil"), lit(0x7F)), lit("iili"), lit(0x7F)), lit("ill"), lit(0x7F)),
                                     ], [id("pool3c")])),
+                                    ...ROUND3_STAGE2_SPECS.map((spec, idx) =>
+                                        let_(
+                                            `poolR3_${idx}`,
+                                            TTypePool,
+                                            if_(
+                                                call("map_has", acc(id("scan2"), "hofs"), lit(spec.name)),
+                                                [call("type_pool_add", id(idx === 0 ? "pool3d" : `poolR3_${idx - 1}`), lit(spec.wasmParams), lit(spec.retWasm))],
+                                                [id(idx === 0 ? "pool3d" : `poolR3_${idx - 1}`)],
+                                            ),
+                                        ),
+                                    ),
+                                    let_("pool3", TTypePool, id(`poolR3_${ROUND3_STAGE2_SPECS.length - 1}`)),
                                     let_("pool4", TTypePool, call("pool_add_user_fns", id("pool3"), id("defMap"), id("ctx5"), lit(0), id("dlen"))),
                                     let_("pool5", TTypePool, call("pool_add_lambdas", id("pool4"), id("scan2"), id("ctx5"), lit(0), acc(id("scan2"), "lamCount"))),
                                     let_("pool6", TTypePool, call("pool_add_ind", id("pool5"), id("scan2"), lit(0), acc(id("scan2"), "indSigCount"))),
@@ -6677,6 +6762,7 @@ const ALL_DEFINITIONS: Definition[] = [
     FN_EMIT_MATH_FLOOR,
     FN_EMIT_MATH_CEIL,
     FN_EMIT_MATH_ROUND,
+    ...ROUND3_STAGE2_SPECS.map(s => s.fnDef),
     FN_EMIT_ARR_GET_F64,
     FN_EMIT_ARR_PUSH_F64,
     FN_EMIT_ARR_PUSH_F64_COW,

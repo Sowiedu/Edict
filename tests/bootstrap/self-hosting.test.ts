@@ -41,8 +41,8 @@ describe("True Self-Hosting Bootstrap (Edict compiling Edict)", () => {
         const checkRes = await check(JSON.parse(compilerJson));
         expect(checkRes.ok).toBe(true);
         const compRes = compile(checkRes.module!, { typeInfo: checkRes.typeInfo, backend: "typescript", maxMemoryPages: 1024 });
+        if (!compRes.ok) throw new Error(`Stage 0 compile failed: ${JSON.stringify(compRes.errors)}`);
         expect(compRes.ok).toBe(true);
-        if (!compRes.ok) throw new Error("Stage 0 compile failed");
         stage1 = compRes.wasm;
 
         const s2Res = await runCompilerWasm(stage1, compilerJson);

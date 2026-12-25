@@ -4,7 +4,8 @@
 
 import type { BuiltinDef } from "../builtin-types.js";
 import { STRING_TYPE } from "../../ast/type-constants.js";
-import { readString, writeStringResult, type HostContext } from "../host-helpers.js";
+import { readString, type HostContext } from "../host-helpers.js";
+import { generateStringReplace } from "../../codegen/wasm-runtime-builtins.js";
 
 export const CORE_BUILTINS: BuiltinDef[] = [
     {
@@ -49,19 +50,7 @@ export const CORE_BUILTINS: BuiltinDef[] = [
             effects: ["pure"],
             returnType: STRING_TYPE,
         },
-        impl: {
-            kind: "host",
-            factory: (ctx: HostContext) => (
-                hayPtr: number,
-                needlePtr: number,
-                replPtr: number,
-            ): number => {
-                const haystack = readString(ctx.state, hayPtr, ctx.decoder);
-                const needle = readString(ctx.state, needlePtr, ctx.decoder);
-                const replacement = readString(ctx.state, replPtr, ctx.decoder);
-                return writeStringResult(ctx.state, haystack.replaceAll(needle, replacement), ctx.encoder);
-            },
-        },
+        impl: { kind: "wasm", generator: generateStringReplace },
     },
     {
         name: "toString",
