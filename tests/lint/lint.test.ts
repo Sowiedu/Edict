@@ -158,6 +158,114 @@ describe("lint", () => {
             const missing = warnings.filter(w => w.warning === "missing_contract");
             expect(missing).toHaveLength(0);
         });
+
+        it("does not warn on String helpers (String param or String returnType)", () => {
+            const STRING = { kind: "basic" as const, name: "String" as const };
+            const m = mod([
+                {
+                    kind: "fn", id: "fn-str-param", name: "parseLabel",
+                    params: [{ kind: "param", id: "p-s", name: "s", type: STRING }],
+                    effects: ["pure"], returnType: INT, contracts: [],
+                    body: [{ kind: "literal", id: "lit-1", value: 0 }],
+                },
+                {
+                    kind: "fn", id: "fn-str-ret", name: "formatCode",
+                    params: [{ kind: "param", id: "p-x", name: "x", type: INT }],
+                    effects: ["pure"], returnType: STRING, contracts: [],
+                    body: [{ kind: "literal", id: "lit-2", value: "ok" }],
+                },
+            ]);
+            const warnings = lint(m);
+            const missing = warnings.filter(w => w.warning === "missing_contract");
+            expect(missing).toHaveLength(0);
+        });
+
+        it("does not warn on Array, Record, Option, Result, Tuple, Fn, or payload Enum signatures", () => {
+            const STRING = { kind: "basic" as const, name: "String" as const };
+            const m = mod([
+                {
+                    kind: "record", id: "rec-pt", name: "Point",
+                    fields: [{ kind: "field", id: "f-x", name: "x", type: INT }],
+                },
+                {
+                    kind: "enum", id: "enum-shape", name: "Shape",
+                    variants: [{
+                        kind: "variant", id: "v-circle", name: "Circle",
+                        fields: [{ kind: "field", id: "f-r", name: "r", type: INT }],
+                    }],
+                },
+                {
+                    kind: "fn", id: "fn-arr", name: "sumArr",
+                    params: [{ kind: "param", id: "p-a", name: "a", type: { kind: "array", element: INT } }],
+                    effects: ["pure"], returnType: INT, contracts: [],
+                    body: [{ kind: "literal", id: "lit-a", value: 0 }],
+                },
+                {
+                    kind: "fn", id: "fn-rec", name: "getX",
+                    params: [{ kind: "param", id: "p-pt", name: "pt", type: { kind: "named", name: "Point" } }],
+                    effects: ["pure"], returnType: INT, contracts: [],
+                    body: [{ kind: "literal", id: "lit-pt", value: 0 }],
+                },
+                {
+                    kind: "fn", id: "fn-opt", name: "maybeInt",
+                    params: [{ kind: "param", id: "p-o", name: "x", type: INT }],
+                    effects: ["pure"], returnType: { kind: "option", inner: INT }, contracts: [],
+                    body: [{ kind: "literal", id: "lit-o", value: 0 }],
+                },
+                {
+                    kind: "fn", id: "fn-res", name: "tryInt",
+                    params: [{ kind: "param", id: "p-r", name: "x", type: INT }],
+                    effects: ["pure"], returnType: { kind: "result", ok: INT, err: STRING }, contracts: [],
+                    body: [{ kind: "literal", id: "lit-r", value: 0 }],
+                },
+                {
+                    kind: "fn", id: "fn-tup", name: "pair",
+                    params: [{ kind: "param", id: "p-t", name: "x", type: INT }],
+                    effects: ["pure"], returnType: { kind: "tuple", elements: [INT, INT] }, contracts: [],
+                    body: [{ kind: "literal", id: "lit-t", value: 0 }],
+                },
+                {
+                    kind: "fn", id: "fn-hof", name: "applyFn",
+                    params: [{
+                        kind: "param", id: "p-f", name: "f",
+                        type: { kind: "fn_type", params: [INT], effects: ["pure"], returnType: INT },
+                    }],
+                    effects: ["pure"], returnType: INT, contracts: [],
+                    body: [{ kind: "literal", id: "lit-f", value: 0 }],
+                },
+                {
+                    kind: "fn", id: "fn-payload-enum", name: "area",
+                    params: [{ kind: "param", id: "p-sh", name: "sh", type: { kind: "named", name: "Shape" } }],
+                    effects: ["pure"], returnType: INT, contracts: [],
+                    body: [{ kind: "literal", id: "lit-sh", value: 0 }],
+                },
+            ]);
+            const warnings = lint(m);
+            const missing = warnings.filter(w => w.warning === "missing_contract");
+            expect(missing).toHaveLength(0);
+        });
+
+        it("still warns on contract-verifiable unit Enum functions without contracts", () => {
+            const m = mod([
+                {
+                    kind: "enum", id: "enum-status", name: "Status",
+                    variants: [
+                        { kind: "variant", id: "v-a", name: "Active", fields: [] },
+                        { kind: "variant", id: "v-c", name: "Closed", fields: [] },
+                    ],
+                },
+                {
+                    kind: "fn", id: "fn-prio", name: "priority",
+                    params: [{ kind: "param", id: "p-s", name: "s", type: { kind: "named", name: "Status" } }],
+                    effects: ["pure"], returnType: INT, contracts: [],
+                    body: [{ kind: "literal", id: "lit-p", value: 1 }],
+                },
+            ]);
+            const warnings = lint(m);
+            const missing = warnings.filter(w => w.warning === "missing_contract");
+            expect(missing).toHaveLength(1);
+            expect(missing[0]).toMatchObject({ warning: "missing_contract", functionName: "priority" });
+        });
     });
 
     // -------------------------------------------------------------------------

@@ -96,14 +96,21 @@ export async function check(ast: unknown): Promise<CheckResult> {
     const effectSkipped = new Set(
         effectResult.diagnostics.map(d => d.functionName),
     ).size;
+    const fnsWithContractsSet = new Set(
+        module.definitions
+            .filter(d => d.kind === "fn" && d.contracts.length > 0)
+            .map(d => d.name),
+    );
+    const fnsWithContracts = fnsWithContractsSet.size;
     const contractSkipped = new Set(
         contractResult.diagnostics
-            .filter(d => d.diagnostic === "contract_skipped_unsupported_params")
+            .filter(
+                d =>
+                    d.diagnostic === "contract_skipped_unsupported_params" &&
+                    fnsWithContractsSet.has(d.functionName),
+            )
             .map(d => d.functionName),
     ).size;
-    const fnsWithContracts = module.definitions.filter(
-        d => d.kind === "fn" && d.contracts.length > 0,
-    ).length;
 
     const coverage: VerificationCoverage = {
         effects: {

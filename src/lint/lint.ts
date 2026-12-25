@@ -4,7 +4,7 @@
 // Non-blocking analysis pass. Runs on a validated module (post-Phase 1).
 // Returns structured warnings without blocking compilation.
 
-import type { EdictModule, Expression, Effect, IntentInvariant } from "../ast/nodes.js";
+import type { EdictModule, Expression, Effect, IntentInvariant, FunctionDef } from "../ast/nodes.js";
 import { buildCallGraph, type EffectSource } from "../effects/call-graph.js";
 import {
     unusedVariable,
@@ -123,6 +123,45 @@ function checkUnusedImports(module: EdictModule, warnings: LintWarning[]): void 
 // Per-function warnings: unused variables, missing contracts, oversized, empty
 // =============================================================================
 
+/**
+ * Check whether a type can be modeled directly by Z3 contracts:
+ * Int, Float, Bool, or a unit-only Enum (and type aliases thereof).
+ */
+function isContractVerifiableType(
+    type: TypeExpr | undefined,
+    module: EdictModule,
+    seen = new Set<string>(),
+): boolean {
+    if (!type) return false;
+    if (type.kind === "basic") {
+        return type.name === "Int" || type.name === "Float" || type.name === "Bool";
+    }
+    if (type.kind === "named") {
+        if (seen.has(type.name)) return false;
+        const def = module.definitions.find(d => d.name === type.name);
+        if (!def) return false;
+        if (def.kind === "enum") {
+            return def.variants.length > 0 && def.variants.every(v => v.fields.length === 0);
+        }
+        if (def.kind === "type") {
+            const nextSeen = new Set(seen);
+            nextSeen.add(type.name);
+            return isContractVerifiableType(def.definition, module, nextSeen);
+        }
+        return false;
+    }
+    return false;
+}
+
+/**
+ * A function signature is contract-verifiable iff its return type and all
+ * parameter types are directly verifiable by Z3 (Int, Float, Bool, unit Enum).
+ */
+function isContractVerifiableFunction(def: FunctionDef, module: EdictModule): boolean {
+    if (!isContractVerifiableType(def.returnType, module)) return false;
+    return def.params.every(p => isContractVerifiableType(p.type, module));
+}
+
 function checkFunctionWarnings(module: EdictModule, warnings: LintWarning[]): void {
     for (const def of module.definitions) {
         if (def.kind !== "fn") continue;
@@ -133,8 +172,12 @@ function checkFunctionWarnings(module: EdictModule, warnings: LintWarning[]): vo
             continue; // No point checking other warnings on empty body
         }
 
-        // Missing contract (skip main — entry point, contracts less useful)
-        if (def.contracts.length === 0 && def.name !== "main") {
+        // Missing contract (skip main — entry point, and functions whose signature Z3 cannot verify)
+        if (
+            def.contracts.length === 0 &&
+            def.name !== "main" &&
+            isContractVerifiableFunction(def, module)
+        ) {
             warnings.push(missingContract(def.id, def.name));
         }
 
