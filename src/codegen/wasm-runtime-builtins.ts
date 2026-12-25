@@ -6174,7 +6174,7 @@ export function generateDatetimeParseIso(mod: binaryen.Module): void {
             mod.local.set(ms, mod.i32.const(0)),
             mod.local.set(tzOffsetSec, mod.i32.const(0)),
 
-            // Optional time component: ('T' | 't' | ' ') HH:mm:ss [.frac] [Z | z | (+|-)HH[:?]MM]
+            // Optional time component: ('T' | 't' | ' ') HH:mm [:ss [.frac]] [Z | z | (+|-)HH[:?]MM]
             mod.if(
                 mod.i32.lt_s(mod.local.get(pos, i32), mod.local.get(end, i32)),
                 mod.block(null, [
@@ -6190,49 +6190,61 @@ export function generateDatetimeParseIso(mod: binaryen.Module): void {
                         )),
                     ),
                     mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
-                    // Need at least 8 bytes for HH:mm:ss
-                    mod.br("__dpi_fail", mod.i32.gt_s(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(8)), mod.local.get(end, i32))),
+                    // Need at least 5 bytes for HH:mm
+                    mod.br("__dpi_fail", mod.i32.gt_s(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(5)), mod.local.get(end, i32))),
                     mod.br("__dpi_fail", mod.i32.ne(byteAt(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(2))), mod.i32.const(58))),
-                    mod.br("__dpi_fail", mod.i32.ne(byteAt(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(5))), mod.i32.const(58))),
                     parse2Digits(mod.local.get(pos, i32), hour, "__dpi_fail"),
                     parse2Digits(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(3)), min, "__dpi_fail"),
-                    parse2Digits(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(6)), sec, "__dpi_fail"),
                     mod.br("__dpi_fail", mod.i32.gt_s(mod.local.get(hour, i32), mod.i32.const(23))),
                     mod.br("__dpi_fail", mod.i32.gt_s(mod.local.get(min, i32), mod.i32.const(59))),
-                    mod.br("__dpi_fail", mod.i32.gt_s(mod.local.get(sec, i32), mod.i32.const(59))),
-                    mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(8))),
+                    mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(5))),
 
-                    // Optional fractional seconds: '.' followed by 1+ ASCII digits
+                    // Optional seconds (:ss) and fractional seconds (.frac only when :ss is present)
                     mod.if(
                         mod.i32.lt_s(mod.local.get(pos, i32), mod.local.get(end, i32)),
                         mod.if(
-                            mod.i32.eq(byteAt(mod.local.get(pos, i32)), mod.i32.const(46)), // '.'
+                            mod.i32.eq(byteAt(mod.local.get(pos, i32)), mod.i32.const(58)), // ':'
                             mod.block(null, [
                                 mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
-                                mod.local.set(fracDigits, mod.i32.const(0)),
-                                mod.block("__dpi_frac_done", [
-                                    mod.loop("__dpi_frac_loop", mod.block(null, [
-                                        mod.br("__dpi_frac_done", mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(end, i32))),
-                                        mod.local.set(d0, mod.i32.sub(byteAt(mod.local.get(pos, i32)), mod.i32.const(48))),
-                                        mod.br("__dpi_frac_done", mod.i32.gt_u(mod.local.get(d0, i32), mod.i32.const(9))),
-                                        mod.if(
-                                            mod.i32.eq(mod.local.get(fracDigits, i32), mod.i32.const(0)),
-                                            mod.local.set(ms, mod.i32.mul(mod.local.get(d0, i32), mod.i32.const(100))),
-                                            mod.if(
-                                                mod.i32.eq(mod.local.get(fracDigits, i32), mod.i32.const(1)),
-                                                mod.local.set(ms, mod.i32.add(mod.local.get(ms, i32), mod.i32.mul(mod.local.get(d0, i32), mod.i32.const(10)))),
-                                                mod.if(
-                                                    mod.i32.eq(mod.local.get(fracDigits, i32), mod.i32.const(2)),
-                                                    mod.local.set(ms, mod.i32.add(mod.local.get(ms, i32), mod.local.get(d0, i32))),
-                                                ),
-                                            ),
-                                        ),
-                                        mod.local.set(fracDigits, mod.i32.add(mod.local.get(fracDigits, i32), mod.i32.const(1))),
-                                        mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
-                                        mod.br("__dpi_frac_loop"),
-                                    ], binaryen.none)),
-                                ], binaryen.none),
-                                mod.br("__dpi_fail", mod.i32.eqz(mod.local.get(fracDigits, i32))),
+                                mod.br("__dpi_fail", mod.i32.gt_s(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(2)), mod.local.get(end, i32))),
+                                parse2Digits(mod.local.get(pos, i32), sec, "__dpi_fail"),
+                                mod.br("__dpi_fail", mod.i32.gt_s(mod.local.get(sec, i32), mod.i32.const(59))),
+                                mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(2))),
+
+                                // Optional fractional seconds: '.' followed by 1+ ASCII digits
+                                mod.if(
+                                    mod.i32.lt_s(mod.local.get(pos, i32), mod.local.get(end, i32)),
+                                    mod.if(
+                                        mod.i32.eq(byteAt(mod.local.get(pos, i32)), mod.i32.const(46)), // '.'
+                                        mod.block(null, [
+                                            mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                                            mod.local.set(fracDigits, mod.i32.const(0)),
+                                            mod.block("__dpi_frac_done", [
+                                                mod.loop("__dpi_frac_loop", mod.block(null, [
+                                                    mod.br("__dpi_frac_done", mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(end, i32))),
+                                                    mod.local.set(d0, mod.i32.sub(byteAt(mod.local.get(pos, i32)), mod.i32.const(48))),
+                                                    mod.br("__dpi_frac_done", mod.i32.gt_u(mod.local.get(d0, i32), mod.i32.const(9))),
+                                                    mod.if(
+                                                        mod.i32.eq(mod.local.get(fracDigits, i32), mod.i32.const(0)),
+                                                        mod.local.set(ms, mod.i32.mul(mod.local.get(d0, i32), mod.i32.const(100))),
+                                                        mod.if(
+                                                            mod.i32.eq(mod.local.get(fracDigits, i32), mod.i32.const(1)),
+                                                            mod.local.set(ms, mod.i32.add(mod.local.get(ms, i32), mod.i32.mul(mod.local.get(d0, i32), mod.i32.const(10)))),
+                                                            mod.if(
+                                                                mod.i32.eq(mod.local.get(fracDigits, i32), mod.i32.const(2)),
+                                                                mod.local.set(ms, mod.i32.add(mod.local.get(ms, i32), mod.local.get(d0, i32))),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                    mod.local.set(fracDigits, mod.i32.add(mod.local.get(fracDigits, i32), mod.i32.const(1))),
+                                                    mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                                                    mod.br("__dpi_frac_loop"),
+                                                ], binaryen.none)),
+                                            ], binaryen.none),
+                                            mod.br("__dpi_fail", mod.i32.eqz(mod.local.get(fracDigits, i32))),
+                                        ], binaryen.none),
+                                    ),
+                                ),
                             ], binaryen.none),
                         ),
                     ),
@@ -7331,12 +7343,15 @@ export function generateMd5(mod: binaryen.Module): void {
 }
 
 /**
- * hmac(algo: i32, key: i32, data: i32) -> i32 (String)
- * Pure-WASM RFC 2104 HMAC supporting SHA-256 ('sha256' / 'SHA256' / 'sha-256')
- * and MD5 ('md5' / 'MD5'), returning lowercase hex or '' for unsupported algorithms.
- * Handles keys > 64 bytes via RFC 2104 key pre-hashing, with zero host imports.
+ * Shared pure-WASM RFC 2104 HMAC generator for `hmac` (UTF-8 key) and
+ * `hmac_hex_key` (hex-encoded binary key). Emits a single self-contained
+ * WASM function calling only `__alloc` (Stage 2 extraction compatible).
  */
-export function generateHmac(mod: binaryen.Module): void {
+function generateHmacImpl(
+    mod: binaryen.Module,
+    fnName: "hmac" | "hmac_hex_key",
+    hexKey: boolean,
+): void {
     const i32 = binaryen.i32;
     const algoPtr = 0, keyPtr = 1, dataPtr = 2;
     const locals: binaryen.Type[] = [];
@@ -7351,6 +7366,8 @@ export function generateHmac(mod: binaryen.Module): void {
     const innerMsg = alloc(i32);
     const step = alloc(i32);
     const resPtr = alloc(i32);
+    const rawKeyBuf = hexKey ? alloc(i32) : -1;
+    const hexValid = hexKey ? alloc(i32) : -1;
 
     // Shared hash locals (SHA-256 uses all; MD5 reuses a subset cleanly)
     const msgPtr = alloc(i32);
@@ -7420,6 +7437,12 @@ export function generateHmac(mod: binaryen.Module): void {
         );
     };
 
+    const emitEmptyString = (): binaryen.ExpressionRef =>
+        mod.block(null, [
+            mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(4)], i32)),
+            mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(0)),
+        ], binaryen.none);
+
     const emitBuildInnerMsg = (): binaryen.ExpressionRef =>
         mod.block(null, [
             mod.local.set(t, mod.i32.const(0)),
@@ -7448,6 +7471,195 @@ export function generateHmac(mod: binaryen.Module): void {
             mod.local.set(outPtr, mod.i32.add(mod.local.get(hmacState, i32), mod.i32.const(64))), // innerDigest
         ], binaryen.none);
 
+    const emitDecodeHexNibble = (
+        byteExpr: binaryen.ExpressionRef,
+        dstLocal: number,
+        failLabel: string,
+    ): binaryen.ExpressionRef =>
+        mod.block(null, [
+            mod.local.set(dstLocal, byteExpr),
+            mod.local.set(s0, mod.i32.sub(mod.local.get(dstLocal, i32), mod.i32.const(48))),
+            mod.if(
+                mod.i32.le_u(mod.local.get(s0, i32), mod.i32.const(9)),
+                mod.local.set(dstLocal, mod.local.get(s0, i32)),
+                mod.block(null, [
+                    mod.local.set(
+                        s0,
+                        mod.i32.sub(mod.i32.or(mod.local.get(dstLocal, i32), mod.i32.const(0x20)), mod.i32.const(97)),
+                    ),
+                    mod.if(
+                        mod.i32.le_u(mod.local.get(s0, i32), mod.i32.const(5)),
+                        mod.local.set(dstLocal, mod.i32.add(mod.local.get(s0, i32), mod.i32.const(10))),
+                        mod.block(null, [
+                            mod.local.set(hexValid, mod.i32.const(0)),
+                            mod.br(failLabel),
+                        ], binaryen.none),
+                    ),
+                ], binaryen.none),
+            ),
+        ], binaryen.none);
+
+    const rawKeySrcPtrExpr = (): binaryen.ExpressionRef =>
+        hexKey
+            ? mod.local.get(rawKeyBuf, i32)
+            : mod.i32.add(mod.local.get(keyPtr, i32), mod.i32.const(4));
+
+    const emitHmacCore = (): binaryen.ExpressionRef =>
+        mod.block(null, [
+            mod.local.set(dataLen, mod.i32.load(0, 0, mod.local.get(dataPtr, i32))),
+            mod.local.set(hmacState, mod.call("__alloc", [mod.i32.const(224)], i32)),
+            mod.local.set(scratchPtr, mod.call("__alloc", [mod.i32.const(512)], i32)),
+            mod.local.set(innerMsg, mod.call("__alloc", [mod.i32.add(mod.i32.const(64), mod.local.get(dataLen, i32))], i32)),
+
+            // Initialize chosen hash tables once
+            mod.if(
+                mod.i32.eq(mod.local.get(algoId, i32), mod.i32.const(1)),
+                emitInitSha256Table(mod, scratchPtr),
+                emitInitMd5Table(mod, scratchPtr),
+            ),
+
+            // Zero kBlock[0..63]
+            mod.local.set(t, mod.i32.const(0)),
+            mod.loop("__hmac_zk", mod.block(null, [
+                mod.i32.store(0, 0, mod.i32.add(mod.local.get(hmacState, i32), mod.local.get(t, i32)), mod.i32.const(0)),
+                mod.local.set(t, mod.i32.add(mod.local.get(t, i32), mod.i32.const(4))),
+                mod.br("__hmac_zk", mod.i32.lt_s(mod.local.get(t, i32), mod.i32.const(64))),
+            ], binaryen.none)),
+
+            // Step setup: keyLen > 64 starts at step 0 (pre-hash key into kBlock); otherwise copy key and start at step 1
+            mod.if(
+                mod.i32.gt_s(mod.local.get(keyLen, i32), mod.i32.const(64)),
+                mod.block(null, [
+                    mod.local.set(msgPtr, rawKeySrcPtrExpr()),
+                    mod.local.set(msgLen, mod.local.get(keyLen, i32)),
+                    mod.local.set(outPtr, mod.local.get(hmacState, i32)), // kBlock
+                    mod.local.set(step, mod.i32.const(0)),
+                ], binaryen.none),
+                mod.block(null, [
+                    mod.if(
+                        mod.i32.gt_s(mod.local.get(keyLen, i32), mod.i32.const(0)),
+                        mod.mem.copy(
+                            mod.local.get(hmacState, i32),
+                            rawKeySrcPtrExpr(),
+                            mod.local.get(keyLen, i32),
+                        ),
+                    ),
+                    emitBuildInnerMsg(),
+                    mod.local.set(step, mod.i32.const(1)),
+                ], binaryen.none),
+            ),
+
+            // Unified 3-step RFC 2104 state machine: 0=prehash key, 1=inner hash, 2=outer hash
+            mod.block("__hmac_done", [
+                mod.loop("__hmac_step", mod.block(null, [
+                    mod.if(
+                        mod.i32.eq(mod.local.get(algoId, i32), mod.i32.const(1)),
+                        emitSha256Raw(mod, shaLocals, "__hmac_sha"),
+                        emitMd5Raw(mod, md5Locals, "__hmac_md5"),
+                    ),
+                    mod.if(
+                        mod.i32.eq(mod.local.get(step, i32), mod.i32.const(0)),
+                        mod.block(null, [
+                            emitBuildInnerMsg(),
+                            mod.local.set(step, mod.i32.const(1)),
+                            mod.br("__hmac_step"),
+                        ], binaryen.none),
+                    ),
+                    mod.if(
+                        mod.i32.eq(mod.local.get(step, i32), mod.i32.const(1)),
+                        mod.block(null, [
+                            // Build outerMsg at hmacState + 128: (kBlock ^ 0x5C) || innerDigest
+                            mod.local.set(t, mod.i32.const(0)),
+                            mod.loop("__hmac_opad", mod.block(null, [
+                                mod.i32.store8(
+                                    128, 0,
+                                    mod.i32.add(mod.local.get(hmacState, i32), mod.local.get(t, i32)),
+                                    mod.i32.xor(
+                                        mod.i32.load8_u(0, 0, mod.i32.add(mod.local.get(hmacState, i32), mod.local.get(t, i32))),
+                                        mod.i32.const(0x5C),
+                                    ),
+                                ),
+                                mod.local.set(t, mod.i32.add(mod.local.get(t, i32), mod.i32.const(1))),
+                                mod.br("__hmac_opad", mod.i32.lt_s(mod.local.get(t, i32), mod.i32.const(64))),
+                            ], binaryen.none)),
+                            mod.mem.copy(
+                                mod.i32.add(mod.local.get(hmacState, i32), mod.i32.const(192)), // 128 + 64
+                                mod.i32.add(mod.local.get(hmacState, i32), mod.i32.const(64)),  // innerDigest
+                                mod.local.get(digestLen, i32),
+                            ),
+                            mod.local.set(msgPtr, mod.i32.add(mod.local.get(hmacState, i32), mod.i32.const(128))),
+                            mod.local.set(msgLen, mod.i32.add(mod.i32.const(64), mod.local.get(digestLen, i32))),
+                            mod.local.set(outPtr, mod.i32.add(mod.local.get(hmacState, i32), mod.i32.const(96))), // outerDigest
+                            mod.local.set(step, mod.i32.const(2)),
+                            mod.br("__hmac_step"),
+                        ], binaryen.none),
+                    ),
+                    mod.br("__hmac_done"),
+                ], binaryen.none)),
+            ], binaryen.none),
+
+            // Hex-encode outerDigest (at hmacState + 96)
+            mod.local.set(outPtr, mod.i32.add(mod.local.get(hmacState, i32), mod.i32.const(96))),
+            emitHexEncodeLower(mod, outPtr, mod.local.get(digestLen, i32), resPtr, t, x, y, "__hmac"),
+        ], binaryen.none);
+
+    const validAlgoBranch = hexKey
+        ? mod.block(null, [
+            mod.local.set(keyLen, mod.i32.load(0, 0, mod.local.get(keyPtr, i32))),
+            mod.local.set(hexValid, mod.i32.const(1)),
+            mod.local.set(rawKeyBuf, mod.i32.const(0)),
+            mod.if(
+                mod.i32.and(mod.local.get(keyLen, i32), mod.i32.const(1)),
+                mod.local.set(hexValid, mod.i32.const(0)),
+                mod.block(null, [
+                    mod.local.set(keyLen, mod.i32.shr_u(mod.local.get(keyLen, i32), mod.i32.const(1))),
+                    mod.if(
+                        mod.i32.gt_s(mod.local.get(keyLen, i32), mod.i32.const(0)),
+                        mod.block(null, [
+                            mod.local.set(rawKeyBuf, mod.call("__alloc", [mod.local.get(keyLen, i32)], i32)),
+                            mod.local.set(t, mod.i32.const(0)),
+                            mod.block("__hhk_hex_done", [
+                                mod.loop("__hhk_hex_loop", mod.block(null, [
+                                    emitDecodeHexNibble(
+                                        mod.i32.load8_u(
+                                            4, 0,
+                                            mod.i32.add(mod.local.get(keyPtr, i32), mod.i32.shl(mod.local.get(t, i32), mod.i32.const(1))),
+                                        ),
+                                        x,
+                                        "__hhk_hex_done",
+                                    ),
+                                    emitDecodeHexNibble(
+                                        mod.i32.load8_u(
+                                            5, 0,
+                                            mod.i32.add(mod.local.get(keyPtr, i32), mod.i32.shl(mod.local.get(t, i32), mod.i32.const(1))),
+                                        ),
+                                        y,
+                                        "__hhk_hex_done",
+                                    ),
+                                    mod.i32.store8(
+                                        0, 0,
+                                        mod.i32.add(mod.local.get(rawKeyBuf, i32), mod.local.get(t, i32)),
+                                        mod.i32.or(mod.i32.shl(mod.local.get(x, i32), mod.i32.const(4)), mod.local.get(y, i32)),
+                                    ),
+                                    mod.local.set(t, mod.i32.add(mod.local.get(t, i32), mod.i32.const(1))),
+                                    mod.br("__hhk_hex_loop", mod.i32.lt_s(mod.local.get(t, i32), mod.local.get(keyLen, i32))),
+                                ], binaryen.none)),
+                            ], binaryen.none),
+                        ], binaryen.none),
+                    ),
+                ], binaryen.none),
+            ),
+            mod.if(
+                mod.i32.eqz(mod.local.get(hexValid, i32)),
+                emitEmptyString(),
+                emitHmacCore(),
+            ),
+        ], binaryen.none)
+        : mod.block(null, [
+            mod.local.set(keyLen, mod.i32.load(0, 0, mod.local.get(keyPtr, i32))),
+            emitHmacCore(),
+        ], binaryen.none);
+
     const body = mod.block(null, [
         mod.local.set(algoLen, mod.i32.load(0, 0, mod.local.get(algoPtr, i32))),
         mod.local.set(algoId, mod.i32.const(0)),
@@ -7467,120 +7679,40 @@ export function generateHmac(mod: binaryen.Module): void {
         ),
         mod.if(
             mod.i32.eqz(mod.local.get(algoId, i32)),
-            // Unsupported algorithm -> return empty string ""
-            mod.block(null, [
-                mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(4)], i32)),
-                mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(0)),
-            ], binaryen.none),
-            mod.block(null, [
-                mod.local.set(keyLen, mod.i32.load(0, 0, mod.local.get(keyPtr, i32))),
-                mod.local.set(dataLen, mod.i32.load(0, 0, mod.local.get(dataPtr, i32))),
-                mod.local.set(hmacState, mod.call("__alloc", [mod.i32.const(224)], i32)),
-                mod.local.set(scratchPtr, mod.call("__alloc", [mod.i32.const(512)], i32)),
-                mod.local.set(innerMsg, mod.call("__alloc", [mod.i32.add(mod.i32.const(64), mod.local.get(dataLen, i32))], i32)),
-
-                // Initialize chosen hash tables once
-                mod.if(
-                    mod.i32.eq(mod.local.get(algoId, i32), mod.i32.const(1)),
-                    emitInitSha256Table(mod, scratchPtr),
-                    emitInitMd5Table(mod, scratchPtr),
-                ),
-
-                // Zero kBlock[0..63]
-                mod.local.set(t, mod.i32.const(0)),
-                mod.loop("__hmac_zk", mod.block(null, [
-                    mod.i32.store(0, 0, mod.i32.add(mod.local.get(hmacState, i32), mod.local.get(t, i32)), mod.i32.const(0)),
-                    mod.local.set(t, mod.i32.add(mod.local.get(t, i32), mod.i32.const(4))),
-                    mod.br("__hmac_zk", mod.i32.lt_s(mod.local.get(t, i32), mod.i32.const(64))),
-                ], binaryen.none)),
-
-                // Step setup: keyLen > 64 starts at step 0 (pre-hash key into kBlock); otherwise copy key and start at step 1
-                mod.if(
-                    mod.i32.gt_s(mod.local.get(keyLen, i32), mod.i32.const(64)),
-                    mod.block(null, [
-                        mod.local.set(msgPtr, mod.i32.add(mod.local.get(keyPtr, i32), mod.i32.const(4))),
-                        mod.local.set(msgLen, mod.local.get(keyLen, i32)),
-                        mod.local.set(outPtr, mod.local.get(hmacState, i32)), // kBlock
-                        mod.local.set(step, mod.i32.const(0)),
-                    ], binaryen.none),
-                    mod.block(null, [
-                        mod.if(
-                            mod.i32.gt_s(mod.local.get(keyLen, i32), mod.i32.const(0)),
-                            mod.mem.copy(
-                                mod.local.get(hmacState, i32),
-                                mod.i32.add(mod.local.get(keyPtr, i32), mod.i32.const(4)),
-                                mod.local.get(keyLen, i32),
-                            ),
-                        ),
-                        emitBuildInnerMsg(),
-                        mod.local.set(step, mod.i32.const(1)),
-                    ], binaryen.none),
-                ),
-
-                // Unified 3-step RFC 2104 state machine: 0=prehash key, 1=inner hash, 2=outer hash
-                mod.block("__hmac_done", [
-                    mod.loop("__hmac_step", mod.block(null, [
-                        mod.if(
-                            mod.i32.eq(mod.local.get(algoId, i32), mod.i32.const(1)),
-                            emitSha256Raw(mod, shaLocals, "__hmac_sha"),
-                            emitMd5Raw(mod, md5Locals, "__hmac_md5"),
-                        ),
-                        mod.if(
-                            mod.i32.eq(mod.local.get(step, i32), mod.i32.const(0)),
-                            mod.block(null, [
-                                emitBuildInnerMsg(),
-                                mod.local.set(step, mod.i32.const(1)),
-                                mod.br("__hmac_step"),
-                            ], binaryen.none),
-                        ),
-                        mod.if(
-                            mod.i32.eq(mod.local.get(step, i32), mod.i32.const(1)),
-                            mod.block(null, [
-                                // Build outerMsg at hmacState + 128: (kBlock ^ 0x5C) || innerDigest
-                                mod.local.set(t, mod.i32.const(0)),
-                                mod.loop("__hmac_opad", mod.block(null, [
-                                    mod.i32.store8(
-                                        128, 0,
-                                        mod.i32.add(mod.local.get(hmacState, i32), mod.local.get(t, i32)),
-                                        mod.i32.xor(
-                                            mod.i32.load8_u(0, 0, mod.i32.add(mod.local.get(hmacState, i32), mod.local.get(t, i32))),
-                                            mod.i32.const(0x5C),
-                                        ),
-                                    ),
-                                    mod.local.set(t, mod.i32.add(mod.local.get(t, i32), mod.i32.const(1))),
-                                    mod.br("__hmac_opad", mod.i32.lt_s(mod.local.get(t, i32), mod.i32.const(64))),
-                                ], binaryen.none)),
-                                mod.mem.copy(
-                                    mod.i32.add(mod.local.get(hmacState, i32), mod.i32.const(192)), // 128 + 64
-                                    mod.i32.add(mod.local.get(hmacState, i32), mod.i32.const(64)),  // innerDigest
-                                    mod.local.get(digestLen, i32),
-                                ),
-                                mod.local.set(msgPtr, mod.i32.add(mod.local.get(hmacState, i32), mod.i32.const(128))),
-                                mod.local.set(msgLen, mod.i32.add(mod.i32.const(64), mod.local.get(digestLen, i32))),
-                                mod.local.set(outPtr, mod.i32.add(mod.local.get(hmacState, i32), mod.i32.const(96))), // outerDigest
-                                mod.local.set(step, mod.i32.const(2)),
-                                mod.br("__hmac_step"),
-                            ], binaryen.none),
-                        ),
-                        mod.br("__hmac_done"),
-                    ], binaryen.none)),
-                ], binaryen.none),
-
-                // Hex-encode outerDigest (at hmacState + 96)
-                mod.local.set(outPtr, mod.i32.add(mod.local.get(hmacState, i32), mod.i32.const(96))),
-                emitHexEncodeLower(mod, outPtr, mod.local.get(digestLen, i32), resPtr, t, x, y, "__hmac"),
-            ], binaryen.none),
+            emitEmptyString(),
+            validAlgoBranch,
         ),
         mod.local.get(resPtr, i32),
     ], i32);
 
     mod.addFunction(
-        "hmac",
+        fnName,
         binaryen.createType([i32, i32, i32]),
         i32,
         locals,
         body,
     );
+}
+
+/**
+ * hmac(algo: i32, key: i32, data: i32) -> i32 (String)
+ * Pure-WASM RFC 2104 HMAC supporting SHA-256 ('sha256' / 'SHA256' / 'sha-256')
+ * and MD5 ('md5' / 'MD5'), returning lowercase hex or '' for unsupported algorithms.
+ * Handles keys > 64 bytes via RFC 2104 key pre-hashing, with zero host imports.
+ */
+export function generateHmac(mod: binaryen.Module): void {
+    generateHmacImpl(mod, "hmac", false);
+}
+
+/**
+ * hmac_hex_key(algo: i32, keyHex: i32, data: i32) -> i32 (String)
+ * Pure-WASM RFC 2104 HMAC with a hex-encoded binary key (for chained key
+ * derivations such as HKDF or AWS Signature V4), supporting SHA-256 and MD5.
+ * Returns lowercase hex, or '' on invalid hex (odd length or non-hex byte)
+ * or unsupported algorithm, with zero host imports.
+ */
+export function generateHmacHexKey(mod: binaryen.Module): void {
+    generateHmacImpl(mod, "hmac_hex_key", true);
 }
 
 /**
@@ -7731,3 +7863,12 @@ export const WASM_NATIVE_ROUND5_GENERATORS: Readonly<Record<string, (mod: binary
     md5: generateMd5,
     hmac: generateHmac,
 };
+
+/**
+ * Combined registry of all Round 6 WASM-native builtin generators (p6-2):
+ * zero-import RFC 2104 HMAC with hex-encoded binary key (`hmac_hex_key`)
+ * for Stage 2 extraction.
+ */
+export const WASM_NATIVE_ROUND6_GENERATORS: ReadonlyMap<string, (mod: binaryen.Module) => void> = new Map([
+    ["hmac_hex_key", generateHmacHexKey],
+]);

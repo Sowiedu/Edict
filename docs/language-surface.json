@@ -119,6 +119,7 @@
     "formatDate": "Timestamp pattern formatting (POSIX strftime / Go time.Format)",
     "format_currency": "Grandfathered decimal currency formatter (prefer general number formatting primitives for new work)",
     "hmac": "RFC 2104 keyed-hash MAC (Node crypto / Go crypto/hmac)",
+    "hmac_hex_key": "RFC 2104 HMAC with hex-encoded binary key (Node crypto.createHmac with Buffer.from(hex), Rust hmac::Hmac::new_from_slice)",
     "httpDelete": "HTTP DELETE client request (Fetch / Go net/http)",
     "httpGet": "HTTP GET client request (Fetch / Go net/http)",
     "httpPost": "HTTP POST client request (Fetch / Go net/http)",
