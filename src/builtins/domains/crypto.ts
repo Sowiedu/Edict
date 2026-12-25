@@ -1,6 +1,8 @@
 // =============================================================================
 // Crypto domain — sha256, md5, hmac, hmac_hex_key (pure WASM-native, zero host imports)
 // =============================================================================
+// Generators delegate to deduplicated internal WASM helpers (__sha256_raw,
+// __md5_raw, __hmac_core) emitted idempotently per module.
 
 import type { BuiltinDef } from "../builtin-types.js";
 import { STRING_TYPE } from "../../ast/type-constants.js";
