@@ -210,7 +210,7 @@ describe("Verification Verdict & Trust Certificate", () => {
                     effects: ["pure"],
                     returnType: STRING,
                     contracts: [],
-                    body: [call("call-upper", "toUpperCase", [ident("id-s", "s")])],
+                    body: [call("call-repeat", "string_repeat", [ident("id-s", "s"), lit("l-2", 2)])],
                 },
             ],
         };
@@ -231,7 +231,7 @@ describe("Verification Verdict & Trust Certificate", () => {
             {
                 kind: "host_builtin",
                 module: "host",
-                name: "toUpperCase",
+                name: "string_repeat",
                 reason: "Host runtime builtin assumed without WASM proof",
             },
         ]);

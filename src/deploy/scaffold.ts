@@ -576,6 +576,39 @@ export default {
                 if (Number.isNaN(d.getTime())) return writeString(wasmExports, "");
                 return writeString(wasmExports, SHORT_MONTHS[d.getUTCMonth()] + " " + d.getUTCDate());
             },
+            datetime_format_tz: (epochMs, tzPtr, fmtPtr) => {
+                const d = new Date(Number(epochMs));
+                if (Number.isNaN(d.getTime())) return writeString(wasmExports, "");
+                const tz = readString(wasmExports.memory, tzPtr) || "UTC";
+                const fmt = readString(wasmExports.memory, fmtPtr);
+                let parts;
+                try {
+                    parts = new Intl.DateTimeFormat("en-US", {
+                        timeZone: tz,
+                        year: "numeric", month: "2-digit", day: "2-digit",
+                        hour: "2-digit", minute: "2-digit", second: "2-digit",
+                        hourCycle: "h23",
+                    }).formatToParts(d);
+                } catch {
+                    parts = new Intl.DateTimeFormat("en-US", {
+                        timeZone: "UTC",
+                        year: "numeric", month: "2-digit", day: "2-digit",
+                        hour: "2-digit", minute: "2-digit", second: "2-digit",
+                        hourCycle: "h23",
+                    }).formatToParts(d);
+                }
+                const byType = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+                const mIdx = Math.max(0, Math.min(11, parseInt(byType.month || "1", 10) - 1));
+                const out = fmt
+                    .replace(/YYYY/g, byType.year || "1970")
+                    .replace(/MMM/g, SHORT_MONTHS[mIdx] || "Jan")
+                    .replace(/MM/g, byType.month || "01")
+                    .replace(/DD/g, byType.day || "01")
+                    .replace(/HH/g, byType.hour || "00")
+                    .replace(/mm/g, byType.minute || "00")
+                    .replace(/ss/g, byType.second || "00");
+                return writeString(wasmExports, out);
+            },
 
             // Regex
             regexTest: (patPtr, strPtr) => {

@@ -46,6 +46,21 @@ import {
     generateSubstring,
     generateIntToString,
     generateStringCharCodeAt,
+    generateStringTrim,
+    generateToUpperCase,
+    generateToLowerCase,
+    generateStringStartsWith,
+    generateStringEndsWith,
+    generateStringContains,
+    generateStringIndexOf,
+    generateStringContainsCi,
+    generateStringGlobMatch,
+    generateMathAbs,
+    generateMathMin,
+    generateMathMax,
+    generateMathFloor,
+    generateMathCeil,
+    generateMathRound,
 } from "../src/codegen/wasm-runtime-builtins.js";
 import { CHECKER_DEFINITIONS } from "./self-hosted-checker.js";
 
@@ -2888,6 +2903,21 @@ const FN_EMIT_STR_CONCAT_COW = buildWasmHelperEmitter("emit_str_concat_cow", gen
 const FN_EMIT_SUBSTRING = buildWasmHelperEmitter("emit_substring", generateSubstring);
 const FN_EMIT_INT_TO_STR = buildWasmHelperEmitter("emit_int_to_str", generateIntToString);
 const FN_EMIT_STR_CHAR_CODE_AT = buildWasmHelperEmitter("emit_str_char_code_at", generateStringCharCodeAt, false);
+const FN_EMIT_STR_TRIM = buildWasmHelperEmitter("emit_str_trim", generateStringTrim);
+const FN_EMIT_TO_UPPER = buildWasmHelperEmitter("emit_to_upper", generateToUpperCase);
+const FN_EMIT_TO_LOWER = buildWasmHelperEmitter("emit_to_lower", generateToLowerCase);
+const FN_EMIT_STR_STARTS_WITH = buildWasmHelperEmitter("emit_str_starts_with", generateStringStartsWith, false);
+const FN_EMIT_STR_ENDS_WITH = buildWasmHelperEmitter("emit_str_ends_with", generateStringEndsWith, false);
+const FN_EMIT_STR_CONTAINS = buildWasmHelperEmitter("emit_str_contains", generateStringContains, false);
+const FN_EMIT_STR_INDEX_OF = buildWasmHelperEmitter("emit_str_index_of", generateStringIndexOf, false);
+const FN_EMIT_STR_CONTAINS_CI = buildWasmHelperEmitter("emit_str_contains_ci", generateStringContainsCi, false);
+const FN_EMIT_STR_GLOB_MATCH = buildWasmHelperEmitter("emit_str_glob_match", generateStringGlobMatch, false);
+const FN_EMIT_MATH_ABS = buildWasmHelperEmitter("emit_math_abs", generateMathAbs, false);
+const FN_EMIT_MATH_MIN = buildWasmHelperEmitter("emit_math_min", generateMathMin, false);
+const FN_EMIT_MATH_MAX = buildWasmHelperEmitter("emit_math_max", generateMathMax, false);
+const FN_EMIT_MATH_FLOOR = buildWasmHelperEmitter("emit_math_floor", generateMathFloor, false);
+const FN_EMIT_MATH_CEIL = buildWasmHelperEmitter("emit_math_ceil", generateMathCeil, false);
+const FN_EMIT_MATH_ROUND = buildWasmHelperEmitter("emit_math_round", generateMathRound, false);
 
 const FN_EMIT_STR_LEN = fnDef("emit_str_len", [], TInt, [
     // params: p=0; locals: blen=1, i=2, chars=3, b=4
@@ -4762,7 +4792,23 @@ const FN_ADD_HOF_FN_TYPES = fnDef("add_hof_fn_types", [["b", TInt], ["hofs", TIn
     let_("b2", TInt, if_(call("map_has", id("hofs"), lit("array_filter")), [call("encode_u32", id("b1"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("b1")])),
     let_("b3", TInt, if_(call("map_has", id("hofs"), lit("array_reduce")), [call("encode_u32", id("b2"), call("type_pool_get", id("sigMap"), lit("iii"), lit(0x7F)))], [id("b2")])),
     let_("b4", TInt, if_(call("map_has", id("hofs"), lit("array_find")), [call("encode_u32", id("b3"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("b3")])),
-    if_(call("map_has", id("hofs"), lit("array_sort")), [call("encode_u32", id("b4"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("b4")]),
+    let_("b5", TInt, if_(call("map_has", id("hofs"), lit("array_sort")), [call("encode_u32", id("b4"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("b4")])),
+    let_("b6", TInt, if_(call("map_has", id("hofs"), lit("array_sortBy")), [call("encode_u32", id("b5"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("b5")])),
+    let_("bR01", TInt, if_(call("map_has", id("hofs"), lit("string_trim")), [call("encode_u32", id("b6"), call("type_pool_get", id("sigMap"), lit("i"), lit(0x7F)))], [id("b6")])),
+    let_("bR02", TInt, if_(call("map_has", id("hofs"), lit("toUpperCase")), [call("encode_u32", id("bR01"), call("type_pool_get", id("sigMap"), lit("i"), lit(0x7F)))], [id("bR01")])),
+    let_("bR03", TInt, if_(call("map_has", id("hofs"), lit("toLowerCase")), [call("encode_u32", id("bR02"), call("type_pool_get", id("sigMap"), lit("i"), lit(0x7F)))], [id("bR02")])),
+    let_("bR04", TInt, if_(call("map_has", id("hofs"), lit("string_startsWith")), [call("encode_u32", id("bR03"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("bR03")])),
+    let_("bR05", TInt, if_(call("map_has", id("hofs"), lit("string_endsWith")), [call("encode_u32", id("bR04"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("bR04")])),
+    let_("bR06", TInt, if_(call("map_has", id("hofs"), lit("string_contains")), [call("encode_u32", id("bR05"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("bR05")])),
+    let_("bR07", TInt, if_(call("map_has", id("hofs"), lit("string_indexOf")), [call("encode_u32", id("bR06"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("bR06")])),
+    let_("bR08", TInt, if_(call("map_has", id("hofs"), lit("string_contains_ci")), [call("encode_u32", id("bR07"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("bR07")])),
+    let_("bR09", TInt, if_(call("map_has", id("hofs"), lit("string_glob_match")), [call("encode_u32", id("bR08"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("bR08")])),
+    let_("bR10", TInt, if_(call("map_has", id("hofs"), lit("abs")), [call("encode_u32", id("bR09"), call("type_pool_get", id("sigMap"), lit("i"), lit(0x7F)))], [id("bR09")])),
+    let_("bR11", TInt, if_(call("map_has", id("hofs"), lit("min")), [call("encode_u32", id("bR10"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("bR10")])),
+    let_("bR12", TInt, if_(call("map_has", id("hofs"), lit("max")), [call("encode_u32", id("bR11"), call("type_pool_get", id("sigMap"), lit("ii"), lit(0x7F)))], [id("bR11")])),
+    let_("bR13", TInt, if_(call("map_has", id("hofs"), lit("floor")), [call("encode_u32", id("bR12"), call("type_pool_get", id("sigMap"), lit("f"), lit(0x7F)))], [id("bR12")])),
+    let_("bR14", TInt, if_(call("map_has", id("hofs"), lit("ceil")), [call("encode_u32", id("bR13"), call("type_pool_get", id("sigMap"), lit("f"), lit(0x7F)))], [id("bR13")])),
+    if_(call("map_has", id("hofs"), lit("round")), [call("encode_u32", id("bR14"), call("type_pool_get", id("sigMap"), lit("f"), lit(0x7F)))], [id("bR14")]),
 ]);
 
 const FN_EMIT_HOF_BODIES = fnDef("emit_hof_bodies", [["b", TInt], ["hofs", TInt], ["allocIdx", TInt], ["cb1Type", TInt], ["cb2Type", TInt]], TInt, [
@@ -4789,7 +4835,23 @@ const FN_EMIT_HOF_BODIES = fnDef("emit_hof_bodies", [["b", TInt], ["hofs", TInt]
     let_("b2", TInt, if_(call("map_has", id("hofs"), lit("array_filter")), [call("bytes_concat", id("b1"), call("emit_hof_filter", id("allocIdx"), id("cb1Type")))], [id("b1")])),
     let_("b3", TInt, if_(call("map_has", id("hofs"), lit("array_reduce")), [call("bytes_concat", id("b2"), call("emit_hof_reduce", id("cb2Type")))], [id("b2")])),
     let_("b4", TInt, if_(call("map_has", id("hofs"), lit("array_find")), [call("bytes_concat", id("b3"), call("emit_hof_find", id("allocIdx"), id("cb1Type")))], [id("b3")])),
-    if_(call("map_has", id("hofs"), lit("array_sort")), [call("bytes_concat", id("b4"), call("emit_hof_sort", id("allocIdx"), id("cb2Type")))], [id("b4")]),
+    let_("b5", TInt, if_(call("map_has", id("hofs"), lit("array_sort")), [call("bytes_concat", id("b4"), call("emit_hof_sort", id("allocIdx"), id("cb2Type")))], [id("b4")])),
+    let_("b6", TInt, if_(call("map_has", id("hofs"), lit("array_sortBy")), [call("bytes_concat", id("b5"), call("emit_hof_sort", id("allocIdx"), id("cb2Type")))], [id("b5")])),
+    let_("bR01", TInt, if_(call("map_has", id("hofs"), lit("string_trim")), [call("bytes_concat", id("b6"), call("emit_str_trim", id("allocIdx")))], [id("b6")])),
+    let_("bR02", TInt, if_(call("map_has", id("hofs"), lit("toUpperCase")), [call("bytes_concat", id("bR01"), call("emit_to_upper", id("allocIdx")))], [id("bR01")])),
+    let_("bR03", TInt, if_(call("map_has", id("hofs"), lit("toLowerCase")), [call("bytes_concat", id("bR02"), call("emit_to_lower", id("allocIdx")))], [id("bR02")])),
+    let_("bR04", TInt, if_(call("map_has", id("hofs"), lit("string_startsWith")), [call("bytes_concat", id("bR03"), call("emit_str_starts_with"))], [id("bR03")])),
+    let_("bR05", TInt, if_(call("map_has", id("hofs"), lit("string_endsWith")), [call("bytes_concat", id("bR04"), call("emit_str_ends_with"))], [id("bR04")])),
+    let_("bR06", TInt, if_(call("map_has", id("hofs"), lit("string_contains")), [call("bytes_concat", id("bR05"), call("emit_str_contains"))], [id("bR05")])),
+    let_("bR07", TInt, if_(call("map_has", id("hofs"), lit("string_indexOf")), [call("bytes_concat", id("bR06"), call("emit_str_index_of"))], [id("bR06")])),
+    let_("bR08", TInt, if_(call("map_has", id("hofs"), lit("string_contains_ci")), [call("bytes_concat", id("bR07"), call("emit_str_contains_ci"))], [id("bR07")])),
+    let_("bR09", TInt, if_(call("map_has", id("hofs"), lit("string_glob_match")), [call("bytes_concat", id("bR08"), call("emit_str_glob_match"))], [id("bR08")])),
+    let_("bR10", TInt, if_(call("map_has", id("hofs"), lit("abs")), [call("bytes_concat", id("bR09"), call("emit_math_abs"))], [id("bR09")])),
+    let_("bR11", TInt, if_(call("map_has", id("hofs"), lit("min")), [call("bytes_concat", id("bR10"), call("emit_math_min"))], [id("bR10")])),
+    let_("bR12", TInt, if_(call("map_has", id("hofs"), lit("max")), [call("bytes_concat", id("bR11"), call("emit_math_max"))], [id("bR11")])),
+    let_("bR13", TInt, if_(call("map_has", id("hofs"), lit("floor")), [call("bytes_concat", id("bR12"), call("emit_math_floor"))], [id("bR12")])),
+    let_("bR14", TInt, if_(call("map_has", id("hofs"), lit("ceil")), [call("bytes_concat", id("bR13"), call("emit_math_ceil"))], [id("bR13")])),
+    if_(call("map_has", id("hofs"), lit("round")), [call("bytes_concat", id("bR14"), call("emit_math_round"))], [id("bR14")]),
 ]);
 
 // Flatten array of modules recursively into defMap & impMap
@@ -5090,7 +5152,23 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                     let_("cH3", TModCtx, call("reg_hof_one", id("cH2"), id("scan2"), lit("array_reduce"), lit("iii"), lit("Int"))),
                                     let_("cH4", TModCtx, call("reg_hof_one", id("cH3"), id("scan2"), lit("array_find"), lit("ii"), lit("Option"))),
                                     let_("cH5", TModCtx, call("reg_hof_one", id("cH4"), id("scan2"), lit("array_sort"), lit("ii"), lit("Array"))),
-                                    let_("ctx4", TModCtx, call("reg_defs", id("cH5"), id("defMap"), lit(0), id("dlen"), id("hasExportRoot"), id("reachable"))),
+                                    let_("cH6", TModCtx, call("reg_hof_one", id("cH5"), id("scan2"), lit("array_sortBy"), lit("ii"), lit("Array"))),
+                                    let_("cW01", TModCtx, call("reg_hof_one", id("cH6"), id("scan2"), lit("string_trim"), lit("i"), lit("String"))),
+                                    let_("cW02", TModCtx, call("reg_hof_one", id("cW01"), id("scan2"), lit("toUpperCase"), lit("i"), lit("String"))),
+                                    let_("cW03", TModCtx, call("reg_hof_one", id("cW02"), id("scan2"), lit("toLowerCase"), lit("i"), lit("String"))),
+                                    let_("cW04", TModCtx, call("reg_hof_one", id("cW03"), id("scan2"), lit("string_startsWith"), lit("ii"), lit("Bool"))),
+                                    let_("cW05", TModCtx, call("reg_hof_one", id("cW04"), id("scan2"), lit("string_endsWith"), lit("ii"), lit("Bool"))),
+                                    let_("cW06", TModCtx, call("reg_hof_one", id("cW05"), id("scan2"), lit("string_contains"), lit("ii"), lit("Bool"))),
+                                    let_("cW07", TModCtx, call("reg_hof_one", id("cW06"), id("scan2"), lit("string_indexOf"), lit("ii"), lit("Int"))),
+                                    let_("cW08", TModCtx, call("reg_hof_one", id("cW07"), id("scan2"), lit("string_contains_ci"), lit("ii"), lit("Bool"))),
+                                    let_("cW09", TModCtx, call("reg_hof_one", id("cW08"), id("scan2"), lit("string_glob_match"), lit("ii"), lit("Bool"))),
+                                    let_("cW10", TModCtx, call("reg_hof_one", id("cW09"), id("scan2"), lit("abs"), lit("i"), lit("Int"))),
+                                    let_("cW11", TModCtx, call("reg_hof_one", id("cW10"), id("scan2"), lit("min"), lit("ii"), lit("Int"))),
+                                    let_("cW12", TModCtx, call("reg_hof_one", id("cW11"), id("scan2"), lit("max"), lit("ii"), lit("Int"))),
+                                    let_("cW13", TModCtx, call("reg_hof_one", id("cW12"), id("scan2"), lit("floor"), lit("f"), lit("Int"))),
+                                    let_("cW14", TModCtx, call("reg_hof_one", id("cW13"), id("scan2"), lit("ceil"), lit("f"), lit("Int"))),
+                                    let_("cW15", TModCtx, call("reg_hof_one", id("cW14"), id("scan2"), lit("round"), lit("f"), lit("Int"))),
+                                    let_("ctx4", TModCtx, call("reg_defs", id("cW15"), id("defMap"), lit(0), id("dlen"), id("hasExportRoot"), id("reachable"))),
                                     let_("ctx5", TModCtx, call("reg_lambdas", id("ctx4"), id("scan2"), lit(0), acc(id("scan2"), "lamCount"), id("hasExportRoot"), id("reachable"))),
 
                                     // Pass 4b: Full v3 static checking (skipped in compile_checked)
@@ -5115,7 +5193,7 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                     let_("pool3a", TTypePool, call("type_pool_add", call("type_pool_add", call("type_pool_add", call("type_pool_add", call("type_pool_add",
                                         id("pool2"), lit("i"), lit(0x7F)), lit("ii"), lit(0x7F)), lit(""), lit(0x7F)), lit("i"), lit(0x40)), lit(""), lit(0x40))),
                                     let_("pool3", TTypePool, if_(bin(">", id("hofCntPre"), lit(0)), [
-                                        call("type_pool_add", call("type_pool_add", id("pool3a"), lit("iii"), lit(0x7F)), lit("iiii"), lit(0x7F)),
+                                        call("type_pool_add", call("type_pool_add", call("type_pool_add", id("pool3a"), lit("iii"), lit(0x7F)), lit("iiii"), lit(0x7F)), lit("f"), lit(0x7F)),
                                     ], [id("pool3a")])),
                                     let_("pool4", TTypePool, call("pool_add_user_fns", id("pool3"), id("defMap"), id("ctx5"), lit(0), id("dlen"))),
                                     let_("pool5", TTypePool, call("pool_add_lambdas", id("pool4"), id("scan2"), id("ctx5"), lit(0), acc(id("scan2"), "lamCount"))),
@@ -5434,6 +5512,21 @@ const ALL_DEFINITIONS: Definition[] = [
     FN_EMIT_SUBSTRING,
     FN_EMIT_INT_TO_STR,
     FN_EMIT_STR_CHAR_CODE_AT,
+    FN_EMIT_STR_TRIM,
+    FN_EMIT_TO_UPPER,
+    FN_EMIT_TO_LOWER,
+    FN_EMIT_STR_STARTS_WITH,
+    FN_EMIT_STR_ENDS_WITH,
+    FN_EMIT_STR_CONTAINS,
+    FN_EMIT_STR_INDEX_OF,
+    FN_EMIT_STR_CONTAINS_CI,
+    FN_EMIT_STR_GLOB_MATCH,
+    FN_EMIT_MATH_ABS,
+    FN_EMIT_MATH_MIN,
+    FN_EMIT_MATH_MAX,
+    FN_EMIT_MATH_FLOOR,
+    FN_EMIT_MATH_CEIL,
+    FN_EMIT_MATH_ROUND,
     FN_EMIT_STR_LEN,
     FN_EMIT_HOF_MAP,
     FN_EMIT_HOF_FILTER,

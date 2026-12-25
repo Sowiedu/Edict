@@ -710,14 +710,24 @@ it("F1: dist/index.js checks, verifies verdict integrity, compiles via dist/comp
         const nonlinearContractAst = h4.mod("orbital_energy", [
             h4.fn(
                 "kinetic_scale",
-                [["velocity", INT_T]],
+                [["x", INT_T], ["y", INT_T]],
                 INT_T,
-                [h4.bin("*", h4.id("velocity"), h4.id("velocity"))],
+                [
+                    h4.bin(
+                        "+",
+                        h4.bin(
+                            "-",
+                            h4.bin("*", h4.id("x"), h4.id("x")),
+                            h4.bin("*", h4.lit(2), h4.bin("*", h4.id("x"), h4.id("y"))),
+                        ),
+                        h4.bin("*", h4.id("y"), h4.id("y")),
+                    ),
+                ],
                 {
                     contracts: [h4.post(h4.bin(">=", h4.id("result"), h4.lit(0)))],
                 },
             ),
-            h4.fn("main", [], INT_T, [h4.call("kinetic_scale", [h4.lit(12)])]),
+            h4.fn("main", [], INT_T, [h4.call("kinetic_scale", [h4.lit(12), h4.lit(5)])]),
         ]);
         const s2Unproved = edict.checkAndCompileWithSelfHosted(nonlinearContractAst as never);
         expect(s2Unproved).not.toBeNull();
