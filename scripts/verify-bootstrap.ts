@@ -44,7 +44,7 @@ async function main(): Promise<void> {
         console.error("Stage 0 check FAILED:", JSON.stringify(checkRes.errors.slice(0, 10), null, 2));
         process.exit(1);
     }
-    const compRes = compile(checkRes.module, { typeInfo: checkRes.typeInfo });
+    const compRes = compile(checkRes.module, { typeInfo: checkRes.typeInfo, backend: "typescript", maxMemoryPages: 1024 });
     if (!compRes.ok) {
         console.error("Stage 0 compile FAILED:", JSON.stringify(compRes.errors, null, 2));
         process.exit(1);
@@ -72,7 +72,7 @@ async function main(): Promise<void> {
     for (let i = 0; i < 3; i++) {
         const ts0 = performance.now();
         const ck = await check(compilerAst);
-        compile(ck.module!, { typeInfo: ck.typeInfo });
+        compile(ck.module!, { typeInfo: ck.typeInfo, backend: "typescript" });
         s0Best = Math.min(s0Best, performance.now() - ts0);
     }
     const benchDir = mkdtempSync(join(tmpdir(), "edict-bench-"));
