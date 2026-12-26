@@ -12,8 +12,9 @@
 //   2. Top-level alternation `PREFIX_CLASS` extraction & 1..3-byte SWAR:
 //      - `\.\./|\.\.\\|%2e|%2f`, `(?i)foo|bar`, `(?i)error|warn|fail`,
 //        `\d|[a-z]`, `(?:\bfoo|\bbar)` -> `PREFIX_CLASS` (`hasCls=1, clsNeg=0`).
-//      - Empty/wildcard/anchored/negated/non-ASCII alternations (`|a`, `a|`,
-//        `.*|a`, `^a|b`, `[^a]|b`, `é|a`, `🔬|a`) stay `PREFIX_NONE`.
+//      - Empty/wildcard/multiline-anchored/negated/non-ASCII alternations (`|a`, `a|`,
+//        `.*|a`, `(?m)^a|b`, `[^a]|b`, `é|a`, `🔬|a`) stay `PREFIX_NONE`;
+//        `^a|b` (single-line BOS branch) upgrades to `PREFIX_BOS_CLASS` (5) in Round 14.
 //   3. Atomic greedy-class `+` prefix run-skip + `visitedGen[startPc]` spawn
 //      guard for `regexFindAllCaptures("(?i)(\\d+)\\s*(d|h|min|m|s)\\b", ...)`:
 //      - Exact JS RegExp & native/interpreter parity on dense digit runs,
@@ -42,6 +43,7 @@ const PREFIX_NONE = 0;
 const PREFIX_BOL = 2;
 const PREFIX_LIT = 3;
 const PREFIX_CLASS = 4;
+const PREFIX_BOS_CLASS = 5;
 
 /** Emit Edict's standard 8-byte-aligned bump allocator `__alloc`. */
 function emitAllocHelper(mod: binaryen.Module): void {
@@ -261,7 +263,8 @@ describe("Top-level alternation PREFIX_CLASS and atomic greedy-class `+` metadat
         expect(inspectNfa(precompileRegexNfaBytes("a||b")!).prefixKind).toBe(PREFIX_NONE);
         expect(inspectNfa(precompileRegexNfaBytes(".*|a")!).prefixKind).toBe(PREFIX_NONE);
         expect(inspectNfa(precompileRegexNfaBytes("../|..\\\\|%2e|%2f")!).prefixKind).toBe(PREFIX_NONE);
-        expect(inspectNfa(precompileRegexNfaBytes("^a|b")!).prefixKind).toBe(PREFIX_NONE);
+        // BOS branch in alternation upgrades to PREFIX_BOS_CLASS (5) in Round 14; multiline BOL stays PREFIX_NONE
+        expect(inspectNfa(precompileRegexNfaBytes("^a|b")!).prefixKind).toBe(PREFIX_BOS_CLASS);
         expect(inspectNfa(precompileRegexNfaBytes("(?m)^a|b")!).prefixKind).toBe(PREFIX_NONE);
         expect(inspectNfa(precompileRegexNfaBytes("[^a]|b")!).prefixKind).toBe(PREFIX_NONE);
         expect(inspectNfa(precompileRegexNfaBytes("é|a")!).prefixKind).toBe(PREFIX_NONE);

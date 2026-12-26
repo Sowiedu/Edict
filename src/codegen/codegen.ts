@@ -41,6 +41,8 @@ import { generateStringCmp } from "./wasm-runtime-builtins.js";
 import {
     REGEX_STATIC_NFA_MAP,
     WASM_NATIVE_REGEX_NFA_GENERATORS,
+    generateRegexExecCompiled,
+    nfaBlobNeedsExtendedExec,
     precompileRegexNfaBytes,
 } from "./wasm-regex-builtins.js";
 import { compileWithSelfHosted } from "./self-hosted-compiler.js";
@@ -128,7 +130,7 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
 
         // Also collect strings from the optimized IR — constant folding can create
         // new string values (e.g. "hello " + "world" → "hello world") not in the AST
-        collectIRStrings(irModule, strings);
+        const hasExtendedStaticNfa = collectIRStrings(irModule, strings);
 
         // Debug metadata: map function names → AST nodeIds (always built, zero-cost side-table)
         const fnMap: Record<string, string> = {};
@@ -351,6 +353,13 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
         generateWasmBuiltins(mod, usedBuiltins);
         // Generate referenced 64-bit scalar array WASM-native builtins (Float / Int64)
         generateWasmArray64Builtins(mod, usedBuiltins);
+        // For static-NFA-only regex modules (zero dynamic __regex_compile), emit the lean
+        // __regex_exec_compiled variant unless any static NFA requires extended fast-paths.
+        const hasDynamicRegex = Object.keys(REGEX_STATIC_NFA_MAP).some(name => usedBuiltins.has(name));
+        const hasStaticRegexNfa = Array.from(WASM_NATIVE_REGEX_NFA_GENERATORS.keys()).some(name => usedBuiltins.has(name));
+        if (hasStaticRegexNfa && !hasDynamicRegex) {
+            generateRegexExecCompiled(mod, { lean: !hasExtendedStaticNfa });
+        }
         // Generate referenced static-NFA regex wrappers (skips __regex_compile when all patterns are literals)
         for (const [nfaName, genFn] of WASM_NATIVE_REGEX_NFA_GENERATORS) {
             if (usedBuiltins.has(nfaName)) {
@@ -774,29 +783,35 @@ function generateStringEqHelper(mod: binaryen.Module): void {
 // that don't exist in the original AST. These must be interned before
 // toMemorySegments() finalizes the string data section.
 
-function collectIRStrings(irModule: IRModuleType, strings: StringTable): void {
+function collectIRStrings(irModule: IRModuleType, strings: StringTable): boolean {
+    const state = { hasExtendedStaticNfa: false };
     for (const fn of irModule.functions) {
-        for (const expr of fn.body) collectIRStringExpr(expr, strings);
+        for (const expr of fn.body) collectIRStringExpr(expr, strings, state);
     }
     for (const c of irModule.constants) {
-        collectIRStringExpr(c.value, strings);
+        collectIRStringExpr(c.value, strings, state);
     }
+    return state.hasExtendedStaticNfa;
 }
 
-function collectIRStringExpr(expr: IRExpr, strings: StringTable): void {
+function collectIRStringExpr(
+    expr: IRExpr,
+    strings: StringTable,
+    state: { hasExtendedStaticNfa: boolean },
+): void {
     switch (expr.kind) {
         case "ir_literal":
             if (typeof expr.value === "string") strings.intern(expr.value);
             break;
         case "ir_binop":
-            collectIRStringExpr(expr.left, strings);
-            collectIRStringExpr(expr.right, strings);
+            collectIRStringExpr(expr.left, strings, state);
+            collectIRStringExpr(expr.right, strings, state);
             break;
         case "ir_unop":
-            collectIRStringExpr(expr.operand, strings);
+            collectIRStringExpr(expr.operand, strings, state);
             break;
         case "ir_call": {
-            collectIRStringExpr(expr.fn, strings);
+            collectIRStringExpr(expr.fn, strings, state);
             const staticSpec = expr.callKind === "builtin" && expr.fn.kind === "ir_ident"
                 ? REGEX_STATIC_NFA_MAP[expr.fn.name]
                 : undefined;
@@ -808,47 +823,50 @@ function collectIRStringExpr(expr: IRExpr, strings: StringTable): void {
                 const blob = precompileRegexNfaBytes(patArg.value as string);
                 if (blob !== null) {
                     strings.internRawBytes(`\0nfa:${patArg.value as string}`, blob, 4);
+                    if (nfaBlobNeedsExtendedExec(blob)) {
+                        state.hasExtendedStaticNfa = true;
+                    }
                 }
             }
             for (let i = 0; i < expr.args.length; i++) {
                 if (isStaticRegex && i === staticSpec.patternArgIndex) continue;
-                collectIRStringExpr(expr.args[i]!, strings);
+                collectIRStringExpr(expr.args[i]!, strings, state);
             }
             break;
         }
         case "ir_if":
-            collectIRStringExpr(expr.condition, strings);
-            for (const e of expr.then) collectIRStringExpr(e, strings);
-            for (const e of expr.else) collectIRStringExpr(e, strings);
+            collectIRStringExpr(expr.condition, strings, state);
+            for (const e of expr.then) collectIRStringExpr(e, strings, state);
+            for (const e of expr.else) collectIRStringExpr(e, strings, state);
             break;
         case "ir_let":
-            collectIRStringExpr(expr.value, strings);
+            collectIRStringExpr(expr.value, strings, state);
             break;
         case "ir_block":
-            for (const e of expr.body) collectIRStringExpr(e, strings);
+            for (const e of expr.body) collectIRStringExpr(e, strings, state);
             break;
         case "ir_match":
-            collectIRStringExpr(expr.target, strings);
+            collectIRStringExpr(expr.target, strings, state);
             for (const arm of expr.arms) {
                 if (arm.pattern.kind === "literal_pattern" && typeof arm.pattern.value === "string") {
                     strings.intern(arm.pattern.value);
                 }
-                for (const e of arm.body) collectIRStringExpr(e, strings);
+                for (const e of arm.body) collectIRStringExpr(e, strings, state);
             }
             break;
         case "ir_record":
         case "ir_enum_constructor":
-            for (const f of expr.fields) collectIRStringExpr(f.value, strings);
+            for (const f of expr.fields) collectIRStringExpr(f.value, strings, state);
             break;
         case "ir_array":
         case "ir_tuple":
-            for (const e of expr.elements) collectIRStringExpr(e, strings);
+            for (const e of expr.elements) collectIRStringExpr(e, strings, state);
             break;
         case "ir_access":
-            collectIRStringExpr(expr.target, strings);
+            collectIRStringExpr(expr.target, strings, state);
             break;
         case "ir_string_interp":
-            for (const p of expr.parts) collectIRStringExpr(p.expr, strings);
+            for (const p of expr.parts) collectIRStringExpr(p.expr, strings, state);
             break;
     }
 }
