@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.52.2](https://github.com/Sowiedu/Edict/compare/v1.52.1...v1.52.2) (2026-12-26)
+
+
+### Performance Improvements
+
+* **codegen:** bring host-import __createBridgeRuntime to standalone fast-path parity (p23-1) ([24c24c7](https://github.com/Sowiedu/Edict/commit/24c24c79e144b849db713fe544f4ed9a93e1d55e))
+
 ## [1.52.1](https://github.com/Sowiedu/Edict/compare/v1.52.0...v1.52.1) (2026-12-26)
 
 
