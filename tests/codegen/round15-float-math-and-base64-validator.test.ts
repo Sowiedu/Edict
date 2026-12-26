@@ -841,5 +841,15 @@ describe("Round 15 end-to-end Edict pipeline (check + Stage 0 compile + execute)
         const ran = await runDirect(compiled.wasm);
         expect(ran.exitCode).toBe(0);
         expect(ran.returnValue).toBe(1);
+
+        // Stage 2 self-hosted WASM compiler produces identical zero-import behavior
+        const stage2 = compile(checked.module!);
+        expect(stage2.ok).toBe(true);
+        if (!stage2.ok) throw new Error(stage2.errors.join(", "));
+        const stage2Mod = new WebAssembly.Module(stage2.wasm as BufferSource);
+        expect(WebAssembly.Module.imports(stage2Mod)).toEqual([]);
+        const ranS2 = await runDirect(stage2.wasm);
+        expect(ranS2.exitCode).toBe(0);
+        expect(ranS2.returnValue).toBe(1);
     });
 });
