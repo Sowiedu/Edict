@@ -75,6 +75,8 @@ import {
     WASM_NATIVE_ROUND9_BYTES_GENERATORS,
     WASM_NATIVE_ROUND15_GENERATORS,
     WASM_NATIVE_ROUND16_GENERATORS,
+    WASM_NATIVE_ROUND19_CRYPTO_HELPERS,
+    WASM_NATIVE_ROUND19_CRYPTO_GENERATORS,
 } from "../src/codegen/wasm-runtime-builtins.js";
 import {
     WASM_NATIVE_JSON_GENERATORS,
@@ -989,11 +991,15 @@ const FN_SCAN_ADD_BUILTIN = fnDef("scan_add_builtin", [["res", TScanRes], ["name
                                                     if_(bin("==", id("name"), lit("hmac_bytes_raw")), [
                                                         call("map_set", call("map_set", id("h1"), lit("__sha256_raw"), lit(1)), lit("__md5_raw"), lit(1)),
                                                     ], [
-                                                        if_(call("string_startsWith", id("name"), lit("regex")), [
-                                                            let_("nfaDep", TStr, call("regex_nfa_name", id("name"))),
-                                                            let_("hr", TInt, call("map_set", call("map_set", id("h1"), lit("__regex_compile"), lit(1)), lit("__regex_exec_compiled"), lit(1))),
-                                                            if_(bin("!=", id("nfaDep"), lit("")), [call("map_set", id("hr"), id("nfaDep"), lit(1))], [id("hr")]),
-                                                        ], [id("h1")]),
+                                                        if_(bin("or", bin("==", id("name"), lit("hmac_sha256_prepare")), bin("==", id("name"), lit("hmac_sha256_sign"))), [
+                                                            call("map_set", id("h1"), lit("__sha256_compress"), lit(1)),
+                                                        ], [
+                                                            if_(call("string_startsWith", id("name"), lit("regex")), [
+                                                                let_("nfaDep", TStr, call("regex_nfa_name", id("name"))),
+                                                                let_("hr", TInt, call("map_set", call("map_set", id("h1"), lit("__regex_compile"), lit(1)), lit("__regex_exec_compiled"), lit(1))),
+                                                                if_(bin("!=", id("nfaDep"), lit("")), [call("map_set", id("hr"), id("nfaDep"), lit(1))], [id("hr")]),
+                                                            ], [id("h1")]),
+                                                        ]),
                                                     ]),
                                                 ]),
                                             ]),
@@ -3595,6 +3601,7 @@ interface Round3Stage2Spec {
 
 const INTERNAL_HELPER_SIGS: Record<string, { wasmParams: string; retWasm: number; retEdict: string; params: binaryen.Type[]; ret: binaryen.Type; deps: string[] }> = {
     __sha256_raw: { wasmParams: "iii", retWasm: 0x7F, retEdict: "Int", params: [binaryen.i32, binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: [] },
+    __sha256_compress: { wasmParams: "ii", retWasm: 0x7F, retEdict: "Int", params: [binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: [] },
     __md5_raw: { wasmParams: "iii", retWasm: 0x7F, retEdict: "Int", params: [binaryen.i32, binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: [] },
     __hmac_core: { wasmParams: "iiii", retWasm: 0x7F, retEdict: "String", params: [binaryen.i32, binaryen.i32, binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: ["__sha256_raw", "__md5_raw"] },
     __regex_compile: { wasmParams: "i", retWasm: 0x7F, retEdict: "Int", params: [binaryen.i32], ret: binaryen.i32, deps: [] },
@@ -3613,6 +3620,7 @@ const INTERNAL_HELPER_SIGS: Record<string, { wasmParams: string; retWasm: number
 
 const INTERNAL_HELPER_SPECS: Round3Stage2Spec[] = [
     ...WASM_NATIVE_CRYPTO_HELPERS.entries(),
+    ...WASM_NATIVE_ROUND19_CRYPTO_HELPERS.entries(),
     ...WASM_NATIVE_REGEX_HELPERS.entries(),
     ["__regex_exec_compiled_lean", generateRegexExecCompiledLean] as const,
     ["__regex_exec_compiled_cls", generateRegexExecCompiledCls] as const,
@@ -3658,6 +3666,7 @@ const ROUND3_STAGE2_SPECS: Round3Stage2Spec[] = [
         ...Object.fromEntries(WASM_NATIVE_ROUND9_BYTES_GENERATORS),
         ...Object.fromEntries(WASM_NATIVE_ROUND15_GENERATORS),
         ...Object.fromEntries(WASM_NATIVE_ROUND16_GENERATORS),
+        ...Object.fromEntries(WASM_NATIVE_ROUND19_CRYPTO_GENERATORS),
         ...WASM_NATIVE_JSON_GENERATORS,
         ...WASM_NATIVE_JSON_BUILDER_GENERATORS,
         ...Object.fromEntries(WASM_NATIVE_REGEX_GENERATORS),
@@ -6103,7 +6112,7 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                     let_("lIsInt", TBool, call("is_int_lit", id("lNode"))),
                     let_("rIsInt", TBool, call("is_int_lit", id("rNode"))),
                     if_(
-                        bin("and", id("lIsInt"), id("rIsInt")),
+                        bin("and", bin("!=", id("expEdict"), lit("Float")), bin("and", id("lIsInt"), id("rIsInt"))),
                         [
                             // Constant folding on Int literals!
                             let_("lv", TInt, call("json_int", call("json_field", id("lNode"), lit("value")))),
@@ -6133,7 +6142,7 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                             let_("lEd", TStr, call("infer_expr_edict", id("lNode"), id("ctx"), id("st"))),
                             let_("rEd", TStr, call("infer_expr_edict", id("rNode"), id("ctx"), id("st"))),
                             let_("isLogOp", TBool, bin("or", bin("==", id("op"), lit("and")), bin("or", bin("==", id("op"), lit("or")), bin("==", id("op"), lit("implies"))))),
-                            let_("isFloatBin", TBool, bin("and", un("not", id("isLogOp")), bin("or", bin("==", id("lEd"), lit("Float")), bin("==", id("rEd"), lit("Float"))))),
+                            let_("isFloatBin", TBool, bin("and", un("not", id("isLogOp")), bin("or", bin("==", id("expEdict"), lit("Float")), bin("or", bin("==", id("lEd"), lit("Float")), bin("==", id("rEd"), lit("Float")))))),
                             let_("isFusedExp", TBool, bin("and",
                                 bin("==", id("op"), lit("*")),
                                 bin("and",
