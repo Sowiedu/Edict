@@ -53,6 +53,12 @@ export interface TranslationContext {
     inContractPredicate?: boolean;
     /** Top-level function name currently being verified for inductive self-call reasoning */
     inductiveTargetFn?: string;
+    /** Optional cached function lookup map for `module` to avoid O(N) scans per call */
+    fnMap?: Map<string, FunctionDef>;
+    /** Optional cached direct call-graph adjacency map for `module` to avoid O(N^2) reachability walks */
+    callGraph?: Map<string, Set<string>>;
+    /** When true, prefer verified modular postconditions over 1-step unfolding for recursive callees */
+    preferModularRecursiveCallees?: boolean;
 }
 
 export interface TranslationError {
@@ -86,6 +92,140 @@ export function findRecordDef(module: EdictModule | undefined, name: string): Re
 /** Check whether a translated SMT expression has Bool sort. */
 export function isBoolSort(expr: any): boolean {
     return expr !== null && expr !== undefined && expr.sort?.name?.() === "Bool";
+}
+
+function freshCondBool(tctx: TranslationContext): any {
+    const seq = tctx.condCounter ?? 0;
+    tctx.condCounter = seq + 1;
+    return tctx.ctx.Bool.const(`__cond_${seq}`);
+}
+
+/**
+ * Soundly decompose an assumed boolean condition into independent conjuncts.
+ *
+ * Flattens top-level `and` conjunctions, applies De Morgan's law to
+ * `not(A or B)` (`not(A) && not(B)`), and eliminates double negations
+ * `not(not(A))`. Translating each conjunct independently lets callers keep
+ * translatable linear guards even when another conjunct in the same branch
+ * guard is unmodeled, while never splitting `not(A and B)` or `A or B`.
+ *
+ * @param expr - The assumed boolean condition expression to decompose
+ * @returns Independent conjunct expressions whose conjunction is implied by `expr`
+ */
+export function decomposeAssumedCondition(expr: Expression): Expression[] {
+    if (expr.kind === "binop" && expr.op === "and") {
+        return [
+            ...decomposeAssumedCondition(expr.left),
+            ...decomposeAssumedCondition(expr.right),
+        ];
+    }
+    if (expr.kind === "unop" && expr.op === "not") {
+        const inner = expr.operand;
+        if (inner.kind === "binop" && inner.op === "or") {
+            const notLeft: Expression = {
+                kind: "unop",
+                id: "synth-demorgan-not-l",
+                op: "not",
+                operand: inner.left,
+            };
+            const notRight: Expression = {
+                kind: "unop",
+                id: "synth-demorgan-not-r",
+                op: "not",
+                operand: inner.right,
+            };
+            return [
+                ...decomposeAssumedCondition(notLeft),
+                ...decomposeAssumedCondition(notRight),
+            ];
+        }
+        if (inner.kind === "unop" && inner.op === "not") {
+            return decomposeAssumedCondition(inner.operand);
+        }
+    }
+    return [expr];
+}
+
+/**
+ * Translate a branch condition (`if (condExpr)`) while soundly preserving
+ * modeled boolean conjuncts/disjuncts alongside unmodeled ones.
+ *
+ * Inside contract predicates (`tctx.inContractPredicate === true`), delegates
+ * directly to exact `translateExpr` with no over-approximation.
+ *
+ * Inside function bodies (`!tctx.inContractPredicate`):
+ * - `a && b` with modeled `a` and unmodeled `b` becomes `And(z3A, freshBool)`:
+ *   in the `then` branch `z3A` is proven true; in the `else` branch `!(z3A && freshBool)`
+ *   never falsely assumes `!z3A`.
+ * - `a || b` with modeled `a` and unmodeled `b` becomes `Or(z3A, freshBool)`:
+ *   in the `then` branch `z3A` is never falsely assumed true; in the `else` branch
+ *   `!(z3A || freshBool)` proves `!z3A`.
+ * - Recurses cleanly across nested `and`, `or`, and `not`.
+ *
+ * @param tctx - Active translation context
+ * @param condExpr - Branch condition expression
+ * @param contractId - Contract identifier for error reporting
+ * @param functionName - Enclosing function name for error reporting
+ * @returns Translated Bool SMT expression, or `null` if completely unmodeled
+ */
+export function translateBranchCondition(
+    tctx: TranslationContext,
+    condExpr: Expression,
+    contractId: string,
+    functionName: string,
+): any | null {
+    if (tctx.inContractPredicate) {
+        return translateExpr(tctx, condExpr, contractId, functionName);
+    }
+
+    if (condExpr.kind === "binop" && (condExpr.op === "and" || condExpr.op === "or")) {
+        const leftErrStart = tctx.errors.length;
+        const leftParamStart = tctx.paramConstraints?.length ?? 0;
+        const rawLeft = translateBranchCondition(tctx, condExpr.left, contractId, functionName);
+        const leftValid = rawLeft !== null && isBoolSort(rawLeft);
+        if (!leftValid) {
+            tctx.errors.length = leftErrStart;
+            if (tctx.paramConstraints) tctx.paramConstraints.length = leftParamStart;
+        }
+
+        const rightErrStart = tctx.errors.length;
+        const rightParamStart = tctx.paramConstraints?.length ?? 0;
+        const rawRight = translateBranchCondition(tctx, condExpr.right, contractId, functionName);
+        const rightValid = rawRight !== null && isBoolSort(rawRight);
+        if (!rightValid) {
+            tctx.errors.length = rightErrStart;
+            if (tctx.paramConstraints) tctx.paramConstraints.length = rightParamStart;
+        }
+
+        if (!leftValid && !rightValid) {
+            return null;
+        }
+        const left = leftValid ? rawLeft : freshCondBool(tctx);
+        const right = rightValid ? rawRight : freshCondBool(tctx);
+        return condExpr.op === "and" ? tctx.ctx.And(left, right) : tctx.ctx.Or(left, right);
+    }
+
+    if (condExpr.kind === "unop" && condExpr.op === "not") {
+        const opErrStart = tctx.errors.length;
+        const opParamStart = tctx.paramConstraints?.length ?? 0;
+        const rawOp = translateBranchCondition(tctx, condExpr.operand, contractId, functionName);
+        if (rawOp !== null && isBoolSort(rawOp)) {
+            return tctx.ctx.Not(rawOp);
+        }
+        tctx.errors.length = opErrStart;
+        if (tctx.paramConstraints) tctx.paramConstraints.length = opParamStart;
+        return null;
+    }
+
+    const errStart = tctx.errors.length;
+    const paramStart = tctx.paramConstraints?.length ?? 0;
+    const raw = translateExpr(tctx, condExpr, contractId, functionName);
+    if (raw !== null && isBoolSort(raw)) {
+        return raw;
+    }
+    tctx.errors.length = errStart;
+    if (tctx.paramConstraints) tctx.paramConstraints.length = paramStart;
+    return null;
 }
 
 /**
@@ -1300,8 +1440,43 @@ function inferFallbackLetType(
     }
 }
 
+function getModuleFnMap(module: EdictModule, tctx?: TranslationContext): Map<string, FunctionDef> {
+    if (tctx?.fnMap) return tctx.fnMap;
+    const fnMap = new Map<string, FunctionDef>();
+    for (const def of module.definitions) {
+        if (def.kind === "fn") fnMap.set(def.name, def);
+    }
+    if (tctx) tctx.fnMap = fnMap;
+    return fnMap;
+}
+
+function getDirectCallees(
+    fnName: string,
+    fnMap: Map<string, FunctionDef>,
+    callGraph: Map<string, Set<string>>,
+): Set<string> {
+    const cached = callGraph.get(fnName);
+    if (cached) return cached;
+    const callees = new Set<string>();
+    const fnDef = fnMap.get(fnName);
+    if (fnDef) {
+        for (const expr of fnDef.body) {
+            walkExpression(expr, {
+                enter(node) {
+                    if (node.kind === "call" && node.fn.kind === "ident" && fnMap.has(node.fn.name)) {
+                        callees.add(node.fn.name);
+                    }
+                },
+            });
+        }
+    }
+    callGraph.set(fnName, callees);
+    return callees;
+}
+
 /**
- * Check whether `startFn` can transitively call `targetFn` within `module`.
+ * Check whether `startFn` can transitively call `targetFn` within `module`
+ * in zero or more steps (`startFn === targetFn` returns `true`).
  * Used to guard modular callee postcondition assumptions against direct or
  * mutual circular self-proofs.
  */
@@ -1309,42 +1484,60 @@ function calleeCanReach(
     module: EdictModule,
     startFn: string,
     targetFn: string,
+    tctx?: TranslationContext,
 ): boolean {
     if (startFn === targetFn) return true;
-    const fnMap = new Map<string, FunctionDef>();
-    for (const def of module.definitions) {
-        if (def.kind === "fn") fnMap.set(def.name, def);
-    }
+    const fnMap = getModuleFnMap(module, tctx);
+    const callGraph = tctx ? (tctx.callGraph ??= new Map()) : new Map<string, Set<string>>();
 
     const visited = new Set<string>([startFn]);
     const queue: string[] = [startFn];
 
     while (queue.length > 0) {
         const curName = queue.shift()!;
-        const fnDef = fnMap.get(curName);
-        if (!fnDef) continue;
-
-        let reached = false;
-        for (const expr of fnDef.body) {
-            walkExpression(expr, {
-                enter(node) {
-                    if (node.kind === "call" && node.fn.kind === "ident") {
-                        const next = node.fn.name;
-                        if (next === targetFn) {
-                            reached = true;
-                            return false;
-                        }
-                        if (!visited.has(next) && fnMap.has(next)) {
-                            visited.add(next);
-                            queue.push(next);
-                        }
-                    }
-                },
-            });
-            if (reached) return true;
+        const callees = getDirectCallees(curName, fnMap, callGraph);
+        for (const next of callees) {
+            if (next === targetFn) return true;
+            if (!visited.has(next)) {
+                visited.add(next);
+                queue.push(next);
+            }
         }
     }
 
+    return false;
+}
+
+/**
+ * Check whether `fnName` can reach itself in one or more call steps within `module`.
+ */
+function isFunctionSelfRecursive(
+    module: EdictModule,
+    fnName: string,
+    tctx?: TranslationContext,
+): boolean {
+    const fnMap = getModuleFnMap(module, tctx);
+    const callGraph = tctx ? (tctx.callGraph ??= new Map()) : new Map<string, Set<string>>();
+    const direct = getDirectCallees(fnName, fnMap, callGraph);
+    if (direct.has(fnName)) return true;
+
+    const visited = new Set<string>();
+    const queue: string[] = [];
+    for (const next of direct) {
+        visited.add(next);
+        queue.push(next);
+    }
+    while (queue.length > 0) {
+        const cur = queue.shift()!;
+        const callees = getDirectCallees(cur, fnMap, callGraph);
+        for (const next of callees) {
+            if (next === fnName) return true;
+            if (!visited.has(next)) {
+                visited.add(next);
+                queue.push(next);
+            }
+        }
+    }
     return false;
 }
 
@@ -1374,7 +1567,7 @@ function assertCalleePostconditions(
     if (!allowInductiveSelf) {
         if (
             calleeName === enclosingFnName ||
-            calleeCanReach(module, calleeName, enclosingFnName)
+            calleeCanReach(module, calleeName, enclosingFnName, callerTctx)
         ) {
             return;
         }
@@ -1382,9 +1575,7 @@ function assertCalleePostconditions(
         return;
     }
 
-    const calleeDef = module.definitions.find(
-        (d): d is FunctionDef => d.kind === "fn" && d.name === calleeName,
-    );
+    const calleeDef = getModuleFnMap(module, callerTctx).get(calleeName);
     if (!calleeDef || calleeDef.params.length !== callExpr.args.length) return;
 
     const calleePosts = calleeDef.contracts.filter(c => c.kind === "post" && c.condition);
@@ -1472,6 +1663,8 @@ function assertCalleePostconditions(
         letCounter: callerTctx.letCounter ?? 0,
         condCounter: callerTctx.condCounter ?? 0,
         inContractPredicate: true,
+        fnMap: callerTctx.fnMap,
+        callGraph: callerTctx.callGraph,
     };
 
     // Translate all callee preconditions; if any precondition cannot be translated,
@@ -1496,10 +1689,12 @@ function assertCalleePostconditions(
                 : ctx.And(...z3Pres);
 
     for (const post of calleePosts) {
-        const z3Post = translateExpr(calleeTctx, post.condition!, post.id, calleeName);
-        calleeTctx.errors = [];
-        if (z3Post !== null && z3Post.sort?.name?.() === "Bool") {
-            constraintsTarget.push(preConj !== null ? ctx.Implies(preConj, z3Post) : z3Post);
+        for (const conjunct of decomposeAssumedCondition(post.condition!)) {
+            const z3Post = translateExpr(calleeTctx, conjunct, post.id, calleeName);
+            calleeTctx.errors = [];
+            if (z3Post !== null && z3Post.sort?.name?.() === "Bool") {
+                constraintsTarget.push(preConj !== null ? ctx.Implies(preConj, z3Post) : z3Post);
+            }
         }
     }
 
@@ -2373,7 +2568,7 @@ function translateModularArrayCalleeLength(
     const calleeName = calleeDef.name;
     if (
         calleeName === enclosingFnName ||
-        calleeCanReach(module, calleeName, enclosingFnName)
+        calleeCanReach(module, calleeName, enclosingFnName, callerTctx)
     ) {
         return null;
     }
@@ -2548,7 +2743,7 @@ function translateArrayLengthExpr(
 
             const condErrBefore = tctx.errors.length;
             const condParamBefore = tctx.paramConstraints?.length ?? 0;
-            const rawCond = translateExpr(tctx, expr.condition, contractId, functionName);
+            const rawCond = translateBranchCondition(tctx, expr.condition, contractId, functionName);
             tctx.errors.length = condErrBefore;
             const condValid = rawCond !== null && isBoolSort(rawCond);
 
@@ -3111,7 +3306,7 @@ function translateModularBytesCalleeLength(
     if (!allowInductiveSelf) {
         if (
             calleeName === enclosingFnName ||
-            calleeCanReach(module, calleeName, enclosingFnName)
+            calleeCanReach(module, calleeName, enclosingFnName, callerTctx)
         ) {
             return null;
         }
@@ -3288,7 +3483,7 @@ export function translateBytesLengthExpr(
 
             const condErrBefore = tctx.errors.length;
             const condParamBefore = tctx.paramConstraints?.length ?? 0;
-            const rawCond = translateExpr(tctx, expr.condition, contractId, functionName);
+            const rawCond = translateBranchCondition(tctx, expr.condition, contractId, functionName);
             tctx.errors.length = condErrBefore;
             const condValid = rawCond !== null && isBoolSort(rawCond);
 
@@ -4047,7 +4242,7 @@ function emitModularRecordCalleeConstraints(
     if (!allowInductiveSelf) {
         if (
             calleeName === enclosingFnName ||
-            calleeCanReach(module, calleeName, enclosingFnName)
+            calleeCanReach(module, calleeName, enclosingFnName, callerTctx)
         ) {
             return [];
         }
@@ -4736,7 +4931,7 @@ function emitRecordValueConstraints(
 
             const condErrBefore = tctx.errors.length;
             const condParamBefore = tctx.paramConstraints?.length ?? 0;
-            const rawCond = translateExpr(tctx, expr.condition, contractId, functionName);
+            const rawCond = translateBranchCondition(tctx, expr.condition, contractId, functionName);
             tctx.errors.length = condErrBefore;
             const condValid = rawCond !== null && isBoolSort(rawCond);
             const condAux =
@@ -5079,7 +5274,7 @@ function translateIf(
     }
 
     const condErrStart = tctx.errors.length;
-    const rawCond = translateExpr(tctx, expr.condition, contractId, functionName);
+    const rawCond = translateBranchCondition(tctx, expr.condition, contractId, functionName);
     const condErrEnd = tctx.errors.length;
     const condValid = rawCond !== null && isBoolSort(rawCond);
 
@@ -5879,10 +6074,8 @@ function translateCall(
         return null;
     }
 
-    // Look up callee in module definitions
-    const calleeDef = tctx.module.definitions.find(
-        (d): d is FunctionDef => d.kind === "fn" && d.name === calleeName,
-    );
+    // Look up callee in module definitions (O(1) via cached fnMap)
+    const calleeDef = getModuleFnMap(tctx.module, tctx).get(calleeName);
     if (!calleeDef) {
         tctx.errors.push({ contractId, functionName, unsupportedNodeKind: `call:unknown_fn:${calleeName}` });
         return null;
@@ -5894,7 +6087,11 @@ function translateCall(
         return null;
     }
 
-    const tryModularFallback = (errLenBefore: number, allowInductiveSelf: boolean = false): any | null => {
+    const tryModularFallback = (
+        errLenBefore: number,
+        allowInductiveSelf: boolean = false,
+        requirePostConstraints: boolean = false,
+    ): any | null => {
         if (tctx.inContractPredicate) return null;
         const resolvedRet = resolveParamType(calleeDef.returnType, tctx.module);
         if (!resolvedRet) return null;
@@ -5939,6 +6136,7 @@ function translateCall(
             postConstraints,
             allowInductiveSelf,
         );
+        if (requirePostConstraints && postConstraints.length === 0) return null;
         // Inside function bodies (`inContractPredicate === false`), soundly
         // over-approximate uncontracted scalar / unit-enum helper calls as fresh
         // typed SMT constants (matching `applyLetBinding`) so enclosing expressions
@@ -5958,6 +6156,20 @@ function translateCall(
     if (tctx.inductiveTargetFn !== undefined && calleeName === tctx.inductiveTargetFn) {
         const inductive = tryModularFallback(callErrStart, true);
         if (inductive !== null) return inductive;
+    }
+
+    // When modular summaries are preferred for recursive callees (e.g. termination
+    // analysis), use the callee's verified postconditions directly instead of
+    // unfolding one iteration of a recursive helper into branching ITEs.
+    const calleeHasPosts = calleeDef.contracts.some(c => c.kind === "post" && c.condition);
+    if (
+        tctx.preferModularRecursiveCallees &&
+        !tctx.inContractPredicate &&
+        calleeHasPosts &&
+        isFunctionSelfRecursive(tctx.module, calleeName, tctx)
+    ) {
+        const modular = tryModularFallback(callErrStart, false, true);
+        if (modular !== null) return modular;
     }
 
     // Must be pure
@@ -6198,6 +6410,22 @@ function translateCall(
     if (result === null) {
         const modular = tryModularFallback(callErrStart);
         if (modular !== null) return modular;
+    } else if (!tctx.inContractPredicate && calleeHasPosts) {
+        // Soundly strengthen the inlined result with the callee's verified postconditions
+        // (essential when the callee body contained unmodeled sub-expressions that were
+        // over-approximated during inlining).
+        const resolvedRet = resolveParamType(calleeDef.returnType, tctx.module);
+        const retEnumDef =
+            resolvedRet?.kind === "named" ? findEnumDef(tctx.module, resolvedRet.name) : undefined;
+        assertCalleePostconditions(
+            tctx,
+            expr,
+            result,
+            isUnitEnumDef(retEnumDef) ? retEnumDef : undefined,
+            contractId,
+            functionName,
+            (tctx.paramConstraints ??= []),
+        );
     }
 
     return result;
