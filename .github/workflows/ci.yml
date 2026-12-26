@@ -53,6 +53,10 @@ jobs:
       - name: Build project
         run: npm run build
 
+      - name: Verify Zero-TS Bootstrap Chain
+        id: zero-ts-bootstrap
+        run: npm run build:edict-cli && npm run verify:zero-ts-bootstrap
+
       - name: Run tests
         id: tests
         run: npx vitest run --coverage

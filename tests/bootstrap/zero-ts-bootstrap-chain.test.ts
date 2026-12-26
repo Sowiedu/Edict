@@ -1,10 +1,11 @@
 // =============================================================================
-// Milestone 4a: Unified Zero-Node WASI/AOT Binary & Zero-TS Bootstrap Chain Tests
+// Milestone 4a/4b: Unified Zero-Node WASI/AOT Binary & Zero-TS Bootstrap Chain Tests
 // =============================================================================
 // Verifies:
 //   1. Pure-Edict unified CLI+MCP dispatcher passes Stage 0 `check()` cleanly
-//   2. `buildEdictCliArtifacts()` builds valid `edict.wasm` (passing `wasm-tools validate`
-//      with ZERO non-WASI imports) and Cranelift AOT `edict.cwasm`
+//   2. `buildEdictCliArtifacts()` builds valid `edict.wasm` (5 statically linked
+//      pure-Edict modules, passing `wasm-tools validate` with ZERO non-WASI imports)
+//      and Cranelift AOT `edict.cwasm`
 //   3. Every subcommand executes live under `wasmtime run --allow-precompiled`:
 //        - `version`
 //        - `check` (valid native SMT proof, contract failure, undefined reference)
@@ -12,13 +13,15 @@
 //        - `lint` (parity with TypeScript `lint()`)
 //        - `patch` (`{ ast, patches }` + 2-line NDJSON + error path)
 //        - `compose` (fragments array + compile & execute composed module + error path)
-//        - `mcp` (full live JSON-RPC 2.0 session covering all 7 tools + error recovery)
-//   4. Complete Zero-TS Bootstrap Chain via standalone `scripts/verify-zero-ts-bootstrap.mjs`:
+//        - `bridge` (default, `--target workers`, `--target=workers`, invalid target/JSON errors)
+//        - `mcp` (full live JSON-RPC 2.0 session covering all 8 tools + error recovery)
+//   4. Complete 7-step Zero-TS Bootstrap Chain via standalone `scripts/verify-zero-ts-bootstrap.mjs`:
 //        - Bit-for-bit `dist/compiler.wasm` self-reproduction
 //        - 0-import pure-Edict `wat-disassembler.wasm`
 //        - 0-import pure-Edict `edict-tools.wasm`
+//        - 0-import pure-Edict `edict-bridge-gen.wasm`
 //        - Native SMT-verified `fibonacci.edict.json` -> `fib(10) === 55`
-//        - Native `lint` < 10 ms + full 7-tool MCP session
+//        - Native `lint` + `bridge --target workers` < 250 ms + full 8-tool MCP session
 //   5. Reports binary sizes (`.wasm` / `.cwasm`) and timings for every subcommand.
 
 import { execFileSync, spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
@@ -29,6 +32,7 @@ import { createInterface } from "node:readline";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { EdictModule } from "../../src/ast/nodes.js";
 import { check } from "../../src/check.js";
+import { buildAbiManifest } from "../../src/codegen/ts-bridge.js";
 import { disassembleWasmToWat } from "../../src/codegen/wasm-disassembler.js";
 import { lint } from "../../src/lint/lint.js";
 import {
@@ -247,7 +251,7 @@ const LINT_WARNING_MODULE: EdictModule = {
     ],
 };
 
-describe("Milestone 4a: Unified Zero-Node WASI/AOT Binary & Zero-TS Bootstrap Chain", () => {
+describe("Milestone 4a/4b: Unified Zero-Node WASI/AOT Binary & Zero-TS Bootstrap Chain", () => {
     const canRunWasmtime = hasCommand("wasmtime") && hasCommand("wasm-tools");
     const pkg = JSON.parse(readFileSync(resolve("package.json"), "utf-8")) as { version: string };
     const fibRaw = readFileSync(resolve("examples/fibonacci.edict.json"), "utf-8");
@@ -317,7 +321,7 @@ describe("Milestone 4a: Unified Zero-Node WASI/AOT Binary & Zero-TS Bootstrap Ch
     );
 
     it.skipIf(!canRunWasmtime)(
-        "executes every CLI subcommand live via wasmtime AOT (version, check, compile, compile --wat, compile --raw-wasm, lint, patch, compose)",
+        "executes every CLI subcommand live via wasmtime AOT (version, check, compile, compile --wat, compile --raw-wasm, lint, patch, compose, bridge)",
         () => {
             const cwasm = artifacts!.cwasmPath;
 
@@ -436,15 +440,52 @@ describe("Milestone 4a: Unified Zero-Node WASI/AOT Binary & Zero-TS Bootstrap Ch
             expect(compErrJson.ok).toBe(false);
             expect(compErrJson.errors[0]?.error).toBe("unsatisfied_requirement");
 
-            // 7. Unknown subcommand -> structured error on stderr, exit 1
+            // 7. bridge (default, --target workers, --target=workers, invalid target, invalid JSON)
+            const expectedFibHash = buildAbiManifest(fibAst).abiHash;
+
+            const rBridgeDefault = runEdictAot(cwasm, ["bridge"], fibRaw);
+            timings.bridge = rBridgeDefault.ms;
+            expect(rBridgeDefault.status, rBridgeDefault.stderr).toBe(0);
+            const bridgeDefaultTs = rBridgeDefault.stdout.toString("utf-8");
+            expect(bridgeDefaultTs).toContain(`export const EXPECTED_ABI_HASH: number = ${expectedFibHash};`);
+            expect(bridgeDefaultTs).toContain("wasm: WebAssembly.Module | Uint8Array");
+            expect(bridgeDefaultTs).not.toMatch(/^\s*import\s+/m);
+
+            const rBridgeWorkers = runEdictAot(cwasm, ["bridge", "--target", "workers"], fibRaw);
+            timings["bridge--workers"] = rBridgeWorkers.ms;
+            expect(rBridgeWorkers.status, rBridgeWorkers.stderr).toBe(0);
+            const bridgeWorkersTs = rBridgeWorkers.stdout.toString("utf-8");
+            expect(bridgeWorkersTs).toContain(`export const EXPECTED_ABI_HASH: number = ${expectedFibHash};`);
+            expect(bridgeWorkersTs).toContain("wasmModule: WebAssembly.Module");
+            expect(bridgeWorkersTs).not.toMatch(/\bBuffer\b/);
+            expect(bridgeWorkersTs).not.toContain("new WebAssembly.Module");
+            expect(bridgeWorkersTs).not.toMatch(/^\s*import\s+/m);
+
+            const rBridgeEq = runEdictAot(cwasm, ["bridge", "--target=workers"], fibRaw);
+            expect(rBridgeEq.status, rBridgeEq.stderr).toBe(0);
+            expect(rBridgeEq.stdout.toString("utf-8")).toBe(bridgeWorkersTs);
+
+            const rBridgeBadTarget = runEdictAot(cwasm, ["bridge", "--target", "bogus"], fibRaw);
+            expect(rBridgeBadTarget.status).toBe(1);
+            expect(rBridgeBadTarget.stdout.toString("utf-8")).toBe("");
+            expect((JSON.parse(rBridgeBadTarget.stderr) as { error: string }).error).toBe("invalid_target");
+
+            const rBridgeBadJson = runEdictAot(cwasm, ["bridge"], "{not valid json");
+            expect(rBridgeBadJson.status).toBe(1);
+            expect(rBridgeBadJson.stdout.toString("utf-8")).toBe("");
+            expect((JSON.parse(rBridgeBadJson.stderr) as { error: string }).error).toBe("invalid_json");
+
+            // 8. Unknown subcommand -> structured error on stderr, exit 1
             const rUnknown = runEdictAot(cwasm, ["nope"]);
             expect(rUnknown.status).toBe(1);
-            expect((JSON.parse(rUnknown.stderr) as { error: string }).error).toBe("unknown_command");
+            const unknownParsed = JSON.parse(rUnknown.stderr) as { error: string; supported: string[] };
+            expect(unknownParsed.error).toBe("unknown_command");
+            expect(unknownParsed.supported).toContain("bridge");
         },
     );
 
     it.skipIf(!canRunWasmtime)(
-        "runs full live MCP JSON-RPC 2.0 session covering all 7 tools and error recovery",
+        "runs full live MCP JSON-RPC 2.0 session covering all 8 tools and error recovery",
         async () => {
             const t0 = performance.now();
             const client = new LiveMcpClient(artifacts!.cwasmPath);
@@ -467,6 +508,7 @@ describe("Milestone 4a: Unified Zero-Node WASI/AOT Binary & Zero-TS Bootstrap Ch
                     "edict_check",
                     "edict_compile",
                     "edict_compose",
+                    "edict_emit_bridge",
                     "edict_lint",
                     "edict_patch",
                     "edict_validate",
@@ -537,29 +579,56 @@ describe("Milestone 4a: Unified Zero-Node WASI/AOT Binary & Zero-TS Bootstrap Ch
                 expect(comp.payload.ok).toBe(true);
                 expect((comp.payload.module as EdictModule).name).toBe("mcp_composed");
 
+                // 8. edict_emit_bridge (default, workers, and error paths)
+                const expectedFibHash = buildAbiManifest(fibAst).abiHash;
+                const brgDefault = await client.callTool(13, "edict_emit_bridge", { module: fibAst });
+                expect(brgDefault.isError).toBe(false);
+                expect(brgDefault.payload.ok).toBe(true);
+                expect(brgDefault.payload.target).toBe("default");
+                expect(brgDefault.payload.bridgeTs as string).toContain(`export const EXPECTED_ABI_HASH: number = ${expectedFibHash};`);
+                expect(brgDefault.payload.bridgeTs as string).toContain("wasm: WebAssembly.Module | Uint8Array");
+
+                const brgWorkers = await client.callTool(14, "edict_emit_bridge", { module: fibAst, target: "workers" });
+                expect(brgWorkers.isError).toBe(false);
+                expect(brgWorkers.payload.ok).toBe(true);
+                expect(brgWorkers.payload.target).toBe("workers");
+                expect(brgWorkers.payload.bridgeTs as string).toContain("wasmModule: WebAssembly.Module");
+                expect(brgWorkers.payload.bridgeTs as string).not.toMatch(/\bBuffer\b/);
+                expect(brgWorkers.payload.bridgeTs as string).not.toContain("new WebAssembly.Module");
+
+                const brgBadTarget = await client.callTool(15, "edict_emit_bridge", { module: fibAst, target: "invalid" });
+                expect(brgBadTarget.isError).toBe(true);
+                expect(brgBadTarget.payload.ok).toBe(false);
+                expect((brgBadTarget.payload.errors as Array<{ error: string }>)[0]?.error).toBe("invalid_target");
+
+                const brgMissingMod = await client.callTool(16, "edict_emit_bridge", {});
+                expect(brgMissingMod.isError).toBe(true);
+                expect(brgMissingMod.payload.ok).toBe(false);
+                expect((brgMissingMod.payload.errors as Array<{ error: string }>)[0]?.error).toBe("missing_field");
+
                 // Malformed JSON (-32700), unknown method (-32601), unknown tool (-32602), and recovery
                 client.sendRaw("{not valid json");
                 const parseErr = JSON.parse(await client.nextLine()) as JsonRpcResponse;
                 expect(parseErr.error?.code).toBe(-32700);
 
-                const badMethod = await client.request({ jsonrpc: "2.0", id: 13, method: "nope/method" });
+                const badMethod = await client.request({ jsonrpc: "2.0", id: 17, method: "nope/method" });
                 expect(badMethod.error?.code).toBe(-32601);
 
                 const badTool = await client.request({
                     jsonrpc: "2.0",
-                    id: 14,
+                    id: 18,
                     method: "tools/call",
                     params: { name: "edict_nonexistent", arguments: {} },
                 });
                 expect(badTool.error?.code).toBe(-32602);
 
-                const afterErr = await client.request({ jsonrpc: "2.0", id: 15, method: "ping" });
+                const afterErr = await client.request({ jsonrpc: "2.0", id: 19, method: "ping" });
                 expect(afterErr.result).toEqual({});
 
                 const closed = await client.close();
                 expect(closed.exitCode).toBe(0);
                 expect(closed.stderr).toBe("");
-                timings.mcp_session_7tools = performance.now() - t0;
+                timings.mcp_session_8tools = performance.now() - t0;
             } finally {
                 client.proc.kill("SIGTERM");
             }
@@ -580,7 +649,10 @@ describe("Milestone 4a: Unified Zero-Node WASI/AOT Binary & Zero-TS Bootstrap Ch
             expect(res.stdout).toContain("bit-for-bit identical dist/compiler.wasm");
             expect(res.stdout).toContain("wat-disassembler.edict.json -> 0-import valid WASM");
             expect(res.stdout).toContain("edict-tools.edict.json -> 0-import valid WASM");
+            expect(res.stdout).toContain("edict-bridge-gen.edict.json -> 0-import valid WASM");
             expect(res.stdout).toContain("fibonacci.edict.json (native SMT proof, no --checked) -> fib(10) === 55");
+            expect(res.stdout).toContain("bridge --target workers");
+            expect(res.stdout).toContain("all 8 tools");
             expect(res.stdout).toContain("Zero-TS Bootstrap Chain verified end-to-end!");
             console.log(res.stdout.trim());
         },

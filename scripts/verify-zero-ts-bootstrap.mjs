@@ -11,11 +11,14 @@
 //      emits valid 0-import WASM exporting `disassemble_wasm`
 //   3. `edict.cwasm compile --raw-wasm < bootstrap/edict-tools.edict.json`
 //      emits valid 0-import WASM exporting `edict_lint`, `edict_patch`, `edict_compose`
-//   4. `edict.cwasm compile --raw-wasm < examples/fibonacci.edict.json`
+//   4. `edict.cwasm compile --raw-wasm < bootstrap/edict-bridge-gen.edict.json`
+//      emits valid 0-import WASM exporting `emit_bridge`
+//   5. `edict.cwasm compile --raw-wasm < examples/fibonacci.edict.json`
 //      (full Stage 2 check + native QF-IDL SMT proof, NO `--checked`) emits
 //      runnable WASM where `fib(10) === 55` and `main() === 55`
-//   5. `edict.cwasm lint < examples/fibonacci.edict.json` runs natively in < 10 ms
-//   6. `edict.cwasm mcp` completes a full live JSON-RPC 2.0 session across all 7 tools
+//   6. `edict.cwasm lint` + `edict.cwasm bridge --target workers` on
+//      `examples/fibonacci.edict.json` run natively in < 250 ms each
+//   7. `edict.cwasm mcp` completes a full live JSON-RPC 2.0 session across all 8 tools
 //
 // Usage:
 //   node scripts/verify-zero-ts-bootstrap.mjs [--cwasm dist/edict.cwasm]
@@ -117,6 +120,7 @@ async function runLiveMcpSession(cwasmPath, fibAst) {
             "edict_check",
             "edict_compile",
             "edict_compose",
+            "edict_emit_bridge",
             "edict_lint",
             "edict_patch",
             "edict_validate",
@@ -216,6 +220,20 @@ async function runLiveMcpSession(cwasmPath, fibAst) {
         const comp = await callTool(10, "edict_compose", { fragments: [fragA, fragB], moduleName: "composed_demo" });
         assert(!comp.isError && comp.payload.ok === true && comp.payload.module?.name === "composed_demo", `edict_compose failed: ${JSON.stringify(comp.payload)}`);
 
+        // Tool 8: edict_emit_bridge (workers + default)
+        const brg = await callTool(11, "edict_emit_bridge", { module: fibAst, target: "workers" });
+        assert(
+            !brg.isError
+                && brg.payload.ok === true
+                && brg.payload.target === "workers"
+                && typeof brg.payload.bridgeTs === "string"
+                && brg.payload.bridgeTs.includes("EXPECTED_ABI_HASH")
+                && brg.payload.bridgeTs.includes("wasmModule: WebAssembly.Module")
+                && !/\bBuffer\b/.test(brg.payload.bridgeTs)
+                && !brg.payload.bridgeTs.includes("new WebAssembly.Module"),
+            `edict_emit_bridge (workers) failed: ${JSON.stringify(brg.payload).slice(0, 200)}`,
+        );
+
         proc.stdin.end();
         const exitCode = await new Promise((res) => {
             if (closed) res(proc.exitCode);
@@ -240,6 +258,7 @@ export async function verifyZeroTsBootstrap(options = {}) {
     const cwasmPath = resolve(options.cwasmPath ?? "dist/edict.cwasm");
     const compilerWasmPath = resolve(options.compilerWasmPath ?? "dist/compiler.wasm");
     const maxLintMs = options.maxLintMs ?? 250;
+    const maxBridgeMs = options.maxBridgeMs ?? 250;
 
     assert(existsSync(cwasmPath), `Standalone AOT binary missing at ${cwasmPath}`);
     assert(existsSync(compilerWasmPath), `Stage 2 compiler missing at ${compilerWasmPath}`);
@@ -248,6 +267,7 @@ export async function verifyZeroTsBootstrap(options = {}) {
     const compilerAstBytes = readFileSync(resolve("bootstrap/compiler.edict.json"));
     const watAstBytes = readFileSync(resolve("bootstrap/wat-disassembler.edict.json"));
     const toolsAstBytes = readFileSync(resolve("bootstrap/edict-tools.edict.json"));
+    const bridgeGenAstBytes = readFileSync(resolve("bootstrap/edict-bridge-gen.edict.json"));
     const fibAstBytes = readFileSync(resolve("examples/fibonacci.edict.json"));
     const fibAst = JSON.parse(fibAstBytes.toString("utf-8"));
 
@@ -276,7 +296,14 @@ export async function verifyZeroTsBootstrap(options = {}) {
         assert(toolsExports.includes(expName), `edict-tools.wasm missing ${expName} export`);
     }
 
-    // 4. Compile examples/fibonacci.edict.json WITH full native Stage 2 SMT proof (NO --checked)
+    // 4. Compile bootstrap/edict-bridge-gen.edict.json -> valid 0-import WASM
+    const rBridgeGen = runEdictSync(cwasmPath, ["compile", "--raw-wasm"], bridgeGenAstBytes);
+    assert(rBridgeGen.status === 0, `edict-bridge-gen.edict.json failed: ${rBridgeGen.stderr}`);
+    const bridgeGenMod = new WebAssembly.Module(rBridgeGen.stdout);
+    assert(WebAssembly.Module.imports(bridgeGenMod).length === 0, "edict-bridge-gen.wasm must have 0 imports");
+    assert(WebAssembly.Module.exports(bridgeGenMod).some((e) => e.name === "emit_bridge"), "edict-bridge-gen.wasm missing emit_bridge export");
+
+    // 5. Compile examples/fibonacci.edict.json WITH full native Stage 2 SMT proof (NO --checked)
     const rFib = runEdictSync(cwasmPath, ["compile", "--raw-wasm"], fibAstBytes);
     assert(rFib.status === 0, `fibonacci.edict.json failed: ${rFib.stderr}`);
     const fibMod = new WebAssembly.Module(rFib.stdout);
@@ -284,14 +311,24 @@ export async function verifyZeroTsBootstrap(options = {}) {
     const fibInst = new WebAssembly.Instance(fibMod, {});
     assert(fibInst.exports.main() === 55, `Expected fib(10) via main() === 55, got ${fibInst.exports.main()}`);
 
-    // 5. Native lint < 10 ms
+    // 6. Native lint + bridge --target workers (< 250 ms each)
     const rLint = runEdictSync(cwasmPath, ["lint"], fibAstBytes);
     assert(rLint.status === 0, `lint failed: ${rLint.stderr}`);
     const lintWarnings = JSON.parse(rLint.stdout.toString("utf-8"));
     assert(Array.isArray(lintWarnings), "lint output must be a JSON array");
     assert(rLint.ms < maxLintMs, `Native lint took ${rLint.ms.toFixed(2)}ms (expected < ${maxLintMs}ms)`);
 
-    // 6. Live MCP stdio session across all 7 tools
+    const rBridgeCli = runEdictSync(cwasmPath, ["bridge", "--target", "workers"], fibAstBytes);
+    assert(rBridgeCli.status === 0, `bridge --target workers failed: ${rBridgeCli.stderr}`);
+    const workersBridgeTs = rBridgeCli.stdout.toString("utf-8");
+    assert(workersBridgeTs.includes("EXPECTED_ABI_HASH"), "Workers bridge missing EXPECTED_ABI_HASH");
+    assert(workersBridgeTs.includes("wasmModule: WebAssembly.Module"), "Workers bridge missing static WebAssembly.Module loader");
+    assert(!/\bBuffer\b/.test(workersBridgeTs), "Workers bridge must not reference Node Buffer");
+    assert(!workersBridgeTs.includes("new WebAssembly.Module"), "Workers bridge must not call new WebAssembly.Module");
+    assert(!/^\s*import\s+/m.test(workersBridgeTs), "Workers bridge must have zero imports");
+    assert(rBridgeCli.ms < maxBridgeMs, `Native bridge --target workers took ${rBridgeCli.ms.toFixed(2)}ms (expected < ${maxBridgeMs}ms)`);
+
+    // 7. Live MCP stdio session across all 8 tools
     const mcpRes = await runLiveMcpSession(cwasmPath, fibAst);
 
     return {
@@ -302,10 +339,14 @@ export async function verifyZeroTsBootstrap(options = {}) {
         watMs: rWat.ms,
         toolsWasmBytes: rTools.stdout.length,
         toolsMs: rTools.ms,
+        bridgeGenWasmBytes: rBridgeGen.stdout.length,
+        bridgeGenMs: rBridgeGen.ms,
         fibWasmBytes: rFib.stdout.length,
         fibMs: rFib.ms,
         lintMs: rLint.ms,
         lintWarningCount: lintWarnings.length,
+        bridgeCliBytes: rBridgeCli.stdout.length,
+        bridgeCliMs: rBridgeCli.ms,
         mcpMs: mcpRes.ms,
         mcpToolCount: mcpRes.toolCount,
     };
@@ -324,11 +365,12 @@ if (isMain) {
         }
     }
     const res = await verifyZeroTsBootstrap({ cwasmPath });
-    console.log(`✓ [1/6] compiler.edict.json -> bit-for-bit identical dist/compiler.wasm (${res.compilerWasmBytes}B, sha256=${res.compilerSha256.slice(0, 16)}…, ${res.compilerMs.toFixed(1)}ms)`);
-    console.log(`✓ [2/6] wat-disassembler.edict.json -> 0-import valid WASM (${res.watWasmBytes}B, ${res.watMs.toFixed(1)}ms)`);
-    console.log(`✓ [3/6] edict-tools.edict.json -> 0-import valid WASM (${res.toolsWasmBytes}B, ${res.toolsMs.toFixed(1)}ms)`);
-    console.log(`✓ [4/6] fibonacci.edict.json (native SMT proof, no --checked) -> fib(10) === 55 (${res.fibWasmBytes}B, ${res.fibMs.toFixed(1)}ms)`);
-    console.log(`✓ [5/6] lint fibonacci.edict.json -> ${res.lintWarningCount} warnings in ${res.lintMs.toFixed(2)}ms`);
-    console.log(`✓ [6/6] mcp live JSON-RPC 2.0 session across all ${res.mcpToolCount} tools in ${res.mcpMs.toFixed(1)}ms`);
+    console.log(`✓ [1/7] compiler.edict.json -> bit-for-bit identical dist/compiler.wasm (${res.compilerWasmBytes}B, sha256=${res.compilerSha256.slice(0, 16)}…, ${res.compilerMs.toFixed(1)}ms)`);
+    console.log(`✓ [2/7] wat-disassembler.edict.json -> 0-import valid WASM (${res.watWasmBytes}B, ${res.watMs.toFixed(1)}ms)`);
+    console.log(`✓ [3/7] edict-tools.edict.json -> 0-import valid WASM (${res.toolsWasmBytes}B, ${res.toolsMs.toFixed(1)}ms)`);
+    console.log(`✓ [4/7] edict-bridge-gen.edict.json -> 0-import valid WASM (${res.bridgeGenWasmBytes}B, ${res.bridgeGenMs.toFixed(1)}ms)`);
+    console.log(`✓ [5/7] fibonacci.edict.json (native SMT proof, no --checked) -> fib(10) === 55 (${res.fibWasmBytes}B, ${res.fibMs.toFixed(1)}ms)`);
+    console.log(`✓ [6/7] lint (${res.lintWarningCount} warnings, ${res.lintMs.toFixed(2)}ms) + bridge --target workers (${res.bridgeCliBytes}B, ${res.bridgeCliMs.toFixed(2)}ms)`);
+    console.log(`✓ [7/7] mcp live JSON-RPC 2.0 session across all ${res.mcpToolCount} tools in ${res.mcpMs.toFixed(1)}ms`);
     console.log(`✓ Zero-TS Bootstrap Chain verified end-to-end!`);
 }

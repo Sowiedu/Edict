@@ -1,7 +1,7 @@
 // =============================================================================
 // Build Unified Zero-Node Standalone WASI & Cranelift AOT Edict CLI + MCP Binary
 // =============================================================================
-// Statically links four Stage-2-compiled pure-WASM modules plus a pure-WASM
+// Statically links five Stage-2-compiled pure-WASM modules plus a pure-WASM
 // WASI Preview 1 runtime into one self-contained standalone binary
 // (`dist/edict.wasm` + Cranelift AOT `dist/edict.cwasm`):
 //   0. Stage 2 self-hosted compiler (`dist/compiler.wasm`)             -> memory 0, table 0
@@ -11,7 +11,9 @@
 //      `edict_lint`, `edict_patch`, `edict_compose`)                   -> memory 2, table 2
 //   3. Pure-Edict CLI + MCP JSON-RPC 2.0 dispatcher (only `__edict_bridge.*` imports)
 //                                                                      -> memory 3, table 3
-//   4. Pure-WASM WASI Preview 1 runtime + cross-memory bridges + `_start` argv router
+//   4. Pure-Edict Bridge Generator (`bootstrap/edict-bridge-gen.edict.json`, 0 imports:
+//      `emit_bridge`)                                                  -> memory 4, table 4
+//   5. Pure-WASM WASI Preview 1 runtime + cross-memory bridges + `_start` argv router
 //
 // Guarantees:
 //   - ZERO JavaScript / `host.*` imports
@@ -25,8 +27,9 @@
 //       lint
 //       patch
 //       compose
-//       mcp  (7 tools: edict_version, edict_validate, edict_check, edict_compile,
-//             edict_lint, edict_patch, edict_compose)
+//       bridge [--target default|workers]
+//       mcp  (8 tools: edict_version, edict_validate, edict_check, edict_compile,
+//             edict_lint, edict_patch, edict_compose, edict_emit_bridge)
 //
 // Usage:
 //   npx tsx scripts/build-edict-cli.ts
@@ -176,12 +179,32 @@ function buildUnifiedMcpToolDefinitions(): unknown[] {
                 required: ["fragments"],
             },
         },
+        {
+            name: "edict_emit_bridge",
+            description: "Generate a zero-dependency TypeScript bridge with embedded ABI hash and export drift guards using pure-Edict emit_bridge.",
+            inputSchema: {
+                type: "object",
+                properties: {
+                    module: {
+                        description: "The Edict module JSON AST to emit a TypeScript bridge for (module object or JSON string).",
+                    },
+                    ast: {
+                        description: "Alias for module: the Edict module JSON AST (module object or JSON string).",
+                    },
+                    target: {
+                        type: "string",
+                        enum: ["default", "workers"],
+                        description: "Target runtime for generated bridge: 'default' (Node/browser/Deno/Bun) or 'workers' (Cloudflare Workers/workerd, static WebAssembly.Module only).",
+                    },
+                },
+            },
+        },
     ];
 }
 
 /**
  * Construct the pure-Edict unified CLI + MCP JSON-RPC 2.0 handler AST.
- * Compiled standalone by Stage 2 so JSON parsing, MCP routing across all 7
+ * Compiled standalone by Stage 2 so JSON parsing, MCP routing across all 8
  * tools, WAT JSON formatting, and CLI `patch` envelope parsing execute in
  * pure WebAssembly with ONLY `__edict_bridge.*` cross-memory calls.
  */
@@ -282,6 +305,7 @@ export function buildCliMcpHandlerAst(version: string): EdictModule {
         compiler: "stage2-self-hosted-wasm",
         disassembler: "pure-edict-wat-disassembler",
         tools: "pure-edict-tools",
+        bridgeGen: "pure-edict-bridge-gen",
     });
 
     const validationErrorCodes = [
@@ -776,6 +800,79 @@ export function buildCliMcpHandlerAst(version: string): EdictModule {
         ),
     ]);
 
+    // 18b. is_bridge_error(rawRes: String) -> Bool
+    const fnIsBridgeError = fnDef("is_bridge_error", [["rawRes", TStr]], TBool, ["pure"], [
+        if_(
+            bin(
+                "and",
+                bin(">", call("string_length", [id("rawRes")]), lit(0)),
+                bin("==", call("substring", [id("rawRes"), lit(0), lit(1)]), lit("{")),
+            ),
+            [
+                let_("h", TInt, call("parse_json_opt", [id("rawRes")])),
+                bin(
+                    "and",
+                    bin(">=", id("h"), lit(0)),
+                    bin(
+                        "and",
+                        bin("==", call("json_kind", [id("h")]), lit("object")),
+                        call("json_has", [id("h"), lit("error")]),
+                    ),
+                ),
+            ],
+            [lit(false)],
+        ),
+    ]);
+
+    // 18c. mcp_call_emit_bridge(argsNode: Int) -> String
+    const fnCallEmitBridge = fnDef("mcp_call_emit_bridge", [["argsNode", TInt]], TStr, ["io"], [
+        let_("astJson", TStr, call("extract_ast_json", [id("argsNode")])),
+        if_(
+            bin("==", call("string_length", [id("astJson")]), lit(0)),
+            [call("mcp_tool_response", [lit("{\"ok\":false,\"errors\":[{\"error\":\"missing_field\",\"field\":\"module\"}]}"), lit(true)])],
+            [
+                let_("hasTarget", TBool, bin(
+                    "and",
+                    bin(">=", id("argsNode"), lit(0)),
+                    bin(
+                        "and",
+                        bin("==", call("json_kind", [id("argsNode")]), lit("object")),
+                        call("json_has", [id("argsNode"), lit("target")]),
+                    ),
+                )),
+                let_("target", TStr, if_(
+                    id("hasTarget"),
+                    [
+                        let_("tf", TInt, call("json_field", [id("argsNode"), lit("target")])),
+                        if_(
+                            bin("==", call("json_kind", [id("tf")]), lit("string")),
+                            [call("json_str", [id("tf")])],
+                            [call("json_to_string", [id("tf")])],
+                        ),
+                    ],
+                    [lit("default")],
+                )),
+                let_("resStr", TStr, call("bridge_run_emit_bridge", [id("astJson"), id("target")])),
+                if_(
+                    call("is_bridge_error", [id("resStr")]),
+                    [call("mcp_tool_response", [call("wrap_error_payload", [id("resStr")]), lit(true)])],
+                    [
+                        let_("effTarget", TStr, if_(
+                            bin("==", call("string_length", [id("target")]), lit(0)),
+                            [lit("default")],
+                            [id("target")],
+                        )),
+                        let_("o0", TInt, call("json_obj_new", [])),
+                        let_("o1", TInt, call("json_obj_set", [id("o0"), lit("ok"), call("json_from_bool", [lit(true)])])),
+                        let_("o2", TInt, call("json_obj_set", [id("o1"), lit("target"), call("json_from_str", [id("effTarget")])])),
+                        let_("o3", TInt, call("json_obj_set", [id("o2"), lit("bridgeTs"), call("json_from_str", [id("resStr")])])),
+                        call("mcp_tool_response", [call("json_to_string", [id("o3")]), lit(false)]),
+                    ],
+                ),
+            ],
+        ),
+    ]);
+
     // 19. mcp_handle_tool_call(idNode: Int, paramsNode: Int) -> String
     const fnHandleToolCall = fnDef(
         "mcp_handle_tool_call",
@@ -833,7 +930,13 @@ export function buildCliMcpHandlerAst(version: string): EdictModule {
                                                                     if_(
                                                                         bin("==", id("toolName"), lit("edict_compose")),
                                                                         [call("jsonrpc_result", [id("idNode"), call("mcp_call_compose", [id("argsNode")])])],
-                                                                        [call("jsonrpc_error", [id("idNode"), lit(-32602), lit("Unknown tool")])],
+                                                                        [
+                                                                            if_(
+                                                                                bin("==", id("toolName"), lit("edict_emit_bridge")),
+                                                                                [call("jsonrpc_result", [id("idNode"), call("mcp_call_emit_bridge", [id("argsNode")])])],
+                                                                                [call("jsonrpc_error", [id("idNode"), lit(-32602), lit("Unknown tool")])],
+                                                                            ),
+                                                                        ],
                                                                     ),
                                                                 ],
                                                             ),
@@ -1038,6 +1141,7 @@ export function buildCliMcpHandlerAst(version: string): EdictModule {
                     "bridge_run_lint",
                     "bridge_run_patch",
                     "bridge_run_compose",
+                    "bridge_run_emit_bridge",
                     "bridge_set_exit_code",
                 ],
                 types: {
@@ -1048,6 +1152,7 @@ export function buildCliMcpHandlerAst(version: string): EdictModule {
                     bridge_run_lint: { kind: "fn_type", params: [TStr], effects: ["io"], returnType: TStr },
                     bridge_run_patch: { kind: "fn_type", params: [TStr, TStr], effects: ["io"], returnType: TStr },
                     bridge_run_compose: { kind: "fn_type", params: [TStr], effects: ["io"], returnType: TStr },
+                    bridge_run_emit_bridge: { kind: "fn_type", params: [TStr, TStr], effects: ["io"], returnType: TStr },
                     bridge_set_exit_code: { kind: "fn_type", params: [TInt], effects: ["io"], returnType: TInt },
                 },
             },
@@ -1071,6 +1176,8 @@ export function buildCliMcpHandlerAst(version: string): EdictModule {
             fnCallLint,
             fnCallPatch,
             fnCallCompose,
+            fnIsBridgeError,
+            fnCallEmitBridge,
             fnHandleToolCall,
             fnHandleMcpLine,
             fnCliVersionJson,
@@ -1147,6 +1254,7 @@ const CMD_LINT = 4;
 const CMD_PATCH = 5;
 const CMD_COMPOSE = 6;
 const CMD_MCP = 7;
+const CMD_BRIDGE = 8;
 
 function emitStoreAscii(
     mod: binaryen.Module,
@@ -1183,14 +1291,32 @@ function emitCheckCstrEq(
     return cond;
 }
 
+function emitCheckCstrPrefix(
+    mod: binaryen.Module,
+    cstrLocal: number,
+    prefix: string,
+): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    let cond: binaryen.ExpressionRef = mod.i32.const(1);
+    for (let i = prefix.length - 1; i >= 0; i--) {
+        const byteMatch = mod.i32.eq(
+            mod.i32.load8_u(i, 0, mod.local.get(cstrLocal, i32)),
+            mod.i32.const(prefix.charCodeAt(i)),
+        );
+        cond = mod.if(byteMatch, cond, mod.i32.const(0));
+    }
+    return cond;
+}
+
 /**
  * Build the pure-WASM WASI Preview 1 runtime module that:
  *   - Implements all 15 `host.*` imports of Stage 2 `compiler.wasm` (memory 0)
- *   - Implements all 8 `__edict_bridge.*` imports of `cli-mcp-handler.wasm`
- *     bridging memories 0 (compiler), 1 (wat-disassembler), 2 (edict-tools), 3 (cli/mcp)
+ *   - Implements all 9 `__edict_bridge.*` imports of `cli-mcp-handler.wasm`
+ *     bridging memories 0 (compiler), 1 (wat-disassembler), 2 (edict-tools),
+ *     3 (cli/mcp), and 4 (edict-bridge-gen)
  *   - Implements the WASI `_start` argv subcommand dispatcher for:
  *     `version`, `check`, `compile [--checked] [--raw-wasm] [--wat]`,
- *     `lint`, `patch`, `compose`, `mcp`
+ *     `lint`, `patch`, `compose`, `bridge [--target default|workers]`, `mcp`
  */
 export function buildUnifiedWasiRuntimeWasm(): Uint8Array {
     const mod = new binaryen.Module();
@@ -1239,6 +1365,12 @@ export function buildUnifiedWasiRuntimeWasm(): Uint8Array {
     mod.addFunctionImport("__cli_handle_patch", "__cli", "cli_handle_patch", binaryen.createType([i32]), i32);
     mod.addFunctionImport("__cli_is_json_ok", "__cli", "cli_is_json_ok", binaryen.createType([i32]), i32);
 
+    // ── Internal imports from Module 4 (edict-bridge-gen, memory 4) ──────
+    mod.addFunctionImport("__bridge_alloc", "__bridge", "__alloc", binaryen.createType([i32]), i32);
+    mod.addFunctionImport("__bridge_get_heap_ptr", "__bridge", "__get_heap_ptr", none, i32);
+    mod.addFunctionImport("__bridge_set_heap_ptr", "__bridge", "__set_heap_ptr", binaryen.createType([i32]), none);
+    mod.addFunctionImport("__bridge_emit_bridge", "__bridge", "emit_bridge", binaryen.createType([i32, i32]), i32);
+
     // ── Internal multi-memory primitives (emitted by static linker) ──────
     mod.addFunctionImport("__mem_copy_0_to_1", "__mem", "__mem_copy_0_to_1", binaryen.createType([i32, i32, i32]), none);
     mod.addFunctionImport("__mem_copy_0_to_2", "__mem", "__mem_copy_0_to_2", binaryen.createType([i32, i32, i32]), none);
@@ -1248,10 +1380,15 @@ export function buildUnifiedWasiRuntimeWasm(): Uint8Array {
     mod.addFunctionImport("__mem_copy_1_to_3", "__mem", "__mem_copy_1_to_3", binaryen.createType([i32, i32, i32]), none);
     mod.addFunctionImport("__mem_copy_2_to_3", "__mem", "__mem_copy_2_to_3", binaryen.createType([i32, i32, i32]), none);
     mod.addFunctionImport("__mem_copy_3_to_2", "__mem", "__mem_copy_3_to_2", binaryen.createType([i32, i32, i32]), none);
+    mod.addFunctionImport("__mem_copy_0_to_4", "__mem", "__mem_copy_0_to_4", binaryen.createType([i32, i32, i32]), none);
+    mod.addFunctionImport("__mem_copy_4_to_0", "__mem", "__mem_copy_4_to_0", binaryen.createType([i32, i32, i32]), none);
+    mod.addFunctionImport("__mem_copy_3_to_4", "__mem", "__mem_copy_3_to_4", binaryen.createType([i32, i32, i32]), none);
+    mod.addFunctionImport("__mem_copy_4_to_3", "__mem", "__mem_copy_4_to_3", binaryen.createType([i32, i32, i32]), none);
     mod.addFunctionImport("__mem1_load_i32", "__mem", "__mem1_load_i32", binaryen.createType([i32]), i32);
     mod.addFunctionImport("__mem2_load_i32", "__mem", "__mem2_load_i32", binaryen.createType([i32]), i32);
     mod.addFunctionImport("__mem3_load_i32", "__mem", "__mem3_load_i32", binaryen.createType([i32]), i32);
     mod.addFunctionImport("__mem3_store_i32", "__mem", "__mem3_store_i32", binaryen.createType([i32, i32]), none);
+    mod.addFunctionImport("__mem4_load_i32", "__mem", "__mem4_load_i32", binaryen.createType([i32]), i32);
 
     // ── Runtime globals ──────────────────────────────────────────────────
     mod.addGlobal("__rt_scratch", i32, true, mod.i32.const(0));
@@ -1261,6 +1398,7 @@ export function buildUnifiedWasiRuntimeWasm(): Uint8Array {
     mod.addGlobal("__rt_raw_mode", i32, true, mod.i32.const(0));
     mod.addGlobal("__rt_checked_mode", i32, true, mod.i32.const(0));
     mod.addGlobal("__rt_wat_mode", i32, true, mod.i32.const(0));
+    mod.addGlobal("__rt_target_str", i32, true, mod.i32.const(0));
     mod.addGlobal("__rt_exit_code", i32, true, mod.i32.const(0));
     mod.addGlobal("__rt_last_wasm_handle", i32, true, mod.i32.const(0));
     mod.addGlobal("__rt_last_wasm_flat", i32, true, mod.i32.const(0));
@@ -1270,6 +1408,7 @@ export function buildUnifiedWasiRuntimeWasm(): Uint8Array {
     mod.addGlobal("__rt_last_wasm_mem1", i32, true, mod.i32.const(0));
     mod.addGlobal("__rt_wat_base", i32, true, mod.i32.const(0));
     mod.addGlobal("__rt_tools_base", i32, true, mod.i32.const(0));
+    mod.addGlobal("__rt_bridge_base", i32, true, mod.i32.const(0));
     mod.addGlobal("__rt_in_buf", i32, true, mod.i32.const(0));
     mod.addGlobal("__rt_in_pos", i32, true, mod.i32.const(0));
     mod.addGlobal("__rt_in_len", i32, true, mod.i32.const(0));
@@ -2410,7 +2549,33 @@ export function buildUnifiedWasiRuntimeWasm(): Uint8Array {
         );
     }
 
-    // 8. bridge_set_exit_code(code: i32) -> i32
+    // 8. bridge_run_emit_bridge(modPtrMem3: i32, targetPtrMem3: i32) -> i32 (String ptr on memory 3)
+    {
+        const mMem3 = 0, tMem3 = 1, mLen = 2, tLen = 3, mMem4 = 4, tMem4 = 5, outMem4 = 6, outLen = 7, outMem3 = 8;
+        exportFn(
+            "bridge_run_emit_bridge",
+            binaryen.createType([i32, i32]),
+            i32,
+            [i32, i32, i32, i32, i32, i32, i32],
+            mod.block(null, [
+                mod.call("__bridge_set_heap_ptr", [mod.global.get("__rt_bridge_base", i32)], none),
+                mod.local.set(mLen, mod.call("__mem3_load_i32", [mod.local.get(mMem3, i32)], i32)),
+                mod.local.set(mMem4, mod.call("__bridge_alloc", [mod.i32.add(mod.local.get(mLen, i32), mod.i32.const(4))], i32)),
+                mod.call("__mem_copy_3_to_4", [mod.local.get(mMem4, i32), mod.local.get(mMem3, i32), mod.i32.add(mod.local.get(mLen, i32), mod.i32.const(4))], none),
+                mod.local.set(tLen, mod.call("__mem3_load_i32", [mod.local.get(tMem3, i32)], i32)),
+                mod.local.set(tMem4, mod.call("__bridge_alloc", [mod.i32.add(mod.local.get(tLen, i32), mod.i32.const(4))], i32)),
+                mod.call("__mem_copy_3_to_4", [mod.local.get(tMem4, i32), mod.local.get(tMem3, i32), mod.i32.add(mod.local.get(tLen, i32), mod.i32.const(4))], none),
+                mod.local.set(outMem4, mod.call("__bridge_emit_bridge", [mod.local.get(mMem4, i32), mod.local.get(tMem4, i32)], i32)),
+                mod.local.set(outLen, mod.call("__mem4_load_i32", [mod.local.get(outMem4, i32)], i32)),
+                mod.local.set(outMem3, mod.call("__cli_alloc", [mod.i32.add(mod.local.get(outLen, i32), mod.i32.const(4))], i32)),
+                mod.call("__mem_copy_4_to_3", [mod.local.get(outMem3, i32), mod.local.get(outMem4, i32), mod.i32.add(mod.local.get(outLen, i32), mod.i32.const(4))], none),
+                mod.call("__bridge_set_heap_ptr", [mod.global.get("__rt_bridge_base", i32)], none),
+                mod.local.get(outMem3, i32),
+            ], i32),
+        );
+    }
+
+    // 9. bridge_set_exit_code(code: i32) -> i32
     exportFn(
         "bridge_set_exit_code",
         binaryen.createType([i32]),
@@ -2421,6 +2586,41 @@ export function buildUnifiedWasiRuntimeWasm(): Uint8Array {
             mod.local.get(0, i32),
         ], i32),
     );
+
+    // ── __cstr_to_edict_str(cstr: i32) -> i32 (Edict String on mem 0) ───
+    {
+        const cstr = 0, len = 1, out = 2;
+        mod.addFunction(
+            "__cstr_to_edict_str",
+            binaryen.createType([i32]),
+            i32,
+            [i32, i32],
+            mod.block(null, [
+                mod.local.set(len, mod.i32.const(0)),
+                mod.block("__cstr_done", [
+                    mod.loop("__cstr_loop", mod.block(null, [
+                        mod.br(
+                            "__cstr_done",
+                            mod.i32.eqz(mod.i32.load8_u(0, 0, mod.i32.add(mod.local.get(cstr, i32), mod.local.get(len, i32)))),
+                        ),
+                        mod.local.set(len, mod.i32.add(mod.local.get(len, i32), mod.i32.const(1))),
+                        mod.br("__cstr_loop"),
+                    ], none)),
+                ], none),
+                mod.local.set(out, mod.call("__core_alloc", [mod.i32.add(mod.local.get(len, i32), mod.i32.const(4))], i32)),
+                mod.i32.store(0, 0, mod.local.get(out, i32), mod.local.get(len, i32)),
+                mod.if(
+                    mod.i32.gt_u(mod.local.get(len, i32), mod.i32.const(0)),
+                    mod.mem.copy(
+                        mod.i32.add(mod.local.get(out, i32), mod.i32.const(4)),
+                        mod.local.get(cstr, i32),
+                        mod.local.get(len, i32),
+                    ),
+                ),
+                mod.local.get(out, i32),
+            ], i32),
+        );
+    }
 
     // =========================================================================
     // WASI argv Parser: subcommand (`argv[1]`) + flags (`argv[2..]`)
@@ -2476,6 +2676,10 @@ export function buildUnifiedWasiRuntimeWasm(): Uint8Array {
                                                 mod.if(
                                                     emitCheckCstrEq(mod, cstr, "mcp"),
                                                     mod.global.set("__rt_cmd", mod.i32.const(CMD_MCP)),
+                                                    mod.if(
+                                                        emitCheckCstrEq(mod, cstr, "bridge"),
+                                                        mod.global.set("__rt_cmd", mod.i32.const(CMD_BRIDGE)),
+                                                    ),
                                                 ),
                                             ),
                                         ),
@@ -2495,6 +2699,28 @@ export function buildUnifiedWasiRuntimeWasm(): Uint8Array {
                                 mod.if(emitCheckCstrEq(mod, cstr, "--raw-wasm"), mod.global.set("__rt_raw_mode", mod.i32.const(1))),
                                 mod.if(emitCheckCstrEq(mod, cstr, "--checked"), mod.global.set("__rt_checked_mode", mod.i32.const(1))),
                                 mod.if(emitCheckCstrEq(mod, cstr, "--wat"), mod.global.set("__rt_wat_mode", mod.i32.const(1))),
+                                mod.if(
+                                    emitCheckCstrEq(mod, cstr, "--target"),
+                                    mod.if(
+                                        mod.i32.lt_u(mod.i32.add(mod.local.get(i, i32), mod.i32.const(1)), mod.local.get(argc, i32)),
+                                        mod.block(null, [
+                                            mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
+                                            mod.local.set(
+                                                cstr,
+                                                mod.i32.load(0, 0, mod.i32.add(mod.local.get(argvPtr, i32), mod.i32.shl(mod.local.get(i, i32), mod.i32.const(2)))),
+                                            ),
+                                            mod.global.set("__rt_target_str", mod.call("__cstr_to_edict_str", [mod.local.get(cstr, i32)], i32)),
+                                        ], none),
+                                        mod.global.set("__rt_target_str", mod.call("__cstr_to_edict_str", [mod.local.get(cstr, i32)], i32)),
+                                    ),
+                                ),
+                                mod.if(
+                                    emitCheckCstrPrefix(mod, cstr, "--target="),
+                                    mod.global.set(
+                                        "__rt_target_str",
+                                        mod.call("__cstr_to_edict_str", [mod.i32.add(mod.local.get(cstr, i32), mod.i32.const(9))], i32),
+                                    ),
+                                ),
                                 mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
                                 mod.br("__flags_loop"),
                             ], none)),
@@ -2526,6 +2752,7 @@ export function buildUnifiedWasiRuntimeWasm(): Uint8Array {
                         mod.call("__core_set_heap_ptr", [mod.local.get(compBase, i32)], none),
                         mod.call("__wat_set_heap_ptr", [mod.global.get("__rt_wat_base", i32)], none),
                         mod.call("__tools_set_heap_ptr", [mod.global.get("__rt_tools_base", i32)], none),
+                        mod.call("__bridge_set_heap_ptr", [mod.global.get("__rt_bridge_base", i32)], none),
                         mod.call("__cli_set_heap_ptr", [mod.local.get(cliBase, i32)], none),
                         mod.local.set(lineMem0, mod.call("__wasi_read_line", [], i32)),
                         mod.br("__srv_done", mod.i32.eqz(mod.local.get(lineMem0, i32))),
@@ -2557,7 +2784,7 @@ export function buildUnifiedWasiRuntimeWasm(): Uint8Array {
         const okJson = "{\"ok\":true}\n";
         const jsonPrefix = "{\"ok\":true,\"wasm\":\"";
         const jsonSuffix = "\"}\n";
-        const unknownErr = "{\"error\":\"unknown_command\",\"supported\":[\"version\",\"check\",\"compile\",\"lint\",\"patch\",\"compose\",\"mcp\"]}\n";
+        const unknownErr = "{\"error\":\"unknown_command\",\"supported\":[\"version\",\"check\",\"compile\",\"lint\",\"patch\",\"compose\",\"bridge\",\"mcp\"]}\n";
 
         exportFn(
             "_start",
@@ -2569,6 +2796,7 @@ export function buildUnifiedWasiRuntimeWasm(): Uint8Array {
                 mod.drop(mod.call("__rt_get_empty_str", [], i32)),
                 mod.global.set("__rt_wat_base", mod.call("__wat_get_heap_ptr", [], i32)),
                 mod.global.set("__rt_tools_base", mod.call("__tools_get_heap_ptr", [], i32)),
+                mod.global.set("__rt_bridge_base", mod.call("__bridge_get_heap_ptr", [], i32)),
                 mod.call("__wasi_parse_cli_args", [], none),
                 mod.local.set(cmd, mod.global.get("__rt_cmd", i32)),
 
@@ -2737,6 +2965,50 @@ export function buildUnifiedWasiRuntimeWasm(): Uint8Array {
                             "__wasi_proc_exit",
                             [mod.if(mod.call("__cli_is_json_ok", [mod.local.get(wMem1, i32)], i32), mod.i32.const(0), mod.i32.const(1))],
                             none,
+                        ),
+                    ], none),
+                ),
+
+                // ── 8. `bridge [--target default|workers]` (stdin -> mem4 emit_bridge) ──
+                mod.if(
+                    mod.i32.eq(mod.local.get(cmd, i32), mod.i32.const(CMD_BRIDGE)),
+                    mod.block(null, [
+                        mod.local.set(inMem0, mod.call("__wasi_read_fd_all", [mod.i32.const(0), mod.i32.const(65536)], i32)),
+                        mod.local.set(inLen, mod.i32.load(0, 0, mod.local.get(inMem0, i32))),
+                        mod.local.set(pAux, mod.call("__bridge_alloc", [mod.i32.add(mod.local.get(inLen, i32), mod.i32.const(4))], i32)),
+                        mod.call("__mem_copy_0_to_4", [mod.local.get(pAux, i32), mod.local.get(inMem0, i32), mod.i32.add(mod.local.get(inLen, i32), mod.i32.const(4))], none),
+                        mod.local.set(
+                            flat,
+                            mod.if(
+                                mod.i32.ne(mod.global.get("__rt_target_str", i32), mod.i32.const(0)),
+                                mod.global.get("__rt_target_str", i32),
+                                mod.call("__rt_get_empty_str", [], i32),
+                            ),
+                        ),
+                        mod.local.set(outLen, mod.i32.load(0, 0, mod.local.get(flat, i32))),
+                        mod.local.set(wMem1, mod.call("__bridge_alloc", [mod.i32.add(mod.local.get(outLen, i32), mod.i32.const(4))], i32)),
+                        mod.call("__mem_copy_0_to_4", [mod.local.get(wMem1, i32), mod.local.get(flat, i32), mod.i32.add(mod.local.get(outLen, i32), mod.i32.const(4))], none),
+                        mod.local.set(outPtr, mod.call("__bridge_emit_bridge", [mod.local.get(pAux, i32), mod.local.get(wMem1, i32)], i32)),
+                        mod.local.set(outLen, mod.call("__mem4_load_i32", [mod.local.get(outPtr, i32)], i32)),
+                        mod.local.set(flat, mod.call("__core_alloc", [mod.i32.add(mod.local.get(outLen, i32), mod.i32.const(1))], i32)),
+                        mod.if(
+                            mod.i32.gt_u(mod.local.get(outLen, i32), mod.i32.const(0)),
+                            mod.call("__mem_copy_4_to_0", [mod.local.get(flat, i32), mod.i32.add(mod.local.get(outPtr, i32), mod.i32.const(4)), mod.local.get(outLen, i32)], none),
+                        ),
+                        mod.i32.store8(0, 0, mod.i32.add(mod.local.get(flat, i32), mod.local.get(outLen, i32)), mod.i32.const(10)),
+                        mod.if(
+                            mod.i32.and(
+                                mod.i32.gt_u(mod.local.get(outLen, i32), mod.i32.const(0)),
+                                mod.i32.eq(mod.i32.load8_u(0, 0, mod.local.get(flat, i32)), mod.i32.const(0x7B)),
+                            ),
+                            mod.block(null, [
+                                mod.drop(mod.call("__wasi_write_all", [mod.i32.const(2), mod.local.get(flat, i32), mod.i32.add(mod.local.get(outLen, i32), mod.i32.const(1))], i32)),
+                                mod.call("__wasi_proc_exit", [mod.i32.const(1)], none),
+                            ], none),
+                            mod.block(null, [
+                                mod.drop(mod.call("__wasi_write_all", [mod.i32.const(1), mod.local.get(flat, i32), mod.i32.add(mod.local.get(outLen, i32), mod.i32.const(1))], i32)),
+                                mod.call("__wasi_proc_exit", [mod.i32.const(0)], none),
+                            ], none),
                         ),
                     ], none),
                 ),
@@ -3225,14 +3497,15 @@ function makeMemStoreI32Body(memIdx: number): Uint8Array {
 /**
  * Statically link Stage 2 `compiler.wasm` (memory 0), `wat-disassembler.wasm`
  * (memory 1), `edict-tools.wasm` (memory 2), `cli-mcp-handler.wasm` (memory 3),
- * and the pure-WASM WASI runtime into a single standalone WASI Preview 1 binary
- * with ZERO JS/host imports.
+ * `edict-bridge-gen.wasm` (memory 4), and the pure-WASM WASI runtime into a
+ * single standalone WASI Preview 1 binary with ZERO JS/host imports.
  */
 export function linkUnifiedEdictModules(
     compilerWasm: Uint8Array,
     watDisassemblerWasm: Uint8Array,
     edictToolsWasm: Uint8Array,
     cliMcpWasm: Uint8Array,
+    bridgeGenWasm: Uint8Array,
     runtimeWasm: Uint8Array,
 ): Uint8Array {
     const mods = [
@@ -3240,6 +3513,7 @@ export function linkUnifiedEdictModules(
         { key: "__wat", parsed: parseWasmModule(watDisassemblerWasm), memIdx: 1 },
         { key: "__tools", parsed: parseWasmModule(edictToolsWasm), memIdx: 2 },
         { key: "__cli", parsed: parseWasmModule(cliMcpWasm), memIdx: 3 },
+        { key: "__bridge", parsed: parseWasmModule(bridgeGenWasm), memIdx: 4 },
     ];
     const rt = parseWasmModule(runtimeWasm);
 
@@ -3255,6 +3529,7 @@ export function linkUnifiedEdictModules(
             || imp.module === "__wat"
             || imp.module === "__tools"
             || imp.module === "__cli"
+            || imp.module === "__bridge"
             || imp.module === "__mem"
         ) {
             internalRtImports.push({ oldRtIdx: i, module: imp.module, name: imp.name });
@@ -3278,10 +3553,15 @@ export function linkUnifiedEdictModules(
         { name: "__mem_copy_1_to_3", localTypeIdx: 0, body: makeMemCopyBody(3, 1) },
         { name: "__mem_copy_2_to_3", localTypeIdx: 0, body: makeMemCopyBody(3, 2) },
         { name: "__mem_copy_3_to_2", localTypeIdx: 0, body: makeMemCopyBody(2, 3) },
+        { name: "__mem_copy_0_to_4", localTypeIdx: 0, body: makeMemCopyBody(4, 0) },
+        { name: "__mem_copy_4_to_0", localTypeIdx: 0, body: makeMemCopyBody(0, 4) },
+        { name: "__mem_copy_3_to_4", localTypeIdx: 0, body: makeMemCopyBody(4, 3) },
+        { name: "__mem_copy_4_to_3", localTypeIdx: 0, body: makeMemCopyBody(3, 4) },
         { name: "__mem1_load_i32", localTypeIdx: 1, body: makeMemLoadI32Body(1) },
         { name: "__mem2_load_i32", localTypeIdx: 1, body: makeMemLoadI32Body(2) },
         { name: "__mem3_load_i32", localTypeIdx: 1, body: makeMemLoadI32Body(3) },
         { name: "__mem3_store_i32", localTypeIdx: 2, body: makeMemStoreI32Body(3) },
+        { name: "__mem4_load_i32", localTypeIdx: 1, body: makeMemLoadI32Body(4) },
     ];
 
     // Compute per-module offsets across types, globals, tables, and function indices
@@ -3554,18 +3834,21 @@ export function linkUnifiedEdictModules(
 
 /**
  * Produce the unified standalone zero-Node WASI Edict CLI + MCP binary bytes
- * from Stage 2 `compiler.wasm`, `bootstrap/wat-disassembler.edict.json`, and
- * `bootstrap/edict-tools.edict.json`, verifying ZERO non-WASI imports.
+ * from Stage 2 `compiler.wasm`, `bootstrap/wat-disassembler.edict.json`,
+ * `bootstrap/edict-tools.edict.json`, and `bootstrap/edict-bridge-gen.edict.json`,
+ * verifying ZERO non-WASI imports.
  */
 export function buildEdictCliWasm(
     compilerWasm: Uint8Array,
     watDisassemblerAst: EdictModule,
     edictToolsAst: EdictModule,
+    bridgeGenAst: EdictModule,
     version: string,
 ): {
     wasm: Uint8Array;
     watDisassemblerWasmBytes: Uint8Array;
     edictToolsWasmBytes: Uint8Array;
+    bridgeGenWasmBytes: Uint8Array;
     cliMcpWasmBytes: Uint8Array;
     wasiImports: string[];
 } {
@@ -3578,6 +3861,11 @@ export function buildEdictCliWasm(
         compilerWasm,
         edictToolsAst,
         "edict-tools",
+    );
+    const bridgeGenWasmBytes = compileModuleWithStage2(
+        compilerWasm,
+        bridgeGenAst,
+        "edict-bridge-gen",
     );
     const cliMcpAst = buildCliMcpHandlerAst(version);
     const cliMcpWasmBytes = compileModuleWithStage2(
@@ -3593,6 +3881,7 @@ export function buildEdictCliWasm(
         watDisassemblerWasmBytes,
         edictToolsWasmBytes,
         cliMcpWasmBytes,
+        bridgeGenWasmBytes,
         rtWasm,
     );
 
@@ -3609,6 +3898,7 @@ export function buildEdictCliWasm(
         wasm: linked,
         watDisassemblerWasmBytes,
         edictToolsWasmBytes,
+        bridgeGenWasmBytes,
         cliMcpWasmBytes,
         wasiImports,
     };
@@ -3620,6 +3910,7 @@ export interface BuildEdictCliOptions {
     compilerWasmPath?: string;
     watDisassemblerAstPath?: string;
     edictToolsAstPath?: string;
+    bridgeGenAstPath?: string;
     packageJsonPath?: string;
     wasmOutPath?: string;
     cwasmOutPath?: string;
@@ -3634,6 +3925,7 @@ export interface BuildEdictCliResult {
     cwasmBytes: Uint8Array;
     watDisassemblerWasmBytes: Uint8Array;
     edictToolsWasmBytes: Uint8Array;
+    bridgeGenWasmBytes: Uint8Array;
     cliMcpWasmBytes: Uint8Array;
     wasiImports: string[];
     version: string;
@@ -3654,6 +3946,7 @@ export function buildEdictCliArtifacts(
     const compilerWasmPath = resolve(opts.compilerWasmPath ?? "dist/compiler.wasm");
     const watDisassemblerAstPath = resolve(opts.watDisassemblerAstPath ?? "bootstrap/wat-disassembler.edict.json");
     const edictToolsAstPath = resolve(opts.edictToolsAstPath ?? "bootstrap/edict-tools.edict.json");
+    const bridgeGenAstPath = resolve(opts.bridgeGenAstPath ?? "bootstrap/edict-bridge-gen.edict.json");
     const packageJsonPath = resolve(opts.packageJsonPath ?? "package.json");
     const wasmPath = resolve(opts.wasmOutPath ?? join(outDir, "edict.wasm"));
     const cwasmPath = resolve(opts.cwasmOutPath ?? join(outDir, "edict.cwasm"));
@@ -3668,19 +3961,24 @@ export function buildEdictCliArtifacts(
     if (!existsSync(edictToolsAstPath)) {
         throw new Error(`Pure-Edict tooling AST not found at ${edictToolsAstPath}.`);
     }
+    if (!existsSync(bridgeGenAstPath)) {
+        throw new Error(`Pure-Edict bridge generator AST not found at ${bridgeGenAstPath}.`);
+    }
 
     const pkg = JSON.parse(readFileSync(packageJsonPath, "utf-8")) as { version: string };
     const compilerWasm = new Uint8Array(readFileSync(compilerWasmPath));
     const watDisassemblerAst = JSON.parse(readFileSync(watDisassemblerAstPath, "utf-8")) as EdictModule;
     const edictToolsAst = JSON.parse(readFileSync(edictToolsAstPath, "utf-8")) as EdictModule;
+    const bridgeGenAst = JSON.parse(readFileSync(bridgeGenAstPath, "utf-8")) as EdictModule;
 
     const {
         wasm: wasmBytes,
         watDisassemblerWasmBytes,
         edictToolsWasmBytes,
+        bridgeGenWasmBytes,
         cliMcpWasmBytes,
         wasiImports,
-    } = buildEdictCliWasm(compilerWasm, watDisassemblerAst, edictToolsAst, pkg.version);
+    } = buildEdictCliWasm(compilerWasm, watDisassemblerAst, edictToolsAst, bridgeGenAst, pkg.version);
 
     mkdirSync(dirname(wasmPath), { recursive: true });
     writeFileSync(wasmPath, wasmBytes);
@@ -3708,6 +4006,7 @@ export function buildEdictCliArtifacts(
         cwasmBytes,
         watDisassemblerWasmBytes,
         edictToolsWasmBytes,
+        bridgeGenWasmBytes,
         cliMcpWasmBytes,
         wasiImports,
         version: pkg.version,
@@ -3728,7 +4027,8 @@ if (isMain) {
     const res = buildEdictCliArtifacts();
     console.log(
         `✓ ${res.wasmPath}: ${res.wasmBytes.length} bytes `
-        + `(wat=${res.watDisassemblerWasmBytes.length}B, tools=${res.edictToolsWasmBytes.length}B, cli+mcp=${res.cliMcpWasmBytes.length}B; `
+        + `(wat=${res.watDisassemblerWasmBytes.length}B, tools=${res.edictToolsWasmBytes.length}B, `
+        + `bridge=${res.bridgeGenWasmBytes.length}B, cli+mcp=${res.cliMcpWasmBytes.length}B; `
         + `0 JS/host imports; WASI imports: ${res.wasiImports.join(", ")})`,
     );
     console.log(`✓ wasm-tools validate passed`);
