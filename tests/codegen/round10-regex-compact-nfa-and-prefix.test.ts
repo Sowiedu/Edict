@@ -195,6 +195,11 @@ function toJsRegExp(pattern: string, extraFlags = ""): RegExp {
         }
         body = body.slice(m[0].length);
     }
+    // Node 22 V8 lacks ES2025 inline scoped modifiers `(?i:...)`; expand ASCII literals inside
+    // `(?i:...)` into case-insensitive character classes for the JS RegExp reference oracle.
+    body = body.replace(/\(\?i:([A-Za-z0-9_]+)\)/g, (_, inner: string) =>
+        inner.replace(/[A-Za-z]/g, ch => `[${ch.toUpperCase()}${ch.toLowerCase()}]`),
+    );
     return new RegExp(body, flags);
 }
 
