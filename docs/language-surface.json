@@ -228,6 +228,7 @@
     "stringToFloat": "Decimal and scientific string-to-Float parser returning Option<Float> (Rust str::parse::<f64> / Go strconv.ParseFloat)",
     "stringToInt": "Signed 32-bit decimal string-to-Int parser returning Option<Int> (Rust str::parse::<i32> / Go strconv.Atoi)",
     "stringToInt64": "Signed 64-bit decimal string-to-Int64 parser returning Option<Int64> (Rust str::parse::<i64> / Go strconv.ParseInt)",
+    "string_byte_at": "O(1) unsigned UTF-8 byte access at byte index returning -1 out of bounds (Rust str::as_bytes()[i] / Go s[i] / JS Buffer.from(s)[i])",
     "string_byte_length": "O(1) UTF-8 byte length of a String (Node Buffer.byteLength / Rust str::len / Go len(string))",
     "string_charCodeAt": "UTF-16 code unit access at index (ECMA-262 String.charCodeAt)",
     "string_compare_locale": "Deterministic case-folded string comparator (ECMA-262 localeCompare / Go strings)",

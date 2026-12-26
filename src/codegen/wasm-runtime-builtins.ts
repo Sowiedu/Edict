@@ -1033,6 +1033,22 @@ export function generateStringByteLength(mod: binaryen.Module): void {
 }
 
 /**
+ * string_byte_at(sPtr: i32, idx: i32) -> i32
+ * O(1) unsigned UTF-8 byte access at byte index `idx` (`0..255`), returning `-1`
+ * if `idx < 0 || idx >= byteLength` (0 allocations, 0 host imports, 0 calls).
+ */
+export function generateStringByteAt(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const sPtr = 0, idx = 1;
+    const body = mod.if(
+        mod.i32.lt_u(mod.local.get(idx, i32), mod.i32.load(0, 0, mod.local.get(sPtr, i32))),
+        mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(sPtr, i32), mod.local.get(idx, i32))),
+        mod.i32.const(-1),
+    );
+    mod.addFunction("string_byte_at", binaryen.createType([i32, i32]), i32, [], body);
+}
+
+/**
  * intToString(n: i32) -> i32
  * Converts a signed 32-bit integer to its decimal ASCII string [len:i32][bytes...].
  * Uses negative-domain division/remainder so INT32_MIN (-2147483648) never overflows.
@@ -1978,14 +1994,313 @@ export function generateStringEndsWith(mod: binaryen.Module): void {
     );
 }
 
+// =============================================================================
+// 8-Byte i64 SWAR Substring Search Helpers (Inline IR — Single WASM Function)
+// =============================================================================
+
+const SWAR_STR_LO_ONE = 0x0101010101010101n;
+const SWAR_STR_HI_BIT = 0x8080808080808080n;
+const SWAR_STR_CI_OR = 0x2020202020202020n;
+
+interface SwarScanLocals {
+    hPtr: number;
+    limit: number;
+    i: number;
+    firstByte: number;
+    bcast64: number;
+    swarX: number;
+    swarHz: number;
+    lo32: number;
+    orMask64?: number;
+    orMask32?: number;
+}
+
+interface NeedleVerifyLocals {
+    hPtr: number;
+    nPtr: number;
+    nLen: number;
+    i: number;
+    j: number;
+    midEnd: number;
+    needleW0: number;
+    needleTailW: number;
+}
+
+/**
+ * Hoist `needle[0]`, its 8-lane `i64` SWAR broadcast, and (for `nLen >= 4`) the
+ * first and last 4-byte words of `needle` outside the search loop.
+ */
+function emitHoistNeedleMeta(
+    mod: binaryen.Module,
+    nPtr: number,
+    nLen: number,
+    firstByte: number,
+    bcast64: number,
+    needleW0: number,
+    needleTailW: number,
+): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    return mod.block(null, [
+        mod.local.set(firstByte, mod.i32.load8_u(4, 0, mod.local.get(nPtr, i32))),
+        mod.local.set(
+            bcast64,
+            mod.i64.mul(
+                mod.i64.extend_u.i32(mod.local.get(firstByte, i32)),
+                i64Const(mod, SWAR_STR_LO_ONE),
+            ),
+        ),
+        mod.if(
+            mod.i32.ge_s(mod.local.get(nLen, i32), mod.i32.const(4)),
+            mod.block(null, [
+                mod.local.set(needleW0, mod.i32.load(4, 0, mod.local.get(nPtr, i32))),
+                mod.local.set(
+                    needleTailW,
+                    mod.i32.load(0, 0, mod.i32.add(mod.local.get(nPtr, i32), mod.local.get(nLen, i32))),
+                ),
+            ], binaryen.none),
+        ),
+    ], binaryen.none);
+}
+
+/**
+ * Advance `L.i` to the next byte offset `<= L.limit` whose byte matches
+ * `L.firstByte` (or case-insensitively with optional `orMask64`/`orMask32`),
+ * using an 8-byte `i64` SWAR broadcast scan over `[i .. limit - 7]` and a
+ * <= 7-byte scalar tail. Breaks to `notFoundLabel` if no byte matches.
+ */
+function emitSwarFindFirstByte(
+    mod: binaryen.Module,
+    L: SwarScanLocals,
+    pfx: string,
+    notFoundLabel: string,
+): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    const i64 = binaryen.i64;
+    const foundLabel = `${pfx}_fb_found`;
+    const swarLoop = `${pfx}_fb_swar`;
+    const tailLoop = `${pfx}_fb_tail`;
+
+    const loadedWord = mod.i64.load(4, 0, mod.i32.add(mod.local.get(L.hPtr, i32), mod.local.get(L.i, i32)));
+    const foldedWord = L.orMask64 !== undefined
+        ? mod.i64.or(loadedWord, mod.local.get(L.orMask64, i64))
+        : loadedWord;
+
+    const loadedByte = mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(L.hPtr, i32), mod.local.get(L.i, i32)));
+    const foldedByte = L.orMask32 !== undefined
+        ? mod.i32.or(loadedByte, mod.local.get(L.orMask32, i32))
+        : loadedByte;
+
+    return mod.block(foundLabel, [
+        mod.if(
+            mod.i32.le_s(mod.i32.add(mod.local.get(L.i, i32), mod.i32.const(7)), mod.local.get(L.limit, i32)),
+            mod.loop(swarLoop, mod.block(null, [
+                mod.local.set(L.swarX, mod.i64.xor(foldedWord, mod.local.get(L.bcast64, i64))),
+                mod.local.set(
+                    L.swarHz,
+                    mod.i64.and(
+                        mod.i64.and(
+                            mod.i64.sub(mod.local.get(L.swarX, i64), i64Const(mod, SWAR_STR_LO_ONE)),
+                            mod.i64.xor(mod.local.get(L.swarX, i64), mod.i64.const(-1, -1)),
+                        ),
+                        i64Const(mod, SWAR_STR_HI_BIT),
+                    ),
+                ),
+                mod.if(
+                    mod.i64.ne(mod.local.get(L.swarHz, i64), mod.i64.const(0, 0)),
+                    mod.block(null, [
+                        mod.local.set(L.lo32, mod.i32.wrap.i64(mod.local.get(L.swarHz, i64))),
+                        mod.if(
+                            mod.i32.eqz(mod.local.get(L.lo32, i32)),
+                            mod.block(null, [
+                                mod.local.set(L.i, mod.i32.add(mod.local.get(L.i, i32), mod.i32.const(4))),
+                                mod.local.set(
+                                    L.lo32,
+                                    mod.i32.wrap.i64(mod.i64.shr_u(mod.local.get(L.swarHz, i64), mod.i64.const(32, 0))),
+                                ),
+                            ], binaryen.none),
+                        ),
+                        mod.if(
+                            mod.i32.eqz(mod.i32.and(mod.local.get(L.lo32, i32), mod.i32.const(0xFFFF))),
+                            mod.block(null, [
+                                mod.local.set(L.i, mod.i32.add(mod.local.get(L.i, i32), mod.i32.const(2))),
+                                mod.local.set(L.lo32, mod.i32.shr_u(mod.local.get(L.lo32, i32), mod.i32.const(16))),
+                            ], binaryen.none),
+                        ),
+                        mod.if(
+                            mod.i32.eqz(mod.i32.and(mod.local.get(L.lo32, i32), mod.i32.const(0xFF))),
+                            mod.local.set(L.i, mod.i32.add(mod.local.get(L.i, i32), mod.i32.const(1))),
+                        ),
+                        mod.br(foundLabel),
+                    ], binaryen.none),
+                ),
+                mod.local.set(L.i, mod.i32.add(mod.local.get(L.i, i32), mod.i32.const(8))),
+                mod.br(
+                    swarLoop,
+                    mod.i32.le_s(mod.i32.add(mod.local.get(L.i, i32), mod.i32.const(7)), mod.local.get(L.limit, i32)),
+                ),
+            ], binaryen.none)),
+        ),
+        mod.if(
+            mod.i32.le_s(mod.local.get(L.i, i32), mod.local.get(L.limit, i32)),
+            mod.loop(tailLoop, mod.block(null, [
+                mod.br(foundLabel, mod.i32.eq(foldedByte, mod.local.get(L.firstByte, i32))),
+                mod.local.set(L.i, mod.i32.add(mod.local.get(L.i, i32), mod.i32.const(1))),
+                mod.br(tailLoop, mod.i32.le_s(mod.local.get(L.i, i32), mod.local.get(L.limit, i32))),
+            ], binaryen.none)),
+        ),
+        mod.br(notFoundLabel),
+    ], binaryen.none);
+}
+
+/**
+ * Verify bytes `1 .. nLen - 1` of `haystack[i .. i + nLen)` against `needle`
+ * after `haystack[i] == needle[0]` has already matched, using word-parallel
+ * `i32`/`i64` loads for `nLen >= 4` and direct byte loads for `nLen == 2..3`.
+ * Breaks to `mismatchLabel` on mismatch; falls through on full match.
+ */
+function emitVerifyNeedleAtI(
+    mod: binaryen.Module,
+    L: NeedleVerifyLocals,
+    pfx: string,
+    mismatchLabel: string,
+): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    const midLoop = `${pfx}_ver_mid`;
+    const hiAddr = (): binaryen.ExpressionRef =>
+        mod.i32.add(mod.local.get(L.hPtr, i32), mod.local.get(L.i, i32));
+
+    return mod.if(
+        mod.i32.gt_s(mod.local.get(L.nLen, i32), mod.i32.const(1)),
+        mod.if(
+            mod.i32.ge_s(mod.local.get(L.nLen, i32), mod.i32.const(4)),
+            mod.block(null, [
+                mod.br(
+                    mismatchLabel,
+                    mod.i32.ne(mod.i32.load(4, 0, hiAddr()), mod.local.get(L.needleW0, i32)),
+                ),
+                mod.br(
+                    mismatchLabel,
+                    mod.i32.ne(
+                        mod.i32.load(0, 0, mod.i32.add(hiAddr(), mod.local.get(L.nLen, i32))),
+                        mod.local.get(L.needleTailW, i32),
+                    ),
+                ),
+                mod.if(
+                    mod.i32.gt_s(mod.local.get(L.nLen, i32), mod.i32.const(8)),
+                    mod.block(null, [
+                        mod.local.set(L.midEnd, mod.i32.sub(mod.local.get(L.nLen, i32), mod.i32.const(4))),
+                        mod.local.set(L.j, mod.i32.const(4)),
+                        mod.if(
+                            mod.i32.le_s(mod.i32.add(mod.local.get(L.j, i32), mod.i32.const(8)), mod.local.get(L.midEnd, i32)),
+                            mod.loop(midLoop, mod.block(null, [
+                                mod.br(
+                                    mismatchLabel,
+                                    mod.i64.ne(
+                                        mod.i64.load(4, 0, mod.i32.add(hiAddr(), mod.local.get(L.j, i32))),
+                                        mod.i64.load(4, 0, mod.i32.add(mod.local.get(L.nPtr, i32), mod.local.get(L.j, i32))),
+                                    ),
+                                ),
+                                mod.local.set(L.j, mod.i32.add(mod.local.get(L.j, i32), mod.i32.const(8))),
+                                mod.br(
+                                    midLoop,
+                                    mod.i32.le_s(mod.i32.add(mod.local.get(L.j, i32), mod.i32.const(8)), mod.local.get(L.midEnd, i32)),
+                                ),
+                            ], binaryen.none)),
+                        ),
+                        mod.if(
+                            mod.i32.lt_s(mod.local.get(L.j, i32), mod.local.get(L.midEnd, i32)),
+                            mod.block(null, [
+                                mod.br(
+                                    mismatchLabel,
+                                    mod.i32.ne(
+                                        mod.i32.load(4, 0, mod.i32.add(hiAddr(), mod.local.get(L.j, i32))),
+                                        mod.i32.load(4, 0, mod.i32.add(mod.local.get(L.nPtr, i32), mod.local.get(L.j, i32))),
+                                    ),
+                                ),
+                                mod.if(
+                                    mod.i32.lt_s(mod.i32.add(mod.local.get(L.j, i32), mod.i32.const(4)), mod.local.get(L.midEnd, i32)),
+                                    mod.br(
+                                        mismatchLabel,
+                                        mod.i32.ne(
+                                            mod.i32.load(0, 0, mod.i32.add(hiAddr(), mod.local.get(L.midEnd, i32))),
+                                            mod.i32.load(0, 0, mod.i32.add(mod.local.get(L.nPtr, i32), mod.local.get(L.midEnd, i32))),
+                                        ),
+                                    ),
+                                ),
+                            ], binaryen.none),
+                        ),
+                    ], binaryen.none),
+                ),
+            ], binaryen.none),
+            mod.block(null, [
+                mod.br(
+                    mismatchLabel,
+                    mod.i32.ne(
+                        mod.i32.load8_u(5, 0, hiAddr()),
+                        mod.i32.load8_u(5, 0, mod.local.get(L.nPtr, i32)),
+                    ),
+                ),
+                mod.if(
+                    mod.i32.eq(mod.local.get(L.nLen, i32), mod.i32.const(3)),
+                    mod.br(
+                        mismatchLabel,
+                        mod.i32.ne(
+                            mod.i32.load8_u(6, 0, hiAddr()),
+                            mod.i32.load8_u(6, 0, mod.local.get(L.nPtr, i32)),
+                        ),
+                    ),
+                ),
+            ], binaryen.none),
+        ),
+    );
+}
+
+/**
+ * Advance `scanLocals.i` to the next full exact match `<= limit` using 8-byte
+ * `i64` SWAR first-byte scanning + word-parallel verification, or break to
+ * `notFoundLabel` when no match exists in `[i .. limit]`.
+ */
+function emitFindNextExactMatch(
+    mod: binaryen.Module,
+    scanLocals: SwarScanLocals,
+    verifyLocals: NeedleVerifyLocals,
+    pfx: string,
+    notFoundLabel: string,
+): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    const matchedLabel = `${pfx}_matched`;
+    const searchLoop = `${pfx}_srch`;
+    const mismatchLabel = `${pfx}_mis`;
+
+    return mod.block(matchedLabel, [
+        mod.loop(searchLoop, mod.block(null, [
+            emitSwarFindFirstByte(mod, scanLocals, pfx, notFoundLabel),
+            mod.block(mismatchLabel, [
+                emitVerifyNeedleAtI(mod, verifyLocals, pfx, mismatchLabel),
+                mod.br(matchedLabel),
+            ], binaryen.none),
+            mod.local.set(scanLocals.i, mod.i32.add(mod.local.get(scanLocals.i, i32), mod.i32.const(1))),
+            mod.br(searchLoop, mod.i32.le_s(mod.local.get(scanLocals.i, i32), mod.local.get(scanLocals.limit, i32))),
+            mod.br(notFoundLabel),
+        ], binaryen.none)),
+    ], binaryen.none);
+}
+
 /**
  * string_contains(hPtr: i32, nPtr: i32) -> i32 (Bool)
- * Exact UTF-8 byte substring search.
+ * Exact UTF-8 byte substring search using an 8-byte `i64` SWAR first-byte scan
+ * and word-parallel `i32`/`i64` verification (0 calls, 0 allocations).
  */
 export function generateStringContains(mod: binaryen.Module): void {
-    // Params: hPtr=0, nPtr=1; Locals: hLen=2, nLen=3, limit=4, firstByte=5, i=6, j=7, found=8
-    const hPtr = 0, nPtr = 1, hLen = 2, nLen = 3, limit = 4, firstByte = 5, i = 6, j = 7, found = 8;
+    // Params: hPtr=0, nPtr=1
+    // Locals (i32): hLen=2, nLen=3, limit=4, firstByte=5, i=6, j=7, midEnd=8, needleW0=9, needleTailW=10, lo32=11, found=12
+    // Locals (i64): bcast64=13, swarX=14, swarHz=15
+    const hPtr = 0, nPtr = 1;
+    const hLen = 2, nLen = 3, limit = 4, firstByte = 5, i = 6, j = 7, midEnd = 8;
+    const needleW0 = 9, needleTailW = 10, lo32 = 11, found = 12;
+    const bcast64 = 13, swarX = 14, swarHz = 15;
     const i32 = binaryen.i32;
+    const i64 = binaryen.i64;
 
     const body = mod.block(null, [
         mod.local.set(hLen, mod.i32.load(0, 0, mod.local.get(hPtr, i32))),
@@ -2001,43 +2316,16 @@ export function generateStringContains(mod: binaryen.Module): void {
             ),
             mod.br("__sc_done", mod.i32.gt_s(mod.local.get(nLen, i32), mod.local.get(hLen, i32))),
             mod.local.set(limit, mod.i32.sub(mod.local.get(hLen, i32), mod.local.get(nLen, i32))),
-            mod.local.set(firstByte, mod.i32.load8_u(4, 0, mod.local.get(nPtr, i32))),
+            emitHoistNeedleMeta(mod, nPtr, nLen, firstByte, bcast64, needleW0, needleTailW),
             mod.local.set(i, mod.i32.const(0)),
-            mod.loop("__sc_outer", mod.block(null, [
-                mod.if(
-                    mod.i32.eq(
-                        mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(hPtr, i32), mod.local.get(i, i32))),
-                        mod.local.get(firstByte, i32),
-                    ),
-                    mod.block("__sc_mismatch", [
-                        mod.local.set(j, mod.i32.const(1)),
-                        mod.if(
-                            mod.i32.lt_s(mod.local.get(j, i32), mod.local.get(nLen, i32)),
-                            mod.loop("__sc_inner", mod.block(null, [
-                                mod.br(
-                                    "__sc_mismatch",
-                                    mod.i32.ne(
-                                        mod.i32.load8_u(
-                                            4, 0,
-                                            mod.i32.add(
-                                                mod.i32.add(mod.local.get(hPtr, i32), mod.local.get(i, i32)),
-                                                mod.local.get(j, i32),
-                                            ),
-                                        ),
-                                        mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(nPtr, i32), mod.local.get(j, i32))),
-                                    ),
-                                ),
-                                mod.local.set(j, mod.i32.add(mod.local.get(j, i32), mod.i32.const(1))),
-                                mod.br("__sc_inner", mod.i32.lt_s(mod.local.get(j, i32), mod.local.get(nLen, i32))),
-                            ], binaryen.none)),
-                        ),
-                        mod.local.set(found, mod.i32.const(1)),
-                        mod.br("__sc_done"),
-                    ], binaryen.none),
-                ),
-                mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
-                mod.br("__sc_outer", mod.i32.le_s(mod.local.get(i, i32), mod.local.get(limit, i32))),
-            ], binaryen.none)),
+            emitFindNextExactMatch(
+                mod,
+                { hPtr, limit, i, firstByte, bcast64, swarX, swarHz, lo32 },
+                { hPtr, nPtr, nLen, i, j, midEnd, needleW0, needleTailW },
+                "__sc",
+                "__sc_done",
+            ),
+            mod.local.set(found, mod.i32.const(1)),
         ], binaryen.none),
         mod.local.get(found, i32),
     ], i32);
@@ -2046,7 +2334,7 @@ export function generateStringContains(mod: binaryen.Module): void {
         "string_contains",
         binaryen.createType([i32, i32]),
         i32,
-        [i32, i32, i32, i32, i32, i32, i32],
+        [i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i64, i64, i64],
         body,
     );
 }
@@ -2054,15 +2342,20 @@ export function generateStringContains(mod: binaryen.Module): void {
 /**
  * string_indexOf(hPtr: i32, nPtr: i32) -> i32
  * Exact UTF-16 code-unit index matching JS String.prototype.indexOf
- * (-1 if not found, 0 if needle is empty).
+ * (-1 if not found, 0 if needle is empty), using an 8-byte `i64` SWAR
+ * first-byte scan, word-parallel verification, and 8-byte ASCII fast-skip.
  */
 export function generateStringIndexOf(mod: binaryen.Module): void {
     // Params: hPtr=0, nPtr=1
-    // Locals: hLen=2, nLen=3, limit=4, firstByte=5, i=6, j=7, matchByte=8, k=9, chars=10, b=11
+    // Locals (i32): hLen=2, nLen=3, limit=4, firstByte=5, i=6, j=7, midEnd=8, needleW0=9,
+    //               needleTailW=10, lo32=11, matchByte=12, k=13, chars=14, b=15
+    // Locals (i64): bcast64=16, swarX=17, swarHz=18
     const hPtr = 0, nPtr = 1;
-    const hLen = 2, nLen = 3, limit = 4, firstByte = 5, i = 6, j = 7, matchByte = 8, k = 9, chars = 10, b = 11;
+    const hLen = 2, nLen = 3, limit = 4, firstByte = 5, i = 6, j = 7, midEnd = 8;
+    const needleW0 = 9, needleTailW = 10, lo32 = 11, matchByte = 12, k = 13, chars = 14, b = 15;
+    const bcast64 = 16, swarX = 17, swarHz = 18;
     const i32 = binaryen.i32;
-    const ASCII_MASK = -2139062144; // 0x80808080 as signed i32
+    const i64 = binaryen.i64;
 
     const byteSearch = mod.block("__sio_search_done", [
         mod.if(
@@ -2074,43 +2367,16 @@ export function generateStringIndexOf(mod: binaryen.Module): void {
         ),
         mod.br("__sio_search_done", mod.i32.gt_s(mod.local.get(nLen, i32), mod.local.get(hLen, i32))),
         mod.local.set(limit, mod.i32.sub(mod.local.get(hLen, i32), mod.local.get(nLen, i32))),
-        mod.local.set(firstByte, mod.i32.load8_u(4, 0, mod.local.get(nPtr, i32))),
+        emitHoistNeedleMeta(mod, nPtr, nLen, firstByte, bcast64, needleW0, needleTailW),
         mod.local.set(i, mod.i32.const(0)),
-        mod.loop("__sio_outer", mod.block(null, [
-            mod.if(
-                mod.i32.eq(
-                    mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(hPtr, i32), mod.local.get(i, i32))),
-                    mod.local.get(firstByte, i32),
-                ),
-                mod.block("__sio_mismatch", [
-                    mod.local.set(j, mod.i32.const(1)),
-                    mod.if(
-                        mod.i32.lt_s(mod.local.get(j, i32), mod.local.get(nLen, i32)),
-                        mod.loop("__sio_inner", mod.block(null, [
-                            mod.br(
-                                "__sio_mismatch",
-                                mod.i32.ne(
-                                    mod.i32.load8_u(
-                                        4, 0,
-                                        mod.i32.add(
-                                            mod.i32.add(mod.local.get(hPtr, i32), mod.local.get(i, i32)),
-                                            mod.local.get(j, i32),
-                                        ),
-                                    ),
-                                    mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(nPtr, i32), mod.local.get(j, i32))),
-                                ),
-                            ),
-                            mod.local.set(j, mod.i32.add(mod.local.get(j, i32), mod.i32.const(1))),
-                            mod.br("__sio_inner", mod.i32.lt_s(mod.local.get(j, i32), mod.local.get(nLen, i32))),
-                        ], binaryen.none)),
-                    ),
-                    mod.local.set(matchByte, mod.local.get(i, i32)),
-                    mod.br("__sio_search_done"),
-                ], binaryen.none),
-            ),
-            mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
-            mod.br("__sio_outer", mod.i32.le_s(mod.local.get(i, i32), mod.local.get(limit, i32))),
-        ], binaryen.none)),
+        emitFindNextExactMatch(
+            mod,
+            { hPtr, limit, i, firstByte, bcast64, swarX, swarHz, lo32 },
+            { hPtr, nPtr, nLen, i, j, midEnd, needleW0, needleTailW },
+            "__sio",
+            "__sio_search_done",
+        ),
+        mod.local.set(matchByte, mod.local.get(i, i32)),
     ], binaryen.none);
 
     const utf16Count = mod.block(null, [
@@ -2120,17 +2386,20 @@ export function generateStringIndexOf(mod: binaryen.Module): void {
             mod.loop("__sio_ascii_loop", mod.block(null, [
                 mod.br(
                     "__sio_ascii_done",
-                    mod.i32.gt_s(mod.i32.add(mod.local.get(k, i32), mod.i32.const(4)), mod.local.get(matchByte, i32)),
+                    mod.i32.gt_s(mod.i32.add(mod.local.get(k, i32), mod.i32.const(8)), mod.local.get(matchByte, i32)),
                 ),
                 mod.br(
                     "__sio_ascii_done",
-                    mod.i32.and(
-                        mod.i32.load(4, 0, mod.i32.add(mod.local.get(hPtr, i32), mod.local.get(k, i32))),
-                        mod.i32.const(ASCII_MASK),
+                    mod.i64.ne(
+                        mod.i64.and(
+                            mod.i64.load(4, 0, mod.i32.add(mod.local.get(hPtr, i32), mod.local.get(k, i32))),
+                            i64Const(mod, SWAR_STR_HI_BIT),
+                        ),
+                        mod.i64.const(0, 0),
                     ),
                 ),
-                mod.local.set(k, mod.i32.add(mod.local.get(k, i32), mod.i32.const(4))),
-                mod.local.set(chars, mod.i32.add(mod.local.get(chars, i32), mod.i32.const(4))),
+                mod.local.set(k, mod.i32.add(mod.local.get(k, i32), mod.i32.const(8))),
+                mod.local.set(chars, mod.i32.add(mod.local.get(chars, i32), mod.i32.const(8))),
                 mod.br("__sio_ascii_loop"),
             ], binaryen.none)),
         ], binaryen.none),
@@ -2173,21 +2442,31 @@ export function generateStringIndexOf(mod: binaryen.Module): void {
         "string_indexOf",
         binaryen.createType([i32, i32]),
         i32,
-        [i32, i32, i32, i32, i32, i32, i32, i32, i32, i32],
+        [i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i64, i64, i64],
         body,
     );
 }
 
 /**
  * string_contains_ci(hPtr: i32, nPtr: i32) -> i32 (Bool)
- * ASCII case-insensitive substring check (0 host imports).
+ * ASCII case-insensitive substring check (0 host imports, 0 calls) using an
+ * 8-byte `i64` SWAR first-byte scan and 4-byte word-prefiltered verification.
  */
 export function generateStringContainsCi(mod: binaryen.Module): void {
     // Params: hPtr=0, nPtr=1
-    // Locals: hLen=2, nLen=3, limit=4, firstN=5, i=6, j=7, bh=8, bn=9, found=10
+    // Locals (i32): hLen=2, nLen=3, limit=4, firstN=5, orMask32=6, i=7, j=8,
+    //               bh=9, bn=10, diff=11, lo32=12, found=13, k=14
+    // Locals (i64): bcast64=15, orMask64=16, swarX=17, swarHz=18
     const hPtr = 0, nPtr = 1;
-    const hLen = 2, nLen = 3, limit = 4, firstN = 5, i = 6, j = 7, bh = 8, bn = 9, found = 10;
+    const hLen = 2, nLen = 3, limit = 4, firstN = 5, orMask32 = 6, i = 7, j = 8;
+    const bh = 9, bn = 10, diff = 11, lo32 = 12, found = 13, k = 14;
+    const bcast64 = 15, orMask64 = 16, swarX = 17, swarHz = 18;
     const i32 = binaryen.i32;
+    const i64 = binaryen.i64;
+    const NON_CASE_MASK = -538976289; // ~0x20202020 = 0xDFDFDFDF as signed i32
+
+    const hiAddr = (): binaryen.ExpressionRef =>
+        mod.i32.add(mod.local.get(hPtr, i32), mod.local.get(i, i32));
 
     const body = mod.block(null, [
         mod.local.set(hLen, mod.i32.load(0, 0, mod.local.get(hPtr, i32))),
@@ -2205,42 +2484,133 @@ export function generateStringContainsCi(mod: binaryen.Module): void {
             mod.local.set(limit, mod.i32.sub(mod.local.get(hLen, i32), mod.local.get(nLen, i32))),
             mod.local.set(bn, mod.i32.load8_u(4, 0, mod.local.get(nPtr, i32))),
             mod.local.set(firstN, foldAsciiLowerLocal(mod, bn)),
+            mod.local.set(
+                bcast64,
+                mod.i64.mul(
+                    mod.i64.extend_u.i32(mod.local.get(firstN, i32)),
+                    i64Const(mod, SWAR_STR_LO_ONE),
+                ),
+            ),
+            // If firstN is an ASCII letter 'a'..'z', (b | 0x20) == firstN matches both 'A' and 'a';
+            // otherwise orMask = 0 so only exact byte firstN matches.
+            mod.if(
+                mod.i32.le_u(mod.i32.sub(mod.local.get(firstN, i32), mod.i32.const(97)), mod.i32.const(25)),
+                mod.block(null, [
+                    mod.local.set(orMask32, mod.i32.const(0x20)),
+                    mod.local.set(orMask64, i64Const(mod, SWAR_STR_CI_OR)),
+                ], binaryen.none),
+                mod.block(null, [
+                    mod.local.set(orMask32, mod.i32.const(0)),
+                    mod.local.set(orMask64, mod.i64.const(0, 0)),
+                ], binaryen.none),
+            ),
             mod.local.set(i, mod.i32.const(0)),
             mod.loop("__scci_outer", mod.block(null, [
-                mod.local.set(bh, mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(hPtr, i32), mod.local.get(i, i32)))),
-                mod.if(
-                    mod.i32.eq(foldAsciiLowerLocal(mod, bh), mod.local.get(firstN, i32)),
-                    mod.block("__scci_mismatch", [
-                        mod.local.set(j, mod.i32.const(1)),
-                        mod.if(
-                            mod.i32.lt_s(mod.local.get(j, i32), mod.local.get(nLen, i32)),
-                            mod.loop("__scci_inner", mod.block(null, [
-                                mod.local.set(
-                                    bh,
-                                    mod.i32.load8_u(
-                                        4, 0,
-                                        mod.i32.add(
-                                            mod.i32.add(mod.local.get(hPtr, i32), mod.local.get(i, i32)),
-                                            mod.local.get(j, i32),
+                emitSwarFindFirstByte(
+                    mod,
+                    { hPtr, limit, i, firstByte: firstN, bcast64, swarX, swarHz, lo32, orMask64, orMask32 },
+                    "__scci",
+                    "__scci_done",
+                ),
+                mod.block("__scci_mismatch", [
+                    mod.if(
+                        mod.i32.gt_s(mod.local.get(nLen, i32), mod.i32.const(1)),
+                        mod.block(null, [
+                            mod.if(
+                                mod.i32.ge_s(mod.local.get(nLen, i32), mod.i32.const(4)),
+                                mod.block(null, [
+                                    mod.local.set(j, mod.i32.const(0)),
+                                    mod.loop("__scci_w4_lp", mod.block(null, [
+                                        mod.local.set(
+                                            diff,
+                                            mod.i32.xor(
+                                                mod.i32.load(4, 0, mod.i32.add(hiAddr(), mod.local.get(j, i32))),
+                                                mod.i32.load(4, 0, mod.i32.add(mod.local.get(nPtr, i32), mod.local.get(j, i32))),
+                                            ),
+                                        ),
+                                        mod.if(
+                                            mod.i32.ne(mod.local.get(diff, i32), mod.i32.const(0)),
+                                            mod.block(null, [
+                                                mod.br(
+                                                    "__scci_mismatch",
+                                                    mod.i32.ne(
+                                                        mod.i32.and(mod.local.get(diff, i32), mod.i32.const(NON_CASE_MASK)),
+                                                        mod.i32.const(0),
+                                                    ),
+                                                ),
+                                                mod.local.set(k, mod.i32.const(0)),
+                                                mod.loop("__scci_w4_chk", mod.block(null, [
+                                                    mod.local.set(
+                                                        bh,
+                                                        mod.i32.load8_u(
+                                                            4, 0,
+                                                            mod.i32.add(mod.i32.add(hiAddr(), mod.local.get(j, i32)), mod.local.get(k, i32)),
+                                                        ),
+                                                    ),
+                                                    mod.local.set(
+                                                        bn,
+                                                        mod.i32.load8_u(
+                                                            4, 0,
+                                                            mod.i32.add(mod.i32.add(mod.local.get(nPtr, i32), mod.local.get(j, i32)), mod.local.get(k, i32)),
+                                                        ),
+                                                    ),
+                                                    mod.if(
+                                                        mod.i32.ne(mod.local.get(bh, i32), mod.local.get(bn, i32)),
+                                                        mod.br(
+                                                            "__scci_mismatch",
+                                                            mod.i32.gt_u(
+                                                                mod.i32.sub(mod.i32.or(mod.local.get(bh, i32), mod.i32.const(32)), mod.i32.const(97)),
+                                                                mod.i32.const(25),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                    mod.local.set(k, mod.i32.add(mod.local.get(k, i32), mod.i32.const(1))),
+                                                    mod.br("__scci_w4_chk", mod.i32.lt_s(mod.local.get(k, i32), mod.i32.const(4))),
+                                                ], binaryen.none)),
+                                            ], binaryen.none),
+                                        ),
+                                        mod.local.set(j, mod.i32.add(mod.local.get(j, i32), mod.i32.const(4))),
+                                        mod.br(
+                                            "__scci_w4_lp",
+                                            mod.i32.le_s(mod.i32.add(mod.local.get(j, i32), mod.i32.const(4)), mod.local.get(nLen, i32)),
+                                        ),
+                                    ], binaryen.none)),
+                                ], binaryen.none),
+                                mod.local.set(j, mod.i32.const(1)),
+                            ),
+                            mod.if(
+                                mod.i32.lt_s(mod.local.get(j, i32), mod.local.get(nLen, i32)),
+                                mod.loop("__scci_inner", mod.block(null, [
+                                    mod.local.set(
+                                        bh,
+                                        mod.i32.load8_u(4, 0, mod.i32.add(hiAddr(), mod.local.get(j, i32))),
+                                    ),
+                                    mod.local.set(
+                                        bn,
+                                        mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(nPtr, i32), mod.local.get(j, i32))),
+                                    ),
+                                    mod.if(
+                                        mod.i32.ne(mod.local.get(bh, i32), mod.local.get(bn, i32)),
+                                        mod.br(
+                                            "__scci_mismatch",
+                                            mod.i32.or(
+                                                mod.i32.ne(mod.i32.xor(mod.local.get(bh, i32), mod.local.get(bn, i32)), mod.i32.const(32)),
+                                                mod.i32.gt_u(
+                                                    mod.i32.sub(mod.i32.or(mod.local.get(bh, i32), mod.i32.const(32)), mod.i32.const(97)),
+                                                    mod.i32.const(25),
+                                                ),
+                                            ),
                                         ),
                                     ),
-                                ),
-                                mod.local.set(
-                                    bn,
-                                    mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(nPtr, i32), mod.local.get(j, i32))),
-                                ),
-                                mod.br(
-                                    "__scci_mismatch",
-                                    mod.i32.ne(foldAsciiLowerLocal(mod, bh), foldAsciiLowerLocal(mod, bn)),
-                                ),
-                                mod.local.set(j, mod.i32.add(mod.local.get(j, i32), mod.i32.const(1))),
-                                mod.br("__scci_inner", mod.i32.lt_s(mod.local.get(j, i32), mod.local.get(nLen, i32))),
-                            ], binaryen.none)),
-                        ),
-                        mod.local.set(found, mod.i32.const(1)),
-                        mod.br("__scci_done"),
-                    ], binaryen.none),
-                ),
+                                    mod.local.set(j, mod.i32.add(mod.local.get(j, i32), mod.i32.const(1))),
+                                    mod.br("__scci_inner", mod.i32.lt_s(mod.local.get(j, i32), mod.local.get(nLen, i32))),
+                                ], binaryen.none)),
+                            ),
+                        ], binaryen.none),
+                    ),
+                    mod.local.set(found, mod.i32.const(1)),
+                    mod.br("__scci_done"),
+                ], binaryen.none),
                 mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
                 mod.br("__scci_outer", mod.i32.le_s(mod.local.get(i, i32), mod.local.get(limit, i32))),
             ], binaryen.none)),
@@ -2252,7 +2622,7 @@ export function generateStringContainsCi(mod: binaryen.Module): void {
         "string_contains_ci",
         binaryen.createType([i32, i32]),
         i32,
-        [i32, i32, i32, i32, i32, i32, i32, i32, i32],
+        [i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i64, i64, i64, i64],
         body,
     );
 }
@@ -3519,40 +3889,27 @@ export function generateStringFromCharCode(mod: binaryen.Module): void {
 /**
  * string_replace(strPtr: i32, searchPtr: i32, replPtr: i32) -> i32
  * Replaces all non-overlapping occurrences of `search` in `str` with `replacement`.
- * If `search` is empty or absent, returns `strPtr` unchanged with zero allocation.
+ * Uses an 8-byte `i64` SWAR first-byte scan + word-parallel match verification:
+ * - 0-match (or empty / oversized needle): returns `strPtr` directly with 0 B allocated and 0 copies.
+ * - 1-match: single scan + exact `__alloc` + bulk `memory.copy` (skips Pass 2 scan).
+ * - Multi-match: exact `__alloc` + bulk `memory.copy` for every unmatched span and replacement (zero byte-by-byte copy loops).
  */
 export function generateStringReplace(mod: binaryen.Module): void {
     // Params: strPtr=0, searchPtr=1, replPtr=2
-    // Locals: strLen=3, searchLen=4, replLen=5, limit=6, count=7, i=8, j=9, matched=10, outLen=11, resPtr=12, outPos=13
+    // Locals (i32): strLen=3, searchLen=4, replLen=5, limit=6, firstByte=7, needleW0=8,
+    //               needleTailW=9, i=10, j=11, midEnd=12, lo32=13, count=14, firstPos=15,
+    //               outLen=16, resPtr=17, outPos=18, lastCopied=19, rem=20
+    // Locals (i64): bcast64=21, swarX=22, swarHz=23
     const strPtr = 0, searchPtr = 1, replPtr = 2;
-    const strLen = 3, searchLen = 4, replLen = 5, limit = 6, count = 7;
-    const i = 8, j = 9, matched = 10, outLen = 11, resPtr = 12, outPos = 13;
+    const strLen = 3, searchLen = 4, replLen = 5, limit = 6, firstByte = 7;
+    const needleW0 = 8, needleTailW = 9, i = 10, j = 11, midEnd = 12, lo32 = 13;
+    const count = 14, firstPos = 15, outLen = 16, resPtr = 17, outPos = 18, lastCopied = 19, rem = 20;
+    const bcast64 = 21, swarX = 22, swarHz = 23;
     const i32 = binaryen.i32;
+    const i64 = binaryen.i64;
 
-    const emitCheckMatchAtI = (mismatchLabel: string, loopLabel: string): binaryen.ExpressionRef =>
-        mod.block(null, [
-            mod.local.set(matched, mod.i32.const(1)),
-            mod.block(mismatchLabel, [
-                mod.local.set(j, mod.i32.const(0)),
-                mod.loop(loopLabel, mod.block(null, [
-                    mod.if(
-                        mod.i32.ne(
-                            mod.i32.load8_u(
-                                4, 0,
-                                mod.i32.add(mod.i32.add(mod.local.get(strPtr, i32), mod.local.get(i, i32)), mod.local.get(j, i32)),
-                            ),
-                            mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(searchPtr, i32), mod.local.get(j, i32))),
-                        ),
-                        mod.block(null, [
-                            mod.local.set(matched, mod.i32.const(0)),
-                            mod.br(mismatchLabel),
-                        ], binaryen.none),
-                    ),
-                    mod.local.set(j, mod.i32.add(mod.local.get(j, i32), mod.i32.const(1))),
-                    mod.br(loopLabel, mod.i32.lt_s(mod.local.get(j, i32), mod.local.get(searchLen, i32))),
-                ], binaryen.none)),
-            ], binaryen.none),
-        ], binaryen.none);
+    const scanLocals: SwarScanLocals = { hPtr: strPtr, limit, i, firstByte, bcast64, swarX, swarHz, lo32 };
+    const verifyLocals: NeedleVerifyLocals = { hPtr: strPtr, nPtr: searchPtr, nLen: searchLen, i, j, midEnd, needleW0, needleTailW };
 
     const body = mod.block(null, [
         mod.local.set(resPtr, mod.local.get(strPtr, i32)),
@@ -3560,30 +3917,32 @@ export function generateStringReplace(mod: binaryen.Module): void {
             mod.local.set(strLen, mod.i32.load(0, 0, mod.local.get(strPtr, i32))),
             mod.local.set(searchLen, mod.i32.load(0, 0, mod.local.get(searchPtr, i32))),
             mod.local.set(replLen, mod.i32.load(0, 0, mod.local.get(replPtr, i32))),
-            // Empty search or search longer than str -> return str unchanged
+            // Empty search or search longer than str -> return strPtr unchanged (0 alloc, 0 copy)
             mod.br("__srep_done", mod.i32.le_s(mod.local.get(searchLen, i32), mod.i32.const(0))),
             mod.br("__srep_done", mod.i32.gt_s(mod.local.get(searchLen, i32), mod.local.get(strLen, i32))),
             mod.local.set(limit, mod.i32.sub(mod.local.get(strLen, i32), mod.local.get(searchLen, i32))),
+            emitHoistNeedleMeta(mod, searchPtr, searchLen, firstByte, bcast64, needleW0, needleTailW),
 
-            // Pass 1: count non-overlapping occurrences
+            // Pass 1: SWAR scan to find firstPos and count all non-overlapping occurrences
             mod.local.set(count, mod.i32.const(0)),
             mod.local.set(i, mod.i32.const(0)),
-            mod.loop("__srep_cnt_loop", mod.block(null, [
-                emitCheckMatchAtI("__srep_cnt_mis", "__srep_cnt_in"),
-                mod.if(
-                    mod.local.get(matched, i32),
-                    mod.block(null, [
-                        mod.local.set(count, mod.i32.add(mod.local.get(count, i32), mod.i32.const(1))),
-                        mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.local.get(searchLen, i32))),
-                    ], binaryen.none),
-                    mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
-                ),
-                mod.br("__srep_cnt_loop", mod.i32.le_s(mod.local.get(i, i32), mod.local.get(limit, i32))),
-            ], binaryen.none)),
+            mod.block("__srep_cnt_done", [
+                mod.loop("__srep_cnt_loop", mod.block(null, [
+                    emitFindNextExactMatch(mod, scanLocals, verifyLocals, "__srep_c", "__srep_cnt_done"),
+                    mod.if(
+                        mod.i32.eqz(mod.local.get(count, i32)),
+                        mod.local.set(firstPos, mod.local.get(i, i32)),
+                    ),
+                    mod.local.set(count, mod.i32.add(mod.local.get(count, i32), mod.i32.const(1))),
+                    mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.local.get(searchLen, i32))),
+                    mod.br("__srep_cnt_loop", mod.i32.le_s(mod.local.get(i, i32), mod.local.get(limit, i32))),
+                ], binaryen.none)),
+            ], binaryen.none),
 
+            // 0-match fast path: return strPtr directly (0 B allocated, 0 copy)
             mod.br("__srep_done", mod.i32.eqz(mod.local.get(count, i32))),
 
-            // Allocate exact output buffer
+            // Allocate exact output buffer once
             mod.local.set(
                 outLen,
                 mod.i32.add(
@@ -3597,43 +3956,78 @@ export function generateStringReplace(mod: binaryen.Module): void {
             mod.local.set(resPtr, mod.call("__alloc", [mod.i32.add(mod.i32.const(4), mod.local.get(outLen, i32))], i32)),
             mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.local.get(outLen, i32)),
 
-            // Pass 2: build output string
-            mod.local.set(i, mod.i32.const(0)),
-            mod.local.set(outPos, mod.i32.const(0)),
+            // Copy unmatched prefix [0 .. firstPos) and first replacement via bulk memory.copy
             mod.if(
-                mod.i32.gt_s(mod.local.get(strLen, i32), mod.i32.const(0)),
-                mod.loop("__srep_out_loop", mod.block(null, [
-                    mod.local.set(matched, mod.i32.const(0)),
-                    mod.if(
-                        mod.i32.le_s(mod.local.get(i, i32), mod.local.get(limit, i32)),
-                        emitCheckMatchAtI("__srep_out_mis", "__srep_out_in"),
-                    ),
-                    mod.if(
-                        mod.local.get(matched, i32),
-                        mod.block(null, [
-                            mod.if(
-                                mod.i32.gt_s(mod.local.get(replLen, i32), mod.i32.const(0)),
+                mod.i32.gt_s(mod.local.get(firstPos, i32), mod.i32.const(0)),
+                mod.mem.copy(
+                    mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(4)),
+                    mod.i32.add(mod.local.get(strPtr, i32), mod.i32.const(4)),
+                    mod.local.get(firstPos, i32),
+                ),
+            ),
+            mod.if(
+                mod.i32.gt_s(mod.local.get(replLen, i32), mod.i32.const(0)),
+                mod.mem.copy(
+                    mod.i32.add(mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(4)), mod.local.get(firstPos, i32)),
+                    mod.i32.add(mod.local.get(replPtr, i32), mod.i32.const(4)),
+                    mod.local.get(replLen, i32),
+                ),
+            ),
+            mod.local.set(outPos, mod.i32.add(mod.local.get(firstPos, i32), mod.local.get(replLen, i32))),
+            mod.local.set(lastCopied, mod.i32.add(mod.local.get(firstPos, i32), mod.local.get(searchLen, i32))),
+            mod.local.set(i, mod.local.get(lastCopied, i32)),
+            mod.local.set(rem, mod.i32.sub(mod.local.get(count, i32), mod.i32.const(1))),
+
+            // Pass 2 (only for count >= 2): bulk memory.copy every unmatched span + replacement
+            mod.if(
+                mod.i32.gt_s(mod.local.get(rem, i32), mod.i32.const(0)),
+                mod.block("__srep_out_done", [
+                    mod.loop("__srep_out_loop", mod.block(null, [
+                        emitFindNextExactMatch(mod, scanLocals, verifyLocals, "__srep_o", "__srep_out_done"),
+                        mod.if(
+                            mod.i32.gt_s(mod.local.get(i, i32), mod.local.get(lastCopied, i32)),
+                            mod.block(null, [
+                                mod.mem.copy(
+                                    mod.i32.add(mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(4)), mod.local.get(outPos, i32)),
+                                    mod.i32.add(mod.i32.add(mod.local.get(strPtr, i32), mod.i32.const(4)), mod.local.get(lastCopied, i32)),
+                                    mod.i32.sub(mod.local.get(i, i32), mod.local.get(lastCopied, i32)),
+                                ),
+                                mod.local.set(
+                                    outPos,
+                                    mod.i32.add(
+                                        mod.local.get(outPos, i32),
+                                        mod.i32.sub(mod.local.get(i, i32), mod.local.get(lastCopied, i32)),
+                                    ),
+                                ),
+                            ], binaryen.none),
+                        ),
+                        mod.if(
+                            mod.i32.gt_s(mod.local.get(replLen, i32), mod.i32.const(0)),
+                            mod.block(null, [
                                 mod.mem.copy(
                                     mod.i32.add(mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(4)), mod.local.get(outPos, i32)),
                                     mod.i32.add(mod.local.get(replPtr, i32), mod.i32.const(4)),
                                     mod.local.get(replLen, i32),
                                 ),
-                            ),
-                            mod.local.set(outPos, mod.i32.add(mod.local.get(outPos, i32), mod.local.get(replLen, i32))),
-                            mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.local.get(searchLen, i32))),
-                        ], binaryen.none),
-                        mod.block(null, [
-                            mod.i32.store8(
-                                4, 0,
-                                mod.i32.add(mod.local.get(resPtr, i32), mod.local.get(outPos, i32)),
-                                mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(strPtr, i32), mod.local.get(i, i32))),
-                            ),
-                            mod.local.set(outPos, mod.i32.add(mod.local.get(outPos, i32), mod.i32.const(1))),
-                            mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
-                        ], binaryen.none),
-                    ),
-                    mod.br("__srep_out_loop", mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(strLen, i32))),
-                ], binaryen.none)),
+                                mod.local.set(outPos, mod.i32.add(mod.local.get(outPos, i32), mod.local.get(replLen, i32))),
+                            ], binaryen.none),
+                        ),
+                        mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.local.get(searchLen, i32))),
+                        mod.local.set(lastCopied, mod.local.get(i, i32)),
+                        mod.local.set(rem, mod.i32.sub(mod.local.get(rem, i32), mod.i32.const(1))),
+                        mod.br("__srep_out_loop", mod.i32.gt_s(mod.local.get(rem, i32), mod.i32.const(0))),
+                    ], binaryen.none)),
+                ], binaryen.none),
+            ),
+
+            // Copy trailing unmatched suffix [lastCopied .. strLen) via bulk memory.copy
+            mod.if(
+                mod.i32.gt_s(mod.local.get(strLen, i32), mod.local.get(lastCopied, i32)),
+                mod.mem.copy(
+                    mod.i32.add(mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(4)), mod.local.get(outPos, i32)),
+                    mod.i32.add(mod.i32.add(mod.local.get(strPtr, i32), mod.i32.const(4)), mod.local.get(lastCopied, i32)),
+                    mod.i32.sub(mod.local.get(strLen, i32), mod.local.get(lastCopied, i32)),
+                ),
             ),
         ], binaryen.none),
         mod.local.get(resPtr, i32),
@@ -3643,7 +4037,7 @@ export function generateStringReplace(mod: binaryen.Module): void {
         "string_replace",
         binaryen.createType([i32, i32, i32]),
         i32,
-        [i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32],
+        [i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i64, i64, i64],
         body,
     );
 }
@@ -11055,6 +11449,7 @@ export function generateBytesIsValidBase64Strict(mod: binaryen.Module): void {
 export const WASM_NATIVE_STRING_GENERATORS: Readonly<Record<string, (mod: binaryen.Module) => void>> = {
     string_length: generateStringLength,
     string_byte_length: generateStringByteLength,
+    string_byte_at: generateStringByteAt,
     string_concat: generateStringConcat,
     substring: generateSubstring,
     intToString: generateIntToString,
@@ -11344,4 +11739,13 @@ export const WASM_NATIVE_ROUND19_CRYPTO_GENERATORS: ReadonlyMap<string, (mod: bi
     ["hmac_sha256_prepare", generateHmacSha256Prepare],
     ["hmac_sha256_sign", generateHmacSha256Sign],
     ["bytes_zero", generateBytesZero],
+]);
+
+/**
+ * Registry of Round 20 zero-import, zero-allocation pure-WASM string leaf
+ * builtin generators (`string_byte_at`), Stage 2 single-body sentinel
+ * extractable with 0 calls.
+ */
+export const WASM_NATIVE_ROUND20_STRING_GENERATORS: ReadonlyMap<string, (mod: binaryen.Module) => void> = new Map([
+    ["string_byte_at", generateStringByteAt],
 ]);

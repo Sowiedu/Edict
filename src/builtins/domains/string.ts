@@ -9,6 +9,7 @@ import {
     generateStringConcat,
     generateStringLength,
     generateStringByteLength,
+    generateStringByteAt,
     generateSubstring,
     generateStringCharCodeAt,
     generateStringFromCharCode,
@@ -36,6 +37,11 @@ export const STRING_BUILTINS: BuiltinDef[] = [
         name: "string_byte_length",
         type: { kind: "fn_type", params: [STRING_TYPE], effects: ["pure"], returnType: INT_TYPE },
         impl: { kind: "wasm", generator: generateStringByteLength },
+    },
+    {
+        name: "string_byte_at",
+        type: { kind: "fn_type", params: [STRING_TYPE, INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: { kind: "wasm", generator: generateStringByteAt },
     },
     {
         name: "substring",
