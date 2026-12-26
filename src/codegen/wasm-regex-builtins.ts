@@ -110,7 +110,12 @@ const INSN_WORD_BOUND = OP_ASSERT | (ASSERT_WORD_BOUND << 3);
 const INSN_NON_WORD_BOUND = OP_ASSERT | (ASSERT_NON_WORD_BOUND << 3);
 const ANY_FLAG_LOOP = 16; // bit 4 of OP_ANY: ungrouped single-OP_ANY .*/.+ self-loop with assertion/match-free epsilon exit
 const SPLIT_TARGET_MASK = 0x3FFF; // 16383 (14 bits)
-const NFA_FEAT_EXTENDED = 1 << 30; // bit 30 of prefixMeta (byte 39 bit 6 = 0x40 in LE)
+/** Feature bit 28 of `prefixMeta` (byte 39 `& 0x10`): `PREFIX_BOS_CLASS` or multi-byte alternation `PREFIX_CLASS` SWAR. */
+export const NFA_FEAT_CLASS_SWAR = 1 << 28;
+/** Feature bit 29 of `prefixMeta` (byte 39 `& 0x20`): atomic greedy-class `+` exit-set run-skip (`hasGPlus === 1`). */
+export const NFA_FEAT_GREEDY_PLUS = 1 << 29;
+/** Feature bit 30 of `prefixMeta` (byte 39 `& 0x40`): verified `OP_ANY | ANY_FLAG_LOOP` 4-byte SWAR fast-forward. */
+export const NFA_FEAT_LAZY_SWAR = 1 << 30;
 
 const ASCII_MASK = -2139062144; // 0x80808080 as signed i32
 const SWAR_ASCII_7 = 0x7F7F7F7F;
@@ -131,17 +136,40 @@ const NFA_OFF_SCRATCH_OFF = 20;
 const NFA_OFF_CUR_GEN = 24;
 const NFA_OFF_SCRATCH_BYTES = 28;
 const NFA_OFF_PREFIX_DATA = 32; // packed 1..4 UTF-8 literal bytes OR clsEntryOff
-const NFA_OFF_PREFIX_META = 36; // kind:4 | litLen:4 | ciMask:4 | clsNeg:1 | hasCls:1 | hasGPlus:1 | gExitClsWordOff:15 | featExtended:1 | reserved:1
+const NFA_OFF_PREFIX_META = 36; // kind:4 | litLen:4 | ciMask:4 | clsNeg:1 | hasCls:1 | hasGPlus:1 | gExitClsWordOff:13 | featClassSwar:1 | featGreedyPlus:1 | featLazySwar:1 | reserved:1
 const NFA_HEADER_BYTES = 40;
 
 /**
- * Inspect an immutable static NFA blob's 40-byte header (`prefixMeta` bit 30,
- * byte 39 `& 0x40`) to determine whether it uses any extended `__regex_exec_compiled`
- * fast path (verified `ANY_FLAG_LOOP` SWAR, atomic greedy-`+` run-skip,
- * `PREFIX_BOS_CLASS`, or alternation `PREFIX_CLASS` small-set SWAR).
+ * Inspect an immutable static NFA blob's 40-byte header (`prefixMeta` bits
+ * 28..30, byte 39 `(b >>> 4) & 0x07`) and return its 3-bit extended feature mask:
+ * - bit 0 (`1`): `NFA_FEAT_CLASS_SWAR` (`PREFIX_BOS_CLASS` or alternation `PREFIX_CLASS` small-set SWAR)
+ * - bit 1 (`2`): `NFA_FEAT_GREEDY_PLUS` (atomic greedy-class `+` run-skip)
+ * - bit 2 (`4`): `NFA_FEAT_LAZY_SWAR` (verified `ANY_FLAG_LOOP` 4-byte SWAR fast-forward)
+ */
+export function nfaBlobFeatureMask(blob: Uint8Array): number {
+    return blob.length >= NFA_HEADER_BYTES ? (((blob[39] ?? 0) >>> 4) & 0x07) : 0;
+}
+
+/**
+ * Select the minimal `__regex_exec_compiled` specialization tier for a module:
+ * - `3` (`full`): `hasDynamicCompile` or `lazySwar` bit (4) set — emits all 3 fast paths
+ * - `2` (`nolazy`): `greedyPlus` bit (2) set — omits `lazySwar`, keeps `greedyPlus` + `classSwar`
+ * - `1` (`cls`): `classSwar` bit (1) set — omits `lazySwar` + `greedyPlus`, keeps `classSwar`
+ * - `0` (`lean`): `featureMask === 0` — omits all 3 extended fast paths
+ */
+export function selectRegexExecTier(featureMask: number, hasDynamicCompile: boolean): 0 | 1 | 2 | 3 {
+    if (hasDynamicCompile || (featureMask & 4) !== 0) return 3;
+    if ((featureMask & 2) !== 0) return 2;
+    if ((featureMask & 1) !== 0) return 1;
+    return 0;
+}
+
+/**
+ * Inspect an immutable static NFA blob's 40-byte header to determine whether it
+ * uses any extended `__regex_exec_compiled` fast path (`nfaBlobFeatureMask(blob) !== 0`).
  */
 export function nfaBlobNeedsExtendedExec(blob: Uint8Array): boolean {
-    return blob.length >= NFA_HEADER_BYTES && ((blob[39] ?? 0) & 0x40) !== 0;
+    return nfaBlobFeatureMask(blob) !== 0;
 }
 
 // Character-class entry header size inside `clsPool`:
@@ -878,7 +906,7 @@ export function generateRegexCompile(mod: binaryen.Module): void {
     const altSteps = L.i32();
     const altCount = L.i32();
     const altSawBos = L.i32();
-    const featExtended = L.i32();
+    const featMask = L.i32();
 
     const loadPat = (idxExpr: binaryen.ExpressionRef): binaryen.ExpressionRef =>
         mod.i32.load(0, 0, mod.i32.add(get(mod, patCpBuf), mod.i32.shl(idxExpr, c(mod, 2))));
@@ -2293,7 +2321,7 @@ export function generateRegexCompile(mod: binaryen.Module): void {
         set(mod, numCaps, c(mod, 1)),
         set(mod, flags, c(mod, 0)),
         set(mod, hasAnyLoop, c(mod, 0)),
-        set(mod, featExtended, c(mod, 0)),
+        set(mod, featMask, c(mod, 0)),
         set(mod, anyDfsBuf, c(mod, 0)),
         set(mod, clsPoolPtr, c(mod, 0)),
         set(mod, clsPoolLen, c(mod, 0)),
@@ -2590,7 +2618,7 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                                         mod.if(
                                             mod.i32.eqz(get(mod, anySafe)),
                                             mod.i32.store(0, 0, insnAddr(get(mod, k)), mod.i32.and(get(mod, tmpD), c(mod, ~ANY_FLAG_LOOP))),
-                                            set(mod, featExtended, c(mod, 1)),
+                                            set(mod, featMask, mod.i32.or(get(mod, featMask), c(mod, NFA_FEAT_LAZY_SWAR))),
                                         ),
                                     ], binaryen.none),
                                 ),
@@ -2816,11 +2844,11 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                                                         get(mod, altSawBos),
                                                         mod.block(null, [
                                                             set(mod, prefixKind, c(mod, PREFIX_BOS_CLASS)),
-                                                            set(mod, featExtended, c(mod, 1)),
+                                                            set(mod, featMask, mod.i32.or(get(mod, featMask), c(mod, NFA_FEAT_CLASS_SWAR))),
                                                         ], binaryen.none),
                                                         mod.if(
                                                             mod.i32.eq(get(mod, prefixKind), c(mod, PREFIX_NONE)),
-                                                            set(mod, featExtended, c(mod, 1)),
+                                                            set(mod, featMask, mod.i32.or(get(mod, featMask), c(mod, NFA_FEAT_CLASS_SWAR))),
                                                         ),
                                                     ),
                                                 ], binaryen.none),
@@ -2843,11 +2871,11 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                                         ),
                                     ),
                                 ),
-                                // Compile-time atomic greedy-class `+` exit-set analysis (encoded in prefixMeta bits 14..29):
+                                // Compile-time atomic greedy-class `+` exit-set analysis (encoded in prefixMeta bits 14..27):
                                 // When prog[0..k-1] are all OP_SAVE, prog[k] is positive ASCII-only OP_CLASS === prefixData,
                                 // prog[k+1] is greedy OP_SPLIT(k, exitPc), and exitPc's first-set is assertion/match-free,
                                 // ASCII-only, and disjoint from prefixData, deduplicate exit class into clsPool and record
-                                // `(1 << 14) | ((clsEntryOff >>> 2) << 15)` in `prefixMeta`.
+                                // `(1 << 14) | ((clsEntryOff >>> 2) << 15)` in `prefixMeta` (13-bit word offset -> 32 KB clsPool).
                                 mod.if(
                                     mod.i32.and(
                                         mod.i32.eq(get(mod, prefixKind), c(mod, PREFIX_CLASS)),
@@ -2929,14 +2957,14 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                                                                 set(mod, clsPoolLen, mod.i32.add(get(mod, clsPoolLen), c(mod, CLS_HEADER_BYTES))),
                                                                 emitDedupCurrentClass(),
                                                                 mod.if(
-                                                                    mod.i32.lt_u(mod.i32.shr_u(get(mod, clsEntryOff), c(mod, 2)), c(mod, 1 << 15)),
+                                                                    mod.i32.lt_u(mod.i32.shr_u(get(mod, clsEntryOff), c(mod, 2)), c(mod, 1 << 13)),
                                                                     mod.block(null, [
                                                                         set(
                                                                             mod,
                                                                             prefixMeta,
                                                                             mod.i32.or(c(mod, 1 << 14), mod.i32.shl(mod.i32.shr_u(get(mod, clsEntryOff), c(mod, 2)), c(mod, 15))),
                                                                         ),
-                                                                        set(mod, featExtended, c(mod, 1)),
+                                                                        set(mod, featMask, mod.i32.or(get(mod, featMask), c(mod, NFA_FEAT_GREEDY_PLUS))),
                                                                     ], binaryen.none),
                                                                 ),
                                                             ], binaryen.none),
@@ -2952,10 +2980,7 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                         })(),
                     ], binaryen.none),
                 ),
-                mod.if(
-                    get(mod, featExtended),
-                    set(mod, prefixMeta, mod.i32.or(get(mod, prefixMeta), c(mod, NFA_FEAT_EXTENDED))),
-                ),
+                set(mod, prefixMeta, mod.i32.or(get(mod, prefixMeta), get(mod, featMask))),
                 set(
                     mod,
                     prefixMeta,
@@ -3064,9 +3089,12 @@ export function generateRegexCompile(mod: binaryen.Module): void {
  */
 export function generateRegexExecCompiled(
     mod: binaryen.Module,
-    options?: { lean?: boolean },
+    options?: { lean?: boolean; lazySwar?: boolean; greedyPlus?: boolean; classSwar?: boolean },
 ): void {
-    const isLean = options?.lean === true;
+    const defaultEnabled = options?.lean !== true;
+    const enableClassSwar = options?.classSwar ?? defaultEnabled;
+    const enableGreedyPlus = options?.greedyPlus ?? defaultEnabled;
+    const enableLazySwar = options?.lazySwar ?? defaultEnabled;
     emittedExecMods.add(mod);
     const nfaPtr = 0;
     const inputPtr = 1;
@@ -3110,12 +3138,12 @@ export function generateRegexExecCompiled(
     const pfxClsSwar = L.i32();
     const pfxClsAddLo = L.i32();
     const pfxClsAddHi = L.i32();
-    const pfxClsM2 = isLean ? -1 : L.i32();
+    const pfxClsM2 = enableClassSwar ? L.i32() : -1;
     const pfxClsOrMask = L.i32();
     const startPc = L.i32();
-    const gPlusOk = isLean ? -1 : L.i32();
-    const gPlusExitPc = isLean ? -1 : L.i32();
-    const gExitClsPtr = isLean ? -1 : L.i32();
+    const gPlusOk = enableGreedyPlus ? L.i32() : -1;
+    const gPlusExitPc = enableGreedyPlus ? L.i32() : -1;
+    const gExitClsPtr = enableGreedyPlus ? L.i32() : -1;
     const swarEnd = L.i32();
     const resBuf = L.i32();
 
@@ -3165,22 +3193,22 @@ export function generateRegexExecCompiled(
     const stop1 = L.i32();
     const stop2 = L.i32();
     const stop3 = L.i32();
-    const ffMaybePtr = isLean ? -1 : L.i32();
-    const ffOk = isLean ? -1 : L.i32();
-    const ffAnyCnt = isLean ? -1 : L.i32();
-    const ffDotAll = isLean ? -1 : L.i32();
-    const ffP = isLean ? -1 : L.i32();
-    const ffLastClean = isLean ? -1 : L.i32();
-    const ffMaybeExit = isLean ? -1 : L.i32();
-    const ffHasMaybe = isLean ? -1 : L.i32();
-    const ffAsciiSafe = isLean ? -1 : L.i32();
-    const stopCnt = isLean ? -1 : L.i32();
-    const stopB0 = isLean ? -1 : L.i32();
-    const stopB1 = isLean ? -1 : L.i32();
-    const stopB2 = isLean ? -1 : L.i32();
-    const ffNonAsciiMask = isLean ? -1 : L.i32();
-    const ffExitB0 = isLean ? -1 : L.i32();
-    const ffExitB1 = isLean ? -1 : L.i32();
+    const ffMaybePtr = enableLazySwar ? L.i32() : -1;
+    const ffOk = enableLazySwar ? L.i32() : -1;
+    const ffAnyCnt = enableLazySwar ? L.i32() : -1;
+    const ffDotAll = enableLazySwar ? L.i32() : -1;
+    const ffP = enableLazySwar ? L.i32() : -1;
+    const ffLastClean = enableLazySwar ? L.i32() : -1;
+    const ffMaybeExit = enableLazySwar ? L.i32() : -1;
+    const ffHasMaybe = enableLazySwar ? L.i32() : -1;
+    const ffAsciiSafe = enableLazySwar ? L.i32() : -1;
+    const stopCnt = enableLazySwar ? L.i32() : -1;
+    const stopB0 = enableLazySwar ? L.i32() : -1;
+    const stopB1 = enableLazySwar ? L.i32() : -1;
+    const stopB2 = enableLazySwar ? L.i32() : -1;
+    const ffNonAsciiMask = enableLazySwar ? L.i32() : -1;
+    const ffExitB0 = enableLazySwar ? L.i32() : -1;
+    const ffExitB1 = enableLazySwar ? L.i32() : -1;
 
     const loadByte = (offExpr: binaryen.ExpressionRef): binaryen.ExpressionRef =>
         mod.i32.load8_u(0, 0, mod.i32.add(get(mod, inputBase), offExpr));
@@ -3696,7 +3724,7 @@ export function generateRegexExecCompiled(
                                         mod.br(clsSwarLp),
                                     ], binaryen.none)),
                                 ], binaryen.none),
-                                ...(isLean ? [] : [mod.if(
+                                ...(enableClassSwar ? [mod.if(
                                     mod.i32.eq(get(mod, pfxClsSwar), c(mod, 2)),
                                     mod.block(clsSetTail, [
                                         mod.loop(clsSetSwarLp, mod.block(null, [
@@ -3726,7 +3754,7 @@ export function generateRegexExecCompiled(
                                             mod.br(clsSetSwarLp),
                                         ], binaryen.none)),
                                     ], binaryen.none),
-                                )]),
+                                )] : []),
                             ),
                             mod.loop(clsLp, mod.block(null, [
                                 mod.if(
@@ -3745,16 +3773,16 @@ export function generateRegexExecCompiled(
                         set(mod, outLocal, get(mod, candP)),
                     ], binaryen.none);
 
-                    return isLean
-                        ? clsScanBody
-                        : mod.if(
+                    return enableClassSwar
+                        ? mod.if(
                             mod.i32.and(
                                 mod.i32.eq(get(mod, prefixKind), c(mod, PREFIX_BOS_CLASS)),
                                 mod.i32.eqz(get(mod, candP)),
                             ),
                             set(mod, outLocal, c(mod, 0)),
                             clsScanBody,
-                        );
+                        )
+                        : clsScanBody;
                 })(),
             )))),
         ], binaryen.none);
@@ -4053,7 +4081,6 @@ export function generateRegexExecCompiled(
     const tiLp = lbl.next("ti_lp");
 
     const body = mod.block(null, [
-        set(mod, retVal, c(mod, 0)),
         mod.if(
             mod.i32.ne(get(mod, nfaPtr), c(mod, 0)),
             mod.block(null, [
@@ -4063,14 +4090,11 @@ export function generateRegexExecCompiled(
                 mod.if(
                     mod.i32.le_s(get(mod, startByte), get(mod, byteLen)),
                     mod.block(null, [
-                        // Unpack contiguous position-independent 40B NFA header via relative offsets
-                        set(mod, progPtr, mod.i32.add(get(mod, nfaPtr), mod.i32.load(NFA_OFF_PROG_OFF, 0, get(mod, nfaPtr)))),
-                        set(mod, progLen, mod.i32.load(NFA_OFF_PROG_LEN, 0, get(mod, nfaPtr))),
-                        set(mod, numCaps, mod.i32.load(NFA_OFF_NUM_CAPS, 0, get(mod, nfaPtr))),
-                        set(mod, numSlots, mod.i32.shl(get(mod, numCaps), c(mod, 1))),
-                        set(mod, savesBytes, mod.i32.shl(get(mod, numSlots), c(mod, 2))),
+                        // Unpack lightweight prefix metadata first (0 heap allocs & 0 visitedGen zeroing on 0-match fast reject;
+                        // WASM guarantees all non-param locals start at 0).
+                        set(mod, inputBase, mod.i32.add(get(mod, inputPtr), c(mod, 4))),
+                        set(mod, swarEnd, mod.i32.sub(get(mod, byteLen), c(mod, 4))),
                         set(mod, clsBase, mod.i32.add(get(mod, nfaPtr), mod.i32.load(NFA_OFF_CLS_OFF, 0, get(mod, nfaPtr)))),
-                        set(mod, scratchOff, mod.i32.load(NFA_OFF_SCRATCH_OFF, 0, get(mod, nfaPtr))),
                         set(mod, prefixData, mod.i32.load(NFA_OFF_PREFIX_DATA, 0, get(mod, nfaPtr))),
                         set(mod, prefixMeta, mod.i32.load(NFA_OFF_PREFIX_META, 0, get(mod, nfaPtr))),
                         set(mod, prefixKind, mod.i32.and(get(mod, prefixMeta), c(mod, 15))),
@@ -4078,42 +4102,39 @@ export function generateRegexExecCompiled(
                         set(mod, prefixCiMask, mod.i32.and(mod.i32.shr_u(get(mod, prefixMeta), c(mod, 8)), c(mod, 15))),
                         set(mod, prefixClsNeg, mod.i32.and(mod.i32.shr_u(get(mod, prefixMeta), c(mod, 12)), c(mod, 1))),
                         set(mod, prefixHasCls, mod.i32.and(mod.i32.shr_u(get(mod, prefixMeta), c(mod, 13)), c(mod, 1))),
-                        set(mod, pfxB0, mod.i32.and(get(mod, prefixData), c(mod, 255))),
-                        set(mod, pfxB0Ci, mod.i32.and(get(mod, prefixCiMask), c(mod, 1))),
-                        set(mod, pfxB0Mask, mod.i32.mul(get(mod, pfxB0), c(mod, SWAR_ONES))),
-                        set(mod, pfxB0OrMask, mod.i32.mul(get(mod, pfxB0Ci), c(mod, SWAR_LOWER))),
-                        set(mod, pfxB0OrByte, mod.i32.shl(get(mod, pfxB0Ci), c(mod, 5))),
-                        set(
-                            mod,
-                            pfxCiWordMask,
-                            mod.i32.or(
-                                mod.i32.or(
-                                    mod.i32.shl(mod.i32.and(get(mod, prefixCiMask), c(mod, 1)), c(mod, 5)),
-                                    mod.i32.shl(mod.i32.and(get(mod, prefixCiMask), c(mod, 2)), c(mod, 12)),
+                        mod.if(
+                            mod.i32.gt_s(get(mod, prefixLen), c(mod, 0)),
+                            mod.block(null, [
+                                set(mod, pfxB0, mod.i32.and(get(mod, prefixData), c(mod, 255))),
+                                set(mod, pfxB0Ci, mod.i32.and(get(mod, prefixCiMask), c(mod, 1))),
+                                set(mod, pfxB0Mask, mod.i32.mul(get(mod, pfxB0), c(mod, SWAR_ONES))),
+                                set(mod, pfxB0OrMask, mod.i32.mul(get(mod, pfxB0Ci), c(mod, SWAR_LOWER))),
+                                set(mod, pfxB0OrByte, mod.i32.shl(get(mod, pfxB0Ci), c(mod, 5))),
+                                set(
+                                    mod,
+                                    pfxCiWordMask,
+                                    mod.i32.or(
+                                        mod.i32.or(
+                                            mod.i32.shl(mod.i32.and(get(mod, prefixCiMask), c(mod, 1)), c(mod, 5)),
+                                            mod.i32.shl(mod.i32.and(get(mod, prefixCiMask), c(mod, 2)), c(mod, 12)),
+                                        ),
+                                        mod.i32.or(
+                                            mod.i32.shl(mod.i32.and(get(mod, prefixCiMask), c(mod, 4)), c(mod, 19)),
+                                            mod.i32.shl(mod.i32.and(get(mod, prefixCiMask), c(mod, 8)), c(mod, 26)),
+                                        ),
+                                    ),
                                 ),
-                                mod.i32.or(
-                                    mod.i32.shl(mod.i32.and(get(mod, prefixCiMask), c(mod, 4)), c(mod, 19)),
-                                    mod.i32.shl(mod.i32.and(get(mod, prefixCiMask), c(mod, 8)), c(mod, 26)),
+                                set(
+                                    mod,
+                                    pfxByteMask,
+                                    mod.if(
+                                        mod.i32.ge_s(get(mod, prefixLen), c(mod, 4)),
+                                        c(mod, -1),
+                                        mod.i32.sub(mod.i32.shl(c(mod, 1), mod.i32.shl(get(mod, prefixLen), c(mod, 3))), c(mod, 1)),
+                                    ),
                                 ),
-                            ),
+                            ], binaryen.none),
                         ),
-                        set(
-                            mod,
-                            pfxByteMask,
-                            mod.if(
-                                mod.i32.ge_s(get(mod, prefixLen), c(mod, 4)),
-                                c(mod, -1),
-                                mod.i32.sub(mod.i32.shl(c(mod, 1), mod.i32.shl(get(mod, prefixLen), c(mod, 3))), c(mod, 1)),
-                            ),
-                        ),
-                        set(mod, swarEnd, mod.i32.sub(get(mod, byteLen), c(mod, 4))),
-                        set(mod, pfxClsPtr, c(mod, 0)),
-                        set(mod, pfxClsAsciiOnly, c(mod, 0)),
-                        set(mod, pfxClsSwar, c(mod, 0)),
-                        set(mod, pfxClsAddLo, c(mod, 0)),
-                        set(mod, pfxClsAddHi, c(mod, 0)),
-                        ...(isLean ? [] : [set(mod, pfxClsM2, c(mod, 0))]),
-                        set(mod, pfxClsOrMask, c(mod, 0)),
                         mod.if(
                             get(mod, prefixHasCls),
                             mod.block(null, [
@@ -4127,16 +4148,20 @@ export function generateRegexExecCompiled(
                                     ),
                                 ),
                                 // Detect single-word contiguous ASCII range (or CI letter range w2 === w3)
-                                // to enable 4-byte SWAR scanning for PREFIX_CLASS / PREFIX_BOS_CLASS.
+                                // to enable 4-byte SWAR scanning ONLY for PREFIX_CLASS / PREFIX_BOS_CLASS
+                                // (never PREFIX_BOS or PREFIX_BOL, and skipped when < 4 bytes remain).
                                 mod.if(
                                     mod.i32.and(
-                                        isLean
-                                            ? mod.i32.eq(get(mod, prefixKind), c(mod, PREFIX_CLASS))
-                                            : mod.i32.or(
-                                                mod.i32.eq(get(mod, prefixKind), c(mod, PREFIX_CLASS)),
-                                                mod.i32.eq(get(mod, prefixKind), c(mod, PREFIX_BOS_CLASS)),
-                                            ),
-                                        get(mod, pfxClsAsciiOnly),
+                                        mod.i32.and(
+                                            enableClassSwar
+                                                ? mod.i32.or(
+                                                    mod.i32.eq(get(mod, prefixKind), c(mod, PREFIX_CLASS)),
+                                                    mod.i32.eq(get(mod, prefixKind), c(mod, PREFIX_BOS_CLASS)),
+                                                )
+                                                : mod.i32.eq(get(mod, prefixKind), c(mod, PREFIX_CLASS)),
+                                            get(mod, pfxClsAsciiOnly),
+                                        ),
+                                        mod.i32.le_s(get(mod, startByte), get(mod, swarEnd)),
                                     ),
                                     mod.block(null, [
                                         set(mod, stop0, mod.i32.load(0, 0, get(mod, pfxClsPtr))),
@@ -4214,7 +4239,7 @@ export function generateRegexExecCompiled(
                                                 ),
                                             ], binaryen.none),
                                         ),
-                                        ...(isLean ? [] : [
+                                        ...(enableClassSwar ? [
                                             // Fallback: detect small ASCII set (1..3 distinct bytes, or CI-letter pair w2 === w3)
                                             // to enable 4-byte SWAR scanning for alternation prefixes (e.g. \.\./|\.\.\\|%2e|%2f, (?i)error|warn|fail).
                                             mod.if(
@@ -4236,116 +4261,16 @@ export function generateRegexExecCompiled(
                                                     ),
                                                 ], binaryen.none),
                                             ),
-                                        ]),
+                                        ] : []),
                                     ], binaryen.none),
                                 ),
                             ], binaryen.none),
                         ),
 
-                        // Resolve PikeVM scratch base:
-                        //   scratchOff !== 0 -> nfaPtr + scratchOff (0 allocs)
-                        //   scratchOff === 0 -> __alloc(scratchBytes) (read-only static NFA, JSPI-safe)
-                        set(mod, tmpW1, mod.i32.shl(get(mod, progLen), c(mod, 2))), // progWords
-                        mod.if(
-                            mod.i32.ne(get(mod, scratchOff), c(mod, 0)),
-                            mod.block(null, [
-                                set(mod, currPcs, mod.i32.add(get(mod, nfaPtr), get(mod, scratchOff))),
-                                set(mod, curGen, mod.i32.load(NFA_OFF_CUR_GEN, 0, get(mod, nfaPtr))),
-                            ], binaryen.none),
-                            mod.block(null, [
-                                set(mod, currPcs, mod.call("__alloc", [mod.i32.load(NFA_OFF_SCRATCH_BYTES, 0, get(mod, nfaPtr))], binaryen.i32)),
-                                set(mod, curGen, c(mod, 0)),
-                            ], binaryen.none),
-                        ),
-                        set(mod, nextPcs, mod.i32.add(get(mod, currPcs), get(mod, tmpW1))),
-                        set(mod, visitedGen, mod.i32.add(get(mod, nextPcs), get(mod, tmpW1))),
-                        set(mod, dfsStack, mod.i32.add(get(mod, visitedGen), get(mod, tmpW1))),
-                        set(
-                            mod,
-                            currSaves,
-                            mod.i32.add(
-                                get(mod, dfsStack),
-                                mod.i32.mul(mod.i32.add(mod.i32.shl(get(mod, progLen), c(mod, 1)), c(mod, 8)), c(mod, 12)),
-                            ),
-                        ),
-                        set(mod, tmpW2, mod.i32.mul(get(mod, progLen), get(mod, savesBytes))), // progSavesBytes
-                        set(mod, nextSaves, mod.i32.add(get(mod, currSaves), get(mod, tmpW2))),
-                        set(mod, workSaves, mod.i32.add(get(mod, nextSaves), get(mod, tmpW2))),
-                        set(mod, bestSaves, mod.i32.add(get(mod, workSaves), get(mod, savesBytes))),
-                        set(mod, resBuf, mod.i32.add(get(mod, bestSaves), get(mod, savesBytes))),
-
-                        // Zero visitedGen on fresh static-NFA scratch allocation or curGen overflow
-                        mod.if(
-                            mod.i32.or(
-                                mod.i32.eqz(get(mod, scratchOff)),
-                                mod.i32.gt_s(get(mod, curGen), c(mod, 0x70000000)),
-                            ),
-                            mod.block(null, [
-                                set(mod, tmpI, c(mod, 0)),
-                                mod.block(genZDone, [
-                                    mod.loop(genZLp, mod.block(null, [
-                                        mod.br(genZDone, mod.i32.ge_s(get(mod, tmpI), get(mod, progLen))),
-                                        mod.i32.store(0, 0, mod.i32.add(get(mod, visitedGen), mod.i32.shl(get(mod, tmpI), c(mod, 2))), c(mod, 0)),
-                                        set(mod, tmpI, mod.i32.add(get(mod, tmpI), c(mod, 1))),
-                                        mod.br(genZLp),
-                                    ], binaryen.none)),
-                                ], binaryen.none),
-                                set(mod, curGen, c(mod, 0)),
-                            ], binaryen.none),
-                        ),
-
-                        // Compute startPc: first non-OP_SAVE instruction from pc = 0
-                        set(mod, startPc, c(mod, 0)),
-                        mod.block(spcDone, [
-                            mod.loop(spcLp, mod.block(null, [
-                                mod.br(spcDone, mod.i32.ge_s(get(mod, startPc), get(mod, progLen))),
-                                mod.br(
-                                    spcDone,
-                                    mod.i32.ne(
-                                        mod.i32.and(mod.i32.load(0, 0, mod.i32.add(get(mod, progPtr), mod.i32.shl(get(mod, startPc), c(mod, 2)))), c(mod, INSN_OP_MASK)),
-                                        c(mod, OP_SAVE),
-                                    ),
-                                ),
-                                set(mod, startPc, mod.i32.add(get(mod, startPc), c(mod, 1))),
-                                mod.br(spcLp),
-                            ], binaryen.none)),
-                        ], binaryen.none),
-
-                        // Unpack compile-time atomic greedy-class `+` exit-set metadata from prefixMeta bits 14..29 (extended mode only)
-                        ...(isLean ? [] : [
-                            set(mod, gPlusOk, mod.i32.and(mod.i32.shr_u(get(mod, prefixMeta), c(mod, 14)), c(mod, 1))),
-                            set(mod, gExitClsPtr, c(mod, 0)),
-                            set(mod, gPlusExitPc, c(mod, 0)),
-                            mod.if(
-                                get(mod, gPlusOk),
-                                mod.block(null, [
-                                    set(
-                                        mod,
-                                        gExitClsPtr,
-                                        mod.i32.add(
-                                            get(mod, clsBase),
-                                            mod.i32.shl(mod.i32.and(mod.i32.shr_u(get(mod, prefixMeta), c(mod, 15)), c(mod, 0x7FFF)), c(mod, 2)),
-                                        ),
-                                    ),
-                                    set(
-                                        mod,
-                                        gPlusExitPc,
-                                        mod.i32.and(
-                                            mod.i32.shr_u(
-                                                mod.i32.load(4, 0, mod.i32.add(get(mod, progPtr), mod.i32.shl(get(mod, startPc), c(mod, 2)))),
-                                                c(mod, 17),
-                                            ),
-                                            c(mod, SPLIT_TARGET_MASK),
-                                        ),
-                                    ),
-                                ], binaryen.none),
-                            ),
-                        ]),
-
-                        // Enter PikeVM loop at startByte; whenever currLen === 0, jump straight to next prefix candidate
-                        set(mod, inputBase, mod.i32.add(get(mod, inputPtr), c(mod, 4))),
-                        set(mod, matched, c(mod, 0)),
-                        set(mod, currLen, c(mod, 0)),
+                        // Enter PikeVM loop at startByte with currPcs === 0 (WASM zero-init; scratch not yet allocated).
+                        // Whenever currLen === 0, jump straight to next prefix candidate; scratch allocation,
+                        // 8-byte visitedGen zeroing, and startPc scan are deferred until a candidate `sp <= byteLen`
+                        // is actually found (0 heap allocations on 0-match prefix reject!).
                         set(mod, sp, get(mod, startByte)),
                         mod.block(spDone, [
                             mod.loop(spLp, mod.block(null, [
@@ -4356,13 +4281,115 @@ export function generateRegexExecCompiled(
                                         mod.br(spDone, get(mod, matched)),
                                         emitFindNextCand(get(mod, sp), sp),
                                         mod.br(spDone, mod.i32.gt_s(get(mod, sp), get(mod, byteLen))),
-                                        ...(isLean
-                                            ? [
-                                                set(mod, curGen, mod.i32.add(get(mod, curGen), c(mod, 1))),
-                                                emitResetWorkSaves(),
-                                                emitAddThread(c(mod, 0), get(mod, sp), currPcs, currSaves, currLen),
-                                            ]
-                                            : [mod.if(
+                                        // Lazy one-time PikeVM scratch & header initialization on first surviving candidate
+                                        mod.if(
+                                            mod.i32.eqz(get(mod, currPcs)),
+                                            mod.block(null, [
+                                                set(mod, progPtr, mod.i32.add(get(mod, nfaPtr), mod.i32.load(NFA_OFF_PROG_OFF, 0, get(mod, nfaPtr)))),
+                                                set(mod, progLen, mod.i32.load(NFA_OFF_PROG_LEN, 0, get(mod, nfaPtr))),
+                                                set(mod, numCaps, mod.i32.load(NFA_OFF_NUM_CAPS, 0, get(mod, nfaPtr))),
+                                                set(mod, numSlots, mod.i32.shl(get(mod, numCaps), c(mod, 1))),
+                                                set(mod, savesBytes, mod.i32.shl(get(mod, numSlots), c(mod, 2))),
+                                                set(mod, scratchOff, mod.i32.load(NFA_OFF_SCRATCH_OFF, 0, get(mod, nfaPtr))),
+                                                set(mod, tmpW1, mod.i32.shl(get(mod, progLen), c(mod, 2))), // progWords
+                                                mod.if(
+                                                    mod.i32.ne(get(mod, scratchOff), c(mod, 0)),
+                                                    mod.block(null, [
+                                                        set(mod, currPcs, mod.i32.add(get(mod, nfaPtr), get(mod, scratchOff))),
+                                                        set(mod, curGen, mod.i32.load(NFA_OFF_CUR_GEN, 0, get(mod, nfaPtr))),
+                                                    ], binaryen.none),
+                                                    set(mod, currPcs, mod.call("__alloc", [mod.i32.load(NFA_OFF_SCRATCH_BYTES, 0, get(mod, nfaPtr))], binaryen.i32)),
+                                                ),
+                                                set(mod, nextPcs, mod.i32.add(get(mod, currPcs), get(mod, tmpW1))),
+                                                set(mod, visitedGen, mod.i32.add(get(mod, nextPcs), get(mod, tmpW1))),
+                                                set(mod, dfsStack, mod.i32.add(get(mod, visitedGen), get(mod, tmpW1))),
+                                                set(
+                                                    mod,
+                                                    currSaves,
+                                                    mod.i32.add(
+                                                        get(mod, dfsStack),
+                                                        mod.i32.mul(mod.i32.add(mod.i32.shl(get(mod, progLen), c(mod, 1)), c(mod, 8)), c(mod, 12)),
+                                                    ),
+                                                ),
+                                                set(mod, tmpW2, mod.i32.mul(get(mod, progLen), get(mod, savesBytes))), // progSavesBytes
+                                                set(mod, nextSaves, mod.i32.add(get(mod, currSaves), get(mod, tmpW2))),
+                                                set(mod, workSaves, mod.i32.add(get(mod, nextSaves), get(mod, tmpW2))),
+                                                set(mod, bestSaves, mod.i32.add(get(mod, workSaves), get(mod, savesBytes))),
+                                                set(mod, resBuf, mod.i32.add(get(mod, bestSaves), get(mod, savesBytes))),
+
+                                                // Fast 8-byte i64.store zeroing of visitedGen on fresh static-NFA scratch or curGen overflow
+                                                mod.if(
+                                                    mod.i32.or(
+                                                        mod.i32.eqz(get(mod, scratchOff)),
+                                                        mod.i32.gt_s(get(mod, curGen), c(mod, 0x70000000)),
+                                                    ),
+                                                    mod.block(null, [
+                                                        set(mod, tmpI, c(mod, 0)),
+                                                        set(mod, tmpP, mod.i32.and(get(mod, tmpW1), c(mod, -8))),
+                                                        mod.block(genZDone, [
+                                                            mod.loop(genZLp, mod.block(null, [
+                                                                mod.br(genZDone, mod.i32.ge_s(get(mod, tmpI), get(mod, tmpP))),
+                                                                mod.i64.store(0, 0, mod.i32.add(get(mod, visitedGen), get(mod, tmpI)), mod.i64.const(0, 0)),
+                                                                set(mod, tmpI, mod.i32.add(get(mod, tmpI), c(mod, 8))),
+                                                                mod.br(genZLp),
+                                                            ], binaryen.none)),
+                                                        ], binaryen.none),
+                                                        mod.if(
+                                                            mod.i32.lt_s(get(mod, tmpP), get(mod, tmpW1)),
+                                                            mod.i32.store(0, 0, mod.i32.add(get(mod, visitedGen), get(mod, tmpP)), c(mod, 0)),
+                                                        ),
+                                                        set(mod, curGen, c(mod, 0)),
+                                                    ], binaryen.none),
+                                                ),
+
+                                                // Compute startPc: first non-OP_SAVE instruction from pc = 0 (starts at 0 via WASM zero-init)
+                                                mod.block(spcDone, [
+                                                    mod.loop(spcLp, mod.block(null, [
+                                                        mod.br(spcDone, mod.i32.ge_s(get(mod, startPc), get(mod, progLen))),
+                                                        mod.br(
+                                                            spcDone,
+                                                            mod.i32.ne(
+                                                                mod.i32.and(mod.i32.load(0, 0, mod.i32.add(get(mod, progPtr), mod.i32.shl(get(mod, startPc), c(mod, 2)))), c(mod, INSN_OP_MASK)),
+                                                                c(mod, OP_SAVE),
+                                                            ),
+                                                        ),
+                                                        set(mod, startPc, mod.i32.add(get(mod, startPc), c(mod, 1))),
+                                                        mod.br(spcLp),
+                                                    ], binaryen.none)),
+                                                ], binaryen.none),
+
+                                                // Unpack compile-time atomic greedy-class `+` exit-set metadata from prefixMeta bits 14..27 (greedyPlus mode)
+                                                ...(enableGreedyPlus ? [
+                                                    set(mod, gPlusOk, mod.i32.and(mod.i32.shr_u(get(mod, prefixMeta), c(mod, 14)), c(mod, 1))),
+                                                    mod.if(
+                                                        get(mod, gPlusOk),
+                                                        mod.block(null, [
+                                                            set(
+                                                                mod,
+                                                                gExitClsPtr,
+                                                                mod.i32.add(
+                                                                    get(mod, clsBase),
+                                                                    mod.i32.shl(mod.i32.and(mod.i32.shr_u(get(mod, prefixMeta), c(mod, 15)), c(mod, 0x1FFF)), c(mod, 2)),
+                                                                ),
+                                                            ),
+                                                            set(
+                                                                mod,
+                                                                gPlusExitPc,
+                                                                mod.i32.and(
+                                                                    mod.i32.shr_u(
+                                                                        mod.i32.load(4, 0, mod.i32.add(get(mod, progPtr), mod.i32.shl(get(mod, startPc), c(mod, 2)))),
+                                                                        c(mod, 17),
+                                                                    ),
+                                                                    c(mod, SPLIT_TARGET_MASK),
+                                                                ),
+                                                            ),
+                                                        ], binaryen.none),
+                                                    ),
+                                                ] : []),
+                                            ], binaryen.none),
+                                        ),
+                                        ...(enableGreedyPlus
+                                            ? [mod.if(
                                                 get(mod, gPlusOk),
                                                 mod.block(null, [
                                                     set(mod, tmpP, get(mod, sp)), // runStart
@@ -4438,12 +4465,17 @@ export function generateRegexExecCompiled(
                                                     emitResetWorkSaves(),
                                                     emitAddThread(c(mod, 0), get(mod, sp), currPcs, currSaves, currLen),
                                                 ], binaryen.none),
-                                            )]),
+                                            )]
+                                            : [
+                                                set(mod, curGen, mod.i32.add(get(mod, curGen), c(mod, 1))),
+                                                emitResetWorkSaves(),
+                                                emitAddThread(c(mod, 0), get(mod, sp), currPcs, currSaves, currLen),
+                                            ]),
                                     ], binaryen.none),
                                 ),
 
-                                        // Exact OP_ANY(ANY_FLAG_LOOP) 4-byte SWAR fast-forward (extended mode only):
-                                        ...(isLean ? [] : [mod.if(
+                                        // Exact OP_ANY(ANY_FLAG_LOOP) 4-byte SWAR fast-forward (lazySwar mode only):
+                                        ...(enableLazySwar ? [mod.if(
                                             mod.i32.and(
                                                 mod.i32.and(
                                                     mod.i32.eqz(get(mod, matched)),
@@ -4817,7 +4849,7 @@ export function generateRegexExecCompiled(
                                                     ], binaryen.none),
                                                 ),
                                             ], binaryen.none),
-                                        )]),
+                                        )] : []),
 
                                         set(mod, nextLen, c(mod, 0)),
                                         set(mod, curGen, mod.i32.add(get(mod, curGen), c(mod, 1))),
@@ -4943,12 +4975,12 @@ export function generateRegexExecCompiled(
                                                                 ),
                                                             ),
                                                         mod.if(
-                                                            isLean
-                                                                ? mod.i32.eq(get(mod, prefixKind), c(mod, PREFIX_CLASS))
-                                                                : mod.i32.or(
+                                                            enableClassSwar
+                                                                ? mod.i32.or(
                                                                     mod.i32.eq(get(mod, prefixKind), c(mod, PREFIX_CLASS)),
                                                                     mod.i32.eq(get(mod, prefixKind), c(mod, PREFIX_BOS_CLASS)),
-                                                                ),
+                                                                )
+                                                                : mod.i32.eq(get(mod, prefixKind), c(mod, PREFIX_CLASS)),
                                                             mod.if(
                                                                 mod.i32.lt_s(get(mod, candP), get(mod, byteLen)),
                                                                 emitMatchesPrefixClassAt(candP, canSpawn),
@@ -4978,9 +5010,9 @@ export function generateRegexExecCompiled(
                                     ], binaryen.none)),
                                 ], binaryen.none),
 
-                        // Persist updated curGen only for mutable NFAs (never mutate read-only static NFAs)
+                        // Persist updated curGen only when scratch was initialized AND mutable (never mutate read-only static NFAs)
                         mod.if(
-                            mod.i32.ne(get(mod, scratchOff), c(mod, 0)),
+                            mod.i32.and(mod.i32.ne(get(mod, currPcs), c(mod, 0)), mod.i32.ne(get(mod, scratchOff), c(mod, 0))),
                             mod.i32.store(NFA_OFF_CUR_GEN, 0, get(mod, nfaPtr), get(mod, curGen)),
                         ),
 
@@ -5077,14 +5109,35 @@ export function generateRegexExecCompiled(
 }
 
 /**
- * Generate the lean variant of `__regex_exec_compiled(nfaPtr: i32, inputPtr: i32,
- * startByte: i32) -> i32` (still named `"__regex_exec_compiled"`, same signature,
- * calling only `__alloc`). Omits extended fast-paths (`ANY_FLAG_LOOP` SWAR,
- * atomic greedy-`+` run-skip, `PREFIX_BOS_CLASS`, and small-set `pfxClsSwar === 2`)
- * for static-NFA-only modules where no static NFA sets `NFA_FEAT_EXTENDED`.
+ * Generate the tier-0 (`lean`) variant of `__regex_exec_compiled(nfaPtr: i32,
+ * inputPtr: i32, startByte: i32) -> i32` (still named `"__regex_exec_compiled"`,
+ * same signature, calling only `__alloc`). Omits all 3 extended fast paths
+ * (`classSwar`, `greedyPlus`, `lazySwar`) for static-NFA-only modules whose
+ * `nfaBlobFeatureMask` is `0`.
  */
 export function generateRegexExecCompiledLean(mod: binaryen.Module): void {
     generateRegexExecCompiled(mod, { lean: true });
+}
+
+/**
+ * Generate the tier-1 (`cls`) variant of `__regex_exec_compiled(nfaPtr: i32,
+ * inputPtr: i32, startByte: i32) -> i32` (still named `"__regex_exec_compiled"`,
+ * same signature, calling only `__alloc`). Keeps `classSwar` (`PREFIX_BOS_CLASS`
+ * and alternation `PREFIX_CLASS` small-set SWAR) while omitting `greedyPlus`
+ * and `lazySwar`.
+ */
+export function generateRegexExecCompiledCls(mod: binaryen.Module): void {
+    generateRegexExecCompiled(mod, { classSwar: true, greedyPlus: false, lazySwar: false });
+}
+
+/**
+ * Generate the tier-2 (`nolazy`) variant of `__regex_exec_compiled(nfaPtr: i32,
+ * inputPtr: i32, startByte: i32) -> i32` (still named `"__regex_exec_compiled"`,
+ * same signature, calling only `__alloc`). Keeps `classSwar` and `greedyPlus`
+ * while omitting the `lazySwar` (`OP_ANY | ANY_FLAG_LOOP` SWAR) fast path.
+ */
+export function generateRegexExecCompiledNoLazy(mod: binaryen.Module): void {
+    generateRegexExecCompiled(mod, { classSwar: true, greedyPlus: true, lazySwar: false });
 }
 
 // =============================================================================

@@ -274,7 +274,8 @@ function inspectNfa(blob: Uint8Array) {
     const clsNeg = (prefixMeta >>> 12) & 1;
     const hasCls = (prefixMeta >>> 13) & 1;
     const hasGPlus = (prefixMeta >>> 14) & 1;
-    const featExtended = (prefixMeta >>> 30) & 1;
+    // Round 15 split bit 30 into 3 independent feature bits (28..30): classSwar, greedyPlus, lazySwar
+    const featExtended = ((prefixMeta >>> 28) & 0x7) !== 0 ? 1 : 0;
 
     const asciiChars: string[] = [];
     if (hasCls === 1) {

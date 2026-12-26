@@ -83,6 +83,8 @@ import {
     WASM_NATIVE_REGEX_GENERATORS,
     WASM_NATIVE_REGEX_DEPS,
     generateRegexExecCompiledLean,
+    generateRegexExecCompiledCls,
+    generateRegexExecCompiledNoLazy,
 } from "../src/codegen/wasm-regex-builtins.js";
 import { CHECKER_DEFINITIONS } from "./self-hosted-checker.js";
 
@@ -364,7 +366,7 @@ const RECORDS: RecordDef[] = [
         ["callEdgeCnt", TInt],   // map: caller -> count
         ["hasFloatArr", TBool],  // true if module uses Array<Float>
         ["hasInt64Arr", TBool],  // true if module uses Array<Int64>
-        ["needsExtendedRegex", TBool], // true if any static NFA has NFA_FEAT_EXTENDED (byte 39 & 0x40)
+        ["regexFeatMask", TInt], // 3-bit OR mask across static NFAs: (byte 39 & 0x70) / 16 (bit0=classSwar, bit1=greedyPlus, bit2=lazySwar)
         ["staticNfas", TInt],    // optional JSON object handle: pattern -> base64 static NFA blob (or -1)
         ["provenSafe", TInt],    // optional JSON object handle: nodeId -> 1 for proven-safe bounds erasure (or -1)
         ["checkIds", TBool],     // false in compile_checked() to skip duplicate_id
@@ -478,7 +480,7 @@ const SCAN_FIELDS = [
     "extImps", "extImpMod", "extImpParams", "extImpRetW", "extImpRetE", "extImpList", "extImpCount",
     "lamIdMap", "lamNodes", "lamNames", "lamCapCount", "lamCapName", "lamCapWasm", "lamCapEdict", "lamCount",
     "indSigs", "indSigList", "indSigRet", "indSigCount",
-    "callEdges", "callEdgeCnt", "hasFloatArr", "hasInt64Arr", "needsExtendedRegex", "staticNfas", "provenSafe", "checkIds", "err",
+    "callEdges", "callEdgeCnt", "hasFloatArr", "hasInt64Arr", "regexFeatMask", "staticNfas", "provenSafe", "checkIds", "err",
 ] as const;
 
 function updateScan(baseVar: string, overrides: Partial<Record<typeof SCAN_FIELDS[number], Expression>>): Expression {
@@ -1713,15 +1715,16 @@ const FN_SCAN_EXPR = fnDef("scan_expr", [
                                 [call("str_intern_raw", acc(id("r1"), "strTable"), bin("+", lit("\0nfa:"), id("pat")), id("rb"))],
                                 [acc(id("r1"), "strTable")],
                             )),
-                            let_("extNfa", TBool, bin("and",
+                            let_("nfaFeat", TInt, if_(
                                 bin(">=", id("rlen"), lit(40)),
-                                bin("!=", call("bit_and", call("bytes_get", id("rb"), lit(39)), lit(64)), lit(0)),
+                                [bin("/", call("bit_and", call("bytes_get", id("rb"), lit(39)), lit(112)), lit(16))],
+                                [lit(0)],
                             )),
                             let_("hNext", TInt, call("map_set", call("map_set", acc(id("r1"), "hofs"), lit("__regex_exec_compiled"), lit(1)), id("nfaFn"), lit(1))),
                             let_("rSr", TScanRes, updateScan("r1", {
                                 strTable: id("stNext"),
                                 hofs: id("hNext"),
-                                needsExtendedRegex: bin("or", acc(id("r1"), "needsExtendedRegex"), id("extNfa")),
+                                regexFeatMask: call("bit_or", acc(id("r1"), "regexFeatMask"), id("nfaFeat")),
                             })),
                             call("scan_expr_list_skip", id("rSr"), id("args"), lit(0), id("alen"), id("patIdx"), id("caller"), id("sc")),
                         ],
@@ -3567,6 +3570,8 @@ const INTERNAL_HELPER_SIGS: Record<string, { wasmParams: string; retWasm: number
     __regex_compile: { wasmParams: "i", retWasm: 0x7F, retEdict: "Int", params: [binaryen.i32], ret: binaryen.i32, deps: [] },
     __regex_exec_compiled: { wasmParams: "iii", retWasm: 0x7F, retEdict: "Int", params: [binaryen.i32, binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: [] },
     __regex_exec_compiled_lean: { wasmParams: "iii", retWasm: 0x7F, retEdict: "Int", params: [binaryen.i32, binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: [] },
+    __regex_exec_compiled_cls: { wasmParams: "iii", retWasm: 0x7F, retEdict: "Int", params: [binaryen.i32, binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: [] },
+    __regex_exec_compiled_nolazy: { wasmParams: "iii", retWasm: 0x7F, retEdict: "Int", params: [binaryen.i32, binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: [] },
     __regex_test_nfa: { wasmParams: "ii", retWasm: 0x7F, retEdict: "Bool", params: [binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: ["__regex_exec_compiled"] },
     __regex_match_nfa: { wasmParams: "ii", retWasm: 0x7F, retEdict: "String", params: [binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: ["__regex_exec_compiled"] },
     __regex_captures_nfa: { wasmParams: "ii", retWasm: 0x7F, retEdict: "Array:String", params: [binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: ["__regex_exec_compiled"] },
@@ -3580,6 +3585,8 @@ const INTERNAL_HELPER_SPECS: Round3Stage2Spec[] = [
     ...WASM_NATIVE_CRYPTO_HELPERS.entries(),
     ...WASM_NATIVE_REGEX_HELPERS.entries(),
     ["__regex_exec_compiled_lean", generateRegexExecCompiledLean] as const,
+    ["__regex_exec_compiled_cls", generateRegexExecCompiledCls] as const,
+    ["__regex_exec_compiled_nolazy", generateRegexExecCompiledNoLazy] as const,
     ...WASM_NATIVE_REGEX_NFA_GENERATORS.entries(),
 ].map(([name, genFn]) => {
     const sig = INTERNAL_HELPER_SIGS[name];
@@ -6654,7 +6661,7 @@ const FN_ADD_HOF_FN_TYPES = fnDef("add_hof_fn_types", [["b", TInt], ["hofs", TIn
     id(`bR3_${ROUND3_STAGE2_SPECS.length - 1}`),
 ]);
 
-const FN_EMIT_HOF_BODIES = fnDef("emit_hof_bodies", [["b", TInt], ["hofs", TInt], ["allocIdx", TInt], ["fnIdxMap", TInt], ["cb1Type", TInt], ["cb2Type", TInt], ["cb2F64Type", TInt], ["cb2I64Type", TInt], ["needsExtRegex", TBool]], TInt, [
+const FN_EMIT_HOF_BODIES = fnDef("emit_hof_bodies", [["b", TInt], ["hofs", TInt], ["allocIdx", TInt], ["fnIdxMap", TInt], ["cb1Type", TInt], ["cb2Type", TInt], ["cb2F64Type", TInt], ["cb2I64Type", TInt], ["regexExecTier", TInt]], TInt, [
     let_("b01", TInt, if_(call("map_has", id("hofs"), lit("array_length")), [call("bytes_concat", id("b"), call("emit_arr_len"))], [id("b")])),
     let_("b02", TInt, if_(call("map_has", id("hofs"), lit("array_isEmpty")), [call("bytes_concat", id("b01"), call("emit_arr_empty"))], [id("b01")])),
     let_("b03", TInt, if_(call("map_has", id("hofs"), lit("array_get")), [call("bytes_concat", id("b02"), call("emit_arr_get"))], [id("b02")])),
@@ -6722,30 +6729,43 @@ const FN_EMIT_HOF_BODIES = fnDef("emit_hof_bodies", [["b", TInt], ["hofs", TInt]
     let_("bL12", TInt, if_(call("map_has", id("hofs"), lit("array_sortBy_i64")), [call("bytes_concat", id("bL11"), call("emit_arr_sortby_i64", id("allocIdx"), id("cb2I64Type")))], [id("bL11")])),
     ...ROUND3_STAGE2_SPECS.map((spec, idx) => {
         const prevName = idx === 0 ? "bL12" : `bR3_${idx - 1}`;
-        if (spec.name === "__regex_exec_compiled_lean") {
+        if (
+            spec.name === "__regex_exec_compiled_lean"
+            || spec.name === "__regex_exec_compiled_cls"
+            || spec.name === "__regex_exec_compiled_nolazy"
+        ) {
             return let_(`bR3_${idx}`, TInt, id(prevName));
         }
-        const emitArgs: Expression[] = [];
-        if (spec.needsAlloc) emitArgs.push(id("allocIdx"));
-        for (const depName of spec.usedDeps) {
-            emitArgs.push(call("map_get", id("fnIdxMap"), lit(depName), lit(0)));
-        }
+        const buildArgs = (s: Round3Stage2Spec): Expression[] => {
+            const args: Expression[] = [];
+            if (s.needsAlloc) args.push(id("allocIdx"));
+            for (const depName of s.usedDeps) {
+                args.push(call("map_get", id("fnIdxMap"), lit(depName), lit(0)));
+            }
+            return args;
+        };
+        const emitArgs = buildArgs(spec);
         if (spec.name === "__regex_exec_compiled") {
             const leanSpec = INTERNAL_HELPER_SPECS.find(s => s.name === "__regex_exec_compiled_lean")!;
-            const leanEmitArgs: Expression[] = [];
-            if (leanSpec.needsAlloc) leanEmitArgs.push(id("allocIdx"));
-            for (const depName of leanSpec.usedDeps) {
-                leanEmitArgs.push(call("map_get", id("fnIdxMap"), lit(depName), lit(0)));
-            }
+            const clsSpec = INTERNAL_HELPER_SPECS.find(s => s.name === "__regex_exec_compiled_cls")!;
+            const noLazySpec = INTERNAL_HELPER_SPECS.find(s => s.name === "__regex_exec_compiled_nolazy")!;
             return let_(
                 `bR3_${idx}`,
                 TInt,
                 if_(
                     call("map_has", id("hofs"), lit(spec.name)),
                     [if_(
-                        id("needsExtRegex"),
-                        [call("bytes_concat", id(prevName), call(spec.emitFnName, ...emitArgs))],
-                        [call("bytes_concat", id(prevName), call(leanSpec.emitFnName, ...leanEmitArgs))],
+                        bin("==", id("regexExecTier"), lit(0)),
+                        [call("bytes_concat", id(prevName), call(leanSpec.emitFnName, ...buildArgs(leanSpec)))],
+                        [if_(
+                            bin("==", id("regexExecTier"), lit(1)),
+                            [call("bytes_concat", id(prevName), call(clsSpec.emitFnName, ...buildArgs(clsSpec)))],
+                            [if_(
+                                bin("==", id("regexExecTier"), lit(2)),
+                                [call("bytes_concat", id(prevName), call(noLazySpec.emitFnName, ...buildArgs(noLazySpec)))],
+                                [call("bytes_concat", id(prevName), call(spec.emitFnName, ...emitArgs))],
+                            )],
+                        )],
                     )],
                     [id(prevName)],
                 ),
@@ -6967,7 +6987,7 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                         callEdgeCnt: call("map_new"),
                         hasFloatArr: lit(false),
                         hasInt64Arr: lit(false),
-                        needsExtendedRegex: lit(false),
+                        regexFeatMask: lit(0),
                         staticNfas: id("staticNfasNode"),
                         provenSafe: id("provenSafeNode"),
                         checkIds: id("runChecks"),
@@ -7300,8 +7320,21 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                                     let_("cs1", TInt, call("bytes_concat", id("cs0"), call("emit_alloc_body"))),
                                                     let_("cs2", TInt, call("bytes_concat", id("cs1"), call("emit_string_eq_body"))),
                                                     let_("cs3", TInt, call("bytes_concat", id("cs2"), call("emit_heap_helpers"))),
-                                                    let_("needsExtRegex", TBool, bin("or", acc(id("scan2"), "needsExtendedRegex"), call("map_has", acc(id("scan2"), "hofs"), lit("__regex_compile")))),
-                                                    let_("cs4", TInt, call("emit_hof_bodies", id("cs3"), acc(id("scan2"), "hofs"), acc(id("ctx6"), "allocFnIdx"), acc(id("ctx6"), "fnIdx"), id("cb1Type"), id("cb2Type"), id("cb2F64Type"), id("cb2I64Type"), id("needsExtRegex"))),
+                                                    let_("rfm", TInt, acc(id("scan2"), "regexFeatMask")),
+                                                    let_("regexExecTier", TInt, if_(
+                                                        bin("or", call("map_has", acc(id("scan2"), "hofs"), lit("__regex_compile")), bin("!=", call("bit_and", id("rfm"), lit(4)), lit(0))),
+                                                        [lit(3)],
+                                                        [if_(
+                                                            bin("!=", call("bit_and", id("rfm"), lit(2)), lit(0)),
+                                                            [lit(2)],
+                                                            [if_(
+                                                                bin("!=", call("bit_and", id("rfm"), lit(1)), lit(0)),
+                                                                [lit(1)],
+                                                                [lit(0)],
+                                                            )],
+                                                        )],
+                                                    )),
+                                                    let_("cs4", TInt, call("emit_hof_bodies", id("cs3"), acc(id("scan2"), "hofs"), acc(id("ctx6"), "allocFnIdx"), acc(id("ctx6"), "fnIdx"), id("cb1Type"), id("cb2Type"), id("cb2F64Type"), id("cb2I64Type"), id("regexExecTier"))),
                                                     let_("cs5", TInt, call("bytes_concat", id("cs4"), acc(id("lamBodies"), "wasmBytes"))),
                                                     let_("cs6", TInt, call("build_tramp_bodies", id("cs5"), id("defMap"), id("ctx6"), lit(0), id("dlen"))),
                                                     let_("abiCanon", TStr, call("abi_build_canon", id("defMap"), id("ctx6"), id("dlen"), call("map_new"), lit("v2|"))),

@@ -42,8 +42,12 @@ import {
     REGEX_STATIC_NFA_MAP,
     WASM_NATIVE_REGEX_NFA_GENERATORS,
     generateRegexExecCompiled,
-    nfaBlobNeedsExtendedExec,
+    generateRegexExecCompiledCls,
+    generateRegexExecCompiledLean,
+    generateRegexExecCompiledNoLazy,
+    nfaBlobFeatureMask,
     precompileRegexNfaBytes,
+    selectRegexExecTier,
 } from "./wasm-regex-builtins.js";
 import { compileWithSelfHosted } from "./self-hosted-compiler.js";
 import { buildAbiManifest } from "./ts-bridge.js";
@@ -130,7 +134,7 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
 
         // Also collect strings from the optimized IR — constant folding can create
         // new string values (e.g. "hello " + "world" → "hello world") not in the AST
-        const hasExtendedStaticNfa = collectIRStrings(irModule, strings);
+        const staticNfaFeatureMask = collectIRStrings(irModule, strings);
 
         // Debug metadata: map function names → AST nodeIds (always built, zero-cost side-table)
         const fnMap: Record<string, string> = {};
@@ -353,12 +357,16 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
         generateWasmBuiltins(mod, usedBuiltins);
         // Generate referenced 64-bit scalar array WASM-native builtins (Float / Int64)
         generateWasmArray64Builtins(mod, usedBuiltins);
-        // For static-NFA-only regex modules (zero dynamic __regex_compile), emit the lean
-        // __regex_exec_compiled variant unless any static NFA requires extended fast-paths.
+        // For static-NFA-only regex modules (zero dynamic __regex_compile), emit the
+        // minimal 4-tier __regex_exec_compiled specialization required by static NFAs.
         const hasDynamicRegex = Object.keys(REGEX_STATIC_NFA_MAP).some(name => usedBuiltins.has(name));
         const hasStaticRegexNfa = Array.from(WASM_NATIVE_REGEX_NFA_GENERATORS.keys()).some(name => usedBuiltins.has(name));
         if (hasStaticRegexNfa && !hasDynamicRegex) {
-            generateRegexExecCompiled(mod, { lean: !hasExtendedStaticNfa });
+            const tier = selectRegexExecTier(staticNfaFeatureMask, false);
+            if (tier === 0) generateRegexExecCompiledLean(mod);
+            else if (tier === 1) generateRegexExecCompiledCls(mod);
+            else if (tier === 2) generateRegexExecCompiledNoLazy(mod);
+            else generateRegexExecCompiled(mod);
         }
         // Generate referenced static-NFA regex wrappers (skips __regex_compile when all patterns are literals)
         for (const [nfaName, genFn] of WASM_NATIVE_REGEX_NFA_GENERATORS) {
@@ -783,21 +791,21 @@ function generateStringEqHelper(mod: binaryen.Module): void {
 // that don't exist in the original AST. These must be interned before
 // toMemorySegments() finalizes the string data section.
 
-function collectIRStrings(irModule: IRModuleType, strings: StringTable): boolean {
-    const state = { hasExtendedStaticNfa: false };
+function collectIRStrings(irModule: IRModuleType, strings: StringTable): number {
+    const state = { staticNfaFeatureMask: 0 };
     for (const fn of irModule.functions) {
         for (const expr of fn.body) collectIRStringExpr(expr, strings, state);
     }
     for (const c of irModule.constants) {
         collectIRStringExpr(c.value, strings, state);
     }
-    return state.hasExtendedStaticNfa;
+    return state.staticNfaFeatureMask;
 }
 
 function collectIRStringExpr(
     expr: IRExpr,
     strings: StringTable,
-    state: { hasExtendedStaticNfa: boolean },
+    state: { staticNfaFeatureMask: number },
 ): void {
     switch (expr.kind) {
         case "ir_literal":
@@ -823,9 +831,7 @@ function collectIRStringExpr(
                 const blob = precompileRegexNfaBytes(patArg.value as string);
                 if (blob !== null) {
                     strings.internRawBytes(`\0nfa:${patArg.value as string}`, blob, 4);
-                    if (nfaBlobNeedsExtendedExec(blob)) {
-                        state.hasExtendedStaticNfa = true;
-                    }
+                    state.staticNfaFeatureMask |= nfaBlobFeatureMask(blob);
                 }
             }
             for (let i = 0; i < expr.args.length; i++) {
