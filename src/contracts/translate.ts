@@ -1297,6 +1297,8 @@ export interface LetBindingInput {
     name: string;
     type?: TypeExpr;
     value: Expression;
+    /** When true, only shadows/clears any prior binding of `name` (e.g. match constructor pattern vars). */
+    shadowOnly?: boolean;
 }
 
 function isUnitEnumDef(enumDef: EnumDef | undefined): enumDef is EnumDef {
@@ -1368,7 +1370,9 @@ function inferFallbackLetType(
             }
             return undefined;
         case "unop":
-            return expr.op === "not" ? { kind: "basic", name: "Bool" } : undefined;
+            if (expr.op === "not") return { kind: "basic", name: "Bool" };
+            if (expr.op === "-") return inferFallbackLetType(expr.operand, module, tctx);
+            return undefined;
         case "enum_constructor":
             return { kind: "named", name: expr.enumName };
         case "call": {
@@ -1404,6 +1408,33 @@ function inferFallbackLetType(
             ) {
                 const arrType = resolveParamType(inferFallbackLetType(expr.args[0]!, module, tctx), module);
                 if (arrType?.kind === "array") return arrType;
+            }
+            if (fnName === "unwrapOk" && expr.args.length >= 1) {
+                const resType = resolveParamType(inferFallbackLetType(expr.args[0]!, module, tctx), module);
+                if (resType?.kind === "result") return resType.ok;
+            }
+            if (fnName === "unwrapErr" && expr.args.length >= 1) {
+                const resType = resolveParamType(inferFallbackLetType(expr.args[0]!, module, tctx), module);
+                if (resType?.kind === "result") return resType.err;
+            }
+            if (fnName === "unwrapOkOr" && expr.args.length >= 2) {
+                const resType = resolveParamType(inferFallbackLetType(expr.args[0]!, module, tctx), module);
+                if (resType?.kind === "result") return resType.ok;
+                return inferFallbackLetType(expr.args[1]!, module, tctx);
+            }
+            if (fnName === "unwrapErrOr" && expr.args.length >= 2) {
+                const resType = resolveParamType(inferFallbackLetType(expr.args[0]!, module, tctx), module);
+                if (resType?.kind === "result") return resType.err;
+                return inferFallbackLetType(expr.args[1]!, module, tctx);
+            }
+            if (fnName === "unwrap" && expr.args.length >= 1) {
+                const optType = resolveParamType(inferFallbackLetType(expr.args[0]!, module, tctx), module);
+                if (optType?.kind === "option") return optType.inner;
+            }
+            if (fnName === "unwrapOr" && expr.args.length >= 2) {
+                const optType = resolveParamType(inferFallbackLetType(expr.args[0]!, module, tctx), module);
+                if (optType?.kind === "option") return optType.inner;
+                return inferFallbackLetType(expr.args[1]!, module, tctx);
             }
             if (module) {
                 const fnDef = module.definitions.find(
@@ -1756,6 +1787,21 @@ export function applyLetBinding(
     const constraintsTarget = outConstraints ?? (tctx.paramConstraints ??= []);
     const { name, value: valueExpr } = lb;
 
+    // Pattern-bound shadowing (e.g. `Ok(root)` in `match`): clear any outer binding
+    // so outer facts never leak onto the freshly bound pattern variable.
+    if (lb.shadowOnly) {
+        clearRecordFieldVars(tctx, name);
+        tctx.variables.delete(name);
+        tctx.variables.delete(`__str_len_${name}`);
+        tctx.variables.delete(`__arr_len_${name}`);
+        tctx.variables.delete(`__bytes_len_${name}`);
+        tctx.variables.delete(`__json_len_ident_${name}`);
+        tctx.enumVarTypes?.delete(name);
+        tctx.recordVarTypes?.delete(name);
+        tctx.arrayElementTypes?.delete(name);
+        return;
+    }
+
     // Preserve record aliasing for `let r2 = r1` when `r1` is a tracked record variable
     if (
         valueExpr.kind === "ident" &&
@@ -1795,6 +1841,7 @@ export function applyLetBinding(
         tctx.variables.delete(`__str_len_${name}`);
         tctx.variables.delete(`__arr_len_${name}`);
         tctx.variables.delete(`__bytes_len_${name}`);
+        tctx.variables.delete(`__json_len_ident_${name}`);
         tctx.enumVarTypes?.delete(name);
         tctx.arrayElementTypes?.delete(name);
         tctx.recordVarTypes.set(name, srcRecDef);
@@ -1828,6 +1875,7 @@ export function applyLetBinding(
         tctx.variables.delete(name);
         tctx.variables.delete(`__arr_len_${name}`);
         tctx.variables.delete(`__bytes_len_${name}`);
+        tctx.variables.delete(`__json_len_ident_${name}`);
         tctx.enumVarTypes?.delete(name);
         tctx.recordVarTypes?.delete(name);
         tctx.arrayElementTypes?.delete(name);
@@ -1842,6 +1890,7 @@ export function applyLetBinding(
         tctx.variables.delete(name);
         tctx.variables.delete(`__arr_len_${name}`);
         tctx.variables.delete(`__bytes_len_${name}`);
+        tctx.variables.delete(`__json_len_ident_${name}`);
         tctx.enumVarTypes?.delete(name);
         tctx.recordVarTypes?.delete(name);
         tctx.arrayElementTypes?.delete(name);
@@ -1858,6 +1907,7 @@ export function applyLetBinding(
         tctx.variables.delete(name);
         tctx.variables.delete(`__str_len_${name}`);
         tctx.variables.delete(`__arr_len_${name}`);
+        tctx.variables.delete(`__json_len_ident_${name}`);
         tctx.enumVarTypes?.delete(name);
         tctx.recordVarTypes?.delete(name);
         tctx.arrayElementTypes?.delete(name);
@@ -1870,6 +1920,7 @@ export function applyLetBinding(
         tctx.variables.delete(name);
         tctx.variables.delete(`__str_len_${name}`);
         tctx.variables.delete(`__bytes_len_${name}`);
+        tctx.variables.delete(`__json_len_ident_${name}`);
         tctx.enumVarTypes?.delete(name);
         tctx.recordVarTypes?.delete(name);
         const resolvedArrType = resolveParamType(lb.type ?? inferFallbackLetType(valueExpr, tctx.module, tctx), tctx.module);
@@ -1890,6 +1941,7 @@ export function applyLetBinding(
         tctx.variables.delete(name);
         tctx.variables.delete(`__str_len_${name}`);
         tctx.variables.delete(`__bytes_len_${name}`);
+        tctx.variables.delete(`__json_len_ident_${name}`);
         tctx.enumVarTypes?.delete(name);
         tctx.recordVarTypes?.delete(name);
         const elemType = tctx.arrayElementTypes?.get(valueExpr.name);
@@ -1909,6 +1961,7 @@ export function applyLetBinding(
         tctx.variables.delete(`__str_len_${name}`);
         tctx.variables.delete(`__arr_len_${name}`);
         tctx.variables.delete(`__bytes_len_${name}`);
+        tctx.variables.delete(`__json_len_ident_${name}`);
         tctx.enumVarTypes?.delete(name);
         tctx.arrayElementTypes?.delete(name);
         if (recDef) {
@@ -2007,6 +2060,7 @@ export function applyLetBinding(
         tctx.variables.delete(`__str_len_${name}`);
         tctx.variables.delete(`__arr_len_${name}`);
         tctx.variables.delete(`__bytes_len_${name}`);
+        tctx.variables.delete(`__json_len_ident_${name}`);
         tctx.recordVarTypes?.delete(name);
         tctx.arrayElementTypes?.delete(name);
         if (valueExpr.kind === "enum_constructor") {
@@ -2068,6 +2122,7 @@ export function applyLetBinding(
                 tctx.variables.delete(name);
                 tctx.variables.delete(`__arr_len_${name}`);
                 tctx.variables.delete(`__bytes_len_${name}`);
+                tctx.variables.delete(`__json_len_ident_${name}`);
                 tctx.enumVarTypes?.delete(name);
                 tctx.recordVarTypes?.delete(name);
                 tctx.arrayElementTypes?.delete(name);
@@ -2088,6 +2143,7 @@ export function applyLetBinding(
                 tctx.variables.delete(name);
                 tctx.variables.delete(`__str_len_${name}`);
                 tctx.variables.delete(`__arr_len_${name}`);
+                tctx.variables.delete(`__json_len_ident_${name}`);
                 tctx.enumVarTypes?.delete(name);
                 tctx.recordVarTypes?.delete(name);
                 tctx.arrayElementTypes?.delete(name);
@@ -2112,6 +2168,7 @@ export function applyLetBinding(
         tctx.variables.delete(name);
         tctx.variables.delete(`__str_len_${name}`);
         tctx.variables.delete(`__bytes_len_${name}`);
+        tctx.variables.delete(`__json_len_ident_${name}`);
         tctx.enumVarTypes?.delete(name);
         tctx.recordVarTypes?.delete(name);
         if (!tctx.arrayElementTypes) tctx.arrayElementTypes = new Map();
@@ -2136,6 +2193,7 @@ export function applyLetBinding(
             tctx.variables.delete(name);
             tctx.variables.delete(`__str_len_${name}`);
             tctx.variables.delete(`__bytes_len_${name}`);
+            tctx.variables.delete(`__json_len_ident_${name}`);
             tctx.enumVarTypes?.delete(name);
             tctx.recordVarTypes?.delete(name);
             tctx.arrayElementTypes?.delete(name);
@@ -2154,6 +2212,7 @@ export function applyLetBinding(
             tctx.variables.delete(name);
             tctx.variables.delete(`__str_len_${name}`);
             tctx.variables.delete(`__arr_len_${name}`);
+            tctx.variables.delete(`__json_len_ident_${name}`);
             tctx.enumVarTypes?.delete(name);
             tctx.recordVarTypes?.delete(name);
             tctx.arrayElementTypes?.delete(name);
@@ -2177,6 +2236,7 @@ export function applyLetBinding(
                 tctx.variables.delete(`__str_len_${name}`);
                 tctx.variables.delete(`__arr_len_${name}`);
                 tctx.variables.delete(`__bytes_len_${name}`);
+                tctx.variables.delete(`__json_len_ident_${name}`);
                 tctx.enumVarTypes?.delete(name);
                 tctx.arrayElementTypes?.delete(name);
                 if (!tctx.recordVarTypes) tctx.recordVarTypes = new Map();
@@ -2323,6 +2383,7 @@ export function applyLetBinding(
         tctx.variables.delete(`__str_len_${name}`);
         tctx.variables.delete(`__arr_len_${name}`);
         tctx.variables.delete(`__bytes_len_${name}`);
+        tctx.variables.delete(`__json_len_ident_${name}`);
         tctx.recordVarTypes?.delete(name);
         tctx.arrayElementTypes?.delete(name);
         if (freshEnumDef) {
@@ -2341,6 +2402,7 @@ export function applyLetBinding(
     tctx.variables.delete(`__str_len_${name}`);
     tctx.variables.delete(`__arr_len_${name}`);
     tctx.variables.delete(`__bytes_len_${name}`);
+    tctx.variables.delete(`__json_len_ident_${name}`);
     tctx.enumVarTypes?.delete(name);
     tctx.recordVarTypes?.delete(name);
     tctx.arrayElementTypes?.delete(name);
@@ -4198,6 +4260,7 @@ function emitRecordListConstraints(
                         tctx.variables.delete(`__str_len_${e.name}`);
                         tctx.variables.delete(`__arr_len_${e.name}`);
                         tctx.variables.delete(`__bytes_len_${e.name}`);
+                        tctx.variables.delete(`__json_len_ident_${e.name}`);
                         tctx.enumVarTypes?.delete(e.name);
                         tctx.arrayElementTypes?.delete(e.name);
                         if (!tctx.recordVarTypes) tctx.recordVarTypes = new Map();
@@ -5478,6 +5541,7 @@ function deletePatternBindings(tctx: TranslationContext, pattern: Pattern): void
             tctx.variables.delete(`__str_len_${pattern.name}`);
             tctx.variables.delete(`__arr_len_${pattern.name}`);
             tctx.variables.delete(`__bytes_len_${pattern.name}`);
+            tctx.variables.delete(`__json_len_ident_${pattern.name}`);
             tctx.enumVarTypes?.delete(pattern.name);
             tctx.recordVarTypes?.delete(pattern.name);
             tctx.arrayElementTypes?.delete(pattern.name);
@@ -5919,21 +5983,71 @@ function translateCall(
             tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "call:arity:json_len" });
             return null;
         }
-        const argVal = translateExpr(tctx, expr.args[0]!, contractId, functionName);
-        if (argVal === null) return null;
-        if (isBoolSort(argVal)) {
+        const arg = expr.args[0]!;
+        const errBefore = tctx.errors.length;
+        const paramBefore = tctx.paramConstraints?.length ?? 0;
+        const argVal = translateExpr(tctx, arg, contractId, functionName);
+        if (argVal !== null && isBoolSort(argVal)) {
             tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "call:json_len:non_numeric" });
             return null;
         }
-        const key = `__json_len_${argVal.toString()}`;
-        let lenVar = tctx.variables.get(key);
-        if (!lenVar) {
-            markOverApprox(tctx);
-            lenVar = tctx.ctx.Int.const(key);
-            tctx.variables.set(key, lenVar);
-            if (!tctx.paramConstraints) tctx.paramConstraints = [];
-            tctx.paramConstraints.push(lenVar.ge(tctx.ctx.Int.val(0)));
+        if (argVal !== null) {
+            const key = `__json_len_${argVal.toString()}`;
+            let lenVar = tctx.variables.get(key);
+            if (!lenVar) {
+                markOverApprox(tctx);
+                lenVar = tctx.ctx.Int.const(key);
+                tctx.variables.set(key, lenVar);
+                if (!tctx.paramConstraints) tctx.paramConstraints = [];
+                tctx.paramConstraints.push(lenVar.ge(tctx.ctx.Int.val(0)));
+            }
+            return lenVar;
         }
+
+        // `json_len(h)` unconditionally returns `>= 0` in WASM (returns 0 for
+        // invalid handles `<= 0` and non-containers, and non-negative count for
+        // arrays/objects). Even when `h` itself is unmodeled (e.g. `match Ok(root)`,
+        // unannotated `let`, or nested `json_field(...)`), returning a fresh
+        // non-negative Int variable is 100% sound.
+        //
+        // Exception: inside a contract predicate (`pre`/`post`), preserve
+        // unsupported-param failures so we do not reject a callee precondition
+        // like `json_len(h) >= 1` when `h` was an unmodeled call-site argument.
+        if (
+            tctx.inContractPredicate &&
+            arg.kind === "ident" &&
+            tctx.unsupportedParams?.has(arg.name)
+        ) {
+            return null;
+        }
+
+        tctx.errors.length = errBefore;
+        if (tctx.paramConstraints) {
+            tctx.paramConstraints.length = paramBefore;
+        }
+
+        if (arg.kind === "ident") {
+            const key = `__json_len_ident_${arg.name}`;
+            let lenVar = tctx.variables.get(key);
+            if (!lenVar) {
+                const seq = tctx.builtinCounter ?? 0;
+                tctx.builtinCounter = seq + 1;
+                markOverApprox(tctx);
+                // Unique SSA symbol name prevents aliasing if `arg.name` is shadowed later
+                lenVar = tctx.ctx.Int.const(`__json_len_ident_${arg.name}_${seq}`);
+                tctx.variables.set(key, lenVar);
+                if (!tctx.paramConstraints) tctx.paramConstraints = [];
+                tctx.paramConstraints.push(lenVar.ge(tctx.ctx.Int.val(0)));
+            }
+            return lenVar;
+        }
+
+        const seq = tctx.builtinCounter ?? 0;
+        tctx.builtinCounter = seq + 1;
+        markOverApprox(tctx);
+        const lenVar = tctx.ctx.Int.const(`__json_len_unmodeled_${seq}`);
+        if (!tctx.paramConstraints) tctx.paramConstraints = [];
+        tctx.paramConstraints.push(lenVar.ge(tctx.ctx.Int.val(0)));
         return lenVar;
     }
 

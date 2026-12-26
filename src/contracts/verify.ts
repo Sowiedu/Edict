@@ -12,7 +12,7 @@
 // dispatched to a worker thread so the MCP server stays responsive.
 
 
-import type { EdictModule, FunctionDef, Contract, Expression, EnumDef, RecordDef, Param, TypeExpr } from "../ast/nodes.js";
+import type { EdictModule, FunctionDef, Contract, Expression, EnumDef, RecordDef, Param, Pattern, TypeExpr } from "../ast/nodes.js";
 import type { StructuredError } from "../errors/structured-errors.js";
 import {
     contractFailure,
@@ -1414,7 +1414,22 @@ function collectCallSites(exprs: Expression[], module?: EdictModule): CallSiteIn
 
                     const armConds = [...conditions, ...negatedPrev];
                     if (armMatchCond) armConds.push(armMatchCond);
-                    walkList(arm.body, armConds, letBindings);
+                    const armLets = [...letBindings];
+                    if (arm.pattern.kind === "binding") {
+                        armLets.push({ name: arm.pattern.name, value: expr.target });
+                    } else if (arm.pattern.kind === "constructor" && arm.pattern.fields.length > 0) {
+                        const collectBoundNames = (pats: readonly Pattern[]): void => {
+                            for (const p of pats) {
+                                if (p.kind === "binding") {
+                                    armLets.push({ name: p.name, value: expr.target, shadowOnly: true });
+                                } else if (p.kind === "constructor") {
+                                    collectBoundNames(p.fields);
+                                }
+                            }
+                        };
+                        collectBoundNames(arm.pattern.fields);
+                    }
+                    walkList(arm.body, armConds, armLets);
 
                     if (armMatchCond) {
                         negatedPrev.push({

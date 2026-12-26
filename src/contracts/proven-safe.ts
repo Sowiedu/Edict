@@ -118,6 +118,8 @@ interface AnalysisState {
     readonly pathFacts: any[];
     /** Universal non-negativity invariants (`__len_x >= 0`) valid across all paths. */
     readonly lenInvariants: any[];
+    /** Deterministic `json_len(...) >= 0` variables keyed by SSA arg or expression. */
+    readonly jsonLenVars: Map<string, any>;
     /** Shared counter for fresh SSA variable names within a function. */
     readonly nextId: { value: number };
     /** When true, linear div/mod helper variables may be recorded into `pathFacts`. */
@@ -196,6 +198,7 @@ function analyzeFunction(
         env: new Map(),
         pathFacts: [],
         lenInvariants: [],
+        jsonLenVars: new Map(),
         nextId: { value: 0 },
     };
 
@@ -531,6 +534,9 @@ function inferExprSort(expr: Expression, state: AnalysisState): TrackedSort {
                 return userFn.returnType
                     ? typeExprToSort(userFn.returnType, state.typeAliases)
                     : "Unknown";
+            }
+            if ((calleeName === "unwrapOkOr" || calleeName === "unwrapOr" || calleeName === "unwrapErrOr") && expr.args.length >= 2) {
+                return inferExprSort(expr.args[1]!, state);
             }
             const builtin = BUILTIN_FUNCTIONS.get(calleeName);
             if (builtin) {
@@ -1653,6 +1659,9 @@ function translateToSmt(expr: Expression, state: AnalysisState): SmtExpr | null 
             if (expr.fn.name === "bytes_length" && expr.args.length === 1) {
                 return translateBytesLength(expr.args[0]!, state);
             }
+            if (expr.fn.name === "json_len" && expr.args.length === 1) {
+                return translateJsonLen(expr.args[0]!, state);
+            }
             return null;
         }
 
@@ -1693,6 +1702,39 @@ function translateToSmt(expr: Expression, state: AnalysisState): SmtExpr | null 
         default:
             return null;
     }
+}
+
+/**
+ * Translate `json_len(arg)` to a deterministic non-negative Int SMT variable
+ * (`>= 0`). Sound unconditionally because WASM `json_len(h)` always returns
+ * `0` for invalid handles / non-containers and non-negative counts for arrays
+ * and objects.
+ */
+function translateJsonLen(arg: Expression, state: AnalysisState): SmtExpr | null {
+    const argSmt = translateToSmt(arg, state);
+    if (argSmt !== null && argSmt.sort !== "Int") return null;
+
+    let key: string;
+    if (argSmt !== null) {
+        key = `expr:${argSmt.expr.toString()}`;
+    } else if (arg.kind === "ident") {
+        const binding = state.env.get(arg.name);
+        if (binding) {
+            key = `ssa:${binding.ssaName}`;
+        } else {
+            key = `anon:${state.nextId.value++}`;
+        }
+    } else {
+        key = `anon:${state.nextId.value++}`;
+    }
+
+    let lenVar = state.jsonLenVars.get(key);
+    if (!lenVar) {
+        lenVar = state.ctx.Int.const(`__json_len_${state.nextId.value++}`);
+        state.jsonLenVars.set(key, lenVar);
+        state.lenInvariants.push(lenVar.ge(state.ctx.Int.val(0)));
+    }
+    return { expr: lenVar, sort: "Int" };
 }
 
 /**
