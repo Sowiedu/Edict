@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.45.0](https://github.com/Sowiedu/Edict/compare/v1.44.0...v1.45.0) (2026-12-26)
+
+
+### Features
+
+* **checker,compact:** coerce compound whole-number Float literals and accept compact ty key ([4c331e3](https://github.com/Sowiedu/Edict/commit/4c331e38e43fefa04db64f91d8a63846394fe2e1))
+* **codegen:** add target: 'workers' mode to generateTsBridge and edict_emit_bridge ([342724a](https://github.com/Sowiedu/Edict/commit/342724aac16de82dfaa987bd87ac64b47c29d3ee))
+* **crypto:** add zero-import reusable HMAC-SHA256 key state and bytes_zero ([2961cb5](https://github.com/Sowiedu/Edict/commit/2961cb58358bc655c70d087c3a939df78b1789b5))
+
+
+### Bug Fixes
+
+* **codegen:** keep emitWat on Stage 2 via WASM disassembler and auto-run typeCheck on TS backend ([fd03b25](https://github.com/Sowiedu/Edict/commit/fd03b2597813ad1fa55c6c5f787d61802a19ad0f))
+* **stage2,codegen:** remove 30-param COW cap, harden __alloc overflow, pass maxMemoryPages ([3df9a69](https://github.com/Sowiedu/Edict/commit/3df9a69e5006470501f6cea7e60de8985eb1b3ec))
+
+
+### Performance Improvements
+
+* **codegen:** add static literal interning, bulk Array&lt;Record&gt; encoding, and borrowed host Bytes views to TS bridge ([600bb0d](https://github.com/Sowiedu/Edict/commit/600bb0de31dd2851ffd06ed58991251f79f7cce6))
+* **codegen:** inline hot TCO loop ops, skip unchanged params, and emit select ([961cb94](https://github.com/Sowiedu/Edict/commit/961cb94aca254c3afc7b9077eafb3e87bdb72d02))
+
 ## [1.44.0](https://github.com/Sowiedu/Edict/compare/v1.43.0...v1.44.0) (2026-12-26)
 
 
