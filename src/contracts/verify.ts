@@ -39,12 +39,14 @@ import {
     resolveKnownLengthExpr,
     resolveParamType,
     translateArrayBodyLengthConstraints,
+    translateBytesBodyLengthConstraints,
     translateExpr,
     translateExprList,
     translateRecordBodyConstraints,
     type LetBindingInput,
     type TranslationContext,
 } from "./translate.js";
+import { isDirectSelfRecursionProvenTotal } from "./termination.js";
 import { translateSemanticAssertion } from "./translate-semantic.js";
 import { computeVerificationHash } from "./hash.js";
 import { CONTRACT_SOLVER_TIMEOUT_MS, type SolverContext, type SmtModel } from "./solver-context.js";
@@ -617,10 +619,11 @@ function isModeledScalarOrUnitEnumType(
 }
 
 /**
- * Find unsupported/string/array parameter names referenced in an expression.
+ * Find unsupported/string/array/bytes parameter names referenced in an expression.
  * `string_length(s)` on a known String param/field, `array_length(a)` on a known
- * Array param/field, and modeled scalar/enum field reads on `array_get(Array<Record>, i)`
- * are supported and excluded.
+ * Array param/field, `bytes_length`/`bytes_byte_at`/`bytes_u{16,32}_{le,be}_at`
+ * on modeled Bytes expressions, and modeled scalar/enum field reads on
+ * `array_get(Array<Record>, i)` are supported and excluded.
  */
 function findReferencedUnsupportedParams(
     expr: Expression,
@@ -629,20 +632,71 @@ function findReferencedUnsupportedParams(
     const unsupported = tctx.unsupportedParams;
     const strParams = tctx.stringParams;
     const arrParams = tctx.arrayParams;
+    const bytesParams = tctx.bytesParams;
     if (
         (!unsupported || unsupported.size === 0) &&
         (!strParams || strParams.size === 0) &&
-        (!arrParams || arrParams.size === 0)
+        (!arrParams || arrParams.size === 0) &&
+        (!bytesParams || bytesParams.size === 0)
     ) {
         return [];
     }
 
     const found = new Set<string>();
 
+    function walkModeledBytesArg(arg: Expression): void {
+        if (arg.kind === "ident" && bytesParams?.has(arg.name)) {
+            return;
+        }
+        if (arg.kind === "access") {
+            const info = resolveAccessFieldTypeReadOnly(arg, tctx);
+            if (info?.fieldType?.kind === "basic" && info.fieldType.name === "Bytes") {
+                if (info.arrayGetIdx) walk(info.arrayGetIdx);
+                return;
+            }
+        }
+        if (arg.kind === "call" && arg.fn.kind === "ident") {
+            const name = arg.fn.name;
+            if (name === "bytes_empty" && arg.args.length === 0) return;
+            if (name === "bytes_append" && arg.args.length === 2) {
+                walkModeledBytesArg(arg.args[0]!);
+                walkModeledBytesArg(arg.args[1]!);
+                return;
+            }
+            if (name === "bytes_slice" && arg.args.length === 3) {
+                walkModeledBytesArg(arg.args[0]!);
+                walk(arg.args[1]!);
+                walk(arg.args[2]!);
+                return;
+            }
+            if (name === "bytes_from_array" && arg.args.length === 1) {
+                const a = arg.args[0]!;
+                if (a.kind === "ident" && arrParams?.has(a.name)) return;
+                if (a.kind === "access") {
+                    const info = resolveAccessFieldTypeReadOnly(a, tctx);
+                    if (info?.fieldType?.kind === "array") {
+                        if (info.arrayGetIdx) walk(info.arrayGetIdx);
+                        return;
+                    }
+                }
+                walk(a);
+                return;
+            }
+            if (name === "string_to_bytes" && arg.args.length === 1) return;
+            if (name === "hmac_bytes_raw" && arg.args.length === 3) return;
+        }
+        walk(arg);
+    }
+
     function walk(node: Expression): void {
         switch (node.kind) {
             case "ident":
-                if (unsupported?.has(node.name) || strParams?.has(node.name) || arrParams?.has(node.name)) {
+                if (
+                    unsupported?.has(node.name) ||
+                    strParams?.has(node.name) ||
+                    arrParams?.has(node.name) ||
+                    bytesParams?.has(node.name)
+                ) {
                     found.add(node.name);
                 }
                 break;
@@ -672,6 +726,23 @@ function findReferencedUnsupportedParams(
                             return;
                         }
                     }
+                }
+                if (node.fn.kind === "ident" && node.fn.name === "bytes_length" && node.args.length === 1) {
+                    walkModeledBytesArg(node.args[0]!);
+                    return;
+                }
+                if (
+                    node.fn.kind === "ident" &&
+                    (node.fn.name === "bytes_byte_at" ||
+                        node.fn.name === "bytes_u16_le_at" ||
+                        node.fn.name === "bytes_u16_be_at" ||
+                        node.fn.name === "bytes_u32_le_at" ||
+                        node.fn.name === "bytes_u32_be_at") &&
+                    node.args.length === 2
+                ) {
+                    walkModeledBytesArg(node.args[0]!);
+                    walk(node.args[1]!);
+                    return;
                 }
                 walk(node.fn);
                 for (const arg of node.args) walk(arg);
@@ -791,7 +862,8 @@ function pushSkippedUnsupportedOnce(
                 name =>
                     tctx.unsupportedParams?.has(name) ||
                     tctx.stringParams?.has(name) ||
-                    tctx.arrayParams?.has(name),
+                    tctx.arrayParams?.has(name) ||
+                    tctx.bytesParams?.has(name),
             );
     }
     const detail = effectiveParams.length > 0
@@ -839,6 +911,16 @@ function extractCounterexample(
                     counterexample[`array_length(${p.name})`] = val.toString();
                 } catch {
                     counterexample[`array_length(${p.name})`] = "?";
+                }
+            }
+        } else if (tctx.bytesParams?.has(p.name)) {
+            const lenVar = tctx.variables.get(`__bytes_len_${p.name}`);
+            if (lenVar) {
+                try {
+                    const val = model.eval(lenVar, true);
+                    counterexample[`bytes_length(${p.name})`] = val.toString();
+                } catch {
+                    counterexample[`bytes_length(${p.name})`] = "?";
                 }
             }
         }
@@ -917,8 +999,34 @@ function prepareFunctionVerification(
         if (arrConstraints) {
             recordResultConstraints = arrConstraints;
         }
+    } else if (resolvedRet?.kind === "basic" && resolvedRet.name === "Bytes") {
+        const prevInductive = tctx.inductiveTargetFn;
+        if (isDirectSelfRecursionProvenTotal(fn, module)) {
+            tctx.inductiveTargetFn = fn.name;
+        }
+        try {
+            const bytesConstraints = translateBytesBodyLengthConstraints(
+                tctx,
+                fn.body,
+                firstContract.id,
+                fn.name,
+            );
+            if (bytesConstraints) {
+                recordResultConstraints = bytesConstraints;
+            }
+        } finally {
+            tctx.inductiveTargetFn = prevInductive;
+        }
     } else {
-        cachedBodyExpr = translateExprList(tctx, fn.body, firstContract.id, fn.name);
+        const prevInductive = tctx.inductiveTargetFn;
+        if (isDirectSelfRecursionProvenTotal(fn, module)) {
+            tctx.inductiveTargetFn = fn.name;
+        }
+        try {
+            cachedBodyExpr = translateExprList(tctx, fn.body, firstContract.id, fn.name);
+        } finally {
+            tctx.inductiveTargetFn = prevInductive;
+        }
     }
 
     const bodyUnsupportedErrors = tctx.errors
@@ -1423,6 +1531,7 @@ function prepareCallSiteChecks(
         const calleeArrayElemTypes = new Map<string, TypeExpr>();
         const calleeStringParams = new Set<string>();
         const calleeArrayParams = new Set<string>();
+        const calleeBytesParams = new Set<string>();
         const calleeUnsupportedParams = new Set<string>();
         const argUnsupportedSources = new Map<string, string[]>();
         const freshCalleeRecordParamsToAssume: { paramName: string; recDef: RecordDef }[] = [];
@@ -1441,6 +1550,22 @@ function prepareCallSiteChecks(
                 }
                 if (lenExpr !== null) {
                     calleeVars.set(`__str_len_${calleeParam.name}`, lenExpr);
+                } else {
+                    const refs = findReferencedUnsupportedParams(arg, tctx);
+                    if (refs.length > 0) argUnsupportedSources.set(calleeParam.name, refs);
+                }
+                continue;
+            }
+
+            if (resolvedType?.kind === "basic" && resolvedType.name === "Bytes") {
+                calleeBytesParams.add(calleeParam.name);
+                const lenBefore = tctx.paramConstraints?.length ?? 0;
+                const lenExpr = resolveKnownLengthExpr(tctx, arg, "bytes");
+                if (tctx.paramConstraints && tctx.paramConstraints.length > lenBefore) {
+                    z3PathConds.push(...tctx.paramConstraints.splice(lenBefore));
+                }
+                if (lenExpr !== null) {
+                    calleeVars.set(`__bytes_len_${calleeParam.name}`, lenExpr);
                 } else {
                     const refs = findReferencedUnsupportedParams(arg, tctx);
                     if (refs.length > 0) argUnsupportedSources.set(calleeParam.name, refs);
@@ -1503,11 +1628,28 @@ function prepareCallSiteChecks(
                                 if (tctx.variables.has(`__arr_len_${srcKey}`)) {
                                     calleeVars.set(`__arr_len_${dstKey}`, tctx.variables.get(`__arr_len_${srcKey}`));
                                 }
+                                if (tctx.variables.has(`__bytes_len_${srcKey}`)) {
+                                    calleeVars.set(`__bytes_len_${dstKey}`, tctx.variables.get(`__bytes_len_${srcKey}`));
+                                }
                             }
                         } else if (arg.kind === "record_expr") {
                             for (const f of recDef.fields) {
                                 const init = arg.fields.find(fi => fi.name === f.name)?.value ?? f.defaultValue;
                                 if (!init) continue;
+                                const ft = resolveParamType(f.type, module);
+                                if (ft?.kind === "basic" && ft.name === "Bytes") {
+                                    const fBeforeLen = tctx.paramConstraints?.length ?? 0;
+                                    const lenExpr = resolveKnownLengthExpr(tctx, init, "bytes");
+                                    tctx.errors = [];
+                                    if (tctx.paramConstraints && tctx.paramConstraints.length > fBeforeLen) {
+                                        z3PathConds.push(...tctx.paramConstraints.splice(fBeforeLen));
+                                        tctx.paramConstraints.length = fBeforeLen;
+                                    }
+                                    if (lenExpr !== null) {
+                                        calleeVars.set(`__bytes_len_${calleeParam.name}.${f.name}`, lenExpr);
+                                    }
+                                    continue;
+                                }
                                 const fBeforeLen = tctx.paramConstraints?.length ?? 0;
                                 const z3Field = translateExpr(tctx, init, "callsite", callerFn.name);
                                 tctx.errors = [];
@@ -1540,6 +1682,9 @@ function prepareCallSiteChecks(
                                     if (tctx.variables.has(`__arr_len_${srcKey}`)) {
                                         calleeVars.set(`__arr_len_${dstKey}`, tctx.variables.get(`__arr_len_${srcKey}`));
                                     }
+                                    if (tctx.variables.has(`__bytes_len_${srcKey}`)) {
+                                        calleeVars.set(`__bytes_len_${dstKey}`, tctx.variables.get(`__bytes_len_${srcKey}`));
+                                    }
                                 }
                             } else {
                                 const seq = tctx.letCounter ?? 0;
@@ -1570,6 +1715,7 @@ function prepareCallSiteChecks(
         const savedArrayElemTypes = tctx.arrayElementTypes;
         const savedStringParams = tctx.stringParams;
         const savedArrayParams = tctx.arrayParams;
+        const savedBytesParams = tctx.bytesParams;
         const savedUnsupportedParams = tctx.unsupportedParams;
 
         // Assume record invariants for freshly-abstracted record arguments (e.g. array_get passed directly)
@@ -1581,6 +1727,7 @@ function prepareCallSiteChecks(
             tctx.arrayElementTypes = calleeArrayElemTypes;
             tctx.stringParams = calleeStringParams;
             tctx.arrayParams = calleeArrayParams;
+            tctx.bytesParams = calleeBytesParams;
             tctx.unsupportedParams = calleeUnsupportedParams;
             for (const { paramName, recDef } of freshCalleeRecordParamsToAssume) {
                 assertRecordInvariants(tctx, paramName, recDef, "callsite", callerFn.name, z3PathConds);
@@ -1592,6 +1739,7 @@ function prepareCallSiteChecks(
             tctx.arrayElementTypes = savedArrayElemTypes;
             tctx.stringParams = savedStringParams;
             tctx.arrayParams = savedArrayParams;
+            tctx.bytesParams = savedBytesParams;
             tctx.unsupportedParams = savedUnsupportedParams;
         }
 
@@ -1605,6 +1753,7 @@ function prepareCallSiteChecks(
             tctx.arrayElementTypes = new Map(calleeArrayElemTypes);
             tctx.stringParams = new Set(calleeStringParams);
             tctx.arrayParams = new Set(calleeArrayParams);
+            tctx.bytesParams = new Set(calleeBytesParams);
             tctx.unsupportedParams = new Set(calleeUnsupportedParams);
             tctx.inContractPredicate = true;
             tctx.errors = [];
@@ -1627,6 +1776,7 @@ function prepareCallSiteChecks(
             tctx.arrayElementTypes = savedArrayElemTypes;
             tctx.stringParams = savedStringParams;
             tctx.arrayParams = savedArrayParams;
+            tctx.bytesParams = savedBytesParams;
             tctx.unsupportedParams = savedUnsupportedParams;
             tctx.errors = [];
 
