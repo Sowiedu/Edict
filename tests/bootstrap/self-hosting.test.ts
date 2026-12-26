@@ -68,16 +68,34 @@ describe("True Self-Hosting Bootstrap (Edict compiling Edict)", () => {
             .sort();
         expect(files.length).toBe(40);
 
+        const nativeProvenExamples = new Set([
+            "approval-gates.edict.json",
+            "blame-tracking.edict.json",
+            "confidence-types.edict.json",
+            "edge-api-handler.edict.json",
+            "fibonacci.edict.json",
+            "intent-declarations.edict.json",
+            "mutual-recursion.edict.json",
+            "string-processing.edict.json",
+        ]);
         for (const f of files) {
             const src = readFileSync(join(examplesDir, f), "utf8");
             if (hasAnyContracts(src)) {
-                // Stage 2 rejects contracted modules on `main` (either disproving with contract_failure or failing closed)
+                // Stage 2 natively verifies linear/interval contracts via its built-in QF-IDL SMT solver,
+                // disproves violations with contract_failure/precondition_not_met, and fails closed on
+                // nonlinear/unmodeled obligations with contract_verification_unsupported.
                 const fullRes = await runCompilerWasm(stage2, src, "main");
-                expect(fullRes.returnValue, `${f}: expected fail-closed`).toBe(1);
-                expect(
-                    ["contract_verification_unsupported", "contract_failure"],
-                    `${f}: ${fullRes.output}`,
-                ).toContain(JSON.parse(fullRes.output).error);
+                if (nativeProvenExamples.has(f)) {
+                    expect(fullRes.returnValue, `${f}: expected native Stage 2 SMT proof`).toBe(0);
+                    const provenWasm = new Uint8Array(Buffer.from(fullRes.output, "base64"));
+                    await expect(WebAssembly.compile(provenWasm), `${f} invalid proven WASM`).resolves.toBeDefined();
+                } else {
+                    expect(fullRes.returnValue, `${f}: expected fail-closed or contract failure`).toBe(1);
+                    expect(
+                        ["contract_verification_unsupported", "contract_failure", "precondition_not_met"],
+                        `${f}: ${fullRes.output}`,
+                    ).toContain(JSON.parse(fullRes.output).error);
+                }
             }
             const entry = hasAnyContracts(src) ? "compile_checked" : "main";
             const compRes = await runCompilerWasm(stage2, src, entry);
