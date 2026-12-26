@@ -156,8 +156,13 @@ const OP = {
     ELSE: 0x05, END: 0x0B, BR: 0x0C, BR_IF: 0x0D, CALL: 0x10,
     CALL_INDIRECT: 0x11, DROP: 0x1A,
     LOCAL_GET: 0x20, LOCAL_SET: 0x21, GLOBAL_GET: 0x23, GLOBAL_SET: 0x24,
-    I32_LOAD: 0x28, I64_LOAD: 0x29, F64_LOAD: 0x2B, I32_LOAD8_U: 0x2D,
-    I32_STORE: 0x36, I64_STORE: 0x37, F64_STORE: 0x39, I32_STORE8: 0x3A,
+    I32_LOAD: 0x28, I64_LOAD: 0x29, F64_LOAD: 0x2B,
+    I32_LOAD8_S: 0x2C, I32_LOAD8_U: 0x2D, I32_LOAD16_S: 0x2E, I32_LOAD16_U: 0x2F,
+    I64_LOAD8_S: 0x30, I64_LOAD8_U: 0x31, I64_LOAD16_S: 0x32, I64_LOAD16_U: 0x33,
+    I64_LOAD32_S: 0x34, I64_LOAD32_U: 0x35,
+    I32_STORE: 0x36, I64_STORE: 0x37, F64_STORE: 0x39,
+    I32_STORE8: 0x3A, I32_STORE16: 0x3B,
+    I64_STORE8: 0x3C, I64_STORE16: 0x3D, I64_STORE32: 0x3E,
     MEMORY_SIZE: 0x3F, MEMORY_GROW: 0x40, MEMORY_COPY: 0xFC0A,
     I32_CONST: 0x41, I64_CONST: 0x42, F64_CONST: 0x44,
     I32_EQZ: 0x45, I32_EQ: 0x46, I32_NE: 0x47,
@@ -226,6 +231,33 @@ const OP_NAMES: Record<number, string> = {
     [OP.F64_CONVERT_I64_S]: "f64.convert_i64_s",
     [OP.I64_REINTERPRET_F64]: "i64.reinterpret_f64",
     [OP.F64_REINTERPRET_I64]: "f64.reinterpret_i64",
+};
+
+const LOAD_OP_NAMES: Record<number, string> = {
+    [OP.I32_LOAD]: "i32.load",
+    [OP.I64_LOAD]: "i64.load",
+    [OP.F64_LOAD]: "f64.load",
+    [OP.I32_LOAD8_S]: "i32.load8_s",
+    [OP.I32_LOAD8_U]: "i32.load8_u",
+    [OP.I32_LOAD16_S]: "i32.load16_s",
+    [OP.I32_LOAD16_U]: "i32.load16_u",
+    [OP.I64_LOAD8_S]: "i64.load8_s",
+    [OP.I64_LOAD8_U]: "i64.load8_u",
+    [OP.I64_LOAD16_S]: "i64.load16_s",
+    [OP.I64_LOAD16_U]: "i64.load16_u",
+    [OP.I64_LOAD32_S]: "i64.load32_s",
+    [OP.I64_LOAD32_U]: "i64.load32_u",
+};
+
+const STORE_OP_NAMES: Record<number, string> = {
+    [OP.I32_STORE]: "i32.store",
+    [OP.I64_STORE]: "i64.store",
+    [OP.F64_STORE]: "f64.store",
+    [OP.I32_STORE8]: "i32.store8",
+    [OP.I32_STORE16]: "i32.store16",
+    [OP.I64_STORE8]: "i64.store8",
+    [OP.I64_STORE16]: "i64.store16",
+    [OP.I64_STORE32]: "i64.store32",
 };
 
 const TYPE_NAMES: Record<number, string> = {
@@ -394,10 +426,18 @@ export class Module {
             this.addNode({ op: OP.I32_LOAD, children: [ptr], memOffset: offset, memAlign: align }),
         store: (offset: number, align: number, ptr: ExpressionRef, value: ExpressionRef): ExpressionRef =>
             this.addNode({ op: OP.I32_STORE, children: [ptr, value], memOffset: offset, memAlign: align }),
+        load8_s: (offset: number, align: number, ptr: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I32_LOAD8_S, children: [ptr], memOffset: offset, memAlign: align }),
         load8_u: (offset: number, align: number, ptr: ExpressionRef): ExpressionRef =>
             this.addNode({ op: OP.I32_LOAD8_U, children: [ptr], memOffset: offset, memAlign: align }),
+        load16_s: (offset: number, align: number, ptr: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I32_LOAD16_S, children: [ptr], memOffset: offset, memAlign: align }),
+        load16_u: (offset: number, align: number, ptr: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I32_LOAD16_U, children: [ptr], memOffset: offset, memAlign: align }),
         store8: (offset: number, align: number, ptr: ExpressionRef, value: ExpressionRef): ExpressionRef =>
             this.addNode({ op: OP.I32_STORE8, children: [ptr, value], memOffset: offset, memAlign: align }),
+        store16: (offset: number, align: number, ptr: ExpressionRef, value: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I32_STORE16, children: [ptr, value], memOffset: offset, memAlign: align }),
     };
 
     // ─── i64 operations ──────────────────────────────────────────────
@@ -472,6 +512,24 @@ export class Module {
             this.addNode({ op: OP.I64_LOAD, children: [ptr], memOffset: offset, memAlign: align }),
         store: (offset: number, align: number, ptr: ExpressionRef, value: ExpressionRef): ExpressionRef =>
             this.addNode({ op: OP.I64_STORE, children: [ptr, value], memOffset: offset, memAlign: align }),
+        load8_s: (offset: number, align: number, ptr: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I64_LOAD8_S, children: [ptr], memOffset: offset, memAlign: align }),
+        load8_u: (offset: number, align: number, ptr: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I64_LOAD8_U, children: [ptr], memOffset: offset, memAlign: align }),
+        load16_s: (offset: number, align: number, ptr: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I64_LOAD16_S, children: [ptr], memOffset: offset, memAlign: align }),
+        load16_u: (offset: number, align: number, ptr: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I64_LOAD16_U, children: [ptr], memOffset: offset, memAlign: align }),
+        load32_s: (offset: number, align: number, ptr: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I64_LOAD32_S, children: [ptr], memOffset: offset, memAlign: align }),
+        load32_u: (offset: number, align: number, ptr: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I64_LOAD32_U, children: [ptr], memOffset: offset, memAlign: align }),
+        store8: (offset: number, align: number, ptr: ExpressionRef, value: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I64_STORE8, children: [ptr, value], memOffset: offset, memAlign: align }),
+        store16: (offset: number, align: number, ptr: ExpressionRef, value: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I64_STORE16, children: [ptr, value], memOffset: offset, memAlign: align }),
+        store32: (offset: number, align: number, ptr: ExpressionRef, value: ExpressionRef): ExpressionRef =>
+            this.addNode({ op: OP.I64_STORE32, children: [ptr, value], memOffset: offset, memAlign: align }),
     };
 
     // ─── f64 operations ──────────────────────────────────────────────
@@ -587,7 +645,8 @@ export class Module {
             case OP.I32_LE_S: case OP.I32_LE_U: case OP.I32_GE_S: case OP.I32_GE_U:
             case OP.I32_AND: case OP.I32_OR: case OP.I32_XOR:
             case OP.I32_SHL: case OP.I32_SHR_S: case OP.I32_SHR_U:
-            case OP.I32_EQZ: case OP.I32_LOAD: case OP.I32_LOAD8_U:
+            case OP.I32_EQZ: case OP.I32_LOAD:
+            case OP.I32_LOAD8_S: case OP.I32_LOAD8_U: case OP.I32_LOAD16_S: case OP.I32_LOAD16_U:
             case OP.I32_WRAP_I64: case OP.I32_TRUNC_F64_S: case OP.I32_TRUNC_SAT_F64_S:
             case OP.I64_EQZ: case OP.I64_EQ: case OP.I64_NE:
             case OP.I64_LT_S: case OP.I64_LT_U: case OP.I64_GT_S: case OP.I64_GT_U:
@@ -603,6 +662,8 @@ export class Module {
             case OP.I64_EXTEND_I32_S: case OP.I64_EXTEND_I32_U:
             case OP.I64_TRUNC_SAT_F64_S: case OP.I64_REINTERPRET_F64:
             case OP.I64_LOAD:
+            case OP.I64_LOAD8_S: case OP.I64_LOAD8_U: case OP.I64_LOAD16_S: case OP.I64_LOAD16_U:
+            case OP.I64_LOAD32_S: case OP.I64_LOAD32_U:
                 return i64;
             case OP.F64_CONST: case OP.F64_ADD: case OP.F64_SUB: case OP.F64_MUL:
             case OP.F64_DIV: case OP.F64_ABS: case OP.F64_NEG:
@@ -626,6 +687,8 @@ export class Module {
             case OP.LOOP:
                 return node.blockType ?? none;
             case OP.I32_STORE: case OP.I64_STORE: case OP.F64_STORE:
+            case OP.I32_STORE8: case OP.I32_STORE16:
+            case OP.I64_STORE8: case OP.I64_STORE16: case OP.I64_STORE32:
             case OP.LOCAL_SET: case OP.GLOBAL_SET: case OP.DROP:
             case OP.NOP: case OP.UNREACHABLE: case OP.BR: case OP.BR_IF:
                 return none;
@@ -1101,16 +1164,30 @@ export class Module {
                 out.push(OP.F64_STORE, ...encodeU32(3), ...encodeU32(node.memOffset ?? 0));
                 break;
 
-            // Byte-level memory ops
+            // Sub-word memory loads (align=0: valid for arbitrary byte-addressed offsets)
+            case OP.I32_LOAD8_S:
             case OP.I32_LOAD8_U:
+            case OP.I32_LOAD16_S:
+            case OP.I32_LOAD16_U:
+            case OP.I64_LOAD8_S:
+            case OP.I64_LOAD8_U:
+            case OP.I64_LOAD16_S:
+            case OP.I64_LOAD16_U:
+            case OP.I64_LOAD32_S:
+            case OP.I64_LOAD32_U:
                 this.emitExpr(out, node.children[0]!, funcIndex, globalIndex, callIndirectTypeIndex, labelStack);
-                out.push(OP.I32_LOAD8_U, ...encodeU32(0), ...encodeU32(node.memOffset ?? 0)); // align=0 (1 byte)
+                out.push(node.op, ...encodeU32(0), ...encodeU32(node.memOffset ?? 0));
                 break;
 
+            // Sub-word memory stores (align=0: valid for arbitrary byte-addressed offsets)
             case OP.I32_STORE8:
+            case OP.I32_STORE16:
+            case OP.I64_STORE8:
+            case OP.I64_STORE16:
+            case OP.I64_STORE32:
                 this.emitExpr(out, node.children[0]!, funcIndex, globalIndex, callIndirectTypeIndex, labelStack);
                 this.emitExpr(out, node.children[1]!, funcIndex, globalIndex, callIndirectTypeIndex, labelStack);
-                out.push(OP.I32_STORE8, ...encodeU32(0), ...encodeU32(node.memOffset ?? 0)); // align=0 (1 byte)
+                out.push(node.op, ...encodeU32(0), ...encodeU32(node.memOffset ?? 0));
                 break;
 
             case OP.MEMORY_SIZE:
@@ -1358,17 +1435,32 @@ export class Module {
 
             case OP.I32_LOAD:
             case OP.I64_LOAD:
-            case OP.F64_LOAD: {
-                const opName = node.op === OP.I32_LOAD ? "i32.load" : node.op === OP.I64_LOAD ? "i64.load" : "f64.load";
-                const off = (node.memOffset ?? 0) > 0 ? ` offset=${node.memOffset}` : "";
+            case OP.F64_LOAD:
+            case OP.I32_LOAD8_S:
+            case OP.I32_LOAD8_U:
+            case OP.I32_LOAD16_S:
+            case OP.I32_LOAD16_U:
+            case OP.I64_LOAD8_S:
+            case OP.I64_LOAD8_U:
+            case OP.I64_LOAD16_S:
+            case OP.I64_LOAD16_U:
+            case OP.I64_LOAD32_S:
+            case OP.I64_LOAD32_U: {
+                const opName = LOAD_OP_NAMES[node.op]!;
+                const off = (node.memOffset ?? 0) !== 0 ? ` offset=${node.memOffset}` : "";
                 return `${this.watExpr(node.children[0]!, indent)}\n${pad}${opName}${off}`;
             }
 
             case OP.I32_STORE:
             case OP.I64_STORE:
-            case OP.F64_STORE: {
-                const opName = node.op === OP.I32_STORE ? "i32.store" : node.op === OP.I64_STORE ? "i64.store" : "f64.store";
-                const off = (node.memOffset ?? 0) > 0 ? ` offset=${node.memOffset}` : "";
+            case OP.F64_STORE:
+            case OP.I32_STORE8:
+            case OP.I32_STORE16:
+            case OP.I64_STORE8:
+            case OP.I64_STORE16:
+            case OP.I64_STORE32: {
+                const opName = STORE_OP_NAMES[node.op]!;
+                const off = (node.memOffset ?? 0) !== 0 ? ` offset=${node.memOffset}` : "";
                 return `${this.watExpr(node.children[0]!, indent)}\n${this.watExpr(node.children[1]!, indent)}\n${pad}${opName}${off}`;
             }
 
@@ -1423,11 +1515,9 @@ export class Module {
             default: {
                 const name = OP_NAMES[node.op];
                 if (name) {
-                    if (node.children.length === 1) {
-                        return `${this.watExpr(node.children[0]!, indent)}\n${pad}${name}`;
-                    }
-                    if (node.children.length === 2) {
-                        return `${this.watExpr(node.children[0]!, indent)}\n${this.watExpr(node.children[1]!, indent)}\n${pad}${name}`;
+                    if (node.children.length > 0) {
+                        const childStr = node.children.map(c => this.watExpr(c, indent)).join("\n");
+                        return `${childStr}\n${pad}${name}`;
                     }
                     return `${pad}${name}`;
                 }

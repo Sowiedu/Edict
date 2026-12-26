@@ -45,8 +45,9 @@ export interface ProvenSafeReport {
      */
     provenArrayGetIds: Set<string>;
     /**
-     * AST node IDs of `bytes_byte_at(buf, idx)` call expressions mathematically
-     * proven to satisfy `0 <= idx && idx < bytes_length(buf)`.
+     * AST node IDs of `bytes_byte_at`, `bytes_u16_{le,be}_at`, and
+     * `bytes_u32_{le,be}_at` call expressions mathematically proven to satisfy
+     * `0 <= off && off + width <= bytes_length(buf)`.
      */
     provenBytesAtIds: Set<string>;
     /**
@@ -55,14 +56,14 @@ export interface ProvenSafeReport {
      */
     provenDivIds: Set<string>;
     /**
-     * Total number of `array_get` calls, `bytes_byte_at` calls, and `/` / `%`
+     * Total number of `array_get` calls, `bytes_*_at` calls, and `/` / `%`
      * operations checked across all functions in the module.
      */
     totalChecked: number;
 }
 
 /**
- * Collect all proven-safe AST node IDs (`array_get`, `bytes_byte_at`, and
+ * Collect all proven-safe AST node IDs (`array_get`, `bytes_*_at`, and
  * `/` / `%`) from a `ProvenSafeReport` into a single set for downstream
  * codegen and verification consumers.
  *
@@ -80,6 +81,15 @@ export function collectProvenSafeNodes(report: ProvenSafeReport): Set<string> {
 // =============================================================================
 // Internal State Types
 // =============================================================================
+
+/** Byte width read by each indexed `Bytes` reader builtin. */
+const BYTES_AT_WIDTHS: ReadonlyMap<string, number> = new Map([
+    ["bytes_byte_at", 1],
+    ["bytes_u16_le_at", 2],
+    ["bytes_u16_be_at", 2],
+    ["bytes_u32_le_at", 4],
+    ["bytes_u32_be_at", 4],
+]);
 
 type SmtSort = "Int" | "Bool" | "Real";
 type TrackedSort = SmtSort | "Array" | "Bytes" | "Unknown";
@@ -373,6 +383,12 @@ function bindValue(
         sort = "Bytes";
     } else if (smtVal !== null) {
         sort = smtVal.sort;
+    } else if (
+        value.kind === "call"
+        && value.fn.kind === "ident"
+        && BYTES_AT_WIDTHS.has(value.fn.name)
+    ) {
+        sort = "Int";
     } else {
         sort = "Unknown";
     }
@@ -463,14 +479,13 @@ function walkExpr(
                 }
             }
 
-            if (
-                expr.fn.kind === "ident"
-                && expr.fn.name === "bytes_byte_at"
-                && expr.args.length === 2
-            ) {
-                report.totalChecked++;
-                if (isBytesAtProvenInBounds(expr.args[0]!, expr.args[1]!, state)) {
-                    report.provenBytesAtIds.add(expr.id);
+            if (expr.fn.kind === "ident" && expr.args.length === 2) {
+                const bytesWidth = BYTES_AT_WIDTHS.get(expr.fn.name);
+                if (bytesWidth !== undefined) {
+                    report.totalChecked++;
+                    if (isBytesAtProvenInBounds(expr.args[0]!, expr.args[1]!, state, bytesWidth)) {
+                        report.provenBytesAtIds.add(expr.id);
+                    }
                 }
             }
             return;
@@ -666,13 +681,15 @@ function isArrayGetProvenInBounds(
 }
 
 /**
- * Prove `0 <= idx && idx < bytes_length(buf)` under `state.pathFacts`.
- * Checks both `UNSAT(facts ∧ idx < 0)` and `UNSAT(facts ∧ idx >= len)`.
+ * Prove `0 <= idx && idx + width <= bytes_length(buf)` under `state.pathFacts`.
+ * Checks both `UNSAT(facts ∧ idx < 0)` and `UNSAT(facts ∧ idx + width > len)`
+ * (simplified to `idx >= len` when `width === 1`).
  */
 function isBytesAtProvenInBounds(
     bytesExpr: Expression,
     idxExpr: Expression,
     state: AnalysisState,
+    width = 1,
 ): boolean {
     const queryState: AnalysisState = { ...state, pathFacts: [...state.pathFacts] };
     const lenSmt = translateBytesLength(bytesExpr, queryState);
@@ -685,7 +702,10 @@ function isBytesAtProvenInBounds(
     if (!isNegatedObligationUnsat(queryState, idxSmt.expr.lt(zero))) {
         return false;
     }
-    return isNegatedObligationUnsat(queryState, idxSmt.expr.ge(lenSmt.expr));
+    const negatedUpper = width === 1
+        ? idxSmt.expr.ge(lenSmt.expr)
+        : idxSmt.expr.add(queryState.ctx.Int.val(width)).gt(lenSmt.expr);
+    return isNegatedObligationUnsat(queryState, negatedUpper);
 }
 
 /**

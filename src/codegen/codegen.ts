@@ -87,7 +87,10 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
     const abiManifest = buildAbiManifest(module);
 
     if (useSelfHosted) {
-        const sh = compileWithSelfHosted(module);
+        const sh = compileWithSelfHosted(
+            module,
+            options?.provenSafeNodes?.size ? { provenSafeNodes: options.provenSafeNodes } : undefined,
+        );
         if (sh) {
             return sh.ok ? { ...sh, abiManifest } : sh;
         }
@@ -889,7 +892,13 @@ function collectUsedWasmBuiltins(
                     const isInlinedArrayGet = expr.fn.name === "array_get"
                         && expr.args.length === 2
                         && Boolean(provenSafeNodes?.has(expr.sourceId));
-                    const isInlinedBytesAt = expr.fn.name === "bytes_byte_at"
+                    const isInlinedBytesAt = (
+                        expr.fn.name === "bytes_byte_at"
+                        || expr.fn.name === "bytes_u16_le_at"
+                        || expr.fn.name === "bytes_u16_be_at"
+                        || expr.fn.name === "bytes_u32_le_at"
+                        || expr.fn.name === "bytes_u32_be_at"
+                    )
                         && expr.args.length === 2
                         && Boolean(provenSafeNodes?.has(expr.sourceId));
                     const staticSpec = REGEX_STATIC_NFA_MAP[expr.fn.name];

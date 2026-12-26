@@ -249,18 +249,67 @@ export function compileIRCall(
                         mod.i32.add(args[0]!, mod.i32.shl(args[1]!, mod.i32.const(2))),
                     );
                 }
-                // Proof-guided bounds-check elimination: inline proven-safe bytes_byte_at
-                // as a direct unchecked load8_u (zero function call, zero bounds branch)
-                if (
-                    fnName === "bytes_byte_at"
-                    && args.length === 2
-                    && cc.provenSafeNodes?.has(expr.sourceId)
-                ) {
-                    return mod.i32.load8_u(
-                        4,
-                        0,
-                        mod.i32.add(args[0]!, args[1]!),
-                    );
+                // Proof-guided bounds-check elimination: inline proven-safe Bytes
+                // indexed readers as direct unchecked loads (zero function call, zero bounds branch)
+                if (args.length === 2 && cc.provenSafeNodes?.has(expr.sourceId)) {
+                    if (fnName === "bytes_byte_at") {
+                        return mod.i32.load8_u(
+                            4,
+                            0,
+                            mod.i32.add(args[0]!, args[1]!),
+                        );
+                    }
+                    if (fnName === "bytes_u16_le_at") {
+                        return mod.i32.load16_u(
+                            4,
+                            0,
+                            mod.i32.add(args[0]!, args[1]!),
+                        );
+                    }
+                    if (fnName === "bytes_u32_le_at") {
+                        return mod.i64.load32_u(
+                            4,
+                            0,
+                            mod.i32.add(args[0]!, args[1]!),
+                        );
+                    }
+                    if (fnName === "bytes_u16_be_at") {
+                        const rawLocal = ctx.addLocal(`__bytes_u16be_${expr.sourceId}`, binaryen.i32);
+                        return mod.block(null, [
+                            mod.local.set(
+                                rawLocal,
+                                mod.i32.load16_u(4, 0, mod.i32.add(args[0]!, args[1]!)),
+                            ),
+                            mod.i32.or(
+                                mod.i32.shl(
+                                    mod.i32.and(mod.local.get(rawLocal, binaryen.i32), mod.i32.const(0xFF)),
+                                    mod.i32.const(8),
+                                ),
+                                mod.i32.shr_u(mod.local.get(rawLocal, binaryen.i32), mod.i32.const(8)),
+                            ),
+                        ], binaryen.i32);
+                    }
+                    if (fnName === "bytes_u32_be_at") {
+                        const rawLocal = ctx.addLocal(`__bytes_u32be_${expr.sourceId}`, binaryen.i32);
+                        const getRaw = () => mod.local.get(rawLocal, binaryen.i32);
+                        const swapped = mod.i32.or(
+                            mod.i32.or(
+                                mod.i32.shl(mod.i32.and(getRaw(), mod.i32.const(0xFF)), mod.i32.const(24)),
+                                mod.i32.shl(mod.i32.and(getRaw(), mod.i32.const(0xFF00)), mod.i32.const(8)),
+                            ),
+                            mod.i32.or(
+                                mod.i32.and(mod.i32.shr_u(getRaw(), mod.i32.const(8)), mod.i32.const(0xFF00)),
+                                mod.i32.shr_u(getRaw(), mod.i32.const(24)),
+                            ),
+                        );
+                        return mod.block(null, [
+                            mod.local.set(
+                                rawLocal,
+                                mod.i32.load(4, 0, mod.i32.add(args[0]!, args[1]!)),
+                            ),
+                            mod.i64.extend_u.i32(swapped),
+                        ], binaryen.i64);
+                    }
                 }
             }
 

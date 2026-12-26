@@ -431,10 +431,10 @@ describe("Round 9 E2E - static regex NFAs, Bytes bounds erasure, Stage 2 parity,
         expect(compiled.ok).toBe(true);
         if (!compiled.ok) return;
         expect(countImports(compiled.wasm)).toBe(0);
-        // Bounds-checked helper was completely tree-shaken away and replaced by inline i32.load8_u (0x2d)
+        // Bounds-checked helper was completely tree-shaken away and replaced by inline i32.load8_u
         expect(compiled.wat).not.toContain("(func $bytes_byte_at");
         expect(compiled.wat).not.toContain("call $bytes_byte_at");
-        expect(compiled.wat).toContain("0x2d");
+        expect(compiled.wat).toContain("i32.load8_u offset=4");
 
         const run = await runDirect(compiled.wasm, "main");
         expect(run.exitCode).toBe(0);

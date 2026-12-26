@@ -25,7 +25,17 @@ import { validateNormalized } from "../validator/validate.js";
 import { contractVerifySync } from "../contracts/verify.js";
 import { createSoundBuiltinSolver } from "../contracts/solver/sound-solver.js";
 import { verifyTermination } from "../contracts/termination.js";
+import { analyzeProvenSafeChecks, collectProvenSafeNodes } from "../contracts/proven-safe.js";
 import { REGEX_STATIC_NFA_MAP, precompileRegexNfaBytes } from "./wasm-regex-builtins.js";
+
+/** Options for compiling with the self-hosted Stage 2 WASM compiler. */
+export interface SelfHostedCompileOptions {
+    /**
+     * AST node IDs statically proven safe by `analyzeProvenSafeChecks`
+     * (e.g., in-bounds `array_get` and `bytes_*_at` calls).
+     */
+    provenSafeNodes?: ReadonlySet<string>;
+}
 
 /* eslint-disable @typescript-eslint/no-namespace */
 declare namespace WebAssembly {
@@ -130,29 +140,64 @@ function collectStaticRegexNfas(node: unknown, out: Record<string, string>): voi
     }
 }
 
-function attachStaticRegexNfas(normalizedAst: unknown): unknown {
+function attachCompilerMetadata(
+    normalizedAst: unknown,
+    provenSafeNodes?: ReadonlySet<string>,
+): unknown {
     const nfas: Record<string, string> = {};
     collectStaticRegexNfas(normalizedAst, nfas);
-    if (Object.keys(nfas).length === 0) return normalizedAst;
+
+    const extras: Record<string, unknown> = {};
+    if (Object.keys(nfas).length > 0) {
+        extras.__staticNfas = nfas;
+    }
+    if (provenSafeNodes && provenSafeNodes.size > 0) {
+        const provenSafeMap: Record<string, 1> = {};
+        for (const nodeId of provenSafeNodes) {
+            provenSafeMap[nodeId] = 1;
+        }
+        extras.__provenSafe = provenSafeMap;
+    }
+
+    if (Object.keys(extras).length === 0) return normalizedAst;
     if (Array.isArray(normalizedAst)) {
         return normalizedAst.map((m, idx) =>
             idx === 0 && m && typeof m === "object"
-                ? { ...(m as Record<string, unknown>), __staticNfas: nfas }
+                ? { ...(m as Record<string, unknown>), ...extras }
                 : m,
         );
     }
     if (normalizedAst && typeof normalizedAst === "object") {
-        return { ...(normalizedAst as Record<string, unknown>), __staticNfas: nfas };
+        return { ...(normalizedAst as Record<string, unknown>), ...extras };
     }
     return normalizedAst;
+}
+
+function computeProvenSafeNodes(normalizedAst: unknown): Set<string> {
+    const proven = new Set<string>();
+    const collectFromModule = (item: unknown): void => {
+        if (!item || typeof item !== "object") return;
+        const mod = item as EdictModule;
+        if (!Array.isArray(mod.definitions)) return;
+        for (const id of collectProvenSafeNodes(analyzeProvenSafeChecks(mod))) {
+            proven.add(id);
+        }
+    };
+    if (Array.isArray(normalizedAst)) {
+        for (const item of normalizedAst) collectFromModule(item);
+    } else {
+        collectFromModule(normalizedAst);
+    }
+    return proven;
 }
 
 function runSelfHostedExportNormalized(
     mod: WebAssembly.Module,
     normalizedAst: unknown,
     exportName: "compile_checked" | "main",
+    provenSafeNodes?: ReadonlySet<string>,
 ): CompileResult {
-    const serializedAst = JSON.stringify(attachStaticRegexNfas(normalizedAst));
+    const serializedAst = JSON.stringify(attachCompilerMetadata(normalizedAst, provenSafeNodes));
     const state: RuntimeState = {
         outputParts: [],
         instance: null,
@@ -199,15 +244,25 @@ function runSelfHostedExportNormalized(
  * current environment (e.g., browser or QuickJS sandbox), or if the prebuilt
  * Stage 2 binary predates a newly registered builtin so `compile()` can fall
  * back cleanly to the TypeScript encoder.
+ *
+ * @param ast - Validated Edict module AST or multi-module array
+ * @param options - Optional compilation settings (e.g., `provenSafeNodes`)
+ * @returns Compilation result or `null` if Stage 2 is unavailable
  */
 export function compileWithSelfHosted(
     ast: EdictModule | EdictModule[],
+    options?: SelfHostedCompileOptions,
 ): CompileResult | null {
     const mod = loadCompilerModule();
     if (!mod) return null;
 
     const normalizedAst = normalizeAst(ast);
-    const res = runSelfHostedExportNormalized(mod, normalizedAst, "compile_checked");
+    const res = runSelfHostedExportNormalized(
+        mod,
+        normalizedAst,
+        "compile_checked",
+        options?.provenSafeNodes,
+    );
     if (
         !res.ok &&
         res.errors.some(e => e.error === "undefined_reference" && isBuiltin(e.name))
@@ -222,15 +277,24 @@ export function compileWithSelfHosted(
  * name resolution, type checking, effect checking, contract checking, and WASM
  * codegen) synchronously in-process using `dist/compiler.wasm`.
  *
+ * Automatically runs `analyzeProvenSafeChecks` on validated modules (unless
+ * `options.provenSafeNodes` is supplied) and attaches proven-safe node IDs for
+ * Stage 2 unchecked inlining.
+ *
  * When Stage 2 Passes 0-3 + concrete sampling pass on a single contracted module
  * and fail closed with `contract_verification_unsupported`, runs the 100% sound
  * synchronous Tier 1 SMT verifier (`contractVerifySync` + `verifyTermination`):
  * - 0 errors -> compiles via Stage 2 `compile_checked` and returns `{ ok: true, wasm }`.
  * - Definite violations (`contract_failure` / `precondition_not_met` / `termination_not_proven`) -> returns `{ ok: false, errors }`.
  * - Unknown / timeout / undecidable in Tier 1 (needs full Z3) -> fails closed with `contract_verification_unsupported`.
+ *
+ * @param ast - Edict module AST or multi-module array (full or compact)
+ * @param options - Optional compilation settings (e.g., precomputed `provenSafeNodes`)
+ * @returns Compilation result or `null` if Stage 2 is unavailable
  */
 export function checkAndCompileWithSelfHosted(
     ast: EdictModule | EdictModule[],
+    options?: SelfHostedCompileOptions,
 ): CompileResult | null {
     const mod = loadCompilerModule();
     if (!mod) return null;
@@ -273,7 +337,8 @@ export function checkAndCompileWithSelfHosted(
         normalizedAst = mig.ast;
     }
 
-    const stage2Res = runSelfHostedExportNormalized(mod, normalizedAst, "main");
+    const provenSafeNodes = options?.provenSafeNodes ?? computeProvenSafeNodes(normalizedAst);
+    const stage2Res = runSelfHostedExportNormalized(mod, normalizedAst, "main", provenSafeNodes);
 
     if (stage2Res.ok) {
         if (!Array.isArray(normalizedAst)) {
@@ -299,7 +364,7 @@ export function checkAndCompileWithSelfHosted(
         const allErrors: StructuredError[] = [...contractRes.errors, ...termRes.errors];
 
         if (allErrors.length === 0) {
-            return runSelfHostedExportNormalized(mod, singleMod, "compile_checked");
+            return runSelfHostedExportNormalized(mod, singleMod, "compile_checked", provenSafeNodes);
         }
 
         const definiteErrors = allErrors.filter(
