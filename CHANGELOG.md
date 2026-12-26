@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.36.0](https://github.com/Sowiedu/Edict/compare/v1.35.0...v1.36.0) (2026-12-26)
+
+
+### Features
+
+* **contracts,codegen:** multi-byte Bytes bounds proofs, unchecked Stage 0 inlining, WAT load/store mnemonics, and Stage 2 provenSafeNodes prep ([fde5da6](https://github.com/Sowiedu/Edict/commit/fde5da6864df8d20a2830f7538ef5446ae5bec00))
+* **self-hosted,codegen:** wire Stage 2 __provenSafe bounds erasure and route compile() through Stage 2 ([7fd8d37](https://github.com/Sowiedu/Edict/commit/7fd8d37829f97a36b0a8eac470b8bd5c1f0e4d1e))
+
+
+### Bug Fixes
+
+* **contracts:** preserve recursive callee postconditions and add sound Tier-1 UNSAT slicing ([52d4e5d](https://github.com/Sowiedu/Edict/commit/52d4e5d977dece336c724d0fb76d7ae341643a97))
+
+
+### Performance Improvements
+
+* **contracts:** skip Union-Find slicing on flat purely-linear conjunctions and relax CI coverage timing margin ([219b1dd](https://github.com/Sowiedu/Edict/commit/219b1dd6a5bd15082c1fc2facf462c28a4d086f7))
+* **regex:** compact 4B NFA bytecode, dead pattern pruning & SWAR prefix skip ([b0f3988](https://github.com/Sowiedu/Edict/commit/b0f39882fa3eb7855856dbe630e811e05baaecfa))
+
 ## [1.35.0](https://github.com/Sowiedu/Edict/compare/v1.34.0...v1.35.0) (2026-12-26)
 
 
