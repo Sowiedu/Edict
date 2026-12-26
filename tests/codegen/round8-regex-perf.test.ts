@@ -282,7 +282,8 @@ describe("Zero-alloc inline UTF-8 PikeVM performance & binary budgets", () => {
                 samples.push((performance.now() - t0) / 100);
             }
             samples.sort((a, b) => a - b);
-            return samples[2]!;
+            // Minimum across batches filters out positive-only OS/CI preemption spikes.
+            return samples[0]!;
         };
 
         const tAscii = measureMs(asciiDoc);
@@ -309,24 +310,27 @@ describe("Zero-alloc inline UTF-8 PikeVM performance & binary budgets", () => {
                 resetN();
                 matchAllN(allocRawBytesString(H.nativeEx, patBytes), allocRawBytesString(H.nativeEx, singleEmojiBytes));
             }
-            const ratios: number[] = [];
+            // Compare minimum batch times across interleaved runs so sub-millisecond
+            // OS scheduler preemptions on shared CI runners cannot distort the ratio.
+            let minAscii = Infinity;
+            let minEmoji = Infinity;
             for (let b = 0; b < 7; b++) {
                 const t0 = performance.now();
-                for (let i = 0; i < 50; i++) {
+                for (let i = 0; i < 150; i++) {
                     resetN();
                     matchAllN(allocRawBytesString(H.nativeEx, patBytes), allocRawBytesString(H.nativeEx, asciiBytes));
                 }
                 const aMs = performance.now() - t0;
+                if (aMs < minAscii) minAscii = aMs;
                 const t1 = performance.now();
-                for (let i = 0; i < 50; i++) {
+                for (let i = 0; i < 150; i++) {
                     resetN();
                     matchAllN(allocRawBytesString(H.nativeEx, patBytes), allocRawBytesString(H.nativeEx, singleEmojiBytes));
                 }
                 const eMs = performance.now() - t1;
-                ratios.push(eMs / Math.max(aMs, 0.001));
+                if (eMs < minEmoji) minEmoji = eMs;
             }
-            ratios.sort((a, b) => a - b);
-            return ratios[3]!;
+            return minEmoji / Math.max(minAscii, 0.001);
         };
 
         // PREFIX_NONE (`\d+` scans every codepoint)
