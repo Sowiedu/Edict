@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.53.0](https://github.com/Sowiedu/Edict/compare/v1.52.3...v1.53.0) (2026-12-26)
+
+
+### Features
+
+* **codegen,bootstrap:** add negative-handle zero-copy Bytes ABI (__get_ext_lens_ptr + sidecar bytes_length) in Stage 0 and Stage 2 ([14b888e](https://github.com/Sowiedu/Edict/commit/14b888e64c216f29c0b4391d1e378092a03004c4))
+
+
+### Performance Improvements
+
+* **codegen,bootstrap:** add zero-copy negative-handle Bytes pass-through to TS bridge and pure-Edict bridge-gen (p25-3, 3.35x faster) ([df3b59f](https://github.com/Sowiedu/Edict/commit/df3b59f541383f6b05ec354816dc63d6ce20a4fe))
+
 ## [1.52.3](https://github.com/Sowiedu/Edict/compare/v1.52.2...v1.52.3) (2026-12-26)
 
 
