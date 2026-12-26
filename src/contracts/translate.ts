@@ -59,6 +59,8 @@ export interface TranslationContext {
     callGraph?: Map<string, Set<string>>;
     /** When true, prefer verified modular postconditions over 1-step unfolding for recursive callees */
     preferModularRecursiveCallees?: boolean;
+    /** Monotonic counter incremented whenever translation introduces an over-approximation or fresh unconstrained variable */
+    overApproxCount?: number;
 }
 
 export interface TranslationError {
@@ -94,9 +96,14 @@ export function isBoolSort(expr: any): boolean {
     return expr !== null && expr !== undefined && expr.sort?.name?.() === "Bool";
 }
 
+function markOverApprox(tctx: TranslationContext): void {
+    tctx.overApproxCount = (tctx.overApproxCount ?? 0) + 1;
+}
+
 function freshCondBool(tctx: TranslationContext): any {
     const seq = tctx.condCounter ?? 0;
     tctx.condCounter = seq + 1;
+    markOverApprox(tctx);
     return tctx.ctx.Bool.const(`__cond_${seq}`);
 }
 
@@ -784,11 +791,13 @@ function translateBinop(
             tctx.errors.splice(leftErrStart, leftErrEnd - leftErrStart);
             const seq = tctx.condCounter ?? 0;
             tctx.condCounter = seq + 1;
+            markOverApprox(tctx);
             left = tctx.ctx.Bool.const(`__cond_${seq}`);
         } else if (right === null && left !== null && isBoolSort(left)) {
             tctx.errors.splice(rightErrStart, rightErrEnd - rightErrStart);
             const seq = tctx.condCounter ?? 0;
             tctx.condCounter = seq + 1;
+            markOverApprox(tctx);
             right = tctx.ctx.Bool.const(`__cond_${seq}`);
         }
     }
@@ -1977,6 +1986,8 @@ export function applyLetBinding(
                             tctx.enumVarTypes.set(`${name}.${f.name}`, enumDef);
                         }
                     }
+                } else {
+                    markOverApprox(tctx);
                 }
             }
         } else {
@@ -2052,6 +2063,7 @@ export function applyLetBinding(
                 break;
             case "String": {
                 const lenVar = ctx.Int.const(`__str_len_${freshName}`);
+                markOverApprox(tctx);
                 tctx.variables.set(`__str_len_${name}`, lenVar);
                 tctx.variables.delete(name);
                 tctx.variables.delete(`__arr_len_${name}`);
@@ -2080,6 +2092,7 @@ export function applyLetBinding(
                 tctx.recordVarTypes?.delete(name);
                 tctx.arrayElementTypes?.delete(name);
                 if (computedLen === null) {
+                    markOverApprox(tctx);
                     constraintsTarget.push(lenVar.ge(ctx.Int.val(0)));
                 }
                 tctx.errors.length = prevErrLen;
@@ -2104,6 +2117,7 @@ export function applyLetBinding(
         if (!tctx.arrayElementTypes) tctx.arrayElementTypes = new Map();
         tctx.arrayElementTypes.set(name, resolvedType.element);
         if (computedLen === null) {
+            markOverApprox(tctx);
             constraintsTarget.push(lenVar.ge(ctx.Int.val(0)));
         }
         tctx.errors.length = prevErrLen;
@@ -2262,10 +2276,14 @@ export function applyLetBinding(
                                 constraintsTarget.push(...tctx.paramConstraints.splice(callParamBefore));
                             }
                             constraintsTarget.push(...callRecConstraints);
-                        } else if (tctx.paramConstraints && tctx.paramConstraints !== constraintsTarget) {
-                            tctx.paramConstraints.length = callParamBefore;
+                        } else {
+                            markOverApprox(tctx);
+                            if (tctx.paramConstraints && tctx.paramConstraints !== constraintsTarget) {
+                                tctx.paramConstraints.length = callParamBefore;
+                            }
                         }
                     } else {
+                        markOverApprox(tctx);
                         clearRecordFieldVars(tctx, name);
                         tctx.recordVarTypes.set(name, recDef);
                         tctx.recordVarSmtPrefix.set(name, freshName);
@@ -2286,6 +2304,7 @@ export function applyLetBinding(
     }
 
     if (abstracted && freshVar !== null) {
+        markOverApprox(tctx);
         // Evaluate callee postconditions BEFORE binding `name` so self-shadowing
         // (`let x = f(x)`) reads the prior binding of `x` in the call arguments.
         if (valueExpr.kind === "call") {
@@ -2317,6 +2336,7 @@ export function applyLetBinding(
     }
 
     // Unmodeled composite type (Option, Result, payload Enum, unknown)
+    markOverApprox(tctx);
     tctx.variables.delete(name);
     tctx.variables.delete(`__str_len_${name}`);
     tctx.variables.delete(`__arr_len_${name}`);
@@ -2695,6 +2715,7 @@ function translateModularArrayCalleeLength(
     callerTctx.condCounter = calleeTctx.condCounter;
     if (!addedPost) return null;
 
+    markOverApprox(callerTctx);
     constraintsTarget.push(resLenVar.ge(ctx.Int.val(0)), ...out);
     return resLenVar;
 }
@@ -2763,6 +2784,7 @@ function translateArrayLengthExpr(
             if (!condValid) {
                 const seq = tctx.condCounter ?? 0;
                 tctx.condCounter = seq + 1;
+                markOverApprox(tctx);
                 cond = ctx.Bool.const(`__cond_${seq}`);
             }
             return ctx.If(cond, thenLen, elseLen);
@@ -2813,6 +2835,7 @@ function translateArrayLengthExpr(
                     if (len === null) return null;
                     armLens.push(len);
                 }
+                markOverApprox(tctx);
                 let result = armLens[armLens.length - 1]!;
                 for (let i = armLens.length - 2; i >= 0; i--) {
                     const seq = tctx.condCounter ?? 0;
@@ -2896,6 +2919,7 @@ function translateArrayLengthExpr(
                 if (len === null) return null;
                 armLens.push(len);
             }
+            markOverApprox(tctx);
             let result = armLens[armLens.length - 1]!;
             for (let i = armLens.length - 2; i >= 0; i--) {
                 const seq = tctx.condCounter ?? 0;
@@ -2944,6 +2968,7 @@ function translateArrayLengthExpr(
                 const aLen = translateArrayLengthExpr(tctx, expr.args[0]!, contractId, functionName, constraintsTarget);
                 const seq = tctx.builtinCounter ?? 0;
                 tctx.builtinCounter = seq + 1;
+                markOverApprox(tctx);
                 const filteredLen = ctx.Int.const(`__arr_filter_len_${seq}`);
                 constraintsTarget.push(filteredLen.ge(zero));
                 if (aLen !== null) {
@@ -2991,6 +3016,7 @@ function translateArrayLengthExpr(
                 if (tctx.paramConstraints) tctx.paramConstraints.length = paramBefore;
                 const seq = tctx.builtinCounter ?? 0;
                 tctx.builtinCounter = seq + 1;
+                markOverApprox(tctx);
                 const sliceLen = ctx.Int.const(`__arr_slice_len_${seq}`);
                 constraintsTarget.push(sliceLen.ge(zero), sliceLen.le(aLen));
                 return sliceLen;
@@ -3432,6 +3458,7 @@ function translateModularBytesCalleeLength(
     callerTctx.condCounter = calleeTctx.condCounter;
     if (!addedPost) return null;
 
+    markOverApprox(callerTctx);
     constraintsTarget.push(resLenVar.ge(ctx.Int.val(0)), ...out);
     return resLenVar;
 }
@@ -3503,6 +3530,7 @@ export function translateBytesLengthExpr(
             if (!condValid) {
                 const seq = tctx.condCounter ?? 0;
                 tctx.condCounter = seq + 1;
+                markOverApprox(tctx);
                 cond = ctx.Bool.const(`__cond_${seq}`);
             }
             return ctx.If(cond, thenLen, elseLen);
@@ -3553,6 +3581,7 @@ export function translateBytesLengthExpr(
                     if (len === null) return null;
                     armLens.push(len);
                 }
+                markOverApprox(tctx);
                 let result = armLens[armLens.length - 1]!;
                 for (let i = armLens.length - 2; i >= 0; i--) {
                     const seq = tctx.condCounter ?? 0;
@@ -3636,6 +3665,7 @@ export function translateBytesLengthExpr(
                 if (len === null) return null;
                 armLens.push(len);
             }
+            markOverApprox(tctx);
             let result = armLens[armLens.length - 1]!;
             for (let i = armLens.length - 2; i >= 0; i--) {
                 const seq = tctx.condCounter ?? 0;
@@ -3698,6 +3728,7 @@ export function translateBytesLengthExpr(
                 if (tctx.paramConstraints) tctx.paramConstraints.length = paramBefore;
                 const seq = tctx.builtinCounter ?? 0;
                 tctx.builtinCounter = seq + 1;
+                markOverApprox(tctx);
                 const sliceLen = ctx.Int.const(`__bytes_slice_len_${seq}`);
                 constraintsTarget.push(sliceLen.ge(zero), sliceLen.le(bLen));
                 return sliceLen;
@@ -3708,6 +3739,7 @@ export function translateBytesLengthExpr(
                 if (arrLen !== null) return arrLen;
                 const seq = tctx.builtinCounter ?? 0;
                 tctx.builtinCounter = seq + 1;
+                markOverApprox(tctx);
                 const v = ctx.Int.const(`__bytes_from_arr_len_${seq}`);
                 constraintsTarget.push(v.ge(zero));
                 return v;
@@ -3720,6 +3752,7 @@ export function translateBytesLengthExpr(
                 }
                 const seq = tctx.builtinCounter ?? 0;
                 tctx.builtinCounter = seq + 1;
+                markOverApprox(tctx);
                 const v = ctx.Int.const(`__str_to_bytes_len_${seq}`);
                 constraintsTarget.push(v.ge(zero));
                 return v;
@@ -3728,6 +3761,7 @@ export function translateBytesLengthExpr(
             if (calleeName === "hmac_bytes_raw" && expr.args.length === 3) {
                 const seq = tctx.builtinCounter ?? 0;
                 tctx.builtinCounter = seq + 1;
+                markOverApprox(tctx);
                 const v = ctx.Int.const(`__hmac_bytes_len_${seq}`);
                 constraintsTarget.push(v.ge(zero));
                 return v;
@@ -4498,7 +4532,11 @@ function emitModularRecordCalleeConstraints(
 
     callerTctx.letCounter = calleeTctx.letCounter;
     callerTctx.condCounter = calleeTctx.condCounter;
-    return addedPost || (allowInductiveSelf && out.length > 0) ? out : [];
+    if (addedPost || (allowInductiveSelf && out.length > 0)) {
+        markOverApprox(callerTctx);
+        return out;
+    }
+    return [];
 }
 
 function emitRecordCallConstraints(
@@ -4978,6 +5016,7 @@ function emitRecordValueConstraints(
             if (thenConstraints.length > 0 && elseConstraints.length > 0) {
                 const seq = tctx.condCounter ?? 0;
                 tctx.condCounter = seq + 1;
+                markOverApprox(tctx);
                 const freshCond = ctx.Bool.const(`__cond_${seq}`);
                 return [
                     ctx.Implies(freshCond, conjunctConstraints(ctx, thenConstraints)),
@@ -5153,6 +5192,7 @@ function emitRecordValueConstraints(
             }
 
             if (armConstraintLists.length === 0) return [];
+            markOverApprox(tctx);
             if (armConstraintLists.length === 1) return armConstraintLists[0]!;
             return [ctx.Or(...armConstraintLists.map(cs => conjunctConstraints(ctx, cs)))];
         }
@@ -5329,6 +5369,7 @@ function translateIf(
         tctx.errors.splice(condErrStart, condErrEnd - condErrStart);
         const seq = tctx.condCounter ?? 0;
         tctx.condCounter = seq + 1;
+        markOverApprox(tctx);
         cond = tctx.ctx.Bool.const(`__cond_${seq}`);
     }
 
@@ -5514,6 +5555,7 @@ function translateMatch(
 
         // Clear target translation errors — over-approximation succeeded
         tctx.errors.splice(targetErrStart, targetErrEnd - targetErrStart);
+        markOverApprox(tctx);
         let result = armVals[armVals.length - 1]!;
         for (let i = armVals.length - 2; i >= 0; i--) {
             const seq = tctx.condCounter ?? 0;
@@ -5804,6 +5846,7 @@ function translateCall(
         const { ctx } = tctx;
         const seq = tctx.builtinCounter ?? 0;
         tctx.builtinCounter = seq + 1;
+        markOverApprox(tctx);
         const v = ctx.Int.const(`__bytes_byte_at_${seq}`);
         const zero = ctx.Int.val(0);
         const negOne = ctx.Int.val(-1);
@@ -5848,6 +5891,7 @@ function translateCall(
         const { ctx } = tctx;
         const seq = tctx.builtinCounter ?? 0;
         tctx.builtinCounter = seq + 1;
+        markOverApprox(tctx);
         const v = ctx.Int.const(`__${calleeName}_${seq}`);
         const zero = ctx.Int.val(0);
         const negOne = ctx.Int.val(-1);
@@ -5884,6 +5928,7 @@ function translateCall(
         const key = `__json_len_${argVal.toString()}`;
         let lenVar = tctx.variables.get(key);
         if (!lenVar) {
+            markOverApprox(tctx);
             lenVar = tctx.ctx.Int.const(key);
             tctx.variables.set(key, lenVar);
             if (!tctx.paramConstraints) tctx.paramConstraints = [];
@@ -5976,6 +6021,7 @@ function translateCall(
         const xReal = toRealExpr(tctx, argVal);
         const seq = tctx.builtinCounter ?? 0;
         tctx.builtinCounter = seq + 1;
+        markOverApprox(tctx);
         const vInt = ctx.Int.const(`__${calleeName}_${seq}`);
         const vReal = toRealExpr(tctx, vInt);
         const half = ctx.Real.val(0.5);
@@ -6077,7 +6123,10 @@ function translateCall(
     // Look up callee in module definitions (O(1) via cached fnMap)
     const calleeDef = getModuleFnMap(tctx.module, tctx).get(calleeName);
     if (!calleeDef) {
-        tctx.errors.push({ contractId, functionName, unsupportedNodeKind: `call:unknown_fn:${calleeName}` });
+        const unsupportedNodeKind = BUILTIN_FUNCTIONS.has(calleeName)
+            ? `call:builtin:${calleeName}`
+            : `call:unknown_fn:${calleeName}`;
+        tctx.errors.push({ contractId, functionName, unsupportedNodeKind });
         return null;
     }
 
@@ -6144,6 +6193,7 @@ function translateCall(
         if (postConstraints.length === 0 && tctx.inContractPredicate !== false) return null;
 
         tctx.errors.length = errLenBefore;
+        markOverApprox(tctx);
         if (!tctx.paramConstraints) tctx.paramConstraints = [];
         tctx.paramConstraints.push(...typeBounds, ...postConstraints);
         return freshVar;
@@ -6227,6 +6277,7 @@ function translateCall(
     const nextBytesParams = new Set<string>();
     const nextUnsupportedParams = new Set<string>();
     const freshRecordParamsToAssume: { paramName: string; recDef: RecordDef }[] = [];
+    let argOverApproximated = false;
 
     // Translate and bind callee params (supporting String/Array/Bytes length, Enum, Record, and partial params)
     for (let i = 0; i < calleeDef.params.length; i++) {
@@ -6238,6 +6289,7 @@ function translateCall(
             nextStringParams.add(param.name);
             const lenExpr = resolveKnownLengthExpr(tctx, arg, "string");
             if (lenExpr !== null) nextVars.set(`__str_len_${param.name}`, lenExpr);
+            else argOverApproximated = true;
             continue;
         }
 
@@ -6245,6 +6297,7 @@ function translateCall(
             nextBytesParams.add(param.name);
             const lenExpr = translateBytesLengthExpr(tctx, arg, contractId, functionName);
             if (lenExpr !== null) nextVars.set(`__bytes_len_${param.name}`, lenExpr);
+            else argOverApproximated = true;
             continue;
         }
 
@@ -6253,6 +6306,7 @@ function translateCall(
             nextArrayElemTypes.set(param.name, resolvedType.element);
             const lenExpr = resolveKnownLengthExpr(tctx, arg, "array");
             if (lenExpr !== null) nextVars.set(`__arr_len_${param.name}`, lenExpr);
+            else argOverApproximated = true;
             continue;
         }
 
@@ -6351,6 +6405,7 @@ function translateCall(
                         } else {
                             const seq = tctx.letCounter ?? 0;
                             tctx.letCounter = seq + 1;
+                            markOverApprox(tctx);
                             nextRecordPrefixes.set(param.name, `__arg_${param.name}_${seq}`);
                             freshRecordParamsToAssume.push({ paramName: param.name, recDef });
                         }
@@ -6390,6 +6445,9 @@ function translateCall(
     tctx.visitedFunctions = new Set(visited);
     tctx.visitedFunctions.add(calleeName);
 
+    // Track whether inlining the callee body introduces any over-approximation
+    const overApproxBefore = tctx.overApproxCount ?? 0;
+
     // Translate callee body (supports multi-expression bodies with let bindings)
     const result = translateExprList(tctx, calleeDef.body, contractId, functionName);
 
@@ -6410,10 +6468,16 @@ function translateCall(
     if (result === null) {
         const modular = tryModularFallback(callErrStart);
         if (modular !== null) return modular;
-    } else if (!tctx.inContractPredicate && calleeHasPosts) {
+    } else if (
+        !tctx.inContractPredicate &&
+        calleeHasPosts &&
+        ((tctx.overApproxCount ?? 0) > overApproxBefore || nextUnsupportedParams.size > 0 || argOverApproximated)
+    ) {
         // Soundly strengthen the inlined result with the callee's verified postconditions
-        // (essential when the callee body contained unmodeled sub-expressions that were
-        // over-approximated during inlining).
+        // ONLY when inlining introduced an over-approximation (fresh unconstrained var)
+        // or received an unsupported/partially-approximated parameter. When inlining is
+        // 100% exact, asserting redundant callee postconditions into paramConstraints
+        // cross-couples variables across helpers and defeats Tier-1 additive separability.
         const resolvedRet = resolveParamType(calleeDef.returnType, tctx.module);
         const retEnumDef =
             resolvedRet?.kind === "named" ? findEnumDef(tctx.module, resolvedRet.name) : undefined;

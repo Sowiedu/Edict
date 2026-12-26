@@ -22,6 +22,7 @@ import {
     preconditionNotMet,
     analysisDiagnostic,
     type AnalysisDiagnostic,
+    type AnalysisDiagnosticKind,
 } from "../errors/structured-errors.js";
 import { getZ3 } from "./z3-context.js";
 import { createSoundBuiltinSolver } from "./solver/sound-solver.js";
@@ -879,6 +880,42 @@ function pushSkippedUnsupportedOnce(
     ));
 }
 
+// Diagnostic kind for call-site preconditions skipped because a call-site argument
+// contained an unmodeled expression/builtin (rather than an unsupported parameter type).
+const UNMODELED_CALLSITE_ARG_DIAGNOSTIC =
+    "contract_skipped_unmodeled_callsite_arg" as unknown as AnalysisDiagnosticKind;
+
+function pushSkippedUnmodeledCallsiteArgOnce(
+    diagnostics: AnalysisDiagnostic[],
+    fn: FunctionDef,
+    nodeId: string,
+    paramReasons: Map<string, string[]>,
+): void {
+    const parts: string[] = [];
+    for (const [paramName, reasons] of paramReasons) {
+        parts.push(`${paramName}: ${[...new Set(reasons)].join(", ")}`);
+    }
+    const detail = parts.join("; ");
+    if (
+        diagnostics.some(
+            d =>
+                d.diagnostic === UNMODELED_CALLSITE_ARG_DIAGNOSTIC &&
+                d.functionName === fn.name &&
+                d.nodeId === nodeId &&
+                d.detail === detail,
+        )
+    ) {
+        return;
+    }
+    diagnostics.push(analysisDiagnostic(
+        UNMODELED_CALLSITE_ARG_DIAGNOSTIC,
+        fn.name,
+        nodeId,
+        "contracts",
+        detail,
+    ));
+}
+
 function extractCounterexample(
     model: SmtModel,
     params: Param[],
@@ -1546,6 +1583,7 @@ function prepareCallSiteChecks(
         const calleeBytesParams = new Set<string>();
         const calleeUnsupportedParams = new Set<string>();
         const argUnsupportedSources = new Map<string, string[]>();
+        const argUnmodeledReasons = new Map<string, string[]>();
         const freshCalleeRecordParamsToAssume: { paramName: string; recDef: RecordDef }[] = [];
 
         for (let i = 0; i < callee.params.length; i++) {
@@ -1708,13 +1746,25 @@ function prepareCallSiteChecks(
                     }
                 }
                 calleeUnsupportedParams.add(calleeParam.name);
-                const refs = [
-                    ...argErrors
-                        .map(e => e.unsupportedParam)
-                        .filter((p): p is string => p !== undefined),
-                    ...findReferencedUnsupportedParams(arg, tctx),
-                ];
-                if (refs.length > 0) argUnsupportedSources.set(calleeParam.name, [...new Set(refs)]);
+                const errorUnsupportedParams = argErrors
+                    .map(e => e.unsupportedParam)
+                    .filter((p): p is string => p !== undefined);
+                const allUnsupportedRefs = findReferencedUnsupportedParams(arg, tctx);
+                const strictUnsupportedRefs = allUnsupportedRefs.filter(p => tctx.unsupportedParams?.has(p));
+                const unmodeledNodeKinds = [...new Set(
+                    argErrors
+                        .filter(e => e.unsupportedParam === undefined && e.unsupportedNodeKind.length > 0)
+                        .map(e => e.unsupportedNodeKind),
+                )];
+
+                const trueUnsupportedRefs = [...new Set([...errorUnsupportedParams, ...strictUnsupportedRefs])];
+                if (trueUnsupportedRefs.length > 0) {
+                    argUnsupportedSources.set(calleeParam.name, trueUnsupportedRefs);
+                } else if (unmodeledNodeKinds.length > 0) {
+                    argUnmodeledReasons.set(calleeParam.name, unmodeledNodeKinds);
+                } else if (allUnsupportedRefs.length > 0) {
+                    argUnsupportedSources.set(calleeParam.name, [...new Set(allUnsupportedRefs)]);
+                }
             }
         }
 
@@ -1794,28 +1844,45 @@ function prepareCallSiteChecks(
 
             if (z3Pre === null) {
                 // Emit contract_skipped_unsupported_params only when this precondition
-                // actually couldn't translate due to an unsupported param.
+                // actually couldn't translate due to a genuine unsupported parameter.
+                // When failure came from an unmodeled call-argument expression (e.g. an
+                // unmodeled builtin passed to a scalar param), emit an accurate
+                // contract_skipped_unmodeled_callsite_arg diagnostic instead.
                 const blamedParams = new Set<string>();
-                for (const pe of preErrors) {
-                    if (pe.unsupportedParam) {
-                        const mapped = argUnsupportedSources.get(pe.unsupportedParam);
-                        if (mapped) {
-                            for (const m of mapped) blamedParams.add(m);
-                        } else {
-                            blamedParams.add(pe.unsupportedParam);
-                        }
-                    }
-                }
-                for (const p of preRefsUnsupported) {
+                const unmodeledFailures = new Map<string, string[]>();
+                const recordFailureParam = (p: string): void => {
                     const mapped = argUnsupportedSources.get(p);
                     if (mapped) {
                         for (const m of mapped) blamedParams.add(m);
-                    } else {
-                        blamedParams.add(p);
+                        return;
+                    }
+                    const reasons = argUnmodeledReasons.get(p);
+                    if (reasons) {
+                        const existing = unmodeledFailures.get(p) ?? [];
+                        unmodeledFailures.set(p, [...new Set([...existing, ...reasons])]);
+                        return;
+                    }
+                    blamedParams.add(p);
+                };
+
+                for (const pe of preErrors) {
+                    if (pe.unsupportedParam) {
+                        recordFailureParam(pe.unsupportedParam);
                     }
                 }
+                for (const p of preRefsUnsupported) {
+                    recordFailureParam(p);
+                }
+
                 if (blamedParams.size > 0) {
                     pushSkippedUnsupportedOnce(diagnostics, callerFn, [...blamedParams], tctx);
+                } else if (unmodeledFailures.size > 0) {
+                    pushSkippedUnmodeledCallsiteArgOnce(
+                        diagnostics,
+                        callerFn,
+                        site.callSiteId,
+                        unmodeledFailures,
+                    );
                 }
                 continue;
             }
