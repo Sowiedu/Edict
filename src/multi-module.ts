@@ -266,6 +266,7 @@ export async function compileMultiModule(
 
     const compileResult = compile(checkResult.mergedModule, {
         typeInfo: checkResult.typeInfo,
+        ...(checkResult.provenSafeNodes?.size ? { provenSafeNodes: checkResult.provenSafeNodes } : {}),
         ...options,
     });
 

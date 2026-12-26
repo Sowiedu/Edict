@@ -28,6 +28,8 @@ import type {
     TypeDef,
 } from "../ast/nodes.js";
 import type { TypeExpr } from "../ast/types.js";
+import { walkExpression } from "../ast/walk.js";
+import { BUILTIN_FUNCTIONS } from "../builtins/builtin-meta.js";
 import type { SolverContext } from "./solver-context.js";
 import { createSoundBuiltinSolver } from "./solver/sound-solver.js";
 
@@ -109,6 +111,9 @@ interface VarBinding {
 interface AnalysisState {
     readonly ctx: SolverContext;
     readonly typeAliases: ReadonlyMap<string, TypeExpr>;
+    readonly fnDefs: ReadonlyMap<string, FunctionDef>;
+    readonly currentFnName: string;
+    readonly constEnv: Map<string, VarBinding>;
     readonly env: Map<string, VarBinding>;
     readonly pathFacts: any[];
     /** Universal non-negativity invariants (`__len_x >= 0`) valid across all paths. */
@@ -148,6 +153,7 @@ export function analyzeProvenSafeChecks(module: EdictModule): ProvenSafeReport {
     const typeAliases = new Map<string, TypeExpr>();
     const constDefs: ConstDef[] = [];
     const fnDefs: FunctionDef[] = [];
+    const fnDefMap = new Map<string, FunctionDef>();
 
     for (const def of module.definitions) {
         if (def.kind === "type") {
@@ -156,13 +162,14 @@ export function analyzeProvenSafeChecks(module: EdictModule): ProvenSafeReport {
             constDefs.push(def);
         } else if (def.kind === "fn") {
             fnDefs.push(def);
+            fnDefMap.set(def.name, def);
         }
     }
 
     const ctx = createSoundBuiltinSolver();
 
     for (const fn of fnDefs) {
-        analyzeFunction(fn, constDefs, typeAliases, ctx, report);
+        analyzeFunction(fn, constDefs, typeAliases, fnDefMap, ctx, report);
     }
 
     return report;
@@ -176,12 +183,16 @@ function analyzeFunction(
     fn: FunctionDef,
     constDefs: readonly ConstDef[],
     typeAliases: ReadonlyMap<string, TypeExpr>,
+    fnDefs: ReadonlyMap<string, FunctionDef>,
     ctx: SolverContext,
     report: ProvenSafeReport,
 ): void {
     const state: AnalysisState = {
         ctx,
         typeAliases,
+        fnDefs,
+        currentFnName: fn.name,
+        constEnv: new Map(),
         env: new Map(),
         pathFacts: [],
         lenInvariants: [],
@@ -191,6 +202,10 @@ function analyzeFunction(
     // 1. Seed module-level constants (parameters may shadow them below)
     for (const c of constDefs) {
         bindValue(c.name, c.type, c.value, state);
+        const bound = state.env.get(c.name);
+        if (bound) {
+            state.constEnv.set(c.name, bound);
+        }
     }
 
     // 2. Bind function parameters with fresh SSA identifiers
@@ -356,6 +371,378 @@ function ensureBytesLenVar(binding: VarBinding, state: AnalysisState): any {
 }
 
 /**
+ * Check whether `startFn` can transitively call `targetFn` within `fnDefs`.
+ * Prevents direct or mutual circular postcondition assumptions.
+ */
+function calleeCanReach(
+    fnDefs: ReadonlyMap<string, FunctionDef>,
+    startFn: string,
+    targetFn: string,
+): boolean {
+    if (startFn === targetFn) return true;
+
+    const visited = new Set<string>([startFn]);
+    const queue: string[] = [startFn];
+
+    while (queue.length > 0) {
+        const curName = queue.shift()!;
+        const fnDef = fnDefs.get(curName);
+        if (!fnDef) continue;
+
+        let reached = false;
+        for (const expr of fnDef.body) {
+            walkExpression(expr, {
+                enter(node) {
+                    if (node.kind === "call" && node.fn.kind === "ident") {
+                        const next = node.fn.name;
+                        if (next === targetFn) {
+                            reached = true;
+                            return false;
+                        }
+                        if (!visited.has(next) && fnDefs.has(next)) {
+                            visited.add(next);
+                            queue.push(next);
+                        }
+                    }
+                },
+            });
+            if (reached) return true;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * Shadow pattern-bound names inside a temporary sort-inference environment.
+ */
+function shadowPatternNamesInEnv(
+    patterns: readonly Pattern[],
+    env: Map<string, VarBinding>,
+): void {
+    for (const pat of patterns) {
+        if (pat.kind === "binding") {
+            env.set(pat.name, { ssaName: pat.name, sort: "Unknown" });
+        } else if (pat.kind === "constructor") {
+            shadowPatternNamesInEnv(pat.fields, env);
+        }
+    }
+}
+
+/**
+ * Infer the `TrackedSort` of a sequence of expressions without mutating `state`.
+ */
+function inferExprListSort(
+    exprs: readonly Expression[],
+    state: AnalysisState,
+): TrackedSort {
+    if (exprs.length === 0) return "Unknown";
+    let curState = state;
+    let envCloned = false;
+    for (let i = 0; i < exprs.length - 1; i++) {
+        const e = exprs[i]!;
+        if (e.kind === "let") {
+            const sort = e.type
+                ? typeExprToSort(e.type, curState.typeAliases)
+                : inferExprSort(e.value, curState);
+            if (!envCloned) {
+                curState = { ...curState, env: new Map(curState.env) };
+                envCloned = true;
+            }
+            curState.env.set(e.name, { ssaName: e.name, sort });
+        }
+    }
+    return inferExprSort(exprs[exprs.length - 1]!, curState);
+}
+
+/**
+ * Infer the `TrackedSort` of an expression from its syntactic structure,
+ * lexical environment, module function return types, and builtin signatures.
+ * Used for unannotated `let` bindings so downstream branch guards and callee
+ * postconditions are preserved even when the value cannot be inlined to SMT.
+ */
+function inferExprSort(expr: Expression, state: AnalysisState): TrackedSort {
+    switch (expr.kind) {
+        case "literal": {
+            if (typeof expr.value === "boolean") return "Bool";
+            if (typeof expr.value === "number") {
+                if (!Number.isFinite(expr.value)) return "Unknown";
+                if (expr.type) {
+                    const s = typeExprToSort(expr.type, state.typeAliases);
+                    if (s !== "Unknown") return s;
+                }
+                return Number.isInteger(expr.value) ? "Int" : "Real";
+            }
+            if (typeof expr.value === "string" && expr.type) {
+                return typeExprToSort(expr.type, state.typeAliases);
+            }
+            return "Unknown";
+        }
+
+        case "ident":
+            return state.env.get(expr.name)?.sort ?? "Unknown";
+
+        case "array":
+            return "Array";
+
+        case "unop": {
+            if (expr.op === "not") return "Bool";
+            if (expr.op === "-") {
+                const inner = inferExprSort(expr.operand, state);
+                return inner === "Int" || inner === "Real" ? inner : "Unknown";
+            }
+            return "Unknown";
+        }
+
+        case "binop": {
+            switch (expr.op) {
+                case "==":
+                case "!=":
+                case "<":
+                case ">":
+                case "<=":
+                case ">=":
+                case "and":
+                case "or":
+                case "implies":
+                    return "Bool";
+                case "+":
+                case "-":
+                case "*":
+                case "/":
+                case "%": {
+                    const left = inferExprSort(expr.left, state);
+                    const right = inferExprSort(expr.right, state);
+                    if (left === "Real" || right === "Real") return "Real";
+                    if (left === "Int" || right === "Int") return "Int";
+                    return expr.op === "%" ? "Int" : "Unknown";
+                }
+                default:
+                    return "Unknown";
+            }
+        }
+
+        case "call": {
+            if (expr.fn.kind !== "ident") return "Unknown";
+            const calleeName = expr.fn.name;
+            if (state.env.has(calleeName)) return "Unknown";
+            const userFn = state.fnDefs.get(calleeName);
+            if (userFn) {
+                return userFn.returnType
+                    ? typeExprToSort(userFn.returnType, state.typeAliases)
+                    : "Unknown";
+            }
+            const builtin = BUILTIN_FUNCTIONS.get(calleeName);
+            if (builtin) {
+                return typeExprToSort(builtin.type.returnType, state.typeAliases);
+            }
+            return "Unknown";
+        }
+
+        case "block":
+            return inferExprListSort(expr.body, state);
+
+        case "if": {
+            const thenSort = inferExprListSort(expr.then, state);
+            if (!expr.else || expr.else.length === 0) return thenSort;
+            const elseSort = inferExprListSort(expr.else, state);
+            if (thenSort === "Unknown") return elseSort;
+            if (elseSort === "Unknown" || elseSort === thenSort) return thenSort;
+            return "Unknown";
+        }
+
+        case "match": {
+            const targetSort = inferExprSort(expr.target, state);
+            let agreed: TrackedSort = "Unknown";
+            for (const arm of expr.arms) {
+                const armEnv = new Map(state.env);
+                if (arm.pattern.kind === "binding") {
+                    armEnv.set(arm.pattern.name, { ssaName: arm.pattern.name, sort: targetSort });
+                } else if (arm.pattern.kind === "constructor") {
+                    shadowPatternNamesInEnv(arm.pattern.fields, armEnv);
+                }
+                const armSort = inferExprListSort(arm.body, { ...state, env: armEnv });
+                if (armSort === "Unknown") continue;
+                if (agreed === "Unknown") {
+                    agreed = armSort;
+                } else if (agreed !== armSort) {
+                    return "Unknown";
+                }
+            }
+            return agreed;
+        }
+
+        default:
+            return "Unknown";
+    }
+}
+
+/**
+ * Assert verified postconditions (and return-type refinements) of a non-circular
+ * user callee onto `state.pathFacts`, guarded by `calleePres => calleePost`
+ * whenever the callee has preconditions or refined parameter types.
+ *
+ * Soundness guarantees:
+ *   - Skips direct and mutual recursion involving `state.currentFnName`.
+ *   - Skips if `calleeName` is shadowed in `priorState.env`.
+ *   - Skips completely if ANY callee precondition or parameter refinement fails
+ *     to translate cleanly to a Bool SMT expression.
+ */
+function assertCalleePostconditions(
+    callExpr: Expression & { kind: "call" },
+    resultBinding: VarBinding,
+    priorState: AnalysisState,
+    state: AnalysisState,
+): void {
+    if (callExpr.fn.kind !== "ident") return;
+    const calleeName = callExpr.fn.name;
+    if (priorState.env.has(calleeName)) return;
+
+    const callee = state.fnDefs.get(calleeName);
+    if (!callee || callee.params.length !== callExpr.args.length) return;
+
+    // Prevent direct or mutual circular postcondition self-assumption
+    if (
+        callee.name === state.currentFnName
+        || calleeCanReach(state.fnDefs, callee.name, state.currentFnName)
+    ) {
+        return;
+    }
+
+    const postContracts = callee.contracts.filter(c => c.kind === "post" && c.condition);
+    const returnRefinements: Array<{ variable: string; predicate: Expression }> = [];
+    if (callee.returnType) {
+        collectRefinements(callee.returnType, state.typeAliases, (variable, predicate) => {
+            returnRefinements.push({ variable, predicate });
+        });
+    }
+    if (postContracts.length === 0 && returnRefinements.length === 0) return;
+
+    // Seed callee environment with module constants, then bind parameters and `result`
+    const calleeEnv = new Map<string, VarBinding>(state.constEnv);
+
+    for (let i = 0; i < callee.params.length; i++) {
+        const param = callee.params[i]!;
+        const arg = callExpr.args[i]!;
+        const paramSort = param.type
+            ? typeExprToSort(param.type, state.typeAliases)
+            : "Unknown";
+        const ssaName = `${param.name}#arg${state.nextId.value++}`;
+
+        if (paramSort === "Bytes") {
+            const argBytesLen = translateBytesLength(arg, priorState);
+            if (argBytesLen !== null) {
+                calleeEnv.set(param.name, { ssaName, sort: "Bytes", lenVar: argBytesLen.expr });
+            } else {
+                calleeEnv.delete(param.name);
+            }
+        } else if (paramSort === "Array") {
+            const argArrLen = translateArrayLength(arg, priorState);
+            if (argArrLen !== null) {
+                calleeEnv.set(param.name, { ssaName, sort: "Array", lenVar: argArrLen.expr });
+            } else {
+                calleeEnv.delete(param.name);
+            }
+        } else if (paramSort === "Int" || paramSort === "Bool" || paramSort === "Real") {
+            const argSmt = translateToSmt(arg, priorState);
+            if (argSmt !== null && argSmt.sort === paramSort) {
+                calleeEnv.set(param.name, { ssaName, sort: paramSort, smtVar: argSmt.expr });
+            } else {
+                calleeEnv.delete(param.name);
+            }
+        } else if (param.type === undefined) {
+            const argArrLen = translateArrayLength(arg, priorState);
+            const argBytesLen = argArrLen === null ? translateBytesLength(arg, priorState) : null;
+            const argSmt = translateToSmt(arg, priorState);
+            if (argArrLen !== null) {
+                calleeEnv.set(param.name, { ssaName, sort: "Array", lenVar: argArrLen.expr });
+            } else if (argBytesLen !== null) {
+                calleeEnv.set(param.name, { ssaName, sort: "Bytes", lenVar: argBytesLen.expr });
+            } else if (argSmt !== null) {
+                calleeEnv.set(param.name, { ssaName, sort: argSmt.sort, smtVar: argSmt.expr });
+            } else {
+                calleeEnv.delete(param.name);
+            }
+        } else {
+            calleeEnv.delete(param.name);
+        }
+    }
+
+    if (resultBinding.sort !== "Unknown") {
+        calleeEnv.set("result", resultBinding);
+    } else {
+        calleeEnv.delete("result");
+    }
+
+    // Disallow mutating caller pathFacts while translating callee contracts
+    const calleeState: AnalysisState = {
+        ...state,
+        env: calleeEnv,
+        pathFacts: [...state.pathFacts],
+        allowAuxFacts: false,
+    };
+
+    // Translate ALL callee preconditions; if any cannot be translated cleanly,
+    // bail out soundly rather than asserting an unguarded postcondition.
+    const preExprs: any[] = [];
+    for (const contract of callee.contracts) {
+        if (contract.kind !== "pre") continue;
+        if (!contract.condition) return;
+        const preSmt = translateToSmt(contract.condition, calleeState);
+        if (!preSmt || preSmt.sort !== "Bool") return;
+        preExprs.push(preSmt.expr);
+    }
+
+    for (const param of callee.params) {
+        if (!param.type) continue;
+        let paramRefOk = true;
+        const paramBinding = calleeEnv.get(param.name);
+        collectRefinements(param.type, state.typeAliases, (variable, predicate) => {
+            if (!paramRefOk) return;
+            const refEnv = new Map(calleeEnv);
+            if (paramBinding) {
+                refEnv.set(variable, paramBinding);
+            } else {
+                refEnv.delete(variable);
+            }
+            const refState: AnalysisState = { ...calleeState, env: refEnv };
+            const refSmt = translateToSmt(predicate, refState);
+            if (!refSmt || refSmt.sort !== "Bool") {
+                paramRefOk = false;
+                return;
+            }
+            preExprs.push(refSmt.expr);
+        });
+        if (!paramRefOk) return;
+    }
+
+    const preConj = preExprs.length === 0
+        ? null
+        : preExprs.length === 1
+            ? preExprs[0]
+            : state.ctx.And(...preExprs);
+
+    for (const contract of postContracts) {
+        const postFacts = extractTrueFacts(contract.condition!, calleeState);
+        for (const fact of postFacts) {
+            state.pathFacts.push(preConj !== null ? state.ctx.Implies(preConj, fact) : fact);
+        }
+    }
+
+    if (resultBinding.sort !== "Unknown") {
+        for (const ref of returnRefinements) {
+            const refEnv = new Map(calleeEnv);
+            refEnv.set(ref.variable, resultBinding);
+            const refState: AnalysisState = { ...calleeState, env: refEnv };
+            const refFacts = extractTrueFacts(ref.predicate, refState);
+            for (const fact of refFacts) {
+                state.pathFacts.push(preConj !== null ? state.ctx.Implies(preConj, fact) : fact);
+            }
+        }
+    }
+}
+
+/**
  * Bind a new SSA variable for `name` from a value expression (used for `let`
  * and module `const`). Evaluates `value` in the current `state` BEFORE updating
  * `state.env` so self-shadowing (`let x = x + 1`) references the prior binding.
@@ -366,9 +753,12 @@ function bindValue(
     value: Expression,
     state: AnalysisState,
 ): void {
-    const smtVal = translateToSmt(value, state);
-    const arrLen = translateArrayLength(value, state);
-    const bytesLen = arrLen === null ? translateBytesLength(value, state) : null;
+    const priorEnv = new Map(state.env);
+    const priorState: AnalysisState = { ...state, env: priorEnv };
+
+    const smtVal = translateToSmt(value, priorState);
+    const arrLen = translateArrayLength(value, priorState);
+    const bytesLen = arrLen === null ? translateBytesLength(value, priorState) : null;
 
     const declaredSort = declaredType
         ? typeExprToSort(declaredType, state.typeAliases)
@@ -383,14 +773,8 @@ function bindValue(
         sort = "Bytes";
     } else if (smtVal !== null) {
         sort = smtVal.sort;
-    } else if (
-        value.kind === "call"
-        && value.fn.kind === "ident"
-        && BYTES_AT_WIDTHS.has(value.fn.name)
-    ) {
-        sort = "Int";
     } else {
-        sort = "Unknown";
+        sort = inferExprSort(value, priorState);
     }
 
     const binding = allocateBinding(name, sort, state);
@@ -398,6 +782,14 @@ function bindValue(
 
     if (smtVal !== null && binding.smtVar !== undefined && smtVal.sort === binding.sort) {
         state.pathFacts.push(binding.smtVar.eq(smtVal.expr));
+    } else if (smtVal === null && binding.sort === "Bool" && binding.smtVar !== undefined) {
+        const condState: AnalysisState = { ...priorState, allowAuxFacts: false };
+        for (const fact of extractTrueFacts(value, condState)) {
+            state.pathFacts.push(state.ctx.Implies(binding.smtVar, fact));
+        }
+        for (const fact of extractFalseFacts(value, condState)) {
+            state.pathFacts.push(state.ctx.Implies(state.ctx.Not(binding.smtVar), fact));
+        }
     }
 
     if (arrLen !== null && binding.sort !== "Bytes") {
@@ -408,6 +800,10 @@ function bindValue(
     if (bytesLen !== null && binding.sort !== "Array") {
         const lenVar = ensureBytesLenVar(binding, state);
         state.pathFacts.push(lenVar.eq(bytesLen.expr));
+    }
+
+    if (value.kind === "call" && value.fn.kind === "ident") {
+        assertCalleePostconditions(value, binding, priorState, state);
     }
 
     if (declaredType) {
@@ -557,7 +953,7 @@ function walkExpr(
                             ? "Bytes"
                             : targetSmt !== null
                                 ? targetSmt.sort
-                                : "Unknown";
+                                : inferExprSort(expr.target, state);
                     const binding = allocateBinding(arm.pattern.name, sort, armState);
                     armState.env.set(arm.pattern.name, binding);
                     if (targetSmt && binding.smtVar !== undefined && targetSmt.sort === binding.sort) {
@@ -755,7 +1151,8 @@ function isNegatedObligationUnsat(state: AnalysisState, negatedGoal: any): boole
 
 /**
  * Extract SMT boolean facts guaranteed when `cond` is `true`.
- * Conjunctions (`A and B`) are split so partial translatability remains sound.
+ * Conjunctions (`A and B`) are flattened so every translatable conjunct is kept
+ * even when another conjunct is unmodeled.
  */
 function extractTrueFacts(cond: Expression, state: AnalysisState): any[] {
     if (cond.kind === "binop" && cond.op === "and") {
@@ -767,6 +1164,20 @@ function extractTrueFacts(cond: Expression, state: AnalysisState): any[] {
     if (cond.kind === "unop" && cond.op === "not") {
         return extractFalseFacts(cond.operand, state);
     }
+    if (cond.kind === "binop" && (cond.op === "==" || cond.op === "!=")) {
+        if (cond.right.kind === "literal" && typeof cond.right.value === "boolean") {
+            const expectTrue = cond.op === "==" ? cond.right.value : !cond.right.value;
+            return expectTrue
+                ? extractTrueFacts(cond.left, state)
+                : extractFalseFacts(cond.left, state);
+        }
+        if (cond.left.kind === "literal" && typeof cond.left.value === "boolean") {
+            const expectTrue = cond.op === "==" ? cond.left.value : !cond.left.value;
+            return expectTrue
+                ? extractTrueFacts(cond.right, state)
+                : extractFalseFacts(cond.right, state);
+        }
+    }
     const smt = translateToSmt(cond, state);
     if (smt && smt.sort === "Bool") {
         return [smt.expr];
@@ -776,8 +1187,10 @@ function extractTrueFacts(cond: Expression, state: AnalysisState): any[] {
 
 /**
  * Extract SMT boolean facts guaranteed when `cond` is `false`.
- * Disjunctions (`A or B`) are split via De Morgan (`not A` and `not B`).
- * Conjunctions (`A and B`) require BOTH operands to translate cleanly.
+ * Disjunctions (`A or B`) are flattened via De Morgan (`not A` and `not B`),
+ * and implications (`A implies B`) via `A and not B`.
+ * Conjunctions (`A and B`) require the ENTIRE conjunction to translate cleanly
+ * so a single conjunct is never falsely negated in an `else` branch.
  */
 function extractFalseFacts(cond: Expression, state: AnalysisState): any[] {
     if (cond.kind === "binop" && cond.op === "or") {
@@ -786,8 +1199,28 @@ function extractFalseFacts(cond: Expression, state: AnalysisState): any[] {
             ...extractFalseFacts(cond.right, state),
         ];
     }
+    if (cond.kind === "binop" && cond.op === "implies") {
+        return [
+            ...extractTrueFacts(cond.left, state),
+            ...extractFalseFacts(cond.right, state),
+        ];
+    }
     if (cond.kind === "unop" && cond.op === "not") {
         return extractTrueFacts(cond.operand, state);
+    }
+    if (cond.kind === "binop" && (cond.op === "==" || cond.op === "!=")) {
+        if (cond.right.kind === "literal" && typeof cond.right.value === "boolean") {
+            const expectTrue = cond.op === "==" ? !cond.right.value : cond.right.value;
+            return expectTrue
+                ? extractTrueFacts(cond.left, state)
+                : extractFalseFacts(cond.left, state);
+        }
+        if (cond.left.kind === "literal" && typeof cond.left.value === "boolean") {
+            const expectTrue = cond.op === "==" ? !cond.left.value : cond.left.value;
+            return expectTrue
+                ? extractTrueFacts(cond.right, state)
+                : extractFalseFacts(cond.right, state);
+        }
     }
     const smt = translateToSmt(cond, state);
     if (smt && smt.sort === "Bool") {
