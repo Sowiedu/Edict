@@ -554,6 +554,14 @@ function inferExprSort(expr: Expression, state: AnalysisState): TrackedSort {
             if ((calleeName === "unwrapOkOr" || calleeName === "unwrapOr" || calleeName === "unwrapErrOr") && expr.args.length >= 2) {
                 return inferExprSort(expr.args[1]!, state);
             }
+            if (
+                calleeName === "hmac_sha256_prepare"
+                || calleeName === "hmac_sha256_sign"
+                || calleeName === "hmac_sha256_sign_str"
+                || calleeName === "hmac_bytes_raw"
+            ) {
+                return "Bytes";
+            }
             const builtin = BUILTIN_FUNCTIONS.get(calleeName);
             if (builtin) {
                 return typeExprToSort(builtin.type.returnType, state.typeAliases);
@@ -850,6 +858,19 @@ function bindValue(
             const strByteLen = translateKnownStringByteLength(value, priorState);
             if (strByteLen !== null) {
                 binding.strByteLenVar = strByteLen.expr;
+            }
+            if (
+                value.kind === "call"
+                && value.fn.kind === "ident"
+                && value.args.length === 1
+                && !priorState.env.has(value.fn.name)
+                && !priorState.fnDefs.has(value.fn.name)
+            ) {
+                if (value.fn.name === "sha256" || value.fn.name === "sha256_bytes") {
+                    binding.strLenVar = state.ctx.Int.val(64);
+                } else if (value.fn.name === "md5") {
+                    binding.strLenVar = state.ctx.Int.val(32);
+                }
             }
         }
     }
@@ -1424,6 +1445,13 @@ function utf8ByteLength(str: string): number {
     return bytes;
 }
 
+/** Exact raw output length in bytes for literal `hmac_bytes_raw` algorithm names. */
+function hmacBytesRawLiteralLength(algo: string): 32 | 16 | 0 {
+    if (/^[sS][hH][aA]-?256$/.test(algo)) return 32;
+    if (/^[mM][dD]5$/.test(algo)) return 16;
+    return 0;
+}
+
 /**
  * Translate the byte length of a `Bytes` expression into an `Int` SMT expression.
  * Returns `null` if the expression's byte length cannot be soundly represented.
@@ -1502,10 +1530,45 @@ function translateBytesLength(expr: Expression, state: AnalysisState): SmtExpr |
             }
             return null;
         }
-        if (name === "hmac_bytes_raw" && expr.args.length === 3) {
+        if (name === "hmac_sha256_prepare" && expr.args.length === 1) {
+            return { expr: ctx.Int.val(64), sort: "Int" };
+        }
+        if (
+            (name === "hmac_sha256_sign" || name === "hmac_sha256_sign_str")
+            && expr.args.length === 2
+        ) {
+            const keyLen = translateBytesLength(expr.args[0]!, state);
+            const zero = ctx.Int.val(0);
+            if (keyLen !== null) {
+                return {
+                    expr: ctx.If(keyLen.expr.eq(ctx.Int.val(64)), ctx.Int.val(32), zero),
+                    sort: "Int",
+                };
+            }
             if (state.allowAuxFacts !== false) {
+                const lenVar = ctx.Int.const(`__hmac_sha256_sign_len_${state.nextId.value++}`);
+                state.lenInvariants.push(
+                    lenVar.ge(zero),
+                    lenVar.le(ctx.Int.val(32)),
+                    ctx.Or(lenVar.eq(zero), lenVar.eq(ctx.Int.val(32))),
+                );
+                return { expr: lenVar, sort: "Int" };
+            }
+            return null;
+        }
+        if (name === "hmac_bytes_raw" && expr.args.length === 3) {
+            const algoArg = expr.args[0]!;
+            if (algoArg.kind === "literal" && typeof algoArg.value === "string") {
+                return { expr: ctx.Int.val(hmacBytesRawLiteralLength(algoArg.value)), sort: "Int" };
+            }
+            if (state.allowAuxFacts !== false) {
+                const zero = ctx.Int.val(0);
                 const lenVar = ctx.Int.const(`__hmac_bytes_len_${state.nextId.value++}`);
-                state.lenInvariants.push(lenVar.ge(ctx.Int.val(0)));
+                state.lenInvariants.push(
+                    lenVar.ge(zero),
+                    lenVar.le(ctx.Int.val(32)),
+                    ctx.Or(lenVar.eq(zero), lenVar.eq(ctx.Int.val(16)), lenVar.eq(ctx.Int.val(32))),
+                );
                 return { expr: lenVar, sort: "Int" };
             }
             return null;
@@ -1865,6 +1928,21 @@ function translateKnownStringByteLength(arg: Expression, state: AnalysisState): 
     if (
         arg.kind === "call"
         && arg.fn.kind === "ident"
+        && arg.args.length === 1
+        && !state.env.has(arg.fn.name)
+        && !state.fnDefs.has(arg.fn.name)
+    ) {
+        if (arg.fn.name === "sha256" || arg.fn.name === "sha256_bytes") {
+            return { expr: ctx.Int.val(64), sort: "Int" };
+        }
+        if (arg.fn.name === "md5") {
+            return { expr: ctx.Int.val(32), sort: "Int" };
+        }
+    }
+
+    if (
+        arg.kind === "call"
+        && arg.fn.kind === "ident"
         && arg.fn.name === "string_concat"
         && arg.args.length === 2
         && !state.env.has("string_concat")
@@ -1932,6 +2010,21 @@ function translateStringLength(arg: Expression, state: AnalysisState): SmtExpr |
             }
             binding.strLenVar = lenVar;
             return { expr: lenVar, sort: "Int" };
+        }
+    }
+
+    if (
+        arg.kind === "call"
+        && arg.fn.kind === "ident"
+        && arg.args.length === 1
+        && !state.env.has(arg.fn.name)
+        && !state.fnDefs.has(arg.fn.name)
+    ) {
+        if (arg.fn.name === "sha256" || arg.fn.name === "sha256_bytes") {
+            return { expr: ctx.Int.val(64), sort: "Int" };
+        }
+        if (arg.fn.name === "md5") {
+            return { expr: ctx.Int.val(32), sort: "Int" };
         }
     }
 

@@ -1464,6 +1464,14 @@ function inferFallbackLetType(
             ) {
                 return { kind: "basic", name: "Int" };
             }
+            if (
+                fnName === "hmac_sha256_prepare" ||
+                fnName === "hmac_sha256_sign" ||
+                fnName === "hmac_sha256_sign_str" ||
+                fnName === "hmac_bytes_raw"
+            ) {
+                return { kind: "basic", name: "Bytes" };
+            }
             const builtin = BUILTIN_FUNCTIONS.get(fnName);
             if (builtin && builtin.type.returnType.kind !== "type_var") {
                 return builtin.type.returnType;
@@ -2176,9 +2184,10 @@ export function applyLetBinding(
                 abstracted = true;
                 break;
             case "String": {
-                const lenVar = ctx.Int.const(`__str_len_${freshName}`);
-                const byteLenVar = ctx.Int.const(`__str_byte_len_${freshName}`);
-                markOverApprox(tctx);
+                const computedStrLen = resolveKnownLengthExpr(tctx, valueExpr, "string");
+                const computedByteLen = resolveKnownLengthExpr(tctx, valueExpr, "string_byte");
+                const lenVar = computedStrLen ?? ctx.Int.const(`__str_len_${freshName}`);
+                const byteLenVar = computedByteLen ?? ctx.Int.const(`__str_byte_len_${freshName}`);
                 tctx.variables.set(`__str_len_${name}`, lenVar);
                 tctx.variables.set(`__str_byte_len_${name}`, byteLenVar);
                 tctx.variables.delete(name);
@@ -2189,11 +2198,16 @@ export function applyLetBinding(
                 tctx.enumVarTypes?.delete(name);
                 tctx.recordVarTypes?.delete(name);
                 tctx.arrayElementTypes?.delete(name);
-                constraintsTarget.push(
-                    lenVar.ge(ctx.Int.val(0)),
-                    byteLenVar.ge(ctx.Int.val(0)),
-                    lenVar.le(byteLenVar),
-                );
+                if (computedStrLen === null || computedByteLen === null) {
+                    markOverApprox(tctx);
+                    if (computedStrLen === null) {
+                        constraintsTarget.push(lenVar.ge(ctx.Int.val(0)));
+                    }
+                    if (computedByteLen === null) {
+                        constraintsTarget.push(byteLenVar.ge(ctx.Int.val(0)));
+                    }
+                    constraintsTarget.push(lenVar.le(byteLenVar));
+                }
                 tctx.errors.length = prevErrLen;
                 return;
             }
@@ -2652,6 +2666,16 @@ export function resolveKnownLengthExpr(
             return tctx.variables.get(`__str_byte_len_ident_${expr.name}`) ?? null;
         }
         return null;
+    }
+    if (kind === "string" || kind === "string_byte") {
+        if (expr.kind === "call" && expr.fn.kind === "ident" && expr.args.length === 1) {
+            if (expr.fn.name === "sha256" || expr.fn.name === "sha256_bytes") {
+                return tctx.ctx.Int.val(64);
+            }
+            if (expr.fn.name === "md5") {
+                return tctx.ctx.Int.val(32);
+            }
+        }
     }
     if (kind === "string_byte") {
         if (
@@ -3638,10 +3662,18 @@ function translateModularBytesCalleeLength(
     return resLenVar;
 }
 
+/** Exact raw output length in bytes for literal `hmac_bytes_raw` algorithm names. */
+function hmacBytesRawLiteralLength(algo: string): 32 | 16 | 0 {
+    if (/^[sS][hH][aA]-?256$/.test(algo)) return 32;
+    if (/^[mM][dD]5$/.test(algo)) return 16;
+    return 0;
+}
+
 /**
  * Compute an SMT Int expression representing the byte length of a `Bytes`-valued
  * expression (`ident`, record field `access`, `bytes_empty`, `bytes_append`,
  * `bytes_slice`, `bytes_from_array`, `string_to_bytes`, `hmac_bytes_raw`,
+ * `hmac_sha256_prepare`, `hmac_sha256_sign`, `hmac_sha256_sign_str`,
  * `if`/`else`, `match`, `block`, and pure or contracted user helper calls).
  *
  * @param tctx - Active translation context
@@ -3935,12 +3967,50 @@ export function translateBytesLengthExpr(
                 return v;
             }
 
+            if (calleeName === "hmac_sha256_prepare" && expr.args.length === 1) {
+                return ctx.Int.val(64);
+            }
+
+            if (
+                (calleeName === "hmac_sha256_sign" || calleeName === "hmac_sha256_sign_str") &&
+                expr.args.length === 2
+            ) {
+                const keyLen = translateBytesLengthExpr(
+                    tctx,
+                    expr.args[0]!,
+                    contractId,
+                    functionName,
+                    constraintsTarget,
+                );
+                if (keyLen !== null) {
+                    return ctx.If(keyLen.eq(ctx.Int.val(64)), ctx.Int.val(32), zero);
+                }
+                const seq = tctx.builtinCounter ?? 0;
+                tctx.builtinCounter = seq + 1;
+                markOverApprox(tctx);
+                const v = ctx.Int.const(`__hmac_sha256_sign_len_${seq}`);
+                constraintsTarget.push(
+                    v.ge(zero),
+                    v.le(ctx.Int.val(32)),
+                    ctx.Or(v.eq(zero), v.eq(ctx.Int.val(32))),
+                );
+                return v;
+            }
+
             if (calleeName === "hmac_bytes_raw" && expr.args.length === 3) {
+                const algoArg = expr.args[0]!;
+                if (algoArg.kind === "literal" && typeof algoArg.value === "string") {
+                    return ctx.Int.val(hmacBytesRawLiteralLength(algoArg.value));
+                }
                 const seq = tctx.builtinCounter ?? 0;
                 tctx.builtinCounter = seq + 1;
                 markOverApprox(tctx);
                 const v = ctx.Int.const(`__hmac_bytes_len_${seq}`);
-                constraintsTarget.push(v.ge(zero));
+                constraintsTarget.push(
+                    v.ge(zero),
+                    v.le(ctx.Int.val(32)),
+                    ctx.Or(v.eq(zero), v.eq(ctx.Int.val(16)), v.eq(ctx.Int.val(32))),
+                );
                 return v;
             }
 
@@ -5945,6 +6015,10 @@ function translateCall(
                 }
             }
         }
+        const knownStrLen = resolveKnownLengthExpr(tctx, arg, "string");
+        if (knownStrLen !== null) {
+            return knownStrLen;
+        }
         tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "call:string_length:unsupported_arg" });
         return null;
     }
@@ -5998,6 +6072,10 @@ function translateCall(
                     return getOrCreateFieldLengthVar(tctx, "__str_byte_len_", resolved.varName, resolved.smtName);
                 }
             }
+        }
+        const knownStrByteLen = resolveKnownLengthExpr(tctx, arg, "string_byte");
+        if (knownStrByteLen !== null) {
+            return knownStrByteLen;
         }
         if (!tctx.inContractPredicate) {
             const seq = tctx.builtinCounter ?? 0;
