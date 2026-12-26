@@ -1,9 +1,10 @@
 // =============================================================================
 // Crypto domain — sha256, md5, hmac, hmac_hex_key, sha256_bytes, hmac_bytes,
-// hmac_bytes_raw (pure WASM-native, zero host imports)
+// hmac_bytes_raw, hmac_sha256_prepare, hmac_sha256_sign (pure WASM-native,
+// zero host imports)
 // =============================================================================
 // Generators delegate to deduplicated internal WASM helpers (__sha256_raw,
-// __md5_raw, __hmac_core) emitted idempotently per module.
+// __sha256_compress, __md5_raw, __hmac_core) emitted idempotently per module.
 
 import type { BuiltinDef } from "../builtin-types.js";
 import { STRING_TYPE, BYTES_TYPE } from "../../ast/type-constants.js";
@@ -15,6 +16,8 @@ import {
     generateSha256Bytes,
     generateHmacBytes,
     generateHmacBytesRaw,
+    generateHmacSha256Prepare,
+    generateHmacSha256Sign,
 } from "../../codegen/wasm-runtime-builtins.js";
 
 export const CRYPTO_BUILTINS: BuiltinDef[] = [
@@ -72,5 +75,25 @@ export const CRYPTO_BUILTINS: BuiltinDef[] = [
             returnType: BYTES_TYPE,
         },
         impl: { kind: "wasm", generator: generateHmacBytesRaw },
+    },
+    {
+        name: "hmac_sha256_prepare",
+        type: {
+            kind: "fn_type",
+            params: [BYTES_TYPE],
+            effects: ["pure"],
+            returnType: BYTES_TYPE,
+        },
+        impl: { kind: "wasm", generator: generateHmacSha256Prepare },
+    },
+    {
+        name: "hmac_sha256_sign",
+        type: {
+            kind: "fn_type",
+            params: [BYTES_TYPE, BYTES_TYPE],
+            effects: ["pure"],
+            returnType: BYTES_TYPE,
+        },
+        impl: { kind: "wasm", generator: generateHmacSha256Sign },
     },
 ];

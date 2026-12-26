@@ -7237,6 +7237,7 @@ function emitMd5Raw(mod: binaryen.Module, L: Md5Locals, prefix: string): binarye
 }
 
 const emittedSha256Raw = new WeakSet<binaryen.Module>();
+const emittedSha256Compress = new WeakSet<binaryen.Module>();
 const emittedMd5Raw = new WeakSet<binaryen.Module>();
 const emittedHmacCore = new WeakSet<binaryen.Module>();
 
@@ -7917,6 +7918,665 @@ export function generateHmacHexKey(mod: binaryen.Module, skipHelpers = false): v
         binaryen.createType([i32, i32, i32]),
         i32,
         [i32, i32, i32, i32, i32, i32, i32, i32, i32],
+        body,
+    );
+}
+
+/** FIPS 180-4 SHA-256 initial hash values H0..H7. */
+const SHA256_IV: readonly number[] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+/** Emit an inline 32-bit byte-swap expression on `valLocal` (BE <-> LE). */
+function emitBswap32Local(mod: binaryen.Module, valLocal: number): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    return mod.i32.or(
+        mod.i32.or(
+            mod.i32.shr_u(mod.local.get(valLocal, i32), mod.i32.const(24)),
+            mod.i32.and(mod.i32.shr_u(mod.local.get(valLocal, i32), mod.i32.const(8)), mod.i32.const(0xff00)),
+        ),
+        mod.i32.or(
+            mod.i32.and(mod.i32.shl(mod.local.get(valLocal, i32), mod.i32.const(8)), mod.i32.const(0xff0000)),
+            mod.i32.shl(mod.local.get(valLocal, i32), mod.i32.const(24)),
+        ),
+    );
+}
+
+/** Emit 8 `i32.store`s initializing SHA-256 IV (`H0..H7`) at `baseExpr + baseOffset`. */
+function emitStoreSha256Iv(
+    mod: binaryen.Module,
+    baseLocal: number,
+    baseOffset: number,
+): binaryen.ExpressionRef[] {
+    const i32 = binaryen.i32;
+    const stmts: binaryen.ExpressionRef[] = [];
+    for (let k = 0; k < 8; k++) {
+        stmts.push(
+            mod.i32.store(baseOffset + k * 4, 0, mod.local.get(baseLocal, i32), mod.i32.const(SHA256_IV[k]! | 0)),
+        );
+    }
+    return stmts;
+}
+
+/** Emit 8 `i64.store(0)`s zeroing a 64-byte block at `baseLocal + baseOffset`. */
+function emitZero64(
+    mod: binaryen.Module,
+    baseLocal: number,
+    baseOffset: number,
+): binaryen.ExpressionRef[] {
+    const i32 = binaryen.i32;
+    const stmts: binaryen.ExpressionRef[] = [];
+    for (let k = 0; k < 8; k++) {
+        stmts.push(
+            mod.i64.store(baseOffset + k * 8, 0, mod.local.get(baseLocal, i32), mod.i64.const(0, 0)),
+        );
+    }
+    return stmts;
+}
+
+/**
+ * Internal helper: `__sha256_compress(statePtr: i32, blockPtr: i32) -> i32`
+ * Zero-allocation, register-resident FIPS 180-4 single-block SHA-256 compression.
+ * Reads 8 x u32 LE state from `statePtr[0..31]` and 64 raw bytes from `blockPtr[0..63]`,
+ * executes all 64 rounds in WASM locals with compile-time register rotation and inline
+ * `SHA256_K` constants (zero memory traffic during compression), adds back into
+ * `statePtr[0..31]`, and returns `statePtr`. Pure leaf (0 calls, idempotent per module).
+ */
+export function generateSha256Compress(mod: binaryen.Module): void {
+    if (emittedSha256Compress.has(mod) || hasModuleFunctionOrImport(mod, "__sha256_compress")) return;
+    emittedSha256Compress.add(mod);
+
+    const i32 = binaryen.i32;
+    const statePtr = 0, blockPtr = 1;
+    // Locals: 8 working state regs (2..9), 16 message schedule words w0..w15 (10..25), t1=26, tmp=27
+    const locals: binaryen.Type[] = [];
+    const alloc = (): number => 2 + (locals.push(i32) - 1);
+
+    let regs: number[] = [alloc(), alloc(), alloc(), alloc(), alloc(), alloc(), alloc(), alloc()];
+    const w: number[] = [];
+    for (let i = 0; i < 16; i++) w.push(alloc());
+    const t1 = alloc();
+    const tmp = alloc();
+
+    const rotr = (loc: number, n: number): binaryen.ExpressionRef =>
+        mod.i32.or(
+            mod.i32.shr_u(mod.local.get(loc, i32), mod.i32.const(n)),
+            mod.i32.shl(mod.local.get(loc, i32), mod.i32.const(32 - n)),
+        );
+
+    const stmts: binaryen.ExpressionRef[] = [];
+
+    // Load initial state h0..h7 into working locals a..h
+    for (let k = 0; k < 8; k++) {
+        stmts.push(mod.local.set(regs[k]!, mod.i32.load(k * 4, 0, mod.local.get(statePtr, i32))));
+    }
+
+    // Load 16 big-endian 32-bit message words from blockPtr[0..63]
+    for (let k = 0; k < 16; k++) {
+        stmts.push(mod.local.set(tmp, mod.i32.load(k * 4, 0, mod.local.get(blockPtr, i32))));
+        stmts.push(mod.local.set(w[k]!, emitBswap32Local(mod, tmp)));
+    }
+
+    // 64 unrolled rounds with compile-time register rotation and 16-word circular schedule
+    for (let t = 0; t < 64; t++) {
+        const wi = w[t & 15]!;
+        if (t >= 16) {
+            const w15 = w[(t - 15) & 15]!;
+            const w7 = w[(t - 7) & 15]!;
+            const w2 = w[(t - 2) & 15]!;
+            const s0 = mod.i32.xor(
+                mod.i32.xor(rotr(w15, 7), rotr(w15, 18)),
+                mod.i32.shr_u(mod.local.get(w15, i32), mod.i32.const(3)),
+            );
+            const s1 = mod.i32.xor(
+                mod.i32.xor(rotr(w2, 17), rotr(w2, 19)),
+                mod.i32.shr_u(mod.local.get(w2, i32), mod.i32.const(10)),
+            );
+            stmts.push(
+                mod.local.set(
+                    wi,
+                    mod.i32.add(
+                        mod.i32.add(mod.local.get(wi, i32), s0),
+                        mod.i32.add(mod.local.get(w7, i32), s1),
+                    ),
+                ),
+            );
+        }
+
+        const [ra, rb, rc, rd, re, rf, rg, rh] = regs as [
+            number, number, number, number, number, number, number, number,
+        ];
+        const capS1 = mod.i32.xor(mod.i32.xor(rotr(re, 6), rotr(re, 11)), rotr(re, 25));
+        // Ch(e, f, g) = g ^ (e & (f ^ g))
+        const ch = mod.i32.xor(
+            mod.local.get(rg, i32),
+            mod.i32.and(
+                mod.local.get(re, i32),
+                mod.i32.xor(mod.local.get(rf, i32), mod.local.get(rg, i32)),
+            ),
+        );
+        stmts.push(
+            mod.local.set(
+                t1,
+                mod.i32.add(
+                    mod.i32.add(
+                        mod.i32.add(mod.local.get(rh, i32), capS1),
+                        ch,
+                    ),
+                    mod.i32.add(mod.i32.const(SHA256_K[t]! | 0), mod.local.get(wi, i32)),
+                ),
+            ),
+        );
+        const capS0 = mod.i32.xor(mod.i32.xor(rotr(ra, 2), rotr(ra, 13)), rotr(ra, 22));
+        // Maj(a, b, c) = (a & b) | (c & (a | b))
+        const maj = mod.i32.or(
+            mod.i32.and(mod.local.get(ra, i32), mod.local.get(rb, i32)),
+            mod.i32.and(
+                mod.local.get(rc, i32),
+                mod.i32.or(mod.local.get(ra, i32), mod.local.get(rb, i32)),
+            ),
+        );
+        stmts.push(mod.local.set(rd, mod.i32.add(mod.local.get(rd, i32), mod.local.get(t1, i32))));
+        stmts.push(mod.local.set(rh, mod.i32.add(mod.local.get(t1, i32), mod.i32.add(capS0, maj))));
+        regs = [rh, ra, rb, rc, rd, re, rf, rg];
+    }
+
+    // Add working variables back into statePtr[0..31]
+    for (let k = 0; k < 8; k++) {
+        stmts.push(
+            mod.i32.store(
+                k * 4,
+                0,
+                mod.local.get(statePtr, i32),
+                mod.i32.add(
+                    mod.i32.load(k * 4, 0, mod.local.get(statePtr, i32)),
+                    mod.local.get(regs[k]!, i32),
+                ),
+            ),
+        );
+    }
+
+    stmts.push(mod.local.get(statePtr, i32));
+
+    mod.addFunction(
+        "__sha256_compress",
+        binaryen.createType([i32, i32]),
+        i32,
+        locals,
+        mod.block(null, stmts, i32),
+    );
+}
+
+/**
+ * hmac_sha256_prepare(key: i32) -> i32 (Bytes)
+ * Precomputes the SHA-256 compression midstates of the 64-byte `ipad` (`K' ^ 0x36`)
+ * and 64-byte `opad` (`K' ^ 0x5C`) key blocks per RFC 2104 (`K' = sha256(key)` if
+ * `key.length > 64`, else zero-padded to 64 bytes). Returns a 64-byte `Bytes` value
+ * `[len=64][ipad_state: 8 x u32 LE][opad_state: 8 x u32 LE]`, zeroes all temporary
+ * key/pad scratch memory, and rewinds `__heap_ptr` so raw key bytes never linger.
+ */
+export function generateHmacSha256Prepare(mod: binaryen.Module, skipHelpers = false): void {
+    if (!skipHelpers) {
+        generateSha256Compress(mod);
+    }
+    const i32 = binaryen.i32;
+    const keyPtr = 0;
+    const keyLen = 1, resPtr = 2, savedHeap = 3, scratch = 4, off = 5, rem = 6, tmp = 7;
+
+    // scratch layout (160 bytes):
+    //   +0..63   : kBlock (64B padded K')
+    //   +64..127 : blkBuf (64B working block for ipad/opad or long-key tail)
+    //   +128..159: tmpState (32B SHA-256 state for keyLen > 64)
+    const storeTmpStateBeToKBlock: binaryen.ExpressionRef[] = [];
+    for (let k = 0; k < 8; k++) {
+        storeTmpStateBeToKBlock.push(
+            mod.local.set(tmp, mod.i32.load(128 + k * 4, 0, mod.local.get(scratch, i32))),
+            mod.i32.store(k * 4, 0, mod.local.get(scratch, i32), emitBswap32Local(mod, tmp)),
+        );
+    }
+
+    const xorIpadToBlkBuf: binaryen.ExpressionRef[] = [];
+    const xorOpadToBlkBuf: binaryen.ExpressionRef[] = [];
+    for (let k = 0; k < 8; k++) {
+        xorIpadToBlkBuf.push(
+            mod.i64.store(
+                64 + k * 8,
+                0,
+                mod.local.get(scratch, i32),
+                mod.i64.xor(
+                    mod.i64.load(k * 8, 0, mod.local.get(scratch, i32)),
+                    mod.i64.const(0x36363636, 0x36363636),
+                ),
+            ),
+        );
+        xorOpadToBlkBuf.push(
+            mod.i64.store(
+                64 + k * 8,
+                0,
+                mod.local.get(scratch, i32),
+                mod.i64.xor(
+                    mod.i64.load(k * 8, 0, mod.local.get(scratch, i32)),
+                    mod.i64.const(0x5c5c5c5c, 0x5c5c5c5c),
+                ),
+            ),
+        );
+    }
+
+    const zeroAllScratch: binaryen.ExpressionRef[] = [];
+    for (let k = 0; k < 20; k++) {
+        zeroAllScratch.push(
+            mod.i64.store(k * 8, 0, mod.local.get(scratch, i32), mod.i64.const(0, 0)),
+        );
+    }
+
+    const body = mod.block(null, [
+        mod.local.set(keyLen, mod.i32.load(0, 0, mod.local.get(keyPtr, i32))),
+        mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(68)], i32)),
+        mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(64)),
+
+        mod.local.set(savedHeap, mod.global.get("__heap_ptr", i32)),
+        mod.local.set(scratch, mod.call("__alloc", [mod.i32.const(160)], i32)),
+
+        // Zero kBlock[0..63]
+        ...emitZero64(mod, scratch, 0),
+
+        // Prepare 64-byte K': hash key via __sha256_compress if keyLen > 64, else copy directly
+        mod.if(
+            mod.i32.gt_s(mod.local.get(keyLen, i32), mod.i32.const(64)),
+            mod.block(null, [
+                ...emitStoreSha256Iv(mod, scratch, 128),
+                mod.local.set(off, mod.i32.const(0)),
+                mod.loop("__hsp_kblk", mod.block(null, [
+                    mod.drop(
+                        mod.call(
+                            "__sha256_compress",
+                            [
+                                mod.i32.add(mod.local.get(scratch, i32), mod.i32.const(128)),
+                                mod.i32.add(
+                                    mod.i32.add(mod.local.get(keyPtr, i32), mod.i32.const(4)),
+                                    mod.local.get(off, i32),
+                                ),
+                            ],
+                            i32,
+                        ),
+                    ),
+                    mod.local.set(off, mod.i32.add(mod.local.get(off, i32), mod.i32.const(64))),
+                    mod.br(
+                        "__hsp_kblk",
+                        mod.i32.le_s(mod.i32.add(mod.local.get(off, i32), mod.i32.const(64)), mod.local.get(keyLen, i32)),
+                    ),
+                ], binaryen.none)),
+                mod.local.set(rem, mod.i32.sub(mod.local.get(keyLen, i32), mod.local.get(off, i32))),
+                ...emitZero64(mod, scratch, 64),
+                mod.if(
+                    mod.i32.gt_s(mod.local.get(rem, i32), mod.i32.const(0)),
+                    mod.mem.copy(
+                        mod.i32.add(mod.local.get(scratch, i32), mod.i32.const(64)),
+                        mod.i32.add(
+                            mod.i32.add(mod.local.get(keyPtr, i32), mod.i32.const(4)),
+                            mod.local.get(off, i32),
+                        ),
+                        mod.local.get(rem, i32),
+                    ),
+                ),
+                mod.i32.store8(64, 0, mod.i32.add(mod.local.get(scratch, i32), mod.local.get(rem, i32)), mod.i32.const(0x80)),
+                mod.if(
+                    mod.i32.ge_s(mod.local.get(rem, i32), mod.i32.const(56)),
+                    mod.block(null, [
+                        mod.drop(
+                            mod.call(
+                                "__sha256_compress",
+                                [
+                                    mod.i32.add(mod.local.get(scratch, i32), mod.i32.const(128)),
+                                    mod.i32.add(mod.local.get(scratch, i32), mod.i32.const(64)),
+                                ],
+                                i32,
+                            ),
+                        ),
+                        ...emitZero64(mod, scratch, 64),
+                    ], binaryen.none),
+                ),
+                // 64-bit big-endian bit length = keyLen * 8 at blkBuf + 56..63
+                mod.local.set(tmp, mod.i32.shr_u(mod.local.get(keyLen, i32), mod.i32.const(29))),
+                mod.i32.store(64 + 56, 0, mod.local.get(scratch, i32), emitBswap32Local(mod, tmp)),
+                mod.local.set(tmp, mod.i32.shl(mod.local.get(keyLen, i32), mod.i32.const(3))),
+                mod.i32.store(64 + 60, 0, mod.local.get(scratch, i32), emitBswap32Local(mod, tmp)),
+                mod.drop(
+                    mod.call(
+                        "__sha256_compress",
+                        [
+                            mod.i32.add(mod.local.get(scratch, i32), mod.i32.const(128)),
+                            mod.i32.add(mod.local.get(scratch, i32), mod.i32.const(64)),
+                        ],
+                        i32,
+                    ),
+                ),
+                ...storeTmpStateBeToKBlock,
+            ], binaryen.none),
+            mod.if(
+                mod.i32.gt_s(mod.local.get(keyLen, i32), mod.i32.const(0)),
+                mod.mem.copy(
+                    mod.local.get(scratch, i32),
+                    mod.i32.add(mod.local.get(keyPtr, i32), mod.i32.const(4)),
+                    mod.local.get(keyLen, i32),
+                ),
+            ),
+        ),
+
+        // Compute ipad_state directly into resPtr + 4..35
+        ...emitStoreSha256Iv(mod, resPtr, 4),
+        ...xorIpadToBlkBuf,
+        mod.drop(
+            mod.call(
+                "__sha256_compress",
+                [
+                    mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(4)),
+                    mod.i32.add(mod.local.get(scratch, i32), mod.i32.const(64)),
+                ],
+                i32,
+            ),
+        ),
+
+        // Compute opad_state directly into resPtr + 36..67
+        ...emitStoreSha256Iv(mod, resPtr, 36),
+        ...xorOpadToBlkBuf,
+        mod.drop(
+            mod.call(
+                "__sha256_compress",
+                [
+                    mod.i32.add(mod.local.get(resPtr, i32), mod.i32.const(36)),
+                    mod.i32.add(mod.local.get(scratch, i32), mod.i32.const(64)),
+                ],
+                i32,
+            ),
+        ),
+
+        // Wipe temporary key/pad scratch and rewind heap pointer
+        ...zeroAllScratch,
+        mod.global.set("__heap_ptr", mod.local.get(savedHeap, i32)),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction(
+        "hmac_sha256_prepare",
+        binaryen.createType([i32]),
+        i32,
+        [i32, i32, i32, i32, i32, i32, i32],
+        body,
+    );
+}
+
+/**
+ * hmac_sha256_sign(preparedKey: i32, msg: i32) -> i32 (Bytes)
+ * Computes a 32-byte raw RFC 2104 HMAC-SHA256 digest from a 64-byte prepared
+ * key state produced by `hmac_sha256_prepare` without re-hashing the ipad/opad
+ * key blocks. Returns an empty 0-byte `Bytes` if `bytes_length(preparedKey) != 64`.
+ * Zeroes its own temporary scratch and rewinds `__heap_ptr` so only the 36-byte
+ * output buffer remains allocated.
+ */
+export function generateHmacSha256Sign(mod: binaryen.Module, skipHelpers = false): void {
+    if (!skipHelpers) {
+        generateSha256Compress(mod);
+    }
+    const i32 = binaryen.i32;
+    const i64 = binaryen.i64;
+    const prepPtr = 0, msgPtr = 1;
+    const resPtr = 2, savedHeap = 3, scratch = 4, msgLen = 5, msgData = 6, off = 7, rem = 8, tmp = 9, bits64 = 10;
+
+    // scratch layout (96 bytes):
+    //   +0..31 : working SHA-256 state (8 x u32 LE)
+    //   +32..95: 64-byte tail/outer block buffer
+    const copyIpadState: binaryen.ExpressionRef[] = [];
+    const copyOpadState: binaryen.ExpressionRef[] = [];
+    for (let k = 0; k < 4; k++) {
+        copyIpadState.push(
+            mod.i64.store(
+                k * 8,
+                0,
+                mod.local.get(scratch, i32),
+                mod.i64.load(4 + k * 8, 0, mod.local.get(prepPtr, i32)),
+            ),
+        );
+        copyOpadState.push(
+            mod.i64.store(
+                k * 8,
+                0,
+                mod.local.get(scratch, i32),
+                mod.i64.load(36 + k * 8, 0, mod.local.get(prepPtr, i32)),
+            ),
+        );
+    }
+
+    const storeInnerHashToBlkBuf: binaryen.ExpressionRef[] = [];
+    const storeFinalDigestToRes: binaryen.ExpressionRef[] = [];
+    for (let k = 0; k < 8; k++) {
+        storeInnerHashToBlkBuf.push(
+            mod.local.set(tmp, mod.i32.load(k * 4, 0, mod.local.get(scratch, i32))),
+            mod.i32.store(32 + k * 4, 0, mod.local.get(scratch, i32), emitBswap32Local(mod, tmp)),
+        );
+        storeFinalDigestToRes.push(
+            mod.local.set(tmp, mod.i32.load(k * 4, 0, mod.local.get(scratch, i32))),
+            mod.i32.store(4 + k * 4, 0, mod.local.get(resPtr, i32), emitBswap32Local(mod, tmp)),
+        );
+    }
+
+    const zeroScratch96: binaryen.ExpressionRef[] = [];
+    for (let k = 0; k < 12; k++) {
+        zeroScratch96.push(
+            mod.i64.store(k * 8, 0, mod.local.get(scratch, i32), mod.i64.const(0, 0)),
+        );
+    }
+
+    const body = mod.block(null, [
+        mod.if(
+            mod.i32.ne(mod.i32.load(0, 0, mod.local.get(prepPtr, i32)), mod.i32.const(64)),
+            mod.block(null, [
+                mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(4)], i32)),
+                mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(0)),
+            ], binaryen.none),
+            mod.block(null, [
+                mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(36)], i32)),
+                mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(32)),
+
+                mod.local.set(savedHeap, mod.global.get("__heap_ptr", i32)),
+                mod.local.set(scratch, mod.call("__alloc", [mod.i32.const(96)], i32)),
+
+                // Inner pass: resume from ipad_state (initialTotalBytes = 64)
+                ...copyIpadState,
+                mod.local.set(msgLen, mod.i32.load(0, 0, mod.local.get(msgPtr, i32))),
+                mod.local.set(msgData, mod.i32.add(mod.local.get(msgPtr, i32), mod.i32.const(4))),
+                mod.local.set(off, mod.i32.const(0)),
+                mod.if(
+                    mod.i32.ge_s(mod.local.get(msgLen, i32), mod.i32.const(64)),
+                    mod.loop("__hss_blk", mod.block(null, [
+                        mod.drop(
+                            mod.call(
+                                "__sha256_compress",
+                                [
+                                    mod.local.get(scratch, i32),
+                                    mod.i32.add(mod.local.get(msgData, i32), mod.local.get(off, i32)),
+                                ],
+                                i32,
+                            ),
+                        ),
+                        mod.local.set(off, mod.i32.add(mod.local.get(off, i32), mod.i32.const(64))),
+                        mod.br(
+                            "__hss_blk",
+                            mod.i32.le_s(mod.i32.add(mod.local.get(off, i32), mod.i32.const(64)), mod.local.get(msgLen, i32)),
+                        ),
+                    ], binaryen.none)),
+                ),
+                mod.local.set(rem, mod.i32.sub(mod.local.get(msgLen, i32), mod.local.get(off, i32))),
+                ...emitZero64(mod, scratch, 32),
+                mod.if(
+                    mod.i32.gt_s(mod.local.get(rem, i32), mod.i32.const(0)),
+                    mod.mem.copy(
+                        mod.i32.add(mod.local.get(scratch, i32), mod.i32.const(32)),
+                        mod.i32.add(mod.local.get(msgData, i32), mod.local.get(off, i32)),
+                        mod.local.get(rem, i32),
+                    ),
+                ),
+                mod.i32.store8(32, 0, mod.i32.add(mod.local.get(scratch, i32), mod.local.get(rem, i32)), mod.i32.const(0x80)),
+                mod.if(
+                    mod.i32.ge_s(mod.local.get(rem, i32), mod.i32.const(56)),
+                    mod.block(null, [
+                        mod.drop(
+                            mod.call(
+                                "__sha256_compress",
+                                [
+                                    mod.local.get(scratch, i32),
+                                    mod.i32.add(mod.local.get(scratch, i32), mod.i32.const(32)),
+                                ],
+                                i32,
+                            ),
+                        ),
+                        ...emitZero64(mod, scratch, 32),
+                    ], binaryen.none),
+                ),
+                // 64-bit big-endian bit length = (64 + msgLen) * 8 at blkBuf + 56..63
+                mod.local.set(
+                    bits64,
+                    mod.i64.shl(
+                        mod.i64.add(
+                            mod.i64.extend_u.i32(mod.local.get(msgLen, i32)),
+                            mod.i64.const(64, 0),
+                        ),
+                        mod.i64.const(3, 0),
+                    ),
+                ),
+                mod.local.set(
+                    tmp,
+                    mod.i32.wrap.i64(mod.i64.shr_u(mod.local.get(bits64, i64), mod.i64.const(32, 0))),
+                ),
+                mod.i32.store(32 + 56, 0, mod.local.get(scratch, i32), emitBswap32Local(mod, tmp)),
+                mod.local.set(tmp, mod.i32.wrap.i64(mod.local.get(bits64, i64))),
+                mod.i32.store(32 + 60, 0, mod.local.get(scratch, i32), emitBswap32Local(mod, tmp)),
+                mod.drop(
+                    mod.call(
+                        "__sha256_compress",
+                        [
+                            mod.local.get(scratch, i32),
+                            mod.i32.add(mod.local.get(scratch, i32), mod.i32.const(32)),
+                        ],
+                        i32,
+                    ),
+                ),
+
+                // Outer pass: single 64-byte block = innerHash(32B) || 0x80 || 0x00*23 || BE64(768)
+                ...storeInnerHashToBlkBuf,
+                mod.i32.store(32 + 32, 0, mod.local.get(scratch, i32), mod.i32.const(0x00000080)),
+                mod.i32.store(32 + 36, 0, mod.local.get(scratch, i32), mod.i32.const(0)),
+                mod.i64.store(32 + 40, 0, mod.local.get(scratch, i32), mod.i64.const(0, 0)),
+                mod.i64.store(32 + 48, 0, mod.local.get(scratch, i32), mod.i64.const(0, 0)),
+                mod.i32.store(32 + 56, 0, mod.local.get(scratch, i32), mod.i32.const(0)),
+                // 768 = 0x00000300 big-endian == 0x00030000 little-endian
+                mod.i32.store(32 + 60, 0, mod.local.get(scratch, i32), mod.i32.const(0x00030000)),
+                ...copyOpadState,
+                mod.drop(
+                    mod.call(
+                        "__sha256_compress",
+                        [
+                            mod.local.get(scratch, i32),
+                            mod.i32.add(mod.local.get(scratch, i32), mod.i32.const(32)),
+                        ],
+                        i32,
+                    ),
+                ),
+
+                // Write 32-byte raw digest into resPtr + 4..35
+                ...storeFinalDigestToRes,
+
+                // Wipe temporary working state and rewind heap pointer
+                ...zeroScratch96,
+                mod.global.set("__heap_ptr", mod.local.get(savedHeap, i32)),
+            ], binaryen.none),
+        ),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction(
+        "hmac_sha256_sign",
+        binaryen.createType([i32, i32]),
+        i32,
+        [i32, i32, i32, i32, i32, i32, i32, i32, i64],
+        body,
+    );
+}
+
+/**
+ * bytes_zero(b: i32) -> none (Void)
+ * Zeroes all `len` payload bytes of `b` (`memory[b+4 .. b+4+len-1]`) in place
+ * using 8-byte `i64.store`, 4-byte `i32.store`, and 1-byte `i32.store8` tail passes.
+ * Preserves the length header at `b+0`, never traps on empty buffers, and makes 0 calls.
+ */
+export function generateBytesZero(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const bPtr = 0, len = 1, base = 2, i = 3;
+
+    const body = mod.block(null, [
+        mod.local.set(len, mod.i32.load(0, 0, mod.local.get(bPtr, i32))),
+        mod.if(
+            mod.i32.gt_s(mod.local.get(len, i32), mod.i32.const(0)),
+            mod.block(null, [
+                mod.local.set(base, mod.i32.add(mod.local.get(bPtr, i32), mod.i32.const(4))),
+                mod.local.set(i, mod.i32.const(0)),
+                mod.if(
+                    mod.i32.le_s(mod.i32.const(8), mod.local.get(len, i32)),
+                    mod.loop("__bz_q", mod.block(null, [
+                        mod.i64.store(
+                            0,
+                            0,
+                            mod.i32.add(mod.local.get(base, i32), mod.local.get(i, i32)),
+                            mod.i64.const(0, 0),
+                        ),
+                        mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(8))),
+                        mod.br(
+                            "__bz_q",
+                            mod.i32.le_s(
+                                mod.i32.add(mod.local.get(i, i32), mod.i32.const(8)),
+                                mod.local.get(len, i32),
+                            ),
+                        ),
+                    ], binaryen.none)),
+                ),
+                mod.if(
+                    mod.i32.le_s(mod.i32.add(mod.local.get(i, i32), mod.i32.const(4)), mod.local.get(len, i32)),
+                    mod.block(null, [
+                        mod.i32.store(
+                            0,
+                            0,
+                            mod.i32.add(mod.local.get(base, i32), mod.local.get(i, i32)),
+                            mod.i32.const(0),
+                        ),
+                        mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(4))),
+                    ], binaryen.none),
+                ),
+                mod.if(
+                    mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(len, i32)),
+                    mod.loop("__bz_b", mod.block(null, [
+                        mod.i32.store8(
+                            0,
+                            0,
+                            mod.i32.add(mod.local.get(base, i32), mod.local.get(i, i32)),
+                            mod.i32.const(0),
+                        ),
+                        mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
+                        mod.br(
+                            "__bz_b",
+                            mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(len, i32)),
+                        ),
+                    ], binaryen.none)),
+                ),
+            ], binaryen.none),
+        ),
+    ], binaryen.none);
+
+    mod.addFunction(
+        "bytes_zero",
+        binaryen.createType([i32]),
+        binaryen.none,
+        [i32, i32, i32],
         body,
     );
 }
@@ -10572,6 +11232,8 @@ export const WASM_NATIVE_CRYPTO_DEPS: ReadonlyMap<string, readonly string[]> = n
     ["sha256_bytes", ["__sha256_raw"]],
     ["hmac_bytes", ["__sha256_raw", "__md5_raw", "__hmac_core"]],
     ["hmac_bytes_raw", ["__sha256_raw", "__md5_raw"]],
+    ["hmac_sha256_prepare", ["__sha256_compress"]],
+    ["hmac_sha256_sign", ["__sha256_compress"]],
 ]);
 
 /**
@@ -10663,4 +11325,23 @@ export const WASM_NATIVE_ROUND15_GENERATORS: ReadonlyMap<string, (mod: binaryen.
 export const WASM_NATIVE_ROUND16_GENERATORS: ReadonlyMap<string, (mod: binaryen.Module) => void> = new Map([
     ["string_byte_length", generateStringByteLength],
     ["bytes_is_valid_base64_strict", generateBytesIsValidBase64Strict],
+]);
+
+/**
+ * Shared internal WASM crypto helper generators added in Round 19 (`__sha256_compress`)
+ * for deduplicated Stage 0 & Stage 2 emission.
+ */
+export const WASM_NATIVE_ROUND19_CRYPTO_HELPERS: ReadonlyMap<string, (mod: binaryen.Module) => void> = new Map([
+    ["__sha256_compress", generateSha256Compress],
+]);
+
+/**
+ * Registry of Round 19 zero-import pure-WASM reusable HMAC-SHA256 key-state and
+ * explicit memory-zeroing builtin generators (`hmac_sha256_prepare`, `hmac_sha256_sign`,
+ * `bytes_zero`), Stage 2 sentinel extractable.
+ */
+export const WASM_NATIVE_ROUND19_CRYPTO_GENERATORS: ReadonlyMap<string, (mod: binaryen.Module) => void> = new Map([
+    ["hmac_sha256_prepare", generateHmacSha256Prepare],
+    ["hmac_sha256_sign", generateHmacSha256Sign],
+    ["bytes_zero", generateBytesZero],
 ]);
