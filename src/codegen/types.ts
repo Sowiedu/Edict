@@ -155,6 +155,21 @@ export interface TcoContext {
     readonly returnType: binaryen.Type;
     /** Map from param slot index (0-based) to { paramName, ownedLocalIdx } for COW reuse. */
     readonly ownedParams?: ReadonlyMap<number, { paramName: string; ownedLocalIdx: number }>;
+    /**
+     * Present on pure functions: lets an iteration that is about to write an array it
+     * does not own leave the loop, copy that array once, and run again from the start.
+     */
+    readonly acquire?: TcoAcquire;
+}
+
+/** Out-of-loop ownership acquisition for in-place array writes. */
+export interface TcoAcquire {
+    /** Label that leaves the loop to acquire `slotLocal`. */
+    readonly label: string;
+    /** Local holding the parameter slot (1-based) to copy. */
+    readonly slotLocal: number;
+    /** Copy-on-write helper per parameter slot (0-based), filled while the body compiles. */
+    readonly helpers: Map<number, { cowName: string; elemKind: "i32" | "f64" }>;
 }
 
 // =============================================================================
@@ -213,10 +228,14 @@ export class FunctionContext {
     private nextIndex: number;
     private locals = new Map<string, LocalEntry>();
     readonly varTypes: binaryen.Type[] = [];
+    /** True when the function body is a self-tail-call loop, so runtime helpers inline into it. */
+    readonly isLoop: boolean;
 
     constructor(
         params: { name: string; wasmType: binaryen.Type; edictTypeName?: string; edictType?: TypeExpr }[],
+        isLoop = false,
     ) {
+        this.isLoop = isLoop;
         this.nextIndex = 0;
         for (const p of params) {
             this.locals.set(p.name, { index: this.nextIndex, type: p.wasmType, edictTypeName: p.edictTypeName, edictType: p.edictType });

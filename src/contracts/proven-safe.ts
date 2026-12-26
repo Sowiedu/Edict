@@ -47,6 +47,12 @@ export interface ProvenSafeReport {
      */
     provenArrayGetIds: Set<string>;
     /**
+     * AST node IDs of `array_set(arr, idx, value)` call expressions mathematically
+     * proven to satisfy `0 <= idx && idx < array_length(arr)`. Not part of
+     * `totalChecked`: only in-place writes inside loops can drop the check.
+     */
+    provenArraySetIds: Set<string>;
+    /**
      * AST node IDs of `bytes_byte_at`, `bytes_u16_{le,be}_at`, and
      * `bytes_u32_{le,be}_at` call expressions mathematically proven to satisfy
      * `0 <= off && off + width <= bytes_length(buf)`.
@@ -75,6 +81,7 @@ export interface ProvenSafeReport {
 export function collectProvenSafeNodes(report: ProvenSafeReport): Set<string> {
     return new Set<string>([
         ...report.provenArrayGetIds,
+        ...report.provenArraySetIds,
         ...report.provenBytesAtIds,
         ...report.provenDivIds,
     ]);
@@ -150,6 +157,7 @@ interface AnalysisState {
 export function analyzeProvenSafeChecks(module: EdictModule): ProvenSafeReport {
     const report: ProvenSafeReport = {
         provenArrayGetIds: new Set<string>(),
+        provenArraySetIds: new Set<string>(),
         provenBytesAtIds: new Set<string>(),
         provenDivIds: new Set<string>(),
         totalChecked: 0,
@@ -892,6 +900,15 @@ function walkExpr(
                 if (isArrayGetProvenInBounds(expr.args[0]!, expr.args[1]!, state)) {
                     report.provenArrayGetIds.add(expr.id);
                 }
+            }
+
+            if (
+                expr.fn.kind === "ident"
+                && expr.fn.name === "array_set"
+                && expr.args.length === 3
+                && isArrayGetProvenInBounds(expr.args[0]!, expr.args[1]!, state)
+            ) {
+                report.provenArraySetIds.add(expr.id);
             }
 
             if (expr.fn.kind === "ident" && expr.args.length === 2) {

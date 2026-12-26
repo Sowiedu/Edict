@@ -310,6 +310,14 @@ export function compileIRUnop(
 // If Expression
 // =============================================================================
 
+/** A branch that only reads a local or a number, so evaluating it unconditionally is free and safe. */
+function isSelectOperand(branch: IRIf["then"]): boolean {
+    if (branch.length !== 1) return false;
+    const only = branch[0]!;
+    return (only.kind === "ir_ident" && only.scope === "local")
+        || (only.kind === "ir_literal" && typeof only.value !== "string");
+}
+
 export function compileIRIf(
     expr: IRIf,
     cc: CompilationContext,
@@ -346,6 +354,22 @@ export function compileIRIf(
         }
         return mod.block(null, compiled, resultType);
     };
+
+    // Two side-effect-free scalar operands of the same WASM type: a branch-free select.
+    // An unpredictable branch costs far more than evaluating the operand that is not used.
+    if (
+        resultType !== binaryen.none
+        && isSelectOperand(expr.then)
+        && isSelectOperand(expr.else)
+        && irExprWasmType(expr.then[0]!) === resultType
+        && irExprWasmType(expr.else[0]!) === resultType
+    ) {
+        return mod.select(
+            cond,
+            compileIRExpr(expr.then[0]!, cc, ctx),
+            compileIRExpr(expr.else[0]!, cc, ctx),
+        );
+    }
 
     // if-with-else: standard branch (both branches are in tail position)
     if (expr.else.length > 0) {

@@ -32,6 +32,7 @@ import {
 import { inferImportSignatures } from "./imports.js";
 import { compileIRExpr } from "./compile-ir-expr.js";
 import { findUniqueTcoParams } from "./ownership.js";
+import { wrapWithAcquire } from "./loop-inlining.js";
 import {
     i64Load,
     generateWasmArray64Builtins,
@@ -517,7 +518,12 @@ function compileFunctionFromIR(
         allParams.push({ name: p.name, wasmType, edictTypeName, edictType: p.resolvedType });
     }
 
-    const ctx = new FunctionContext(allParams);
+    // Detect self-tail-call optimization eligibility (disabled in debugMode to preserve traces)
+    const canTco = !debugFnNamePtrs
+        && irFn.body.length > 0
+        && hasSelfTailCall(irFn.body, irFn.name);
+
+    const ctx = new FunctionContext(allParams, canTco);
 
     // Closure env unpacking: for lifted lambdas, load captured variables from __env
     const closureEnvLoads: binaryen.ExpressionRef[] = [];
@@ -550,11 +556,6 @@ function compileFunctionFromIR(
         ? binaryen.createType(paramTypes)
         : binaryen.none;
 
-    // Detect self-tail-call optimization eligibility (disabled in debugMode to preserve traces)
-    const canTco = !debugFnNamePtrs
-        && irFn.body.length > 0
-        && hasSelfTailCall(irFn.body, irFn.name);
-
     let tco: TcoContext | undefined;
     const tcoInitExprs: binaryen.ExpressionRef[] = [];
     if (canTco) {
@@ -584,6 +585,15 @@ function compileFunctionFromIR(
             paramWasmTypes,
             returnType,
             ...(ownedParams.size > 0 ? { ownedParams } : {}),
+            ...(ownedParams.size > 0 && returnType !== binaryen.none && irFn.effects.every(e => e === "pure")
+                ? {
+                    acquire: {
+                        label: "__tco_acquire",
+                        slotLocal: ctx.addLocal("__tco_acquire_slot", binaryen.i32),
+                        helpers: new Map(),
+                    },
+                }
+                : {}),
         };
     }
 
@@ -642,7 +652,10 @@ function compileFunctionFromIR(
     }
 
     if (tco) {
-        const looped = mod.loop(tco.loopLabel, body, returnType);
+        const loop = mod.loop(tco.loopLabel, body, returnType);
+        const looped = tco.acquire && tco.acquire.helpers.size > 0
+            ? wrapWithAcquire(mod, ctx, tco, tco.acquire, loop)
+            : loop;
         body = tcoInitExprs.length > 0
             ? mod.block(null, [...tcoInitExprs, looped], returnType)
             : looped;

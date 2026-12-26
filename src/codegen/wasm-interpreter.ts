@@ -621,6 +621,14 @@ function execute(
                 valueStack.pop();
                 break;
 
+            case 0x1B: { // select
+                const cond = valueStack.pop()! as number;
+                const ifFalse = valueStack.pop()!;
+                const ifTrue = valueStack.pop()!;
+                valueStack.push(cond !== 0 ? ifTrue : ifFalse);
+                break;
+            }
+
             // --- Variables ---
             case 0x20: valueStack.push(locals[readCodeU32()]!); break; // local.get
             case 0x21: locals[readCodeU32()] = valueStack.pop()!; break; // local.set
@@ -967,7 +975,7 @@ function instrLength(code: Uint8Array, pos: number): number {
 
     switch (op) {
         // Fixed-size instructions
-        case 0x00: case 0x01: case 0x05: case 0x0B: case 0x1A:
+        case 0x00: case 0x01: case 0x05: case 0x0B: case 0x1A: case 0x1B:
         case 0x45: case 0x46: case 0x47: case 0x48: case 0x49: case 0x4A: case 0x4B: case 0x4C: case 0x4D: case 0x4E: case 0x4F:
         case 0x50: case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57: case 0x58: case 0x59: case 0x5A:
         case 0x61: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66:

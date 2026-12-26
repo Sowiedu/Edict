@@ -24,6 +24,7 @@ import { allocClosurePair } from "./closures.js";
 import { compileIRExpr, irExprWasmType } from "./compile-ir-expr.js";
 import { isCowConsumingUpdate } from "./ownership.js";
 import { i64Load, i64Store, resolveArrayBuiltinCall } from "./wasm-array64-builtins.js";
+import { inlineArrayGet, inlineFloatToInt, inlineOwnedArraySet, leaveToAcquire } from "./loop-inlining.js";
 import { REGEX_STATIC_NFA_MAP, precompileRegexNfaBytes } from "./wasm-regex-builtins.js";
 
 
@@ -92,6 +93,7 @@ export function compileIRCall(
 
             // Self-tail-call optimization: evaluate args into temp locals,
             // assign back to parameter locals, and branch to loop start.
+            // A parameter passed on unchanged keeps its local and emits nothing.
             // For linearly-owned Array/String TCO params, lower consuming ops
             // (array_push, array_set, array_pop, string_concat / +) to COW
             // helpers that mutate in place once ownedLocalIdx == 1.
@@ -104,7 +106,30 @@ export function compileIRCall(
                 const stmts: binaryen.ExpressionRef[] = [];
                 const ownedUpdates: binaryen.ExpressionRef[] = [];
 
+                const isUnchanged = expr.args.map((arg, i) =>
+                    arg.kind === "ir_ident"
+                    && arg.scope === "local"
+                    && ctx.getLocal(arg.name)?.index === tco.paramLocalIndices[i],
+                );
+
+                // Every ownership check runs before the first in-place write
+                const inlineSets = new Map<number, "i32" | "f64">();
+                if (tco.acquire) {
+                    for (const [slot, { paramName, ownedLocalIdx }] of tco.ownedParams ?? []) {
+                        const arg = expr.args[slot]!;
+                        if (!isCowConsumingUpdate(arg, paramName)) continue;
+                        if (arg.kind !== "ir_call" || arg.fn.kind !== "ir_ident" || arg.fn.name !== "array_set") continue;
+                        const target = resolveArrayBuiltinCall(arg);
+                        const elemKind = target?.elemKind ?? "i32";
+                        if (elemKind === "i64") continue;
+                        inlineSets.set(slot, elemKind);
+                        tco.acquire.helpers.set(slot, { cowName: target?.cowName ?? "__array_set_cow", elemKind });
+                        stmts.push(leaveToAcquire(mod, tco.acquire, slot, ownedLocalIdx));
+                    }
+                }
+
                 for (let i = 0; i < expr.args.length; i++) {
+                    if (isUnchanged[i]) continue;
                     const argExpr = expr.args[i]!;
                     const ownedInfo = tco.ownedParams?.get(i);
                     let compiledArg: binaryen.ExpressionRef;
@@ -129,12 +154,23 @@ export function compileIRCall(
                                 if (cowArrCall?.f64ValueArgIndex === 2 && irExprWasmType(argExpr.args[2]!) === binaryen.i32) {
                                     valExpr = mod.f64.convert_s.i32(valExpr);
                                 }
-                                compiledArg = mod.call(cowArrCall?.cowName ?? "__array_set_cow", [
-                                    target,
-                                    compileIRExpr(argExpr.args[1]!, cc, ctx),
-                                    valExpr,
-                                    ownedFlag,
-                                ], binaryen.i32);
+                                const index = compileIRExpr(argExpr.args[1]!, cc, ctx);
+                                const elemKind = inlineSets.get(i);
+                                compiledArg = elemKind
+                                    ? inlineOwnedArraySet(mod, ctx, {
+                                        arrayLocal: tco.paramLocalIndices[i]!,
+                                        elemKind,
+                                        index,
+                                        value: valExpr,
+                                        proven: cc.provenSafeNodes?.has(argExpr.sourceId) ?? false,
+                                        key: `${expr.sourceId}_${i}`,
+                                    })
+                                    : mod.call(cowArrCall?.cowName ?? "__array_set_cow", [
+                                        target,
+                                        index,
+                                        valExpr,
+                                        ownedFlag,
+                                    ], binaryen.i32);
                             } else if (argExpr.fn.name === "array_pop") {
                                 compiledArg = mod.call(cowArrCall?.cowName ?? "__array_pop_cow", [
                                     target,
@@ -158,7 +194,9 @@ export function compileIRCall(
                         } else {
                             compiledArg = compileArg(argExpr, i);
                         }
-                        ownedUpdates.push(mod.local.set(ownedInfo.ownedLocalIdx, mod.i32.const(1)));
+                        if (!inlineSets.has(i)) {
+                            ownedUpdates.push(mod.local.set(ownedInfo.ownedLocalIdx, mod.i32.const(1)));
+                        }
                     } else {
                         compiledArg = compileArg(argExpr, i);
                         if (ownedInfo) {
@@ -175,6 +213,7 @@ export function compileIRCall(
                     stmts.push(mod.local.set(tco.tempLocalIndices[i]!, compiledArg));
                 }
                 for (let i = 0; i < expr.args.length; i++) {
+                    if (isUnchanged[i]) continue;
                     stmts.push(
                         mod.local.set(
                             tco.paramLocalIndices[i]!,
@@ -221,6 +260,21 @@ export function compileIRCall(
                 if (fnName === "bit_shl" && args.length === 2) return mod.i32.shl(args[0]!, args[1]!);
                 if (fnName === "bit_shr" && args.length === 2) return mod.i32.shr_s(args[0]!, args[1]!);
                 if (fnName === "bit_ushr" && args.length === 2) return mod.i32.shr_u(args[0]!, args[1]!);
+                if (fnName === "intToFloat" && args.length === 1) return mod.f64.convert_s.i32(args[0]!);
+                if (fnName === "sqrt" && args.length === 1) return mod.f64.sqrt(args[0]!);
+                if (fnName === "array_length" && args.length === 1) return mod.i32.load(0, 0, args[0]!);
+                if (ctx.isLoop && fnName === "floatToInt" && args.length === 1) {
+                    return inlineFloatToInt(mod, ctx, args[0]!, expr.sourceId);
+                }
+                if (
+                    ctx.isLoop
+                    && fnName === "array_get"
+                    && args.length === 2
+                    && arrCall?.elemKind !== "i64"
+                    && !cc.provenSafeNodes?.has(expr.sourceId)
+                ) {
+                    return inlineArrayGet(mod, ctx, args[0]!, args[1]!, arrCall?.elemKind ?? "i32", expr.sourceId);
+                }
                 // Proof-guided bounds-check elimination: inline proven-safe array_get
                 // as a direct unchecked load (zero function call, zero bounds branch)
                 if (

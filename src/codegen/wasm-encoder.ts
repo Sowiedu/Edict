@@ -154,7 +154,7 @@ function appendSection(out: number[], sectionId: number, sec: number[]): void {
 const OP = {
     UNREACHABLE: 0x00, NOP: 0x01, BLOCK: 0x02, LOOP: 0x03, IF: 0x04,
     ELSE: 0x05, END: 0x0B, BR: 0x0C, BR_IF: 0x0D, CALL: 0x10,
-    CALL_INDIRECT: 0x11, DROP: 0x1A,
+    CALL_INDIRECT: 0x11, DROP: 0x1A, SELECT: 0x1B,
     LOCAL_GET: 0x20, LOCAL_SET: 0x21, GLOBAL_GET: 0x23, GLOBAL_SET: 0x24,
     I32_LOAD: 0x28, I64_LOAD: 0x29, F64_LOAD: 0x2B,
     I32_LOAD8_S: 0x2C, I32_LOAD8_U: 0x2D, I32_LOAD16_S: 0x2E, I32_LOAD16_U: 0x2F,
@@ -192,7 +192,7 @@ const OP = {
 
 // Opcode name table for WAT emission
 const OP_NAMES: Record<number, string> = {
-    [OP.UNREACHABLE]: "unreachable", [OP.NOP]: "nop", [OP.DROP]: "drop",
+    [OP.UNREACHABLE]: "unreachable", [OP.NOP]: "nop", [OP.DROP]: "drop", [OP.SELECT]: "select",
     [OP.I32_EQZ]: "i32.eqz", [OP.I32_EQ]: "i32.eq", [OP.I32_NE]: "i32.ne",
     [OP.I32_LT_S]: "i32.lt_s", [OP.I32_LT_U]: "i32.lt_u",
     [OP.I32_GT_S]: "i32.gt_s", [OP.I32_GT_U]: "i32.gt_u",
@@ -682,7 +682,7 @@ export class Module {
                 return node.resultType ?? i32;
             case OP.BLOCK:
                 return node.blockType ?? none;
-            case OP.IF:
+            case OP.IF: case OP.SELECT:
                 return node.blockType ?? none;
             case OP.LOOP:
                 return node.blockType ?? none;
@@ -716,6 +716,18 @@ export class Module {
         return this.addNode({
             op: OP.CALL_INDIRECT, children: [target, ...args],
             tableName: table, paramType, resultType,
+        });
+    }
+
+    /**
+     * Branch-free choice between two operands of the same numeric type. Both
+     * operands are always evaluated, before `condition`.
+     */
+    select(condition: ExpressionRef, ifTrue: ExpressionRef, ifFalse: ExpressionRef): ExpressionRef {
+        return this.addNode({
+            op: OP.SELECT,
+            children: [ifTrue, ifFalse, condition],
+            blockType: this.inferExprType(ifTrue),
         });
     }
 
@@ -1206,6 +1218,14 @@ export class Module {
                 out.push(0xFC, 0x0A, 0x00, 0x00);
                 break;
 
+            // Select
+            case OP.SELECT:
+                for (const child of node.children) {
+                    this.emitExpr(out, child, funcIndex, globalIndex, callIndirectTypeIndex, labelStack);
+                }
+                out.push(OP.SELECT);
+                break;
+
             // Drop
             case OP.DROP:
                 this.emitExpr(out, node.children[0]!, funcIndex, globalIndex, callIndirectTypeIndex, labelStack);
@@ -1432,6 +1452,9 @@ export class Module {
 
             case OP.DROP:
                 return `${this.watExpr(node.children[0]!, indent)}\n${pad}drop`;
+
+            case OP.SELECT:
+                return `${node.children.map(c => this.watExpr(c, indent)).join("\n")}\n${pad}select`;
 
             case OP.I32_LOAD:
             case OP.I64_LOAD:

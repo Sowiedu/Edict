@@ -447,7 +447,7 @@ describe("compileIRExpr — unop", () => {
 // =============================================================================
 
 describe("compileIRExpr — if", () => {
-    it("should compile if/else with correct branch types", () => {
+    it("should compile pure scalar if/else to select", () => {
         const mod = createMod();
         const cc = makeCC(mod);
         const ctx = new FunctionContext([]);
@@ -456,6 +456,30 @@ describe("compileIRExpr — if", () => {
             resolvedType: { kind: "basic", name: "Int" },
             condition: { kind: "ir_literal", sourceId: "l-c", resolvedType: { kind: "basic", name: "Bool" }, value: true },
             then: [{ kind: "ir_literal", sourceId: "l-t", resolvedType: { kind: "basic", name: "Int" }, value: 1 }],
+            else: [{ kind: "ir_literal", sourceId: "l-e", resolvedType: { kind: "basic", name: "Int" }, value: 0 }],
+        };
+        const ref = compileIRExpr(expr, cc, ctx);
+        mod.addFunction("test", binaryen.none, binaryen.i32, [], ref);
+        const wat = mod.emitText();
+        expect(wat).toContain("select");
+        expect(cc.errors).toHaveLength(0);
+    });
+
+    it("should compile non-trivial if/else with branch instructions", () => {
+        const mod = createMod();
+        const cc = makeCC(mod);
+        const ctx = new FunctionContext([]);
+        const expr: IRExpr = {
+            kind: "ir_if", sourceId: "if-2",
+            resolvedType: { kind: "basic", name: "Int" },
+            condition: { kind: "ir_literal", sourceId: "l-c", resolvedType: { kind: "basic", name: "Bool" }, value: true },
+            then: [{
+                kind: "ir_binop", sourceId: "b-t", op: "+",
+                resolvedType: { kind: "basic", name: "Int" },
+                resolvedOperandType: { kind: "basic", name: "Int" },
+                left: { kind: "ir_literal", sourceId: "l-1", resolvedType: { kind: "basic", name: "Int" }, value: 1 },
+                right: { kind: "ir_literal", sourceId: "l-2", resolvedType: { kind: "basic", name: "Int" }, value: 2 },
+            }],
             else: [{ kind: "ir_literal", sourceId: "l-e", resolvedType: { kind: "basic", name: "Int" }, value: 0 }],
         };
         const ref = compileIRExpr(expr, cc, ctx);
