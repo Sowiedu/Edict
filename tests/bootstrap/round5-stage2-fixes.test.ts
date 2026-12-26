@@ -422,13 +422,14 @@ describe("p5-6a [P2]: Stage 2 tree-shakes __string_cmp on pure numeric modules w
         // With accurate tree-shaking, only opcode bytes differ (0 extra helper functions!).
         expect(Math.abs(relStage2.wasm.length - eqStage2.wasm.length)).toBeLessThan(16);
 
-        // Also smaller than or equal to Stage 0 TS backend
+        // Close to Stage 0 TS backend (within 16 B; __string_cmp would add ~167 B,
+        // while Stage 0's scalar `select` lowering can be a few bytes tighter than `if/else/end`)
         const ck = await check(relMod);
         expect(ck.ok).toBe(true);
         const stage0 = compile(ck.module!, { typeInfo: ck.typeInfo, backend: "typescript" });
         expect(stage0.ok).toBe(true);
         if (stage0.ok) {
-            expect(relStage2.wasm.length).toBeLessThanOrEqual(stage0.wasm.length);
+            expect(relStage2.wasm.length).toBeLessThanOrEqual(stage0.wasm.length + 16);
         }
 
         // Verify pure Int/Float module executes cleanly
