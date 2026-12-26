@@ -311,6 +311,26 @@ export type {
     RunWasiResult,
 } from "./codegen/wasi-target.js";
 export {
+    compileToWasiHttpServer,
+    compileToWasiHttpClient,
+    runWasiHttpClient,
+    startWasiHttpServer,
+} from "./codegen/wasi-http-component.js";
+export type {
+    WasiHttpComponentBaseOptions,
+    WasiHttpServerOptions,
+    WasiHttpServerResult,
+    WasiHttpServerSuccess,
+    WasiHttpServerFailure,
+    WasiHttpClientOptions,
+    WasiHttpClientResult,
+    WasiHttpClientSuccess,
+    WasiHttpClientFailure,
+    RunWasiHttpClientOptions,
+    StartWasiHttpServerOptions,
+    WasiHttpServerHandle,
+} from "./codegen/wasi-http-component.js";
+export {
     compileWithSelfHosted,
     checkAndCompileWithSelfHosted,
     isSelfHostedCompilerAvailable,
