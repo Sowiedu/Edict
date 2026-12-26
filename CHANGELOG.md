@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.37.0](https://github.com/Sowiedu/Edict/compare/v1.36.0...v1.37.0) (2026-12-26)
+
+
+### Features
+
+* **contracts,multi-module:** wire provenSafeNodes in compileMultiModule and add callee sort/postcondition & partial-and analysis ([a500075](https://github.com/Sowiedu/Edict/commit/a500075e8ffde5b580f50d46ae5ab3bbae38dcd9))
+* **contracts:** callee postconditions in termination, &gt;=10x termination speedup, and sound partial and/or guards ([122f257](https://github.com/Sowiedu/Edict/commit/122f25779467fdfbdfcfc9a1f59506bea09492e9))
+
+
+### Performance Improvements
+
+* **regex:** non-ASCII UTF-8 literal prefixes, i64 save copy, and exact OP_ANY fast-forward ([97b95ba](https://github.com/Sowiedu/Edict/commit/97b95ba12bfde3f95ed191648c06503b11d0464a))
+
 ## [1.36.0](https://github.com/Sowiedu/Edict/compare/v1.35.0...v1.36.0) (2026-12-26)
 
 
