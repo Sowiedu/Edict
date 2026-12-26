@@ -262,6 +262,11 @@ interface HelperUsage {
     needsReadBytes: boolean;
     needsBorrowBytes: boolean;
     needsWriteBytes: boolean;
+    needsPushExtBytes: boolean;
+    needsGetExtBytes: boolean;
+    needsExtMark: boolean;
+    needsExtRelease: boolean;
+    needsExtRead: boolean;
     needsResultType: boolean;
     readRecords: Set<string>;
     writeRecords: Set<string>;
@@ -305,6 +310,11 @@ function createEmptyHelperUsage(): HelperUsage {
         needsReadBytes: false,
         needsBorrowBytes: false,
         needsWriteBytes: false,
+        needsPushExtBytes: false,
+        needsGetExtBytes: false,
+        needsExtMark: false,
+        needsExtRelease: false,
+        needsExtRead: false,
         needsResultType: false,
         readRecords: new Set(),
         writeRecords: new Set(),
@@ -338,6 +348,11 @@ function mergeHelperUsage(a: HelperUsage, b: HelperUsage): HelperUsage {
         needsReadBytes: a.needsReadBytes || b.needsReadBytes,
         needsBorrowBytes: a.needsBorrowBytes || b.needsBorrowBytes,
         needsWriteBytes: a.needsWriteBytes || b.needsWriteBytes,
+        needsPushExtBytes: a.needsPushExtBytes || b.needsPushExtBytes,
+        needsGetExtBytes: a.needsGetExtBytes || b.needsGetExtBytes,
+        needsExtMark: a.needsExtMark || b.needsExtMark,
+        needsExtRelease: a.needsExtRelease || b.needsExtRelease,
+        needsExtRead: a.needsExtRead || b.needsExtRead,
         needsResultType: a.needsResultType || b.needsResultType,
         readRecords: new Set([...a.readRecords, ...b.readRecords]),
         writeRecords: new Set([...a.writeRecords, ...b.writeRecords]),
@@ -370,6 +385,10 @@ function hasAnyRuntimeHelper(u: HelperUsage): boolean {
         || u.needsReadBytes
         || u.needsBorrowBytes
         || u.needsWriteBytes
+        || u.needsPushExtBytes
+        || u.needsGetExtBytes
+        || u.needsExtMark
+        || u.needsExtRelease
         || u.readRecords.size > 0
         || u.writeRecords.size > 0
         || u.writeRecordArrays.size > 0
@@ -405,6 +424,10 @@ function getRuntimeHelperNames(
     if (u.needsReadBytes) names.push("__readBytes");
     if (u.needsBorrowBytes) names.push("__borrowBytes");
     if (u.needsWriteBytes) names.push("__writeBytes");
+    if (u.needsPushExtBytes) names.push("__pushExtBytes");
+    if (u.needsGetExtBytes) names.push("__getExtBytes");
+    if (u.needsExtMark) names.push("__markExt");
+    if (u.needsExtRelease) names.push("__releaseExt");
     for (const rec of records) {
         if (u.readRecords.has(rec.name)) names.push(`__readRecord_${rec.name}`);
         if (u.writeRecords.has(rec.name)) names.push(`__writeRecord_${rec.name}`);
@@ -1064,6 +1087,788 @@ function analyzeHeapAllocatingFunctions(
     return mayAlloc;
 }
 
+/** Result of static pass-through Bytes analysis over an Edict module. */
+export interface PassThroughBytesAnalysis {
+    /**
+     * Map from exported function name to the set of 0-based parameter indices
+     * whose `Bytes` arguments are statically proven never to be byte-inspected
+     * inside WASM.
+     */
+    passThroughExportParams: Map<string, Set<number>>;
+    /**
+     * Set of host import keys (`"${moduleName}.${importName}"`) returning `Bytes`
+     * whose return values are statically proven never to be byte-inspected inside WASM.
+     */
+    passThroughHostReturns: Set<string>;
+}
+
+const EMPTY_SOURCE_SET: ReadonlySet<string> = new Set();
+
+function buildModuleTypeIndex(module: EdictModule): ModuleTypeIndex {
+    const index: ModuleTypeIndex = {
+        records: new Map(),
+        enums: new Map(),
+        aliases: new Map(),
+    };
+    for (const def of module.definitions) {
+        if (def.kind === "record") index.records.set(def.name, def);
+        else if (def.kind === "enum") index.enums.set(def.name, def);
+        else if (def.kind === "type") index.aliases.set(def.name, def);
+    }
+    return index;
+}
+
+function typeContainsBytes(
+    type: TypeExpr | null | undefined,
+    index: ModuleTypeIndex,
+    seen: Set<string> = new Set(),
+): boolean {
+    if (!type) return true;
+    const rt = resolveRuntimeType(type, index);
+    switch (rt.kind) {
+        case "basic":
+            return (rt.name as string) === "Bytes";
+        case "unit_type":
+            return false;
+        case "named": {
+            if (seen.has(rt.name)) return false;
+            const nextSeen = new Set(seen);
+            nextSeen.add(rt.name);
+            const rec = index.records.get(rt.name);
+            if (rec) {
+                return rec.fields.some((f) => typeContainsBytes(f.type, index, nextSeen));
+            }
+            const en = index.enums.get(rt.name);
+            if (en) {
+                return en.variants.some((v) =>
+                    v.fields.some((f) => typeContainsBytes(f.type, index, nextSeen)),
+                );
+            }
+            return true;
+        }
+        case "array":
+            return typeContainsBytes(rt.element, index, seen);
+        case "option":
+            return typeContainsBytes(rt.inner, index, seen);
+        case "result":
+            return typeContainsBytes(rt.ok, index, seen) || typeContainsBytes(rt.err, index, seen);
+        case "tuple":
+            return rt.elements.some((el) => typeContainsBytes(el, index, seen));
+        default:
+            return true;
+    }
+}
+
+function needsGetExtBytesForDecode(type: TypeExpr, index: ModuleTypeIndex): boolean {
+    const rt = resolveRuntimeType(type, index);
+    switch (rt.kind) {
+        case "basic":
+            return (rt.name as string) === "Bytes";
+        case "array":
+            return slotWasmKind(rt.element, index) === "i32"
+                && needsGetExtBytesForDecode(rt.element, index);
+        case "option":
+            return slotWasmKind(rt.inner, index) === "i32"
+                && needsGetExtBytesForDecode(rt.inner, index);
+        case "result":
+            return (slotWasmKind(rt.ok, index) === "i32" && needsGetExtBytesForDecode(rt.ok, index))
+                || (slotWasmKind(rt.err, index) === "i32" && needsGetExtBytesForDecode(rt.err, index));
+        case "tuple":
+            return rt.elements.some((el) =>
+                slotWasmKind(el, index) === "i32" && needsGetExtBytesForDecode(el, index),
+            );
+        default:
+            return false;
+    }
+}
+
+function collectPatternBindingNames(pattern: Pattern, out: Set<string>): void {
+    switch (pattern.kind) {
+        case "binding":
+            out.add(pattern.name);
+            break;
+        case "constructor":
+            for (const f of pattern.fields) collectPatternBindingNames(f, out);
+            break;
+        case "literal_pattern":
+        case "wildcard":
+            break;
+    }
+}
+
+function collectFreeIdentsInBlock(
+    exprs: Expression[],
+    bound: ReadonlySet<string>,
+    out: Set<string>,
+): void {
+    const localBound = new Set(bound);
+    for (const e of exprs) {
+        if (e.kind === "let") {
+            collectFreeIdentsInExpr(e.value, localBound, out);
+            localBound.add(e.name);
+        } else {
+            collectFreeIdentsInExpr(e, localBound, out);
+        }
+    }
+}
+
+function collectFreeIdentsInExpr(
+    expr: Expression,
+    bound: ReadonlySet<string>,
+    out: Set<string>,
+): void {
+    switch (expr.kind) {
+        case "literal":
+            break;
+        case "ident":
+            if (!bound.has(expr.name)) out.add(expr.name);
+            break;
+        case "binop":
+            collectFreeIdentsInExpr(expr.left, bound, out);
+            collectFreeIdentsInExpr(expr.right, bound, out);
+            break;
+        case "unop":
+            collectFreeIdentsInExpr(expr.operand, bound, out);
+            break;
+        case "call":
+            collectFreeIdentsInExpr(expr.fn, bound, out);
+            for (const a of expr.args) collectFreeIdentsInExpr(a, bound, out);
+            break;
+        case "if":
+            collectFreeIdentsInExpr(expr.condition, bound, out);
+            collectFreeIdentsInBlock(expr.then, bound, out);
+            if (expr.else) collectFreeIdentsInBlock(expr.else, bound, out);
+            break;
+        case "let":
+            collectFreeIdentsInExpr(expr.value, bound, out);
+            break;
+        case "match":
+            collectFreeIdentsInExpr(expr.target, bound, out);
+            for (const arm of expr.arms) {
+                const armBound = new Set(bound);
+                collectPatternBindingNames(arm.pattern, armBound);
+                collectFreeIdentsInBlock(arm.body, armBound, out);
+            }
+            break;
+        case "array":
+        case "tuple_expr":
+            for (const el of expr.elements) collectFreeIdentsInExpr(el, bound, out);
+            break;
+        case "record_expr":
+        case "enum_constructor":
+            for (const f of expr.fields) collectFreeIdentsInExpr(f.value, bound, out);
+            break;
+        case "access":
+            collectFreeIdentsInExpr(expr.target, bound, out);
+            break;
+        case "lambda": {
+            const lamBound = new Set(bound);
+            for (const p of expr.params) lamBound.add(p.name);
+            collectFreeIdentsInBlock(expr.body, lamBound, out);
+            break;
+        }
+        case "block":
+            collectFreeIdentsInBlock(expr.body, bound, out);
+            break;
+        case "string_interp":
+            for (const p of expr.parts) collectFreeIdentsInExpr(p, bound, out);
+            break;
+        case "forall":
+        case "exists": {
+            collectFreeIdentsInExpr(expr.range.from, bound, out);
+            collectFreeIdentsInExpr(expr.range.to, bound, out);
+            const qBound = new Set(bound);
+            qBound.add(expr.variable);
+            collectFreeIdentsInExpr(expr.body, qBound, out);
+            break;
+        }
+        case "tool_call":
+            for (const a of expr.args) collectFreeIdentsInExpr(a.value, bound, out);
+            if (expr.fallback) collectFreeIdentsInExpr(expr.fallback, bound, out);
+            break;
+    }
+}
+
+function inferBytesFlowExprType(
+    expr: Expression,
+    typeEnv: ReadonlyMap<string, TypeExpr | null>,
+    userFns: ReadonlyMap<string, FunctionDef>,
+    constTypes: ReadonlyMap<string, TypeExpr>,
+    hostImports: ReadonlyMap<string, { key: string; fnType: FunctionType }>,
+    index: ModuleTypeIndex,
+): TypeExpr | null {
+    switch (expr.kind) {
+        case "literal":
+            if (expr.type) return expr.type;
+            if (typeof expr.value === "number") {
+                return Number.isInteger(expr.value)
+                    ? { kind: "basic", name: "Int" }
+                    : { kind: "basic", name: "Float" };
+            }
+            if (typeof expr.value === "boolean") return { kind: "basic", name: "Bool" };
+            return { kind: "basic", name: "String" };
+        case "ident":
+            if (typeEnv.has(expr.name)) return typeEnv.get(expr.name) ?? null;
+            return constTypes.get(expr.name) ?? null;
+        case "unop":
+            if (expr.op === "not") return { kind: "basic", name: "Bool" };
+            return inferBytesFlowExprType(expr.operand, typeEnv, userFns, constTypes, hostImports, index);
+        case "binop":
+            if (expr.op === "-" || expr.op === "*" || expr.op === "/" || expr.op === "%") {
+                return inferBytesFlowExprType(expr.left, typeEnv, userFns, constTypes, hostImports, index)
+                    ?? inferBytesFlowExprType(expr.right, typeEnv, userFns, constTypes, hostImports, index);
+            }
+            if (expr.op === "+") {
+                const lt = inferBytesFlowExprType(expr.left, typeEnv, userFns, constTypes, hostImports, index);
+                if (lt) return lt;
+                return inferBytesFlowExprType(expr.right, typeEnv, userFns, constTypes, hostImports, index);
+            }
+            return { kind: "basic", name: "Bool" };
+        case "call":
+            if (expr.fn.kind === "ident" && !typeEnv.has(expr.fn.name)) {
+                const callee = expr.fn.name;
+                if (callee === "array_get" && expr.args.length >= 1) {
+                    const arrType = inferBytesFlowExprType(expr.args[0]!, typeEnv, userFns, constTypes, hostImports, index);
+                    const arrRt = arrType ? resolveRuntimeType(arrType, index) : null;
+                    if (arrRt && arrRt.kind === "array") return arrRt.element;
+                }
+                const ufn = userFns.get(callee);
+                if (ufn) return ufn.returnType ?? null;
+                const himp = hostImports.get(callee);
+                if (himp) return himp.fnType.returnType;
+                const builtin = BUILTIN_FUNCTIONS.get(callee);
+                if (builtin) return builtin.type.returnType;
+            }
+            return null;
+        case "record_expr":
+            return { kind: "named", name: expr.name };
+        case "enum_constructor":
+            if (index.enums.has(expr.enumName)) {
+                return { kind: "named", name: expr.enumName };
+            }
+            return null;
+        case "tuple_expr": {
+            const elems = expr.elements.map((el) =>
+                inferBytesFlowExprType(el, typeEnv, userFns, constTypes, hostImports, index),
+            );
+            if (elems.every((t): t is TypeExpr => t !== null)) {
+                return { kind: "tuple", elements: elems };
+            }
+            return null;
+        }
+        case "access": {
+            const targetType = inferBytesFlowExprType(expr.target, typeEnv, userFns, constTypes, hostImports, index);
+            if (!targetType) return null;
+            const rt = resolveRuntimeType(targetType, index);
+            if (rt.kind === "named") {
+                const rec = index.records.get(rt.name);
+                const field = rec?.fields.find((f) => f.name === expr.field);
+                return field?.type ?? null;
+            }
+            if (rt.kind === "tuple") {
+                const idx = Number.parseInt(expr.field, 10);
+                return Number.isInteger(idx) && idx >= 0 && idx < rt.elements.length
+                    ? rt.elements[idx]!
+                    : null;
+            }
+            return null;
+        }
+        case "if": {
+            if (!expr.else || expr.else.length === 0) return null;
+            if (expr.then.length === 0) return null;
+            const thenEnv = new Map(typeEnv);
+            let thenType: TypeExpr | null = null;
+            for (const e of expr.then) {
+                if (e.kind === "let") {
+                    thenEnv.set(e.name, e.type ?? inferBytesFlowExprType(e.value, thenEnv, userFns, constTypes, hostImports, index));
+                    thenType = null;
+                } else {
+                    thenType = inferBytesFlowExprType(e, thenEnv, userFns, constTypes, hostImports, index);
+                }
+            }
+            if (thenType) return thenType;
+            const elseEnv = new Map(typeEnv);
+            let elseType: TypeExpr | null = null;
+            for (const e of expr.else) {
+                if (e.kind === "let") {
+                    elseEnv.set(e.name, e.type ?? inferBytesFlowExprType(e.value, elseEnv, userFns, constTypes, hostImports, index));
+                    elseType = null;
+                } else {
+                    elseType = inferBytesFlowExprType(e, elseEnv, userFns, constTypes, hostImports, index);
+                }
+            }
+            return elseType;
+        }
+        case "block": {
+            const blockEnv = new Map(typeEnv);
+            let lastType: TypeExpr | null = null;
+            for (const e of expr.body) {
+                if (e.kind === "let") {
+                    blockEnv.set(e.name, e.type ?? inferBytesFlowExprType(e.value, blockEnv, userFns, constTypes, hostImports, index));
+                    lastType = null;
+                } else {
+                    lastType = inferBytesFlowExprType(e, blockEnv, userFns, constTypes, hostImports, index);
+                }
+            }
+            return lastType;
+        }
+        case "string_interp":
+            return { kind: "basic", name: "String" };
+        default:
+            return null;
+    }
+}
+
+/**
+ * Sound conservative static pass-through analysis for `Bytes` values in an
+ * Edict module.
+ *
+ * Identifies:
+ * - Exported function `Bytes` parameters (`passThroughExportParams`) that are
+ *   statically proven never to be byte-inspected inside WASM.
+ * - Host imports returning `Bytes` (`passThroughHostReturns`) whose return
+ *   values are statically proven never to be byte-inspected inside WASM.
+ *
+ * Allowed uses of a pass-through `Bytes` value are `bytes_length(x)`, passing
+ * `x` as a `Bytes` argument to a host import, passing `x` to a user function
+ * parameter that is itself proven pass-through (via call-graph fixed-point
+ * propagation), flowing through `let`/`if`/`match`/`block`, and returning `x`
+ * directly or inside a container (`Record`/`Enum`/`Option`/`Result`/`Tuple`/`Array`)
+ * whose `Bytes` payload is never inspected. Any other builtin, binary/unary
+ * operator, lambda capture, indirect call, or `tool_call` conservatively marks
+ * the source non-pass-through.
+ *
+ * @param module - The Edict module AST to analyze
+ * @param existingIndex - Optional precomputed module type index
+ * @returns Pass-through exported parameter map and host return import key set
+ */
+export function analyzePassThroughBytes(
+    module: EdictModule,
+    existingIndex?: ModuleTypeIndex,
+): PassThroughBytesAnalysis {
+    const index = existingIndex ?? buildModuleTypeIndex(module);
+    const userFns = new Map<string, FunctionDef>();
+    const constTypes = new Map<string, TypeExpr>();
+    const exportedFns: FunctionDef[] = [];
+    const seenExports = new Set<string>();
+
+    for (const def of module.definitions) {
+        if (def.kind === "fn") {
+            userFns.set(def.name, def);
+            if (isExportedFunction(def) && !seenExports.has(def.name)) {
+                seenExports.add(def.name);
+                exportedFns.push(def);
+            }
+        } else if (def.kind === "const") {
+            constTypes.set(def.name, def.type);
+        }
+    }
+
+    // Map call-site identifier -> host import key ("mod.name") and FunctionType
+    const hostImportsByCall = new Map<string, { key: string; fnType: FunctionType }>();
+    const hostReturnTypesByKey = new Map<string, TypeExpr>();
+
+    for (const imp of module.imports) {
+        for (const name of imp.names) {
+            if (BUILTIN_FUNCTIONS.has(name)) continue;
+            const declaredType = imp.types?.[name];
+            if (declaredType && declaredType.kind === "fn_type") {
+                const key = `${imp.module}.${name}`;
+                hostImportsByCall.set(name, { key, fnType: declaredType });
+                hostReturnTypesByKey.set(key, declaredType.returnType);
+            }
+        }
+    }
+    for (const [name, builtin] of BUILTIN_FUNCTIONS) {
+        if (builtin.wasmImport[0] !== "__wasm" && !userFns.has(name) && !hostImportsByCall.has(name)) {
+            const key = `${builtin.wasmImport[0]}.${builtin.wasmImport[1]}`;
+            hostImportsByCall.set(name, { key, fnType: builtin.type });
+            hostReturnTypesByKey.set(key, builtin.type.returnType);
+        }
+    }
+
+    const tainted = new Set<string>();
+    const calledHostKeys = new Set<string>();
+    const retParamIndices = new Map<string, Set<number>>();
+    const retHostKeys = new Map<string, Set<string>>();
+    for (const fnName of userFns.keys()) {
+        retParamIndices.set(fnName, new Set());
+        retHostKeys.set(fnName, new Set());
+    }
+
+    const unionSources = (
+        a: ReadonlySet<string>,
+        b: ReadonlySet<string>,
+    ): ReadonlySet<string> => {
+        if (a.size === 0) return b;
+        if (b.size === 0) return a;
+        const out = new Set<string>(a);
+        for (const s of b) out.add(s);
+        return out;
+    };
+
+    const bindPatternSources = (
+        pattern: Pattern,
+        targetType: TypeExpr | null,
+        targetSrcs: ReadonlySet<string>,
+        srcEnv: Map<string, ReadonlySet<string>>,
+        typeEnv: Map<string, TypeExpr | null>,
+    ): void => {
+        switch (pattern.kind) {
+            case "binding":
+                typeEnv.set(pattern.name, targetType);
+                srcEnv.set(
+                    pattern.name,
+                    targetType && !typeContainsBytes(targetType, index)
+                        ? EMPTY_SOURCE_SET
+                        : targetSrcs,
+                );
+                break;
+            case "constructor": {
+                const rt = targetType ? resolveRuntimeType(targetType, index) : null;
+                for (let i = 0; i < pattern.fields.length; i++) {
+                    let fieldType: TypeExpr | null = null;
+                    if (rt) {
+                        if (rt.kind === "option" && pattern.name === "Some" && i === 0) {
+                            fieldType = rt.inner;
+                        } else if (rt.kind === "result" && i === 0) {
+                            fieldType = pattern.name === "Ok"
+                                ? rt.ok
+                                : pattern.name === "Err"
+                                    ? rt.err
+                                    : null;
+                        } else if (rt.kind === "named") {
+                            const en = index.enums.get(rt.name);
+                            const variant = en?.variants.find((v) => v.name === pattern.name);
+                            fieldType = variant?.fields[i]?.type ?? null;
+                        }
+                    }
+                    const fieldSrcs = fieldType && !typeContainsBytes(fieldType, index)
+                        ? EMPTY_SOURCE_SET
+                        : targetSrcs;
+                    bindPatternSources(pattern.fields[i]!, fieldType, fieldSrcs, srcEnv, typeEnv);
+                }
+                break;
+            }
+            case "literal_pattern":
+            case "wildcard":
+                break;
+        }
+    };
+
+    const patternHasLiteral = (pattern: Pattern): boolean => {
+        if (pattern.kind === "literal_pattern") return true;
+        if (pattern.kind === "constructor") {
+            return pattern.fields.some((f) => patternHasLiteral(f));
+        }
+        return false;
+    };
+
+    let changed = true;
+    while (changed) {
+        changed = false;
+
+        const taintAll = (srcs: ReadonlySet<string>): void => {
+            for (const s of srcs) {
+                if (!tainted.has(s)) {
+                    tainted.add(s);
+                    changed = true;
+                }
+            }
+        };
+
+        const evalBlock = (
+            exprs: Expression[],
+            parentSrcEnv: Map<string, ReadonlySet<string>>,
+            parentTypeEnv: Map<string, TypeExpr | null>,
+        ): ReadonlySet<string> => {
+            const srcEnv = new Map(parentSrcEnv);
+            const typeEnv = new Map(parentTypeEnv);
+            let last: ReadonlySet<string> = EMPTY_SOURCE_SET;
+            for (const e of exprs) {
+                if (e.kind === "let") {
+                    const vSrcs = evalExpr(e.value, srcEnv, typeEnv);
+                    const vType = e.type ?? inferBytesFlowExprType(e.value, typeEnv, userFns, constTypes, hostImportsByCall, index);
+                    srcEnv.set(e.name, vSrcs);
+                    typeEnv.set(e.name, vType);
+                    last = EMPTY_SOURCE_SET;
+                } else {
+                    last = evalExpr(e, srcEnv, typeEnv);
+                }
+            }
+            return last;
+        };
+
+        const evalExpr = (
+            expr: Expression,
+            srcEnv: Map<string, ReadonlySet<string>>,
+            typeEnv: Map<string, TypeExpr | null>,
+        ): ReadonlySet<string> => {
+            switch (expr.kind) {
+                case "literal":
+                    return EMPTY_SOURCE_SET;
+                case "ident": {
+                    if (srcEnv.has(expr.name)) {
+                        return srcEnv.get(expr.name) ?? EMPTY_SOURCE_SET;
+                    }
+                    // User function referenced in value position escapes as an indirect closure
+                    const escapedFn = userFns.get(expr.name);
+                    if (escapedFn) {
+                        for (let i = 0; i < escapedFn.params.length; i++) {
+                            const tok = `P:${escapedFn.name}:${i}`;
+                            if (!tainted.has(tok)) {
+                                tainted.add(tok);
+                                changed = true;
+                            }
+                        }
+                        const escapedRetHosts = retHostKeys.get(escapedFn.name);
+                        if (escapedRetHosts) {
+                            for (const hk of escapedRetHosts) {
+                                const tok = `H:${hk}`;
+                                if (!tainted.has(tok)) {
+                                    tainted.add(tok);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    return EMPTY_SOURCE_SET;
+                }
+                case "binop": {
+                    taintAll(evalExpr(expr.left, srcEnv, typeEnv));
+                    taintAll(evalExpr(expr.right, srcEnv, typeEnv));
+                    return EMPTY_SOURCE_SET;
+                }
+                case "unop": {
+                    taintAll(evalExpr(expr.operand, srcEnv, typeEnv));
+                    return EMPTY_SOURCE_SET;
+                }
+                case "let": {
+                    const vSrcs = evalExpr(expr.value, srcEnv, typeEnv);
+                    const vType = expr.type ?? inferBytesFlowExprType(expr.value, typeEnv, userFns, constTypes, hostImportsByCall, index);
+                    srcEnv.set(expr.name, vSrcs);
+                    typeEnv.set(expr.name, vType);
+                    return EMPTY_SOURCE_SET;
+                }
+                case "block":
+                    return evalBlock(expr.body, srcEnv, typeEnv);
+                case "if": {
+                    taintAll(evalExpr(expr.condition, srcEnv, typeEnv));
+                    const thenSrcs = evalBlock(expr.then, srcEnv, typeEnv);
+                    const elseSrcs = expr.else ? evalBlock(expr.else, srcEnv, typeEnv) : EMPTY_SOURCE_SET;
+                    return unionSources(thenSrcs, elseSrcs);
+                }
+                case "match": {
+                    const targetSrcs = evalExpr(expr.target, srcEnv, typeEnv);
+                    const targetType = inferBytesFlowExprType(expr.target, typeEnv, userFns, constTypes, hostImportsByCall, index);
+                    let out: ReadonlySet<string> = EMPTY_SOURCE_SET;
+                    for (const arm of expr.arms) {
+                        if (targetSrcs.size > 0 && patternHasLiteral(arm.pattern)) {
+                            taintAll(targetSrcs);
+                        }
+                        const armSrcEnv = new Map(srcEnv);
+                        const armTypeEnv = new Map(typeEnv);
+                        bindPatternSources(arm.pattern, targetType, targetSrcs, armSrcEnv, armTypeEnv);
+                        const armSrcs = evalBlock(arm.body, armSrcEnv, armTypeEnv);
+                        out = unionSources(out, armSrcs);
+                    }
+                    return out;
+                }
+                case "array":
+                case "tuple_expr": {
+                    let out: ReadonlySet<string> = EMPTY_SOURCE_SET;
+                    for (const el of expr.elements) {
+                        out = unionSources(out, evalExpr(el, srcEnv, typeEnv));
+                    }
+                    return out;
+                }
+                case "record_expr":
+                case "enum_constructor": {
+                    let out: ReadonlySet<string> = EMPTY_SOURCE_SET;
+                    for (const f of expr.fields) {
+                        out = unionSources(out, evalExpr(f.value, srcEnv, typeEnv));
+                    }
+                    return out;
+                }
+                case "access": {
+                    const targetSrcs = evalExpr(expr.target, srcEnv, typeEnv);
+                    if (targetSrcs.size === 0) return EMPTY_SOURCE_SET;
+                    const fieldType = inferBytesFlowExprType(expr, typeEnv, userFns, constTypes, hostImportsByCall, index);
+                    if (fieldType && !typeContainsBytes(fieldType, index)) {
+                        return EMPTY_SOURCE_SET;
+                    }
+                    return targetSrcs;
+                }
+                case "string_interp": {
+                    for (const p of expr.parts) {
+                        taintAll(evalExpr(p, srcEnv, typeEnv));
+                    }
+                    return EMPTY_SOURCE_SET;
+                }
+                case "lambda": {
+                    // Any captured outer variable is conservatively tainted
+                    const lamBound = new Set<string>(expr.params.map((p) => p.name));
+                    const freeIdents = new Set<string>();
+                    collectFreeIdentsInBlock(expr.body, lamBound, freeIdents);
+                    for (const name of freeIdents) {
+                        const captured = srcEnv.get(name);
+                        if (captured) taintAll(captured);
+                    }
+                    // Also inspect lambda body for host calls (tainting returned Bytes)
+                    const lamSrcEnv = new Map<string, ReadonlySet<string>>();
+                    const lamTypeEnv = new Map<string, TypeExpr | null>();
+                    for (const p of expr.params) {
+                        lamSrcEnv.set(p.name, EMPTY_SOURCE_SET);
+                        lamTypeEnv.set(p.name, p.type ?? null);
+                    }
+                    const lamRet = evalBlock(expr.body, lamSrcEnv, lamTypeEnv);
+                    taintAll(lamRet);
+                    return EMPTY_SOURCE_SET;
+                }
+                case "tool_call": {
+                    for (const a of expr.args) {
+                        taintAll(evalExpr(a.value, srcEnv, typeEnv));
+                    }
+                    if (expr.fallback) {
+                        taintAll(evalExpr(expr.fallback, srcEnv, typeEnv));
+                    }
+                    return EMPTY_SOURCE_SET;
+                }
+                case "forall":
+                case "exists": {
+                    taintAll(evalExpr(expr.range.from, srcEnv, typeEnv));
+                    taintAll(evalExpr(expr.range.to, srcEnv, typeEnv));
+                    const qSrcEnv = new Map(srcEnv);
+                    const qTypeEnv = new Map(typeEnv);
+                    qSrcEnv.set(expr.variable, EMPTY_SOURCE_SET);
+                    qTypeEnv.set(expr.variable, DEFAULT_INT_TYPE);
+                    taintAll(evalExpr(expr.body, qSrcEnv, qTypeEnv));
+                    return EMPTY_SOURCE_SET;
+                }
+                case "call": {
+                    const argSrcs = expr.args.map((a) => evalExpr(a, srcEnv, typeEnv));
+                    if (expr.fn.kind !== "ident" || srcEnv.has(expr.fn.name)) {
+                        // Indirect call: taint callee and every argument
+                        taintAll(evalExpr(expr.fn, srcEnv, typeEnv));
+                        for (const s of argSrcs) taintAll(s);
+                        return EMPTY_SOURCE_SET;
+                    }
+                    const callee = expr.fn.name;
+                    const ufn = userFns.get(callee);
+                    if (ufn) {
+                        for (let k = 0; k < argSrcs.length; k++) {
+                            if (tainted.has(`P:${callee}:${k}`)) {
+                                taintAll(argSrcs[k]!);
+                            }
+                        }
+                        const out = new Set<string>();
+                        const calleeRetHosts = retHostKeys.get(callee);
+                        if (calleeRetHosts) {
+                            for (const hk of calleeRetHosts) out.add(`H:${hk}`);
+                        }
+                        const calleeRetParams = retParamIndices.get(callee);
+                        if (calleeRetParams) {
+                            for (const k of calleeRetParams) {
+                                const aSrc = argSrcs[k];
+                                if (aSrc) {
+                                    for (const tok of aSrc) out.add(tok);
+                                }
+                            }
+                        }
+                        return out;
+                    }
+                    const himp = hostImportsByCall.get(callee);
+                    if (himp) {
+                        calledHostKeys.add(himp.key);
+                        for (let k = 0; k < argSrcs.length; k++) {
+                            const pType = himp.fnType.params[k];
+                            if (!pType || !isBytesType(pType, index)) {
+                                taintAll(argSrcs[k]!);
+                            }
+                        }
+                        if (isBytesType(himp.fnType.returnType, index)) {
+                            return new Set<string>([`H:${himp.key}`]);
+                        }
+                        return EMPTY_SOURCE_SET;
+                    }
+                    if (callee === "bytes_length") {
+                        // bytes_length is explicitly safe on negative-handle Bytes
+                        return EMPTY_SOURCE_SET;
+                    }
+                    // Every other builtin (bytes_byte_at, bytes_slice, bytes_concat,
+                    // bytes_append, bytes_to_string, bytes_to_hex, sha256, hmac_*, etc.)
+                    // inspects or mutates bytes in linear memory -> taint all arguments
+                    for (const s of argSrcs) taintAll(s);
+                    return EMPTY_SOURCE_SET;
+                }
+            }
+        };
+
+        for (const fn of userFns.values()) {
+            const initSrcEnv = new Map<string, ReadonlySet<string>>();
+            const initTypeEnv = new Map<string, TypeExpr | null>();
+            for (let i = 0; i < fn.params.length; i++) {
+                const p = fn.params[i]!;
+                initSrcEnv.set(p.name, new Set<string>([`P:${fn.name}:${i}`]));
+                initTypeEnv.set(p.name, p.type ?? DEFAULT_INT_TYPE);
+            }
+            const retSrcs = evalBlock(fn.body, initSrcEnv, initTypeEnv);
+            const paramSet = retParamIndices.get(fn.name)!;
+            const hostSet = retHostKeys.get(fn.name)!;
+            const prefix = `P:${fn.name}:`;
+            for (const tok of retSrcs) {
+                if (tok.startsWith(prefix)) {
+                    const idxNum = Number.parseInt(tok.slice(prefix.length), 10);
+                    if (!paramSet.has(idxNum)) {
+                        paramSet.add(idxNum);
+                        changed = true;
+                    }
+                } else if (tok.startsWith("H:")) {
+                    const hk = tok.slice(2);
+                    if (!hostSet.has(hk)) {
+                        hostSet.add(hk);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        for (const def of module.definitions) {
+            if (def.kind === "const") {
+                const cRet = evalExpr(def.value, new Map(), new Map());
+                taintAll(cRet);
+            }
+        }
+    }
+
+    const passThroughExportParams = new Map<string, Set<number>>();
+    for (const fn of exportedFns) {
+        const ptSet = new Set<number>();
+        for (let i = 0; i < fn.params.length; i++) {
+            const pType = fn.params[i]!.type ?? DEFAULT_INT_TYPE;
+            if (isBytesType(pType, index) && !tainted.has(`P:${fn.name}:${i}`)) {
+                ptSet.add(i);
+            }
+        }
+        if (ptSet.size > 0) {
+            passThroughExportParams.set(fn.name, ptSet);
+        }
+    }
+
+    const passThroughHostReturns = new Set<string>();
+    for (const key of calledHostKeys) {
+        const retType = hostReturnTypesByKey.get(key);
+        if (retType && isBytesType(retType, index) && !tainted.has(`H:${key}`)) {
+            passThroughHostReturns.add(key);
+        }
+    }
+
+    return {
+        passThroughExportParams,
+        passThroughHostReturns,
+    };
+}
+
 /**
  * Determine whether an exported function only accepts and returns pure scalar
  * WASM values (Int, Int64, Float, Bool, or void) with no heap marshalling.
@@ -1558,6 +2363,7 @@ function emitExportedFnParamMarshalling(
     index: ModuleTypeIndex,
     indent: string,
     standalone: boolean,
+    ptParams?: ReadonlySet<number>,
 ): { lines: string[]; callArgs: string[] } {
     const lines: string[] = [];
     const callArgs = fn.params.map((_, i) => `__arg${i}`);
@@ -1566,7 +2372,10 @@ function emitExportedFnParamMarshalling(
     if (batchIndices.length < 2) {
         for (let i = 0; i < fn.params.length; i++) {
             const pType = fn.params[i]!.type ?? DEFAULT_INT_TYPE;
-            lines.push(`${indent}const __arg${i} = ${emitEncodeWasmValue(paramNames[i]!, pType, index)};`);
+            const encoded = ptParams?.has(i)
+                ? `__pushExtBytes(${paramNames[i]!})`
+                : emitEncodeWasmValue(paramNames[i]!, pType, index);
+            lines.push(`${indent}const __arg${i} = ${encoded};`);
         }
         return { lines, callArgs };
     }
@@ -1575,7 +2384,10 @@ function emitExportedFnParamMarshalling(
     for (let i = 0; i < fn.params.length; i++) {
         if (!batchSet.has(i)) {
             const pType = fn.params[i]!.type ?? DEFAULT_INT_TYPE;
-            lines.push(`${indent}const __arg${i} = ${emitEncodeWasmValue(paramNames[i]!, pType, index)};`);
+            const encoded = ptParams?.has(i)
+                ? `__pushExtBytes(${paramNames[i]!})`
+                : emitEncodeWasmValue(paramNames[i]!, pType, index);
+            lines.push(`${indent}const __arg${i} = ${encoded};`);
         }
     }
 
@@ -1895,6 +2707,7 @@ function emitDecodeWasmValue(
     index: ModuleTypeIndex,
     borrowBytes = false,
     useCachedDV = false,
+    useExtBytes = false,
 ): string {
     const rt = resolveRuntimeType(type, index);
     const dvBind = useCachedDV ? `const __dv = __cachedDV;` : `const __dv = __getDV();`;
@@ -1909,8 +2722,16 @@ function emitDecodeWasmValue(
                     return `(${rawExpr} !== 0)`;
                 case "String":
                     return `__readString(${rawExpr})`;
-                case "Bytes":
-                    return borrowBytes ? `__borrowBytes(${rawExpr})` : `__readBytes(${rawExpr})`;
+                case "Bytes": {
+                    const fallback = borrowBytes ? "__borrowBytes" : "__readBytes";
+                    if (useExtBytes) {
+                        if (VALID_JS_IDENT.test(rawExpr)) {
+                            return `(${rawExpr} < 0 ? __getExtBytes(${rawExpr}) : ${fallback}(${rawExpr}))`;
+                        }
+                        return `((__bp: number): Uint8Array => __bp < 0 ? __getExtBytes(__bp) : ${fallback}(__bp))(${rawExpr})`;
+                    }
+                    return `${fallback}(${rawExpr})`;
+                }
                 default:
                     return rawExpr;
             }
@@ -1942,7 +2763,7 @@ function emitDecodeWasmValue(
                     + `__out.push(__dv.getBigInt64(__arrPtr + 4 + __i * 8, true)); `
                     + `} return __out; })(${rawExpr})`;
             }
-            const elemDecode = emitDecodeWasmValue("__elem", rt.element, index, borrowBytes, useCachedDV);
+            const elemDecode = emitDecodeWasmValue("__elem", rt.element, index, borrowBytes, useCachedDV, useExtBytes);
             return `((__arrPtr: number): ${typeToTs(rt, index)} => { `
                 + `${dvBind} `
                 + `const __len = __dv.getInt32(__arrPtr, true); `
@@ -1953,15 +2774,15 @@ function emitDecodeWasmValue(
                 + `} return __out; })(${rawExpr})`;
         }
         case "option": {
-            const innerLoad = emitLoadSlot("__dv", "__optPtr", 8, rt.inner, index, borrowBytes, useCachedDV);
+            const innerLoad = emitLoadSlot("__dv", "__optPtr", 8, rt.inner, index, borrowBytes, useCachedDV, useExtBytes);
             return `((__optPtr: number): ${typeToTs(rt, index)} => { `
                 + `${dvBind} `
                 + `if (__dv.getInt32(__optPtr, true) === 0) return null; `
                 + `return ${innerLoad}; })(${rawExpr})`;
         }
         case "result": {
-            const okLoad = emitLoadSlot("__dv", "__resPtr", 8, rt.ok, index, borrowBytes, useCachedDV);
-            const errLoad = emitLoadSlot("__dv", "__resPtr", 8, rt.err, index, borrowBytes, useCachedDV);
+            const okLoad = emitLoadSlot("__dv", "__resPtr", 8, rt.ok, index, borrowBytes, useCachedDV, useExtBytes);
+            const errLoad = emitLoadSlot("__dv", "__resPtr", 8, rt.err, index, borrowBytes, useCachedDV, useExtBytes);
             return `((__resPtr: number): ${typeToTs(rt, index)} => { `
                 + `${dvBind} `
                 + `if (__dv.getInt32(__resPtr, true) === 0) { return { ok: true, value: ${okLoad} }; } `
@@ -1971,7 +2792,7 @@ function emitDecodeWasmValue(
             if (rt.elements.length === 0) {
                 return `((__tupPtr: number): [] => { void __tupPtr; return []; })(${rawExpr})`;
             }
-            const loads = rt.elements.map((el, i) => emitLoadSlot("__dv", "__tupPtr", i * 8, el, index, borrowBytes, useCachedDV));
+            const loads = rt.elements.map((el, i) => emitLoadSlot("__dv", "__tupPtr", i * 8, el, index, borrowBytes, useCachedDV, useExtBytes));
             return `((__tupPtr: number): ${typeToTs(rt, index)} => { `
                 + `${dvBind} `
                 + `return [${loads.join(", ")}]; })(${rawExpr})`;
@@ -2052,6 +2873,7 @@ function emitLoadSlot(
     index: ModuleTypeIndex,
     borrowBytes = false,
     useCachedDV = false,
+    useExtBytes = false,
 ): string {
     const addr = offset === 0 ? ptrExpr : `${ptrExpr} + ${offset}`;
     const kind = slotWasmKind(type, index);
@@ -2062,7 +2884,7 @@ function emitLoadSlot(
         return `${dvExpr}.getBigInt64(${addr}, true)`;
     }
     const rawLoad = `${dvExpr}.getInt32(${addr}, true)`;
-    return emitDecodeWasmValue(rawLoad, type, index, borrowBytes, useCachedDV);
+    return emitDecodeWasmValue(rawLoad, type, index, borrowBytes, useCachedDV, useExtBytes);
 }
 
 /**
@@ -3054,6 +3876,11 @@ function emitStringAndTypeHelpers(
         lines.push(`    function __readBytes(ptr: number): Uint8Array {`);
         if (internMode === "runtime") {
             lines.push(`        if (__cachedBuf.byteLength === 0) __syncViews();`);
+            if (usage.needsExtRead) {
+                lines.push(`        if (ptr < 0) return __extState.refs[(-ptr) - 1] as Uint8Array;`);
+            }
+        } else if (usage.needsExtRead) {
+            lines.push(`        if (ptr < 0) return __extRefs[(-ptr) - 1] as Uint8Array;`);
         }
         lines.push(`        const len = __cachedDV.getInt32(ptr, true);`);
         lines.push(`        if (len <= 0) return new Uint8Array(0);`);
@@ -3107,6 +3934,20 @@ function emitStringAndTypeHelpers(
         lines.push(`    }`);
     }
 
+    if (internMode === "standalone" && usage.needsPushExtBytes) {
+        if (lines.length > 0) lines.push(``);
+        lines.push(`    function __pushExtBytes(bytes: Uint8Array): number {`);
+        lines.push(`        if (__extLensPtr >= 0 && __extTop < 64) {`);
+        lines.push(`            if (__cachedBuf.byteLength === 0) __syncViews();`);
+        lines.push(`            const __s = __extTop++;`);
+        lines.push(`            __extRefs[__s] = bytes;`);
+        lines.push(`            __cachedDV.setInt32(__extLensPtr + (__s << 2), bytes.byteLength, true);`);
+        lines.push(`            return -(__s + 1);`);
+        lines.push(`        }`);
+        lines.push(`        return __writeBytes(bytes);`);
+        lines.push(`    }`);
+    }
+
     for (const rec of records) {
         if (usage.readRecords.has(rec.name)) {
             lines.push(``);
@@ -3151,7 +3992,22 @@ function emitBridgeRuntime(
         || unionUsage.needsWriteScratchStr1;
     const hasHostScratch = unionUsage.needsHostScratchLifecycle;
     const needsHeapStart = unionUsage.needsReadString || hasHostScratch;
-    const needsMem = unionUsage.needsGetViews || unionUsage.needsAlloc;
+    const hasExtState = unionUsage.needsPushExtBytes
+        || unionUsage.needsGetExtBytes
+        || unionUsage.needsExtMark
+        || unionUsage.needsExtRelease
+        || unionUsage.needsExtRead;
+    const needsMem = unionUsage.needsGetViews || unionUsage.needsAlloc || hasExtState;
+
+    if (hasExtState) {
+        lines.push(`interface __ExtState {`);
+        lines.push(`    refs: (Uint8Array | null)[];`);
+        lines.push(`    top: number;`);
+        lines.push(`    lensPtr: number;`);
+        lines.push(`}`);
+        lines.push(`const __extStates = new WeakMap<WebAssembly.Memory, __ExtState>();`);
+        lines.push(``);
+    }
 
     lines.push(`function __createBridgeRuntime(`);
     lines.push(`    getInstance: (() => WebAssembly.Instance) | null,`);
@@ -3161,6 +4017,9 @@ function emitBridgeRuntime(
     lines.push(`    let __cachedInst: WebAssembly.Instance | null = null;`);
     if (needsMem) {
         lines.push(`    let __cachedMem: WebAssembly.Memory | null = null;`);
+    }
+    if (hasExtState) {
+        lines.push(`    let __extState: __ExtState = { refs: new Array<Uint8Array | null>(64), top: 0, lensPtr: -1 };`);
     }
     lines.push(`    let __rawHeapReset: (() => void) | null = null;`);
     lines.push(`    let __doAutoReset = false;`);
@@ -3234,6 +4093,22 @@ function emitBridgeRuntime(
     lines.push(`        const exports = inst.exports as Record<string, unknown>;`);
     if (needsMem) {
         lines.push(`        __cachedMem = (exports.memory as WebAssembly.Memory | undefined) ?? null;`);
+    }
+    if (hasExtState) {
+        lines.push(`        if (__cachedMem !== null) {`);
+        lines.push(`            let __ext = __extStates.get(__cachedMem);`);
+        lines.push(`            if (__ext === undefined) {`);
+        lines.push(`                __ext = {`);
+        lines.push(`                    refs: new Array<Uint8Array | null>(64),`);
+        lines.push(`                    top: 0,`);
+        lines.push(`                    lensPtr: typeof exports.__get_ext_lens_ptr === "function"`);
+        lines.push(`                        ? (exports.__get_ext_lens_ptr as () => number)()`);
+        lines.push(`                        : -1,`);
+        lines.push(`                };`);
+        lines.push(`                __extStates.set(__cachedMem, __ext);`);
+        lines.push(`            }`);
+        lines.push(`            __extState = __ext;`);
+        lines.push(`        }`);
     }
     if (needsHeapStart) {
         lines.push(`        __getHeapStart = typeof exports.__get_heap_start === "function"`);
@@ -3487,6 +4362,42 @@ function emitBridgeRuntime(
 
     lines.push(...emitStringAndTypeHelpers(unionUsage, records, enums, index, isWorkers, "runtime"));
 
+    if (unionUsage.needsPushExtBytes) {
+        lines.push(``);
+        lines.push(`    function __pushExtBytes(bytes: Uint8Array): number {`);
+        lines.push(`        const __s = __extState.top;`);
+        lines.push(`        if (__extState.lensPtr >= 0 && __s < 64) {`);
+        lines.push(`            if (__cachedBuf.byteLength === 0) __syncViews();`);
+        lines.push(`            __extState.top = __s + 1;`);
+        lines.push(`            __extState.refs[__s] = bytes;`);
+        lines.push(`            __cachedDV.setInt32(__extState.lensPtr + (__s << 2), bytes.byteLength, true);`);
+        lines.push(`            return -(__s + 1);`);
+        lines.push(`        }`);
+        lines.push(`        return __writeBytes(bytes);`);
+        lines.push(`    }`);
+    }
+    if (unionUsage.needsGetExtBytes) {
+        lines.push(``);
+        lines.push(`    function __getExtBytes(ptr: number): Uint8Array {`);
+        lines.push(`        return __extState.refs[(-ptr) - 1] as Uint8Array;`);
+        lines.push(`    }`);
+    }
+    if (unionUsage.needsExtMark) {
+        lines.push(``);
+        lines.push(`    function __markExt(): number {`);
+        lines.push(`        return __extState.top;`);
+        lines.push(`    }`);
+    }
+    if (unionUsage.needsExtRelease) {
+        lines.push(``);
+        lines.push(`    function __releaseExt(mark: number): void {`);
+        lines.push(`        const refs = __extState.refs;`);
+        lines.push(`        let top = __extState.top;`);
+        lines.push(`        while (top > mark) refs[--top] = null;`);
+        lines.push(`        __extState.top = mark;`);
+        lines.push(`    }`);
+    }
+
     lines.push(``);
     lines.push(`    if (__eagerBind && getInstance !== null) {`);
     lines.push(`        __syncInstance(getInstance());`);
@@ -3522,6 +4433,8 @@ function emitCreateHostImports(
     hostDirectNames: string[],
     index: ModuleTypeIndex,
     borrowHostImportBytes: boolean,
+    passThroughHostReturns: ReadonlySet<string>,
+    useExtBytes: boolean,
 ): string[] {
     const lines: string[] = [];
     lines.push(`/**`);
@@ -3618,7 +4531,7 @@ function emitCreateHostImports(
             for (let i = 0; i < entry.fnType.params.length; i++) {
                 const pType = entry.fnType.params[i]!;
                 const pVar = `__p${i}`;
-                lines.push(`                const ${pVar} = ${emitDecodeWasmValue(`arg${i}`, pType, index, borrowHostImportBytes)};`);
+                lines.push(`                const ${pVar} = ${emitDecodeWasmValue(`arg${i}`, pType, index, borrowHostImportBytes, false, useExtBytes)};`);
                 decodedArgs.push(pVar);
             }
             const callExpr = `${fnAccess}(${decodedArgs.join(", ")})`;
@@ -3626,7 +4539,11 @@ function emitCreateHostImports(
                 lines.push(`                ${callExpr};`);
             } else {
                 lines.push(`                const __res = ${callExpr};`);
-                lines.push(`                return ${emitEncodeWasmValue("__res", retType, index)};`);
+                const importKey = `${group.moduleName}.${entry.importName}`;
+                const encodedRet = isBytesType(retType, index) && passThroughHostReturns.has(importKey)
+                    ? `__pushExtBytes(__res)`
+                    : emitEncodeWasmValue("__res", retType, index);
+                lines.push(`                return ${encodedRet};`);
             }
             lines.push(`            },`);
         }
@@ -3643,6 +4560,8 @@ function emitCreateAsyncHostImports(
     groups: HostImportGroup[],
     hostDirectNames: string[],
     index: ModuleTypeIndex,
+    passThroughHostReturns: ReadonlySet<string>,
+    useExtBytes: boolean,
 ): string[] {
     const lines: string[] = [];
     lines.push(`/**`);
@@ -3742,7 +4661,7 @@ function emitCreateAsyncHostImports(
             for (let i = 0; i < entry.fnType.params.length; i++) {
                 const pType = entry.fnType.params[i]!;
                 const pVar = `__p${i}`;
-                lines.push(`                const ${pVar} = ${emitDecodeWasmValue(`arg${i}`, pType, index)};`);
+                lines.push(`                const ${pVar} = ${emitDecodeWasmValue(`arg${i}`, pType, index, false, false, useExtBytes)};`);
                 decodedArgs.push(pVar);
             }
             const callExpr = `${fnAccess}(${decodedArgs.join(", ")})`;
@@ -3750,7 +4669,11 @@ function emitCreateAsyncHostImports(
                 lines.push(`                await ${callExpr};`);
             } else {
                 lines.push(`                const __res = await ${callExpr};`);
-                lines.push(`                return ${emitEncodeWasmValue("__res", retType, index)};`);
+                const importKey = `${group.moduleName}.${entry.importName}`;
+                const encodedRet = isBytesType(retType, index) && passThroughHostReturns.has(importKey)
+                    ? `__pushExtBytes(__res)`
+                    : emitEncodeWasmValue("__res", retType, index);
+                lines.push(`                return ${encodedRet};`);
             }
             lines.push(`            }),`);
         }
@@ -3770,6 +4693,8 @@ function emitCreateAsyncBridge(
     hasRuntime: boolean,
     defaultAutoResetHeap: boolean,
     index: ModuleTypeIndex,
+    passThroughExportParams: ReadonlyMap<string, Set<number>>,
+    hasExtRelease: boolean,
 ): string[] {
     const lines: string[] = [];
     if (hasRuntime) {
@@ -3870,6 +4795,7 @@ function emitCreateAsyncBridge(
             index,
             "                ",
             false,
+            passThroughExportParams.get(fn.name),
         );
         lines.push(...paramLines);
         if (isVoid) {
@@ -3880,9 +4806,18 @@ function emitCreateAsyncBridge(
         }
         lines.push(`            } finally {`);
         lines.push(`                __inFlight--;`);
-        lines.push(`                if (__inFlight === 0 && __doAutoReset) {`);
-        lines.push(`                    __heapReset();`);
-        lines.push(`                }`);
+        if (hasExtRelease) {
+            lines.push(`                if (__inFlight === 0) {`);
+            lines.push(`                    __releaseExt(0);`);
+            lines.push(`                    if (__doAutoReset) {`);
+            lines.push(`                        __heapReset();`);
+            lines.push(`                    }`);
+            lines.push(`                }`);
+        } else {
+            lines.push(`                if (__inFlight === 0 && __doAutoReset) {`);
+            lines.push(`                    __heapReset();`);
+            lines.push(`                }`);
+        }
         lines.push(`            }`);
         lines.push(`        },`);
     }
@@ -4059,11 +4994,28 @@ export function generateTsBridge(
     }
 
     const mayAllocFns = analyzeHeapAllocatingFunctions(module, index);
+    const passThrough = analyzePassThroughBytes(module, index);
+    const hasAnyPassThroughBytes = passThrough.passThroughExportParams.size > 0
+        || passThrough.passThroughHostReturns.size > 0;
     const scratchEligibleFns = new Set<string>();
+    const extScopeFns = new Set<string>();
 
     // Mark marshalling helpers needed by exported function signatures
     for (const fn of exportedFns) {
-        const scratchEligible = isScratchFastPathEligible(fn, index, mayAllocFns);
+        const fnPtParams = passThrough.passThroughExportParams.get(fn.name);
+        const hasPtParams = fnPtParams !== undefined && fnPtParams.size > 0;
+        const fnNeedsExtScope = hasPtParams
+            || (passThrough.passThroughHostReturns.size > 0 && mayAllocFns.has(fn.name));
+        if (fnNeedsExtScope) {
+            extScopeFns.add(fn.name);
+            if (hasHostImports) {
+                usage.needsExtMark = true;
+                usage.needsExtRelease = true;
+                bridgeDirect.needsExtMark = true;
+                bridgeDirect.needsExtRelease = true;
+            }
+        }
+        const scratchEligible = !hasPtParams && isScratchFastPathEligible(fn, index, mayAllocFns);
         const singleStrScratch = scratchEligible && isSingleStringScratchFn(fn, index);
         if (scratchEligible) {
             scratchEligibleFns.add(fn.name);
@@ -4124,10 +5076,19 @@ export function generateTsBridge(
                 }
                 usage.needsGetViews = true;
             }
-            markTypeUsage(pType, "write", index, usage, false, hasHostImports);
-            if (!batchSet.has(i)) {
-                markDirectTypeUsage(pType, "write", index, bridgeDirect);
-                markDirectTypeUsage(pType, "write", index, asyncBridgeDirect);
+            if (fnPtParams?.has(i)) {
+                usage.needsPushExtBytes = true;
+                usage.needsWriteBytes = true;
+                usage.needsAlloc = true;
+                usage.needsGetViews = true;
+                bridgeDirect.needsPushExtBytes = true;
+                asyncBridgeDirect.needsPushExtBytes = true;
+            } else {
+                markTypeUsage(pType, "write", index, usage, false, hasHostImports);
+                if (!batchSet.has(i)) {
+                    markDirectTypeUsage(pType, "write", index, bridgeDirect);
+                    markDirectTypeUsage(pType, "write", index, asyncBridgeDirect);
+                }
             }
         }
         const isVoid = isVoidReturn(fn, index);
@@ -4137,6 +5098,11 @@ export function generateTsBridge(
             markDirectTypeUsage(retType, "read", index, bridgeDirect);
             markDirectTypeUsage(retType, "read", index, asyncBridgeDirect);
         }
+    }
+
+    if (emitAsyncHost && hasAnyPassThroughBytes && exportedFns.length > 0) {
+        usage.needsExtRelease = true;
+        asyncBridgeDirect.needsExtRelease = true;
     }
 
     const hasHostScratch = hasHostImports && scratchEligibleFns.size > 0;
@@ -4157,6 +5123,13 @@ export function generateTsBridge(
                 markResultTypesInTypeExpr(pType, hostUsage);
                 markTypeUsage(pType, "read", index, hostUsage, borrowHostImportBytes);
                 markDirectTypeUsage(pType, "read", index, syncHostDirect, borrowHostImportBytes);
+                if (hasAnyPassThroughBytes && needsGetExtBytesForDecode(pType, index)) {
+                    hostUsage.needsGetExtBytes = true;
+                    syncHostDirect.needsGetExtBytes = true;
+                    if (emitAsyncHost) {
+                        asyncHostDirect.needsGetExtBytes = true;
+                    }
+                }
                 if (emitAsyncHost) {
                     markTypeUsage(pType, "read", index, hostUsage, false);
                     markDirectTypeUsage(pType, "read", index, asyncHostDirect, false);
@@ -4165,13 +5138,30 @@ export function generateTsBridge(
             const retType = entry.fnType.returnType as TypeExpr | undefined;
             if (retType && !isVoidType(retType, index)) {
                 markResultTypesInTypeExpr(retType, hostUsage);
-                markTypeUsage(retType, "write", index, hostUsage);
-                markDirectTypeUsage(retType, "write", index, syncHostDirect);
-                if (emitAsyncHost) {
-                    markDirectTypeUsage(retType, "write", index, asyncHostDirect);
+                const importKey = `${group.moduleName}.${entry.importName}`;
+                if (isBytesType(retType, index) && passThrough.passThroughHostReturns.has(importKey)) {
+                    hostUsage.needsPushExtBytes = true;
+                    hostUsage.needsWriteBytes = true;
+                    hostUsage.needsAlloc = true;
+                    hostUsage.needsGetViews = true;
+                    syncHostDirect.needsPushExtBytes = true;
+                    if (emitAsyncHost) {
+                        asyncHostDirect.needsPushExtBytes = true;
+                    }
+                } else {
+                    markTypeUsage(retType, "write", index, hostUsage);
+                    markDirectTypeUsage(retType, "write", index, syncHostDirect);
+                    if (emitAsyncHost) {
+                        markDirectTypeUsage(retType, "write", index, asyncHostDirect);
+                    }
                 }
             }
         }
+    }
+
+    if (hasAnyPassThroughBytes) {
+        if (usage.needsReadBytes) usage.needsExtRead = true;
+        if (hostUsage.needsReadBytes) hostUsage.needsExtRead = true;
     }
 
     const syncHostPreEnsure = getRuntimeHelperNames(syncHostDirect, records, enums);
@@ -4398,6 +5388,8 @@ export function generateTsBridge(
             syncHostDirectNames,
             index,
             borrowHostImportBytes,
+            passThrough.passThroughHostReturns,
+            hasAnyPassThroughBytes,
         ));
         lines.push(``);
     }
@@ -4409,6 +5401,8 @@ export function generateTsBridge(
             hostImportGroups,
             asyncHostDirectNames,
             index,
+            passThrough.passThroughHostReturns,
+            hasAnyPassThroughBytes,
         ));
         lines.push(``);
     }
@@ -4644,6 +5638,14 @@ export function generateTsBridge(
             }
         }
 
+        if (usage.needsPushExtBytes) {
+            lines.push(`    const __extRefs: (Uint8Array | null)[] = new Array(64);`);
+            lines.push(`    let __extTop = 0;`);
+            lines.push(`    const __extLensPtr = typeof __exports.__get_ext_lens_ptr === "function"`);
+            lines.push(`        ? (__exports.__get_ext_lens_ptr as () => number)()`);
+            lines.push(`        : -1;`);
+        }
+
         lines.push(...emitStringAndTypeHelpers(usage, records, enums, index, isWorkers, "standalone"));
     }
 
@@ -4662,6 +5664,7 @@ export function generateTsBridge(
         const retType = fn.returnType ?? DEFAULT_INT_TYPE;
         const retTs = isVoid ? "void" : typeToTs(retType, index);
         const scalarOnly = isScalarOnlyFunction(fn, index) && !mayAllocFns.has(fn.name);
+        const fnNeedsExtScope = extScopeFns.has(fn.name);
 
         lines.push(`        ${formatPropKey(fn.name)}(${paramsDecl}): ${retTs} {`);
         if (scalarOnly) {
@@ -4682,6 +5685,13 @@ export function generateTsBridge(
                     lines.push(...emitScratchFastPath(fn, fnVar, paramNames, isVoid, retType, index, "            "));
                 }
             }
+            if (fnNeedsExtScope) {
+                if (hasHostImports) {
+                    lines.push(`            const __extMark = __markExt();`);
+                } else {
+                    lines.push(`            const __extMark = __extTop;`);
+                }
+            }
             if (hasHostScratch) {
                 lines.push(`            __enterAllocCall();`);
             }
@@ -4692,6 +5702,7 @@ export function generateTsBridge(
                 index,
                 "                ",
                 !hasHostImports,
+                passThrough.passThroughExportParams.get(fn.name),
             );
             lines.push(...paramLines);
             if (isVoid) {
@@ -4701,6 +5712,13 @@ export function generateTsBridge(
                 lines.push(...emitReturnDecodeStatements(callExpr, retType, index, "                ", !hasHostImports, false));
             }
             lines.push(`            } finally {`);
+            if (fnNeedsExtScope) {
+                if (hasHostImports) {
+                    lines.push(`                __releaseExt(__extMark);`);
+                } else {
+                    lines.push(`                while (__extTop > __extMark) __extRefs[--__extTop] = null;`);
+                }
+            }
             if (hasHostScratch) {
                 lines.push(`                __exitAllocCall();`);
             } else {
@@ -4761,6 +5779,8 @@ export function generateTsBridge(
             hasRuntime,
             defaultAutoResetHeap,
             index,
+            passThrough.passThroughExportParams,
+            asyncBridgeDirect.needsExtRelease,
         ));
         lines.push(``);
     }

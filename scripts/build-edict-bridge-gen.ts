@@ -2705,9 +2705,280 @@ export function buildEdictBridgeGenModule(): EdictModule {
         ],
     );
 
+    const FN_IS_BYTES_TYPE = fnDef(
+        "is_bytes_type",
+        [["tNode", TInt], ["idx", TModIndex]],
+        TBool,
+        [
+            let_("rt", TInt, call("resolve_rt", id("tNode"), id("idx"), lit(0))),
+            bin("and", bin("==", call("get_str", id("rt"), lit("kind"), lit("")), lit("basic")), bin("==", call("get_str", id("rt"), lit("name"), lit("")), lit("Bytes"))),
+        ],
+    );
+
+    const FN_EXPR_LIST_PT_SAFE = fnDef(
+        "expr_list_pt_safe",
+        [["arr", TInt], ["i", TInt], ["len", TInt], ["pName", TStr], ["inRet", TBool]],
+        TBool,
+        [
+            if_(
+                bin(">=", id("i"), id("len")),
+                [lit(true)],
+                [
+                    let_("e", TInt, call("json_at", id("arr"), id("i"))),
+                    let_("k", TStr, call("get_str", id("e"), lit("kind"), lit(""))),
+                    let_("isLast", TBool, bin("==", bin("+", id("i"), lit(1)), id("len"))),
+                    if_(
+                        bin("==", id("k"), lit("let")),
+                        [
+                            let_("valOk", TBool, call("expr_pt_safe", call("get_obj", id("e"), lit("value")), id("pName"), lit(false))),
+                            if_(
+                                un("not", id("valOk")),
+                                [lit(false)],
+                                [
+                                    if_(
+                                        bin("==", call("get_str", id("e"), lit("name"), lit("")), id("pName")),
+                                        [lit(true)],
+                                        [call("expr_list_pt_safe", id("arr"), bin("+", id("i"), lit(1)), id("len"), id("pName"), id("inRet"))],
+                                    ),
+                                ],
+                            ),
+                        ],
+                        [
+                            let_("eOk", TBool, call("expr_pt_safe", id("e"), id("pName"), bin("and", id("inRet"), id("isLast")))),
+                            if_(
+                                un("not", id("eOk")),
+                                [lit(false)],
+                                [call("expr_list_pt_safe", id("arr"), bin("+", id("i"), lit(1)), id("len"), id("pName"), id("inRet"))],
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+        ],
+    );
+
+    const FN_ELEMS_PT_SAFE = fnDef(
+        "elems_pt_safe",
+        [["arr", TInt], ["i", TInt], ["len", TInt], ["pName", TStr], ["inRet", TBool]],
+        TBool,
+        [
+            if_(
+                bin(">=", id("i"), id("len")),
+                [lit(true)],
+                [
+                    if_(
+                        call("expr_pt_safe", call("json_at", id("arr"), id("i")), id("pName"), id("inRet")),
+                        [call("elems_pt_safe", id("arr"), bin("+", id("i"), lit(1)), id("len"), id("pName"), id("inRet"))],
+                        [lit(false)],
+                    ),
+                ],
+            ),
+        ],
+    );
+
+    const FN_FIELDS_PT_SAFE = fnDef(
+        "fields_pt_safe",
+        [["fArr", TInt], ["i", TInt], ["len", TInt], ["pName", TStr], ["inRet", TBool]],
+        TBool,
+        [
+            if_(
+                bin(">=", id("i"), id("len")),
+                [lit(true)],
+                [
+                    let_("f", TInt, call("json_at", id("fArr"), id("i"))),
+                    if_(
+                        call("expr_pt_safe", call("get_obj", id("f"), lit("value")), id("pName"), id("inRet")),
+                        [call("fields_pt_safe", id("fArr"), bin("+", id("i"), lit(1)), id("len"), id("pName"), id("inRet"))],
+                        [lit(false)],
+                    ),
+                ],
+            ),
+        ],
+    );
+
+    const FN_EXPR_PT_SAFE = fnDef(
+        "expr_pt_safe",
+        [["e", TInt], ["pName", TStr], ["inRet", TBool]],
+        TBool,
+        [
+            if_(
+                bin("<=", id("e"), lit(0)),
+                [lit(true)],
+                [
+                    let_("k", TStr, call("get_str", id("e"), lit("kind"), lit(""))),
+                    match_(
+                        id("k"),
+                        arm(litPat("literal"), lit(true)),
+                        arm(
+                            litPat("ident"),
+                            if_(
+                                bin("==", call("get_str", id("e"), lit("name"), lit("")), id("pName")),
+                                [id("inRet")],
+                                [lit(true)],
+                            ),
+                        ),
+                        arm(
+                            litPat("binop"),
+                            bin("and", call("expr_pt_safe", call("get_obj", id("e"), lit("left")), id("pName"), lit(false)), call("expr_pt_safe", call("get_obj", id("e"), lit("right")), id("pName"), lit(false))),
+                        ),
+                        arm(
+                            litPat("unop"),
+                            call("expr_pt_safe", call("get_obj", id("e"), lit("operand")), id("pName"), lit(false)),
+                        ),
+                        arm(
+                            litPat("call"),
+                            let_("fnObj", TInt, call("get_obj", id("e"), lit("fn"))),
+                            let_("argsArr", TInt, call("get_arr", id("e"), lit("args"))),
+                            let_("argsLen", TInt, if_(bin(">", id("argsArr"), lit(0)), [call("json_len", id("argsArr"))], [lit(0)])),
+                            let_("isBytesLen", TBool, andAll(
+                                bin(">", id("fnObj"), lit(0)),
+                                bin("==", call("get_str", id("fnObj"), lit("kind"), lit("")), lit("ident")),
+                                bin("==", call("get_str", id("fnObj"), lit("name"), lit("")), lit("bytes_length")),
+                                bin("==", id("argsLen"), lit(1)),
+                            )),
+                            if_(
+                                id("isBytesLen"),
+                                [
+                                    let_("a0", TInt, call("json_at", id("argsArr"), lit(0))),
+                                    if_(
+                                        andAll(
+                                            bin("==", call("get_str", id("a0"), lit("kind"), lit("")), lit("ident")),
+                                            bin("==", call("get_str", id("a0"), lit("name"), lit("")), id("pName")),
+                                        ),
+                                        [lit(true)],
+                                        [call("expr_pt_safe", id("a0"), id("pName"), lit(false))],
+                                    ),
+                                ],
+                                [
+                                    bin("and",
+                                        call("expr_pt_safe", id("fnObj"), id("pName"), lit(false)),
+                                        if_(bin(">", id("argsArr"), lit(0)), [call("elems_pt_safe", id("argsArr"), lit(0), id("argsLen"), id("pName"), lit(false))], [lit(true)]),
+                                    ),
+                                ],
+                            ),
+                        ),
+                        arm(
+                            litPat("if"),
+                            let_("cOk", TBool, call("expr_pt_safe", call("get_obj", id("e"), lit("condition")), id("pName"), lit(false))),
+                            let_("th", TInt, call("get_arr", id("e"), lit("then"))),
+                            let_("el", TInt, call("get_arr", id("e"), lit("else"))),
+                            let_("tOk", TBool, if_(bin(">", id("th"), lit(0)), [call("expr_list_pt_safe", id("th"), lit(0), call("json_len", id("th")), id("pName"), id("inRet"))], [lit(true)])),
+                            let_("eOk", TBool, if_(bin(">", id("el"), lit(0)), [call("expr_list_pt_safe", id("el"), lit(0), call("json_len", id("el")), id("pName"), id("inRet"))], [lit(true)])),
+                            andAll(id("cOk"), id("tOk"), id("eOk")),
+                        ),
+                        arm(
+                            litPat("block"),
+                            let_("bArr", TInt, call("get_arr", id("e"), lit("body"))),
+                            if_(bin(">", id("bArr"), lit(0)), [call("expr_list_pt_safe", id("bArr"), lit(0), call("json_len", id("bArr")), id("pName"), id("inRet"))], [lit(true)]),
+                        ),
+                        arm(
+                            litPat("record_expr"),
+                            let_("fArr", TInt, call("get_arr", id("e"), lit("fields"))),
+                            if_(bin(">", id("fArr"), lit(0)), [call("fields_pt_safe", id("fArr"), lit(0), call("json_len", id("fArr")), id("pName"), id("inRet"))], [lit(true)]),
+                        ),
+                        arm(
+                            litPat("enum_constructor"),
+                            let_("fArr", TInt, call("get_arr", id("e"), lit("fields"))),
+                            if_(bin(">", id("fArr"), lit(0)), [call("fields_pt_safe", id("fArr"), lit(0), call("json_len", id("fArr")), id("pName"), id("inRet"))], [lit(true)]),
+                        ),
+                        arm(
+                            litPat("tuple_expr"),
+                            let_("els", TInt, call("get_arr", id("e"), lit("elements"))),
+                            if_(bin(">", id("els"), lit(0)), [call("elems_pt_safe", id("els"), lit(0), call("json_len", id("els")), id("pName"), id("inRet"))], [lit(true)]),
+                        ),
+                        arm(
+                            litPat("array"),
+                            let_("els", TInt, call("get_arr", id("e"), lit("elements"))),
+                            if_(bin(">", id("els"), lit(0)), [call("elems_pt_safe", id("els"), lit(0), call("json_len", id("els")), id("pName"), id("inRet"))], [lit(true)]),
+                        ),
+                        arm(
+                            litPat("string_interp"),
+                            let_("parts", TInt, call("get_arr", id("e"), lit("parts"))),
+                            if_(bin(">", id("parts"), lit(0)), [call("elems_pt_safe", id("parts"), lit(0), call("json_len", id("parts")), id("pName"), lit(false))], [lit(true)]),
+                        ),
+                        arm(wildPat(), lit(false)),
+                    ),
+                ],
+            ),
+        ],
+    );
+
+    const FN_PARAM_IS_PT_BYTES = fnDef(
+        "param_is_pt_bytes",
+        [["fnNode", TInt], ["pNode", TInt], ["idx", TModIndex]],
+        TBool,
+        [
+            if_(
+                un("not", call("is_bytes_type", call("param_type", id("pNode"), id("idx")), id("idx"))),
+                [lit(false)],
+                [
+                    let_("pName", TStr, call("get_str", id("pNode"), lit("name"), lit(""))),
+                    let_("bodyArr", TInt, call("get_arr", id("fnNode"), lit("body"))),
+                    if_(
+                        bin(">", id("bodyArr"), lit(0)),
+                        [call("expr_list_pt_safe", id("bodyArr"), lit(0), call("json_len", id("bodyArr")), id("pName"), lit(true))],
+                        [lit(true)],
+                    ),
+                ],
+            ),
+        ],
+    );
+
+    const FN_FN_HAS_PT_BYTES_LOOP = fnDef(
+        "fn_has_pt_bytes_loop",
+        [["fnNode", TInt], ["pArr", TInt], ["i", TInt], ["len", TInt], ["idx", TModIndex]],
+        TBool,
+        [
+            if_(
+                bin(">=", id("i"), id("len")),
+                [lit(false)],
+                [
+                    if_(
+                        call("param_is_pt_bytes", id("fnNode"), call("json_at", id("pArr"), id("i")), id("idx")),
+                        [lit(true)],
+                        [call("fn_has_pt_bytes_loop", id("fnNode"), id("pArr"), bin("+", id("i"), lit(1)), id("len"), id("idx"))],
+                    ),
+                ],
+            ),
+        ],
+    );
+
+    const FN_FN_HAS_PT_BYTES = fnDef(
+        "fn_has_pt_bytes",
+        [["fnNode", TInt], ["idx", TModIndex]],
+        TBool,
+        [
+            let_("pArr", TInt, call("get_arr", id("fnNode"), lit("params"))),
+            if_(
+                bin(">", id("pArr"), lit(0)),
+                [call("fn_has_pt_bytes_loop", id("fnNode"), id("pArr"), lit(0), call("json_len", id("pArr")), id("idx"))],
+                [lit(false)],
+            ),
+        ],
+    );
+
+    const FN_ANY_FN_HAS_PT_BYTES = fnDef(
+        "any_fn_has_pt_bytes",
+        [["fns", TArrInt], ["i", TInt], ["len", TInt], ["idx", TModIndex]],
+        TBool,
+        [
+            if_(
+                bin(">=", id("i"), id("len")),
+                [lit(false)],
+                [
+                    if_(
+                        call("fn_has_pt_bytes", call("array_get", id("fns"), id("i")), id("idx")),
+                        [lit(true)],
+                        [call("any_fn_has_pt_bytes", id("fns"), bin("+", id("i"), lit(1)), id("len"), id("idx"))],
+                    ),
+                ],
+            ),
+        ],
+    );
+
     const FN_EMIT_HEAP_PARAM_STMTS = fnDef(
         "emit_heap_param_stmts",
-        [["pArr", TInt], ["i", TInt], ["len", TInt], ["idx", TModIndex], ["lines", TArrStr]],
+        [["fnNode", TInt], ["pArr", TInt], ["i", TInt], ["len", TInt], ["idx", TModIndex], ["lines", TArrStr]],
         TArrStr,
         [
             if_(
@@ -2716,9 +2987,13 @@ export function buildEdictBridgeGenModule(): EdictModule {
                 [
                     let_("p", TInt, call("json_at", id("pArr"), id("i"))),
                     let_("pnm", TStr, call("safe_param_ident", call("get_str", id("p"), lit("name"), lit("")), id("i"))),
-                    let_("enc", TStr, call("emit_encode_val", id("pnm"), call("param_type", id("p"), id("idx")), id("idx"))),
+                    let_("enc", TStr, if_(
+                        call("param_is_pt_bytes", id("fnNode"), id("p"), id("idx")),
+                        [cat(lit("__pushExtBytes("), id("pnm"), lit(")"))],
+                        [call("emit_encode_val", id("pnm"), call("param_type", id("p"), id("idx")), id("idx"))],
+                    )),
                     let_("l1", TArrStr, call("array_push", id("lines"), cat(lit("                const __arg"), call("intToString", id("i")), lit(" = "), id("enc"), lit(";")))),
-                    call("emit_heap_param_stmts", id("pArr"), bin("+", id("i"), lit(1)), id("len"), id("idx"), id("l1")),
+                    call("emit_heap_param_stmts", id("fnNode"), id("pArr"), bin("+", id("i"), lit(1)), id("len"), id("idx"), id("l1")),
                 ],
             ),
         ],
@@ -2770,8 +3045,10 @@ export function buildEdictBridgeGenModule(): EdictModule {
                             ),
                         ],
                         [
-                            let_("la", TArrStr, call("array_push", id("l0"), lit("            try {"))),
-                            let_("lb", TArrStr, if_(bin(">", id("pLen"), lit(0)), [call("emit_heap_param_stmts", id("pArr"), lit(0), id("pLen"), id("idx"), id("la"))], [id("la")])),
+                            let_("fnPt", TBool, call("fn_has_pt_bytes", id("fnNode"), id("idx"))),
+                            let_("la0", TArrStr, if_(id("fnPt"), [call("array_push", id("l0"), lit("            const __extMark = __extTop;"))], [id("l0")])),
+                            let_("la", TArrStr, call("array_push", id("la0"), lit("            try {"))),
+                            let_("lb", TArrStr, if_(bin(">", id("pLen"), lit(0)), [call("emit_heap_param_stmts", id("fnNode"), id("pArr"), lit(0), id("pLen"), id("idx"), id("la"))], [id("la")])),
                             let_("emptyNames", TArrStr, arrLit()),
                             let_("argNames", TArrStr, call("make_arg_names", lit(0), id("pLen"), id("emptyNames"))),
                             let_("callExpr", TStr, cat(id("fnVar"), lit("("), call("join_str", id("argNames"), lit(", ")), lit(")"))),
@@ -2784,7 +3061,8 @@ export function buildEdictBridgeGenModule(): EdictModule {
                                 ],
                             )),
                             let_("ld", TArrStr, call("array_push", id("lc"), lit("            } finally {"))),
-                            let_("le", TArrStr, call("array_push", id("ld"), lit("                if (__autoResetHeap) {"))),
+                            let_("ld1", TArrStr, if_(id("fnPt"), [call("array_push", id("ld"), lit("                while (__extTop > __extMark) __extRefs[--__extTop] = null;"))], [id("ld")])),
+                            let_("le", TArrStr, call("array_push", id("ld1"), lit("                if (__autoResetHeap) {"))),
                             let_("lf", TArrStr, call("array_push", id("le"), lit("                    __heapReset();"))),
                             call("array_push", call("array_push", id("lf"), lit("                }")), lit("            }")),
                         ],
@@ -2798,7 +3076,7 @@ export function buildEdictBridgeGenModule(): EdictModule {
 
     const FN_EMIT_RUNTIME_HELPERS = fnDef(
         "emit_runtime_helpers",
-        [["idx", TModIndex], ["u", TUsage], ["isWorkers", TBool], ["lines", TArrStr]],
+        [["idx", TModIndex], ["u", TUsage], ["isWorkers", TBool], ["hasPtBytes", TBool], ["lines", TArrStr]],
         TArrStr,
         [
             let_("l0", TArrStr, if_(
@@ -2918,20 +3196,51 @@ export function buildEdictBridgeGenModule(): EdictModule {
                 ],
                 [id("l3")],
             )),
-            let_("l5", TArrStr, if_(
-                acc(id("u"), "needsReadBytes"),
+            let_("l4b", TArrStr, if_(
+                id("hasPtBytes"),
                 [
                     call("array_concat", id("l4"), arrLit(
                         lit(""),
-                        lit("    function __readBytes(ptr: number): Uint8Array {"),
-                        lit("        __syncViews();"),
-                        lit("        const len = __cachedDV.getInt32(ptr, true);"),
-                        lit("        if (len <= 0) return new Uint8Array(0);"),
-                        lit("        return __cachedU8.slice(ptr + 4, ptr + 4 + len);"),
-                        lit("    }"),
+                        lit("    const __extRefs: (Uint8Array | null)[] = new Array(64);"),
+                        lit("    let __extTop = 0;"),
+                        lit("    const __extLensPtr = typeof __exports.__get_ext_lens_ptr === \"function\""),
+                        lit("        ? (__exports.__get_ext_lens_ptr as () => number)()"),
+                        lit("        : -1;"),
                     )),
                 ],
                 [id("l4")],
+            )),
+            let_("l5", TArrStr, if_(
+                acc(id("u"), "needsReadBytes"),
+                [
+                    if_(
+                        id("hasPtBytes"),
+                        [
+                            call("array_concat", id("l4b"), arrLit(
+                                lit(""),
+                                lit("    function __readBytes(ptr: number): Uint8Array {"),
+                                lit("        if (ptr < 0) return __extRefs[(-ptr) - 1] as Uint8Array;"),
+                                lit("        __syncViews();"),
+                                lit("        const len = __cachedDV.getInt32(ptr, true);"),
+                                lit("        if (len <= 0) return new Uint8Array(0);"),
+                                lit("        return __cachedU8.slice(ptr + 4, ptr + 4 + len);"),
+                                lit("    }"),
+                            )),
+                        ],
+                        [
+                            call("array_concat", id("l4b"), arrLit(
+                                lit(""),
+                                lit("    function __readBytes(ptr: number): Uint8Array {"),
+                                lit("        __syncViews();"),
+                                lit("        const len = __cachedDV.getInt32(ptr, true);"),
+                                lit("        if (len <= 0) return new Uint8Array(0);"),
+                                lit("        return __cachedU8.slice(ptr + 4, ptr + 4 + len);"),
+                                lit("    }"),
+                            )),
+                        ],
+                    ),
+                ],
+                [id("l4b")],
             )),
             let_("l6", TArrStr, if_(
                 acc(id("u"), "needsWriteBytes"),
@@ -2950,7 +3259,26 @@ export function buildEdictBridgeGenModule(): EdictModule {
                 ],
                 [id("l5")],
             )),
-            let_("l7", TArrStr, call("emit_rec_helpers_loop", acc(id("idx"), "records"), lit(0), call("array_length", acc(id("idx"), "records")), id("idx"), id("u"), id("l6"))),
+            let_("l6b", TArrStr, if_(
+                id("hasPtBytes"),
+                [
+                    call("array_concat", id("l6"), arrLit(
+                        lit(""),
+                        lit("    function __pushExtBytes(bytes: Uint8Array): number {"),
+                        lit("        if (__extLensPtr >= 0 && __extTop < 64) {"),
+                        lit("            __syncViews();"),
+                        lit("            const __s = __extTop++;"),
+                        lit("            __extRefs[__s] = bytes;"),
+                        lit("            __cachedDV.setInt32(__extLensPtr + (__s << 2), bytes.byteLength, true);"),
+                        lit("            return -(__s + 1);"),
+                        lit("        }"),
+                        lit("        return __writeBytes(bytes);"),
+                        lit("    }"),
+                    )),
+                ],
+                [id("l6")],
+            )),
+            let_("l7", TArrStr, call("emit_rec_helpers_loop", acc(id("idx"), "records"), lit(0), call("array_length", acc(id("idx"), "records")), id("idx"), id("u"), id("l6b"))),
             call("emit_enum_helpers_loop", acc(id("idx"), "enums"), lit(0), call("array_length", acc(id("idx"), "enums")), id("idx"), id("u"), id("l7")),
         ],
     );
@@ -3045,6 +3373,7 @@ export function buildEdictBridgeGenModule(): EdictModule {
             let_("emptyExpNames", TArrStr, arrLit()),
             let_("expNames", TArrStr, call("collect_sorted_export_names", id("sortedFns"), lit(0), id("expLen"), id("emptyExpNames"))),
             let_("hasHeapExports", TBool, call("any_fn_needs_heap_reset", id("expFns"), lit(0), id("expLen"), id("idx"))),
+            let_("hasPtBytes", TBool, call("any_fn_has_pt_bytes", id("expFns"), lit(0), id("expLen"), id("idx"))),
 
             // Header & ABI constants
             let_("targetBanner", TStr, if_(
@@ -3154,7 +3483,7 @@ export function buildEdictBridgeGenModule(): EdictModule {
             ))),
 
             // Linear-memory & marshaling helpers
-            let_("l12", TArrStr, call("emit_runtime_helpers", id("idx"), id("usage"), id("isWorkers"), id("l11"))),
+            let_("l12", TArrStr, call("emit_runtime_helpers", id("idx"), id("usage"), id("isWorkers"), id("hasPtBytes"), id("l11"))),
 
             // Returned bridge object
             let_("l13", TArrStr, call("array_concat", id("l12"), arrLit(
@@ -3311,6 +3640,15 @@ export function buildEdictBridgeGenModule(): EdictModule {
         FN_FORMAT_WASM_PARAM_SIG_LOOP,
         FN_EMIT_HOISTED_EXPORTS,
         FN_EMIT_SCALAR_ARGS_LOOP,
+        FN_IS_BYTES_TYPE,
+        FN_EXPR_LIST_PT_SAFE,
+        FN_ELEMS_PT_SAFE,
+        FN_FIELDS_PT_SAFE,
+        FN_EXPR_PT_SAFE,
+        FN_PARAM_IS_PT_BYTES,
+        FN_FN_HAS_PT_BYTES_LOOP,
+        FN_FN_HAS_PT_BYTES,
+        FN_ANY_FN_HAS_PT_BYTES,
         FN_EMIT_HEAP_PARAM_STMTS,
         FN_MAKE_ARG_NAMES,
         FN_EMIT_BRIDGE_METHODS,
