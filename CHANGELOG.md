@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.48.0](https://github.com/Sowiedu/Edict/compare/v1.47.1...v1.48.0) (2026-12-26)
+
+
+### Features
+
+* **bootstrap,resolver:** add pure-Edict WAT disassembler module and prefix/case builtin hint matching ([4ad63b5](https://github.com/Sowiedu/Edict/commit/4ad63b5b3e821010c7a3cecdbd261aea8be85275))
+* **bootstrap:** move compact expansion, schema migration, and static regex NFA precompilation into Stage 2 ([29de23d](https://github.com/Sowiedu/Edict/commit/29de23d8088e47d85d75521bf5e74c68dba22be2))
+* **wasi:** add WASI target, Cranelift AOT native compilation, and WASI I/O builtins ([5ab87d6](https://github.com/Sowiedu/Edict/commit/5ab87d665a44555d95f4de8cd9a4cf803544b258))
+
+
+### Bug Fixes
+
+* **deploy:** add WASI I/O host stubs to Workers scaffold and interleave round18 JSON benchmark ([33f7c96](https://github.com/Sowiedu/Edict/commit/33f7c9689f2a8dc2fa239215e77828a57798d580))
+
+
+### Performance Improvements
+
+* **ci:** speed up pre-push hook 3.5-5x via threaded vitest projects and cached Stage 2 build, install wasmtime in CI (Fixes [#290](https://github.com/Sowiedu/Edict/issues/290)) ([e7c3d01](https://github.com/Sowiedu/Edict/commit/e7c3d01d3191e28fa104bbf50d95a04d67a942d6))
+* **contracts:** add zero-let Fast Pass A to termination prover (222x speedup on large recursive parsers) ([5331ab7](https://github.com/Sowiedu/Edict/commit/5331ab79305c09de4ed7d79104dc1a438616aaaa))
+
 ## [1.47.1](https://github.com/Sowiedu/Edict/compare/v1.47.0...v1.47.1) (2026-12-26)
 
 
