@@ -398,6 +398,8 @@ const FLOAT_LITERAL_COERCION_OPS = new Set([
     "+", "-", "*", "/", "<", "<=", ">", ">=", "==", "!=",
 ]);
 
+const FLOAT_ARITHMETIC_OPS = new Set(["+", "-", "*", "/"]);
+
 function isFloatType(type: TypeExpr, env: TypeEnv): boolean {
     const resolved = resolveType(type, env);
     return resolved.kind === "basic" && resolved.name === "Float";
@@ -424,6 +426,10 @@ function isUnannotatedIntLiteral(expr: Expression): boolean {
 function canCoerceWholeNumberToFloat(expr: Expression): boolean {
     if (isUnannotatedIntLiteral(expr)) return true;
     switch (expr.kind) {
+        case "binop":
+            return FLOAT_ARITHMETIC_OPS.has(expr.op)
+                && canCoerceWholeNumberToFloat(expr.left)
+                && canCoerceWholeNumberToFloat(expr.right);
         case "unop":
             return expr.op === "-" && canCoerceWholeNumberToFloat(expr.operand);
         case "block":
@@ -450,6 +456,12 @@ function applyCoerceWholeNumberToFloat(expr: Expression, typeInfo: TypedModuleIn
         return;
     }
     switch (expr.kind) {
+        case "binop":
+            if (FLOAT_ARITHMETIC_OPS.has(expr.op)) {
+                applyCoerceWholeNumberToFloat(expr.left, typeInfo);
+                applyCoerceWholeNumberToFloat(expr.right, typeInfo);
+            }
+            break;
         case "unop":
             if (expr.op === "-") applyCoerceWholeNumberToFloat(expr.operand, typeInfo);
             break;
@@ -488,10 +500,10 @@ function coerceWholeNumberToFloat(expr: Expression, typeInfo: TypedModuleInfo): 
 }
 
 /**
- * When `expectedType` resolves to Float (or Array<Float> / Option<Float>) and
- * `actualType` resolves to Int (or Array<Int> / Option<Int>), coerce eligible
- * unannotated whole-number literals inside `expr` to Float and return the
- * coerced type; otherwise return `actualType` unchanged.
+ * When `expectedType` resolves to Float (or compound Array / Tuple / Option / Result
+ * containing Float) and `actualType` has matching structure with Int in those positions,
+ * coerce eligible unannotated whole-number literals inside `expr` to Float and return
+ * the coerced type; otherwise return `actualType` unchanged.
  */
 function coerceExpectedFloat(
     expr: Expression,
@@ -527,16 +539,101 @@ function coerceExpectedFloat(
     }
 
     if (
-        resolvedExpected.kind === "option"
-        && isFloatType(resolvedExpected.inner, env)
-        && resolvedActual.kind === "option"
-        && isIntType(resolvedActual.inner, env)
-        && expr.kind === "if"
-        && !expr.else
-        && expr.then.length > 0
-        && coerceWholeNumberToFloat(expr.then[expr.then.length - 1]!, typeInfo)
+        resolvedExpected.kind === "tuple"
+        && resolvedActual.kind === "tuple"
+        && expr.kind === "tuple_expr"
+        && resolvedExpected.elements.length === resolvedActual.elements.length
+        && expr.elements.length === resolvedExpected.elements.length
     ) {
-        return { kind: "option", inner: FLOAT_TYPE };
+        let changed = false;
+        const coercedElements = resolvedActual.elements.map((elType, i) => {
+            const coerced = coerceExpectedFloat(
+                expr.elements[i]!,
+                elType,
+                resolvedExpected.elements[i]!,
+                env,
+                typeInfo,
+            );
+            if (coerced !== elType) changed = true;
+            return coerced;
+        });
+        if (changed) {
+            return { kind: "tuple", elements: coercedElements };
+        }
+        return actualType;
+    }
+
+    if (
+        resolvedExpected.kind === "option"
+        && resolvedActual.kind === "option"
+    ) {
+        if (
+            expr.kind === "if"
+            && !expr.else
+            && expr.then.length > 0
+        ) {
+            const coercedInner = coerceExpectedFloat(
+                expr.then[expr.then.length - 1]!,
+                resolvedActual.inner,
+                resolvedExpected.inner,
+                env,
+                typeInfo,
+            );
+            if (coercedInner !== resolvedActual.inner) {
+                return { kind: "option", inner: coercedInner };
+            }
+        }
+        if (
+            expr.kind === "enum_constructor"
+            && expr.variant === "Some"
+            && expr.fields.length === 1
+        ) {
+            const coercedInner = coerceExpectedFloat(
+                expr.fields[0]!.value,
+                resolvedActual.inner,
+                resolvedExpected.inner,
+                env,
+                typeInfo,
+            );
+            if (coercedInner !== resolvedActual.inner) {
+                return { kind: "option", inner: coercedInner };
+            }
+        }
+        return actualType;
+    }
+
+    if (
+        resolvedExpected.kind === "result"
+        && resolvedActual.kind === "result"
+        && expr.kind === "enum_constructor"
+        && expr.fields.length === 1
+        && (expr.variant === "Ok" || expr.variant === "Err")
+    ) {
+        const fieldVal = expr.fields[0]!.value;
+        if (expr.variant === "Ok") {
+            const coercedOk = coerceExpectedFloat(
+                fieldVal,
+                resolvedActual.ok,
+                resolvedExpected.ok,
+                env,
+                typeInfo,
+            );
+            if (coercedOk !== resolvedActual.ok) {
+                return { kind: "result", ok: coercedOk, err: resolvedActual.err };
+            }
+        } else {
+            const coercedErr = coerceExpectedFloat(
+                fieldVal,
+                resolvedActual.err,
+                resolvedExpected.err,
+                env,
+                typeInfo,
+            );
+            if (coercedErr !== resolvedActual.err) {
+                return { kind: "result", ok: resolvedActual.ok, err: coercedErr };
+            }
+        }
+        return actualType;
     }
 
     return actualType;
@@ -1239,6 +1336,12 @@ function inferEnumConstructor(
         return UNKNOWN_TYPE;
     }
 
+    // Built-in polymorphic Option<T> and Result<T, E> constructors infer their
+    // payload type from the field expression instead of the placeholder INT_TYPE.
+    const isBuiltinOption = enumDef === OPTION_ENUM_DEF;
+    const isBuiltinResult = enumDef === RESULT_ENUM_DEF;
+    let builtinPayloadType: TypeExpr = UNKNOWN_TYPE;
+
     // Check field count and types
     for (const fieldInit of expr.fields) {
         const fieldDef = variant.fields.find((f) => f.name === fieldInit.name);
@@ -1259,8 +1362,26 @@ function inferEnumConstructor(
             continue;
         }
         let valType = inferExpr(fieldInit.value, env, errors, typeInfo);
-        valType = coerceExpectedFloat(fieldInit.value, valType, fieldDef.type, env, typeInfo);
-        checkExpectedType(valType, fieldDef.type, expr.id, env, errors);
+        if (isBuiltinOption || isBuiltinResult) {
+            builtinPayloadType = valType;
+        } else {
+            valType = coerceExpectedFloat(fieldInit.value, valType, fieldDef.type, env, typeInfo);
+            checkExpectedType(valType, fieldDef.type, expr.id, env, errors);
+        }
+    }
+
+    if (isBuiltinOption) {
+        return {
+            kind: "option",
+            inner: expr.variant === "Some" ? builtinPayloadType : UNKNOWN_TYPE,
+        };
+    }
+    if (isBuiltinResult) {
+        return {
+            kind: "result",
+            ok: expr.variant === "Ok" ? builtinPayloadType : UNKNOWN_TYPE,
+            err: expr.variant === "Err" ? builtinPayloadType : UNKNOWN_TYPE,
+        };
     }
 
     return { kind: "named", name: expr.enumName };

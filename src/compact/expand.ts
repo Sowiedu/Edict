@@ -118,6 +118,7 @@ export const KEY_MAP: Record<string, string> = {
     th: "then",
     el: "else",
     t: "type",
+    ty: "type",
     df: "definition",
     md: "module",
     ns: "names",

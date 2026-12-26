@@ -736,6 +736,14 @@ const FN_V3_IS_FLOAT_COERCIBLE = fnDef("v3_is_float_coercible", [["e", TInt]], T
         if_(bin("and", bin("==", id("k"), lit("literal")), un("not", call("json_has", id("e"), lit("type")))), [
             let_("v", TInt, call("json_field", id("e"), lit("value"))),
             bin("and", bin("==", call("json_kind", id("v")), lit("number")), call("json_is_int", id("v"))),
+        ], [if_(bin("and", bin("==", id("k"), lit("binop")), blk(
+            let_("op", TStr, call("json_field_str", id("e"), lit("op"))),
+            bin("or", bin("==", id("op"), lit("+")), bin("or", bin("==", id("op"), lit("-")), bin("or", bin("==", id("op"), lit("*")), bin("==", id("op"), lit("/"))))),
+        )), [
+            bin("and",
+                call("v3_is_float_coercible", call("json_field", id("e"), lit("left"))),
+                call("v3_is_float_coercible", call("json_field", id("e"), lit("right"))),
+            ),
         ], [if_(bin("and", bin("==", id("k"), lit("unop")), bin("==", call("json_field_str", id("e"), lit("op")), lit("-"))), [
             call("v3_is_float_coercible", call("json_field", id("e"), lit("operand"))),
         ], [if_(bin("==", id("k"), lit("block")), [
@@ -755,7 +763,7 @@ const FN_V3_IS_FLOAT_COERCIBLE = fnDef("v3_is_float_coercible", [["e", TInt]], T
             let_("arms", TInt, call("json_field", id("e"), lit("arms"))),
             let_("alen", TInt, call("json_len", id("arms"))),
             bin("and", bin(">", id("alen"), lit(0)), call("v3_arms_float_coercible", id("arms"), lit(0), id("alen"))),
-        ], [lit(false)])])])])]),
+        ], [lit(false)])])])])])]),
     ]),
 ]);
 
