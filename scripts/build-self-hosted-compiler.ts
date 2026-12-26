@@ -37,6 +37,7 @@ import type {
 import type { TypeExpr } from "../src/ast/types.js";
 import { ALL_BUILTINS } from "../src/builtins/builtin-meta.js";
 import * as binaryen from "../src/codegen/wasm-encoder.js";
+import { generateAllocHelper } from "../src/codegen/codegen.js";
 import {
     ARRAY_MAGIC,
     generateArrayPushCowHelper,
@@ -451,7 +452,7 @@ const RECORDS: RecordDef[] = [
         ["tcoParamCount", TInt],
         ["tcoTempBase", TInt],
         ["tcoOwnedBase", TInt],
-        ["tcoCowMask", TInt],
+        ["tcoCowMap", TInt],
         ["tcoParamNames", TInt],
         ["tcoDepth", TInt],
         ["err", TStr],
@@ -516,7 +517,7 @@ const FN_STATE_FIELDS = [
     "code", "locals", "localWasm", "localEdict", "localFnRetW", "localFnRetE",
     "varTypes", "nextLocal",
     "lastWasm", "lastEdict", "fnRetWasm", "fnRetEdict",
-    "tcoFnName", "tcoParamCount", "tcoTempBase", "tcoOwnedBase", "tcoCowMask", "tcoParamNames", "tcoDepth", "err",
+    "tcoFnName", "tcoParamCount", "tcoTempBase", "tcoOwnedBase", "tcoCowMap", "tcoParamNames", "tcoDepth", "err",
 ] as const;
 
 function rawUpdateFnState(baseVar: string, overrides: Partial<Record<typeof FN_STATE_FIELDS[number], Expression>>): Expression {
@@ -3163,30 +3164,45 @@ const FN_WRAP_FUNC_BODY = fnDef("wrap_func_body", [["bodyBytes", TInt]], TInt, [
     call("bytes_concat", id("b1"), id("bodyBytes")),
 ]);
 
-const FN_EMIT_ALLOC_BODY = fnDef("emit_alloc_body", [], TInt, [
-    // Geometric 2x memory.grow allocator: max(pagesNeeded, curPages), fallback to exact pagesNeeded
-    // locals: 0=size, 1=ptr, 2=newPtr, 3=curPages, 4=pagesNeeded, 5=growPages
-    let_("b0", TInt, pushBytes(
-        call("bytes_new"),
-        0x01, 0x05, 0x7F,
-        0x23, 0x01, 0x21, 0x01,
-        0x20, 0x01, 0x20, 0x00, 0x41, 0x07, 0x6A, 0x41, 0x78, 0x71, 0x6A, 0x21, 0x02,
-        0x3F, 0x00, 0x21, 0x03,
-        0x20, 0x02, 0x20, 0x03, 0x41, 0x10, 0x74, 0x4A, 0x04, 0x40,
-        0x20, 0x02, 0x20, 0x03, 0x41, 0x10, 0x74, 0x6B,
-    )),
-    let_("b1", TInt, call("encode_i32", call("bytes_push", id("b0"), lit(0x41)), lit(65535))),
-    let_("b2", TInt, pushBytes(
-        id("b1"),
-        0x6A, 0x41, 0x10, 0x76, 0x21, 0x04,
-        0x20, 0x04, 0x20, 0x03, 0x4A, 0x04, 0x7F, 0x20, 0x04, 0x05, 0x20, 0x03, 0x0B, 0x21, 0x05,
-        0x20, 0x05, 0x40, 0x00, 0x41, 0x7F, 0x46, 0x04, 0x40,
-        0x20, 0x04, 0x40, 0x00, 0x41, 0x7F, 0x46, 0x04, 0x40, 0x00, 0x0B,
-        0x0B, 0x0B,
-        0x20, 0x02, 0x24, 0x01, 0x20, 0x01, 0x0B,
-    )),
-    call("wrap_func_body", id("b2")),
-]);
+function extractSingleBodyBytes(wasm: Uint8Array): Uint8Array {
+    let p = 8; // skip \0asm + version
+    const readU32 = (): number => {
+        let res = 0, shift = 0;
+        while (true) {
+            const b = wasm[p++]!;
+            res |= (b & 0x7F) << shift;
+            if ((b & 0x80) === 0) return res >>> 0;
+            shift += 7;
+        }
+    };
+    while (p < wasm.length) {
+        const secId = wasm[p++]!;
+        const secLen = readU32();
+        const secEnd = p + secLen;
+        if (secId === 10) {
+            const fnCount = readU32();
+            if (fnCount !== 1) throw new Error(`Expected 1 code body, got ${fnCount}`);
+            const bodyLen = readU32();
+            return wasm.subarray(p, p + bodyLen);
+        }
+        p = secEnd;
+    }
+    throw new Error("Code section not found in helper module");
+}
+
+// Derived directly from Stage 0 `generateAllocHelper` so Stage 0 and Stage 2 `__alloc` are byte-for-byte identical.
+const FN_EMIT_ALLOC_BODY = (() => {
+    const m = new binaryen.Module();
+    m.setMemory(1, 256, "memory");
+    // Stage 2 global layout: global 0 = __heap_start (immut), global 1 = __heap_ptr (mut)
+    m.addGlobal("__heap_start", binaryen.i32, false, m.i32.const(1024));
+    m.addGlobal("__heap_ptr", binaryen.i32, true, m.i32.const(1024));
+    generateAllocHelper(m);
+    const b64 = Buffer.from(extractSingleBodyBytes(m.emitBinary())).toString("base64");
+    return fnDef("emit_alloc_body", [], TInt, [
+        call("wrap_func_body", call("bytes_from_base64", lit(b64))),
+    ]);
+})();
 
 const FN_EMIT_STRING_EQ_BODY = fnDef("emit_string_eq_body", [], TInt, [
     let_("b0", TInt, pushBytes(
@@ -3446,31 +3462,6 @@ const FN_EMIT_STR_CONCAT = fnDef("emit_str_concat", [["allocIdx", TInt]], TInt, 
 // Schema-driven COW helper bytecode extraction directly from wasm-runtime-builtins.ts!
 // Compiles each helper against Stage 2's exact global layout (__heap_start=0, __heap_ptr=1)
 // with two sentinel __alloc indices to locate and parameterize every `call $__alloc` site.
-function extractSingleBodyBytes(wasm: Uint8Array): Uint8Array {
-    let p = 8; // skip \0asm + version
-    const readU32 = (): number => {
-        let res = 0, shift = 0;
-        while (true) {
-            const b = wasm[p++]!;
-            res |= (b & 0x7F) << shift;
-            if ((b & 0x80) === 0) return res >>> 0;
-            shift += 7;
-        }
-    };
-    while (p < wasm.length) {
-        const secId = wasm[p++]!;
-        const secLen = readU32();
-        const secEnd = p + secLen;
-        if (secId === 10) {
-            const fnCount = readU32();
-            if (fnCount !== 1) throw new Error(`Expected 1 code body, got ${fnCount}`);
-            const bodyLen = readU32();
-            return wasm.subarray(p, p + bodyLen);
-        }
-        p = secEnd;
-    }
-    throw new Error("Code section not found in COW helper module");
-}
 
 interface SentinelDepImport {
     name: string;
@@ -5312,22 +5303,23 @@ const FN_COW_EXPR_LINEAR = fnDef("cow_expr_linear", [
     ),
 ]);
 
-const FN_COW_COMPUTE_MASK = fnDef("cow_compute_mask", [
-    ["ps", TInt], ["i", TInt], ["len", TInt], ["body", TInt], ["fnName", TStr], ["mask", TInt],
+const FN_COW_COMPUTE_MAP = fnDef("cow_compute_map", [
+    ["ps", TInt], ["i", TInt], ["len", TInt], ["body", TInt], ["fnName", TStr], ["cowMap", TInt],
 ], TInt, [
-    if_(bin(">=", id("i"), id("len")), [id("mask")], [
+    if_(bin(">=", id("i"), id("len")), [id("cowMap")], [
         let_("p", TInt, call("json_at", id("ps"), id("i"))),
         let_("et", TStr, call("type_to_edict", call("json_field", id("p"), lit("type")), lit(-1))),
         let_("isArr", TBool, bin("or", bin("==", id("et"), lit("Array")), call("string_startsWith", id("et"), lit("Array:")))),
         let_("isStr", TBool, bin("==", id("et"), lit("String"))),
-        let_("nextMask", TInt, if_(
-            bin("and", bin("or", id("isArr"), id("isStr")), bin("<", id("i"), lit(30))),
-            [if_(call("cow_list_linear", id("body"), lit(0), call("json_len", id("body")), id("fnName"), call("json_field_str", id("p"), lit("name")), id("i"), id("isStr"), lit(true)),
-                [call("bit_or", id("mask"), call("bit_shl", lit(1), id("i")))],
-                [id("mask")])],
-            [id("mask")],
+        let_("pname", TStr, call("json_field_str", id("p"), lit("name"))),
+        let_("nextMap", TInt, if_(
+            bin("or", id("isArr"), id("isStr")),
+            [if_(call("cow_list_linear", id("body"), lit(0), call("json_len", id("body")), id("fnName"), id("pname"), id("i"), id("isStr"), lit(true)),
+                [call("map_set", id("cowMap"), id("pname"), lit(1))],
+                [id("cowMap")])],
+            [id("cowMap")],
         )),
-        call("cow_compute_mask", id("ps"), bin("+", id("i"), lit(1)), id("len"), id("body"), id("fnName"), id("nextMask")),
+        call("cow_compute_map", id("ps"), bin("+", id("i"), lit(1)), id("len"), id("body"), id("fnName"), id("nextMap")),
     ]),
 ]);
 
@@ -5345,7 +5337,7 @@ const FN_COLLECT_PARAM_NAMES = fnDef("collect_param_names", [["ps", TInt], ["i",
 ]);
 
 // Compile TCO args into temps, then copy to user param locals 1..plen (preserving local 0 = __env!)
-// For linearly-owned Array/String params (tcoCowMask bit set), route consuming ops to COW helpers.
+// For linearly-owned Array/String params (present in tcoCowMap), route consuming ops to COW helpers.
 const FN_COMPILE_TCO_ARGS = fnDef("compile_tco_args", [
     ["args", TInt], ["idx", TInt], ["len", TInt], ["pstr", TStr], ["ctx", TModCtx], ["st", TFnState],
 ], TFnState, [
@@ -5355,9 +5347,13 @@ const FN_COMPILE_TCO_ARGS = fnDef("compile_tco_args", [
         [
             let_("a", TInt, call("json_at", id("args"), id("idx"))),
             let_("tmpIdx", TInt, bin("+", acc(id("st"), "tcoTempBase"), id("idx"))),
-            let_("isCow", TBool, bin("!=", call("bit_and", acc(id("st"), "tcoCowMask"), call("bit_shl", lit(1), id("idx"))), lit(0))),
+            let_("pname", TStr, if_(
+                bin(">", call("map_size", acc(id("st"), "tcoCowMap")), lit(0)),
+                [call("map_get", acc(id("st"), "tcoParamNames"), call("intToString", id("idx")), lit(""))],
+                [lit("")],
+            )),
+            let_("isCow", TBool, bin("and", bin("!=", id("pname"), lit("")), call("map_has", acc(id("st"), "tcoCowMap"), id("pname")))),
             let_("sNext", TFnState, if_(id("isCow"), [
-                let_("pname", TStr, call("map_get", acc(id("st"), "tcoParamNames"), call("intToString", id("idx")), lit(""))),
                 let_("ownLoc", TInt, bin("+", acc(id("st"), "tcoOwnedBase"), id("idx"))),
                 let_("pEd", TStr, call("map_get", acc(id("st"), "localEdict"), id("pname"), lit(""))),
                 let_("isStrP", TBool, bin("==", id("pEd"), lit("String"))),
@@ -6676,8 +6672,9 @@ const FN_COMPILE_USER_FN = fnDef("compile_user_fn", [
     let_("retE", TStr, call("map_get", acc(id("ctx"), "fnRetEdict"), id("fname"), lit("Int"))),
     let_("blen", TInt, call("json_len", id("body"))),
     let_("useTco", TBool, bin("and", un("not", id("isLambda")), call("has_tco_body", id("body"), id("fname")))),
-    let_("cowMask", TInt, if_(id("useTco"), [call("cow_compute_mask", id("ps"), lit(0), id("plen"), id("body"), id("fname"), lit(0))], [lit(0)])),
-    let_("tcoNames", TInt, if_(bin("!=", id("cowMask"), lit(0)), [call("collect_param_names", id("ps"), lit(0), id("plen"), call("map_new"))], [call("map_new")])),
+    let_("cowMap", TInt, if_(id("useTco"), [call("cow_compute_map", id("ps"), lit(0), id("plen"), id("body"), id("fname"), call("map_new"))], [call("map_new")])),
+    let_("hasCow", TBool, bin(">", call("map_size", id("cowMap")), lit(0))),
+    let_("tcoNames", TInt, if_(id("hasCow"), [call("collect_param_names", id("ps"), lit(0), id("plen"), call("map_new"))], [call("map_new")])),
     let_("s0", TFnState, recExpr("FnState", {
         code: call("bytes_new"),
         locals: call("map_new"),
@@ -6695,7 +6692,7 @@ const FN_COMPILE_USER_FN = fnDef("compile_user_fn", [
         tcoParamCount: id("plen"),
         tcoTempBase: bin("+", id("plen"), lit(1)),
         tcoOwnedBase: bin("+", bin("*", id("plen"), lit(2)), lit(1)),
-        tcoCowMask: id("cowMask"),
+        tcoCowMap: id("cowMap"),
         tcoParamNames: id("tcoNames"),
         tcoDepth: lit(0),
         err: lit(""),
@@ -6706,7 +6703,7 @@ const FN_COMPILE_USER_FN = fnDef("compile_user_fn", [
         [call("unpack_captures", id("fname"), lit(0), call("map_get", acc(id("ctx"), "lamCapCount"), id("fname"), lit(0)), id("ctx"), id("s1"))],
         [if_(id("useTco"), [
             let_("sT", TFnState, call("alloc_tco_temps", id("pstr"), lit(0), id("plen"), id("s1"))),
-            if_(bin("!=", id("cowMask"), lit(0)), [call("alloc_tco_owned", lit(0), id("plen"), id("sT"))], [id("sT")]),
+            if_(id("hasCow"), [call("alloc_tco_owned", lit(0), id("plen"), id("sT"))], [id("sT")]),
         ], [id("s1")])],
     )),
     let_("s3", TFnState, call("compile_expr_list_exp", id("body"), lit(0), id("blen"), id("ctx"), id("s2"), id("useTco"), id("retE"))),
@@ -7147,6 +7144,8 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                         [call("json_field", id("nfaHostMod"), lit("__provenSafe"))],
                         [lit(-1)],
                     )),
+                    let_("hasMaxMem", TBool, bin("and", bin(">=", id("nfaHostMod"), lit(0)), call("json_has", id("nfaHostMod"), lit("__maxMemoryPages")))),
+                    let_("maxMemNode", TInt, if_(id("hasMaxMem"), [call("json_field", id("nfaHostMod"), lit("__maxMemoryPages"))], [lit(-1)])),
                     let_("scanBase", TScanRes, recExpr("ScanRes", {
                         bmeta: id("bmetaParsed"),
                         fnRetMap: id("fnRetMap0"),
@@ -7464,7 +7463,19 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                                     let_("dataLen", TInt, call("bytes_len", id("dataBytes"))),
                                                     let_("initPages", TInt, bin("/", bin("+", id("dataLen"), lit(65535)), lit(65536))),
                                                     let_("memPages", TInt, if_(bin("<", id("initPages"), lit(1)), [lit(1)], [id("initPages")])),
-                                                    let_("memSec", TInt, call("encode_u32", call("encode_u32", pushBytes(call("bytes_new"), 0x01, 0x01), id("memPages")), lit(4096))),
+                                                    let_("defaultMaxPages", TInt, if_(call("map_has", acc(id("ctx6"), "fnIdx"), lit("compile_checked")), [lit(4096)], [lit(256)])),
+                                                    let_("rawMaxPages", TInt, if_(
+                                                        id("hasMaxMem"),
+                                                        [if_(
+                                                            bin("and", bin(">=", id("maxMemNode"), lit(0)), bin("and", bin("==", call("json_kind", id("maxMemNode")), lit("number")), call("json_is_int", id("maxMemNode")))),
+                                                            [let_("mv", TInt, call("json_int", id("maxMemNode"))), if_(bin("<", id("mv"), lit(1)), [lit(256)], [id("mv")])],
+                                                            [lit(256)],
+                                                        )],
+                                                        [id("defaultMaxPages")],
+                                                    )),
+                                                    let_("clampedHiPages", TInt, if_(bin(">", id("rawMaxPages"), lit(65536)), [lit(65536)], [id("rawMaxPages")])),
+                                                    let_("maxMemPages", TInt, if_(bin("<", id("clampedHiPages"), id("memPages")), [id("memPages")], [id("clampedHiPages")])),
+                                                    let_("memSec", TInt, call("encode_u32", call("encode_u32", pushBytes(call("bytes_new"), 0x01, 0x01), id("memPages")), id("maxMemPages"))),
                                                     let_("w5", TInt, call("encode_section", id("w4"), lit(5), id("memSec"))),
 
                                                     // Section 6: Global (__heap_start, __heap_ptr, + user consts)
@@ -7824,7 +7835,7 @@ const ALL_DEFINITIONS: Definition[] = [
     FN_COW_ARMS_LINEAR,
     FN_COW_ARGS_AFTER_CLEAN,
     FN_COW_EXPR_LINEAR,
-    FN_COW_COMPUTE_MASK,
+    FN_COW_COMPUTE_MAP,
     FN_ALLOC_TCO_OWNED,
     FN_COLLECT_PARAM_NAMES,
     FN_COMPILE_TCO_ARGS,

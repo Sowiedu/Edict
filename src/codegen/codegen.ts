@@ -49,7 +49,7 @@ import {
     precompileRegexNfaBytes,
     selectRegexExecTier,
 } from "./wasm-regex-builtins.js";
-import { compileWithSelfHosted } from "./self-hosted-compiler.js";
+import { compileWithSelfHosted, normalizeMaxMemoryPages } from "./self-hosted-compiler.js";
 import { buildAbiManifest } from "./ts-bridge.js";
 import { lowerModule } from "../ir/lower.js";
 import { optimize } from "../ir/optimize.js";
@@ -79,23 +79,25 @@ export type { CompileResult, CompileSuccess, CompileFailure, CompileOptions };
  */
 export function compile(module: EdictModule, options?: CompileOptions): CompileResult {
     // Default to the self-hosted Stage 2 WASM compiler unless TypeScript-specific
-    // options (emitWat, debugMode, custom maxMemoryPages) or backend: "typescript"
-    // are requested.
+    // options (emitWat, debugMode) or backend: "typescript" are requested.
     const envBackend = typeof process !== "undefined" ? process.env?.EDICT_COMPILER : undefined;
     const useSelfHosted =
         options?.backend !== "typescript"
         && envBackend !== "typescript"
         && !options?.emitWat
-        && !options?.debugMode
-        && options?.maxMemoryPages === undefined;
+        && !options?.debugMode;
 
     const abiManifest = buildAbiManifest(module);
 
     if (useSelfHosted) {
-        const sh = compileWithSelfHosted(
-            module,
-            options?.provenSafeNodes?.size ? { provenSafeNodes: options.provenSafeNodes } : undefined,
-        );
+        const shOpts =
+            options?.provenSafeNodes?.size || options?.maxMemoryPages !== undefined
+                ? {
+                    ...(options?.provenSafeNodes?.size ? { provenSafeNodes: options.provenSafeNodes } : {}),
+                    ...(options?.maxMemoryPages !== undefined ? { maxMemoryPages: options.maxMemoryPages } : {}),
+                }
+                : undefined;
+        const sh = compileWithSelfHosted(module, shOpts);
         if (sh) {
             return sh.ok ? { ...sh, abiManifest } : sh;
         }
@@ -104,7 +106,7 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
     const mod = new binaryen.Module();
     const strings = new StringTable();
     const errors: StructuredError[] = [];
-    const maxPages = options?.maxMemoryPages ?? 256;
+    const requestedMaxPages = normalizeMaxMemoryPages(options?.maxMemoryPages);
 
     try {
         // ─── IR Pipeline: lower AST → optimize → codegen ──────────────
@@ -156,6 +158,7 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
         // Setup memory with string data segments
         const segments = strings.toMemorySegments(mod);
         const pages = Math.max(1, Math.ceil(strings.totalBytes / 65536));
+        const maxPages = Math.max(pages, requestedMaxPages);
         mod.setMemory(pages, maxPages, "memory", segments);
 
         // Build RecordLayout / EnumLayout registries from IR definitions
@@ -664,48 +667,76 @@ function hasSelfTailCall(exprs: IRExpr[], fnName: string): boolean {
 
 /**
  * Emit internal `__alloc(size: i32) -> i32` helper.
- * 8-byte aligns size, grows WASM linear memory via memory.grow if needed,
+ * Rejects negative sizes and 32-bit unsigned overflow, 8-byte aligns size,
+ * grows WASM linear memory via memory.grow using unsigned comparisons if needed,
  * traps on OOM, and advances __heap_ptr.
+ *
+ * @param mod - WASM module receiving the `__alloc` function definition
  */
-function generateAllocHelper(mod: binaryen.Module): void {
-    const size = 0, ptr = 1, newPtr = 2, curPages = 3, pagesNeeded = 4, growPages = 5;
+export function generateAllocHelper(mod: binaryen.Module): void {
+    const size = 0, ptr = 1, newPtr = 2, curPages = 3, pagesNeeded = 4, growPages = 5, aligned = 6;
     const body = mod.block(null, [
+        // Reject negative allocation sizes immediately
+        mod.if(
+            mod.i32.lt_s(mod.local.get(size, binaryen.i32), mod.i32.const(0)),
+            mod.unreachable(),
+        ),
+        // aligned = (size + 7) & -8; trap on unsigned wraparound
+        mod.local.set(
+            aligned,
+            mod.i32.and(
+                mod.i32.add(mod.local.get(size, binaryen.i32), mod.i32.const(7)),
+                mod.i32.const(-8),
+            ),
+        ),
+        mod.if(
+            mod.i32.lt_u(mod.local.get(aligned, binaryen.i32), mod.local.get(size, binaryen.i32)),
+            mod.unreachable(),
+        ),
+        // ptr = __heap_ptr; newPtr = ptr + aligned; trap on unsigned 32-bit wraparound
         mod.local.set(ptr, mod.global.get("__heap_ptr", binaryen.i32)),
         mod.local.set(
             newPtr,
-            mod.i32.add(
-                mod.local.get(ptr, binaryen.i32),
-                mod.i32.and(
-                    mod.i32.add(mod.local.get(size, binaryen.i32), mod.i32.const(7)),
-                    mod.i32.const(-8),
-                ),
-            ),
+            mod.i32.add(mod.local.get(ptr, binaryen.i32), mod.local.get(aligned, binaryen.i32)),
+        ),
+        mod.if(
+            mod.i32.lt_u(mod.local.get(newPtr, binaryen.i32), mod.local.get(ptr, binaryen.i32)),
+            mod.unreachable(),
         ),
         mod.local.set(curPages, mod.mem.size()),
+        // Grow when curPages <u 65536 AND newPtr >u (curPages << 16).
+        // When curPages == 65536, linear memory is already 4 GiB and any non-wrapping newPtr fits.
         mod.if(
-            mod.i32.gt_s(
-                mod.local.get(newPtr, binaryen.i32),
-                mod.i32.shl(mod.local.get(curPages, binaryen.i32), mod.i32.const(16)),
+            mod.i32.and(
+                mod.i32.lt_u(mod.local.get(curPages, binaryen.i32), mod.i32.const(65536)),
+                mod.i32.gt_u(
+                    mod.local.get(newPtr, binaryen.i32),
+                    mod.i32.shl(mod.local.get(curPages, binaryen.i32), mod.i32.const(16)),
+                ),
             ),
             mod.block(null, [
+                // pagesNeeded = (((newPtr - (curPages << 16)) - 1) >>> 16) + 1 (overflow-free for diff in 1..0xFFFFFFFF)
                 mod.local.set(
                     pagesNeeded,
-                    mod.i32.shr_u(
-                        mod.i32.add(
+                    mod.i32.add(
+                        mod.i32.shr_u(
                             mod.i32.sub(
-                                mod.local.get(newPtr, binaryen.i32),
-                                mod.i32.shl(mod.local.get(curPages, binaryen.i32), mod.i32.const(16)),
+                                mod.i32.sub(
+                                    mod.local.get(newPtr, binaryen.i32),
+                                    mod.i32.shl(mod.local.get(curPages, binaryen.i32), mod.i32.const(16)),
+                                ),
+                                mod.i32.const(1),
                             ),
-                            mod.i32.const(65535),
+                            mod.i32.const(16),
                         ),
-                        mod.i32.const(16),
+                        mod.i32.const(1),
                     ),
                 ),
-                // Geometric 2x growth: max(pagesNeeded, curPages), with fallback to exact pagesNeeded
+                // Geometric 2x growth: max_u(pagesNeeded, curPages), with fallback to exact pagesNeeded
                 mod.local.set(
                     growPages,
                     mod.if(
-                        mod.i32.gt_s(mod.local.get(pagesNeeded, binaryen.i32), mod.local.get(curPages, binaryen.i32)),
+                        mod.i32.gt_u(mod.local.get(pagesNeeded, binaryen.i32), mod.local.get(curPages, binaryen.i32)),
                         mod.local.get(pagesNeeded, binaryen.i32),
                         mod.local.get(curPages, binaryen.i32),
                     ),
@@ -726,7 +757,7 @@ function generateAllocHelper(mod: binaryen.Module): void {
         "__alloc",
         binaryen.createType([binaryen.i32]),
         binaryen.i32,
-        [binaryen.i32, binaryen.i32, binaryen.i32, binaryen.i32, binaryen.i32],
+        [binaryen.i32, binaryen.i32, binaryen.i32, binaryen.i32, binaryen.i32, binaryen.i32],
         body,
     );
 }

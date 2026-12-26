@@ -35,6 +35,25 @@ export interface SelfHostedCompileOptions {
      * (e.g., in-bounds `array_get` and `bytes_*_at` calls).
      */
     provenSafeNodes?: ReadonlySet<string>;
+    /** Maximum WASM memory pages (64KB each, valid range 1..65536). Default: 256 (= 16MB). */
+    maxMemoryPages?: number;
+}
+
+/**
+ * Normalize and clamp `maxMemoryPages` to the valid WASM32 range `[1, 65536]`,
+ * defaulting to `256` (16 MB) when omitted or invalid (`NaN`, non-finite, or `< 1`).
+ *
+ * @param maxMemoryPages - Requested maximum WASM memory pages
+ * @returns Validated maximum page count in `1..65536`
+ */
+export function normalizeMaxMemoryPages(maxMemoryPages?: number): number {
+    if (maxMemoryPages === undefined || !Number.isFinite(maxMemoryPages)) {
+        return 256;
+    }
+    const pages = Math.trunc(maxMemoryPages);
+    if (pages < 1) return 256;
+    if (pages > 65536) return 65536;
+    return pages;
 }
 
 /* eslint-disable @typescript-eslint/no-namespace */
@@ -143,11 +162,14 @@ function collectStaticRegexNfas(node: unknown, out: Record<string, string>): voi
 function attachCompilerMetadata(
     normalizedAst: unknown,
     provenSafeNodes?: ReadonlySet<string>,
+    maxMemoryPages?: number,
 ): unknown {
     const nfas: Record<string, string> = {};
     collectStaticRegexNfas(normalizedAst, nfas);
 
-    const extras: Record<string, unknown> = {};
+    const extras: Record<string, unknown> = {
+        __maxMemoryPages: normalizeMaxMemoryPages(maxMemoryPages),
+    };
     if (Object.keys(nfas).length > 0) {
         extras.__staticNfas = nfas;
     }
@@ -159,7 +181,6 @@ function attachCompilerMetadata(
         extras.__provenSafe = provenSafeMap;
     }
 
-    if (Object.keys(extras).length === 0) return normalizedAst;
     if (Array.isArray(normalizedAst)) {
         return normalizedAst.map((m, idx) =>
             idx === 0 && m && typeof m === "object"
@@ -196,8 +217,9 @@ function runSelfHostedExportNormalized(
     normalizedAst: unknown,
     exportName: "compile_checked" | "main",
     provenSafeNodes?: ReadonlySet<string>,
+    maxMemoryPages?: number,
 ): CompileResult {
-    const serializedAst = JSON.stringify(attachCompilerMetadata(normalizedAst, provenSafeNodes));
+    const serializedAst = JSON.stringify(attachCompilerMetadata(normalizedAst, provenSafeNodes, maxMemoryPages));
     const state: RuntimeState = {
         outputParts: [],
         instance: null,
@@ -262,6 +284,7 @@ export function compileWithSelfHosted(
         normalizedAst,
         "compile_checked",
         options?.provenSafeNodes,
+        options?.maxMemoryPages,
     );
     if (
         !res.ok &&
@@ -338,7 +361,13 @@ export function checkAndCompileWithSelfHosted(
     }
 
     const provenSafeNodes = options?.provenSafeNodes ?? computeProvenSafeNodes(normalizedAst);
-    const stage2Res = runSelfHostedExportNormalized(mod, normalizedAst, "main", provenSafeNodes);
+    const stage2Res = runSelfHostedExportNormalized(
+        mod,
+        normalizedAst,
+        "main",
+        provenSafeNodes,
+        options?.maxMemoryPages,
+    );
 
     if (stage2Res.ok) {
         if (!Array.isArray(normalizedAst)) {
@@ -364,7 +393,13 @@ export function checkAndCompileWithSelfHosted(
         const allErrors: StructuredError[] = [...contractRes.errors, ...termRes.errors];
 
         if (allErrors.length === 0) {
-            return runSelfHostedExportNormalized(mod, singleMod, "compile_checked", provenSafeNodes);
+            return runSelfHostedExportNormalized(
+                mod,
+                singleMod,
+                "compile_checked",
+                provenSafeNodes,
+                options?.maxMemoryPages,
+            );
         }
 
         const definiteErrors = allErrors.filter(
