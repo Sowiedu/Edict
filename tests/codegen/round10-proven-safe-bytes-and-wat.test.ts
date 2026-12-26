@@ -901,4 +901,119 @@ describe("self-hosted-compiler provenSafeNodes driver wiring", () => {
         if (!resChecked || !resChecked.ok) return;
         expect((await runDirect(resChecked.wasm, "main")).returnValue).toBe(0xCAFE);
     });
+
+    it("Stage 2 erases bounds checks and tree-shakes helpers across array_get (i32/f64/i64) and all 5 Bytes readers", async () => {
+        const mod = mkModule("stage2_proven_safe_erasure", [
+            fnDef({
+                name: "read_all",
+                export: true,
+                params: [
+                    param("ai", { kind: "array", element: INT }),
+                    param("af", { kind: "array", element: { kind: "basic", name: "Float" } }),
+                    param("al", { kind: "array", element: INT64 }),
+                    param("b", BYTES),
+                ],
+                returnType: INT64,
+                body: [
+                    ifExpr(
+                        binop(
+                            "and",
+                            binop("and", binop(">", call("array_length", [ident("ai")]), lit(0)), binop(">", call("array_length", [ident("af")]), lit(0))),
+                            binop("and", binop(">", call("array_length", [ident("al")]), lit(0)), binop(">=", call("bytes_length", [ident("b")]), lit(4))),
+                        ),
+                        [
+                            letExpr("vi", call("array_get", [ident("ai"), lit(0)], "c_s2_ai")),
+                            letExpr("vf", call("array_get", [ident("af"), lit(0)], "c_s2_af")),
+                            letExpr("vl", call("array_get", [ident("al"), lit(0)], "c_s2_al")),
+                            letExpr("b0", call("bytes_byte_at", [ident("b"), lit(0)], "c_s2_b1")),
+                            letExpr("u16l", call("bytes_u16_le_at", [ident("b"), lit(0)], "c_s2_u16l")),
+                            letExpr("u16b", call("bytes_u16_be_at", [ident("b"), lit(0)], "c_s2_u16b")),
+                            letExpr("u32l", call("bytes_u32_le_at", [ident("b"), lit(0)], "c_s2_u32l")),
+                            letExpr("u32b", call("bytes_u32_be_at", [ident("b"), lit(0)], "c_s2_u32b")),
+                            binop(
+                                "+",
+                                binop(
+                                    "+",
+                                    call("intToInt64", [binop("+", binop("+", ident("vi"), call("floor", [ident("vf")])), binop("+", ident("b0"), binop("+", ident("u16l"), ident("u16b"))))]),
+                                    ident("vl"),
+                                ),
+                                binop("+", ident("u32l"), ident("u32b")),
+                            ),
+                        ],
+                        [lit(0, INT64)],
+                    ),
+                ],
+            }),
+            fnDef({
+                name: "main",
+                export: true,
+                params: [],
+                returnType: INT,
+                body: [
+                    letExpr("b", call("bytes_from_array", [arrExpr([lit(0x01), lit(0x02), lit(0x03), lit(0x04)])])),
+                    letExpr(
+                        "sum",
+                        call("read_all", [
+                            arrExpr([lit(10)]),
+                            arrExpr([lit(3.5)]),
+                            arrExpr([lit(100, INT64)]),
+                            ident("b"),
+                        ]),
+                    ),
+                    // 10 + 3 + 1 + 0x0201 (513) + 0x0102 (258) + 100 + 0x04030201 (67305985) + 0x01020304 (16909060) = 84215930
+                    ifExpr(binop("==", ident("sum"), lit(84215930, INT64)), [lit(1)], [lit(0)]),
+                ],
+            }),
+        ]);
+
+        const chk = await check(mod);
+        expect(chk.ok).toBe(true);
+        expect(chk.provenSafeNodes?.size).toBe(8);
+
+        const s2Unopt = compileWithSelfHosted(mod);
+        const s2Opt = compileWithSelfHosted(mod, { provenSafeNodes: chk.provenSafeNodes });
+        const defaultCompile = compile(mod, { provenSafeNodes: chk.provenSafeNodes });
+        expect(s2Unopt?.ok).toBe(true);
+        expect(s2Opt?.ok).toBe(true);
+        expect(defaultCompile.ok).toBe(true);
+        if (!s2Unopt?.ok || !s2Opt?.ok || !defaultCompile.ok) return;
+
+        // Erasing all 8 bounds checks tree-shakes all 8 bounds-checked helper functions!
+        const countFuncBodies = (wasm: Uint8Array): number => {
+            let p = 8;
+            while (p < wasm.length) {
+                const secId = wasm[p++]!;
+                let size = 0;
+                let shift = 0;
+                while (true) {
+                    const b = wasm[p++]!;
+                    size |= (b & 0x7f) << shift;
+                    if ((b & 0x80) === 0) break;
+                    shift += 7;
+                }
+                if (secId === 3) {
+                    let cnt = 0;
+                    let cshift = 0;
+                    let q = p;
+                    while (true) {
+                        const b = wasm[q++]!;
+                        cnt |= (b & 0x7f) << cshift;
+                        if ((b & 0x80) === 0) break;
+                        cshift += 7;
+                    }
+                    return cnt;
+                }
+                p += size;
+            }
+            return 0;
+        };
+        expect(s2Opt.wasm.length).toBeLessThan(s2Unopt.wasm.length - 200);
+        expect(countFuncBodies(s2Unopt.wasm) - countFuncBodies(s2Opt.wasm)).toBe(8);
+        // Default compile(mod, { provenSafeNodes }) now routes directly through Stage 2 (byte-for-byte identical!)
+        expect(Buffer.compare(Buffer.from(defaultCompile.wasm), Buffer.from(s2Opt.wasm))).toBe(0);
+
+        expect((await runDirect(s2Unopt.wasm, "main")).returnValue).toBe(1);
+        expect((await runDirect(s2Opt.wasm, "main")).returnValue).toBe(1);
+        expect((await runDirect(defaultCompile.wasm, "main")).returnValue).toBe(1);
+    });
 });

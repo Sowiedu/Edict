@@ -364,6 +364,7 @@ const RECORDS: RecordDef[] = [
         ["hasFloatArr", TBool],  // true if module uses Array<Float>
         ["hasInt64Arr", TBool],  // true if module uses Array<Int64>
         ["staticNfas", TInt],    // optional JSON object handle: pattern -> base64 static NFA blob (or -1)
+        ["provenSafe", TInt],    // optional JSON object handle: nodeId -> 1 for proven-safe bounds erasure (or -1)
         ["checkIds", TBool],     // false in compile_checked() to skip duplicate_id
         ["err", TStr],
     ]),
@@ -405,6 +406,7 @@ const RECORDS: RecordDef[] = [
         ["enumIdxEdict", TInt],
         ["strOffsets", TInt],
         ["staticNfas", TInt],    // optional JSON object handle: pattern -> base64 static NFA blob (or -1)
+        ["provenSafe", TInt],    // optional JSON object handle: nodeId -> 1 for proven-safe bounds erasure (or -1)
         ["lamIdMap", TInt],
         ["lamCapCount", TInt],
         ["lamCapName", TInt],
@@ -474,7 +476,7 @@ const SCAN_FIELDS = [
     "extImps", "extImpMod", "extImpParams", "extImpRetW", "extImpRetE", "extImpList", "extImpCount",
     "lamIdMap", "lamNodes", "lamNames", "lamCapCount", "lamCapName", "lamCapWasm", "lamCapEdict", "lamCount",
     "indSigs", "indSigList", "indSigRet", "indSigCount",
-    "callEdges", "callEdgeCnt", "hasFloatArr", "hasInt64Arr", "staticNfas", "checkIds", "err",
+    "callEdges", "callEdgeCnt", "hasFloatArr", "hasInt64Arr", "staticNfas", "provenSafe", "checkIds", "err",
 ] as const;
 
 function updateScan(baseVar: string, overrides: Partial<Record<typeof SCAN_FIELDS[number], Expression>>): Expression {
@@ -489,7 +491,7 @@ const MOD_CTX_FIELDS = [
     "recSize", "recFieldOff", "recFieldWasm", "recFieldEdict",
     "enumTag", "enumSize", "enumFieldOff", "enumFieldWasm",
     "enumIdxOff", "enumIdxWasm", "enumIdxEdict",
-    "strOffsets", "staticNfas",
+    "strOffsets", "staticNfas", "provenSafe",
     "lamIdMap", "lamCapCount", "lamCapName", "lamCapWasm", "lamCapEdict",
     "typeSigMap", "allNames", "allNameCnt",
     "allocFnIdx", "strEqFnIdx", "strConcatFnIdx",
@@ -653,6 +655,19 @@ const FN_REGEX_NFA_NAME = fnDef("regex_nfa_name", [["name", TStr]], TStr, [
         arm(litPat("regexFindAllCaptures"), lit("__regex_find_all_captures_nfa")),
         arm(litPat("regexReplace"), lit("__regex_replace_nfa")),
         arm(wildPat(), lit("")),
+    ),
+]);
+
+const FN_IS_PROVEN_SAFE_OP = fnDef("is_proven_safe_op", [["name", TStr]], TBool, [
+    match_(
+        id("name"),
+        arm(litPat("array_get"), lit(true)),
+        arm(litPat("bytes_byte_at"), lit(true)),
+        arm(litPat("bytes_u16_le_at"), lit(true)),
+        arm(litPat("bytes_u32_le_at"), lit(true)),
+        arm(litPat("bytes_u16_be_at"), lit(true)),
+        arm(litPat("bytes_u32_be_at"), lit(true)),
+        arm(wildPat(), lit(false)),
     ),
 ]);
 
@@ -1695,6 +1710,26 @@ const FN_SCAN_EXPR = fnDef("scan_expr", [
                             call("scan_expr_list_skip", id("rSr"), id("args"), lit(0), id("alen"), id("patIdx"), id("caller"), id("sc")),
                         ],
                         [
+                            let_("isProvenSafeRead", TBool, bin("and",
+                                bin(">=", acc(id("r1"), "provenSafe"), lit(0)),
+                                bin("and",
+                                    bin("==", id("fnKind"), lit("ident")),
+                                    bin("and",
+                                        bin("==", id("alen"), lit(2)),
+                                        bin("and",
+                                            un("not", call("map_has", acc(id("sc"), "vars"), id("fnName"))),
+                                            bin("and",
+                                                call("is_proven_safe_op", id("fnName")),
+                                                call("json_has", acc(id("r1"), "provenSafe"), call("json_field_str", id("expr"), lit("id"))),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            )),
+                            if_(
+                                id("isProvenSafeRead"),
+                                [call("scan_expr_list", id("r1"), id("args"), lit(0), id("alen"), id("caller"), id("sc"))],
+                                [
                             let_("r2", TScanRes, if_(
                                 bin("==", id("fnKind"), lit("ident")),
                                 [
@@ -1743,6 +1778,8 @@ const FN_SCAN_EXPR = fnDef("scan_expr", [
                                 [call("scan_add_ind_sig", id("r1"), bin("+", lit("i"), call("repeat_i", id("alen"), lit(""))), lit(0x7F))],
                             )),
                             call("scan_expr_list", id("r2"), id("args"), lit(0), id("alen"), id("caller"), id("sc")),
+                                ],
+                            ),
                         ],
                     ),
                 )),
@@ -4629,7 +4666,7 @@ const FN_INFER_EXPR_EDICT = fnDef("infer_expr_edict", [
                         let_("nfaCn", TStr, call("regex_nfa_name", id("cn"))),
                         if_(bin("and", bin("!=", id("nfaCn"), lit("")), call("map_has", acc(id("ctx"), "fnRetEdict"), id("nfaCn"))), [
                             call("map_get", acc(id("ctx"), "fnRetEdict"), id("nfaCn"), lit("Int")),
-                        ], [lit("Int")]),
+                        ], [if_(bin("or", bin("==", id("cn"), lit("bytes_u32_le_at")), bin("==", id("cn"), lit("bytes_u32_be_at"))), [lit("Int64")], [lit("Int")])]),
                     ])])])]),
                 ], [lit("Int")]),
             )),
@@ -4814,6 +4851,70 @@ const FN_COMPILE_STATIC_REGEX_ARGS = fnDef("compile_static_regex_args", [
             )),
             call("compile_static_regex_args", id("args"), bin("+", id("idx"), lit(1)), id("len"), id("patIdx"), id("nfaOff"), id("ctx"), id("s1")),
         ],
+    ),
+]);
+
+const FN_COMPILE_PROVEN_SAFE_READ = fnDef("compile_proven_safe_read", [
+    ["fname", TStr], ["args", TInt], ["ctx", TModCtx], ["st", TFnState], ["expEdict", TStr],
+], TFnState, [
+    let_("s0", TFnState, call("compile_expr", call("json_at", id("args"), lit(0)), id("ctx"), id("st"), lit(false))),
+    let_("s1", TFnState, call("compile_expr", call("json_at", id("args"), lit(1)), id("ctx"), id("s0"), lit(false))),
+    match_(
+        id("fname"),
+        arm(litPat("array_get"), blk(
+            let_("el0", TStr, call("arr_elem_edict", acc(id("s0"), "lastEdict"))),
+            let_("el", TStr, if_(bin("!=", id("el0"), lit("")), [id("el0")], [if_(bin("!=", id("expEdict"), lit("")), [id("expEdict")], [lit("Int")])])),
+            let_("ew", TInt, call("edict_to_wasm", id("el"))),
+            let_("is64", TBool, bin("or", bin("==", id("ew"), lit(0x7C)), bin("==", id("ew"), lit(0x7E)))),
+            let_("shAmt", TInt, if_(id("is64"), [lit(3)], [lit(2)])),
+            let_("cAddr", TInt, pushBytes(call("emit_i32_const", acc(id("s1"), "code"), id("shAmt")), 0x74, 0x6A)),
+            let_("cLoad", TInt, if_(
+                bin("==", id("ew"), lit(0x7C)),
+                [pushBytes(id("cAddr"), 0x2B, 0x00, 0x04)],
+                [if_(
+                    bin("==", id("ew"), lit(0x7E)),
+                    [pushBytes(id("cAddr"), 0x29, 0x00, 0x04)],
+                    [pushBytes(id("cAddr"), 0x28, 0x00, 0x04)],
+                )],
+            )),
+            updateFnState("s1", { code: id("cLoad"), lastWasm: id("ew"), lastEdict: id("el") }),
+        )),
+        arm(litPat("bytes_byte_at"), updateFnState("s1", {
+            code: pushBytes(acc(id("s1"), "code"), 0x6A, 0x2D, 0x00, 0x04),
+            lastWasm: lit(0x7F),
+            lastEdict: lit("Int"),
+        })),
+        arm(litPat("bytes_u16_le_at"), updateFnState("s1", {
+            code: pushBytes(acc(id("s1"), "code"), 0x6A, 0x2F, 0x00, 0x04),
+            lastWasm: lit(0x7F),
+            lastEdict: lit("Int"),
+        })),
+        arm(litPat("bytes_u32_le_at"), updateFnState("s1", {
+            code: pushBytes(acc(id("s1"), "code"), 0x6A, 0x35, 0x00, 0x04),
+            lastWasm: lit(0x7E),
+            lastEdict: lit("Int64"),
+        })),
+        arm(litPat("bytes_u16_be_at"), blk(
+            let_("tmp", TInt, acc(id("s1"), "nextLocal")),
+            let_("sA", TFnState, call("alloc_local", id("s1"), lit(0x7F))),
+            let_("c0", TInt, call("emit_local_set", pushBytes(acc(id("sA"), "code"), 0x6A, 0x2F, 0x00, 0x04), id("tmp"))),
+            let_("c1", TInt, pushBytes(call("emit_i32_const", pushBytes(call("emit_i32_const", call("emit_local_get", id("c0"), id("tmp")), lit(255)), 0x71), lit(8)), 0x74)),
+            let_("c2", TInt, pushBytes(call("emit_i32_const", call("emit_local_get", id("c1"), id("tmp")), lit(8)), 0x76, 0x72)),
+            updateFnState("sA", { code: id("c2"), lastWasm: lit(0x7F), lastEdict: lit("Int") }),
+        )),
+        arm(litPat("bytes_u32_be_at"), blk(
+            let_("tmp", TInt, acc(id("s1"), "nextLocal")),
+            let_("sA", TFnState, call("alloc_local", id("s1"), lit(0x7F))),
+            let_("c0", TInt, call("emit_local_set", pushBytes(acc(id("sA"), "code"), 0x6A, 0x28, 0x00, 0x04), id("tmp"))),
+            // ((tmp & 0xFF) << 24) | ((tmp & 0xFF00) << 8)
+            let_("c1", TInt, pushBytes(call("emit_i32_const", pushBytes(call("emit_i32_const", call("emit_local_get", id("c0"), id("tmp")), lit(255)), 0x71), lit(24)), 0x74)),
+            let_("c2", TInt, pushBytes(call("emit_i32_const", pushBytes(call("emit_i32_const", call("emit_local_get", id("c1"), id("tmp")), lit(65280)), 0x71), lit(8)), 0x74, 0x72)),
+            // | ((tmp >>> 8) & 0xFF00) | (tmp >>> 24)
+            let_("c3", TInt, pushBytes(call("emit_i32_const", pushBytes(call("emit_i32_const", call("emit_local_get", id("c2"), id("tmp")), lit(8)), 0x76), lit(65280)), 0x71, 0x72)),
+            let_("c4", TInt, pushBytes(call("emit_i32_const", call("emit_local_get", id("c3"), id("tmp")), lit(24)), 0x76, 0x72, 0xAD)),
+            updateFnState("sA", { code: id("c4"), lastWasm: lit(0x7E), lastEdict: lit("Int64") }),
+        )),
+        arm(wildPat(), id("s1")),
     ),
 ]);
 
@@ -5608,6 +5709,26 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                             }),
                         ],
                         [
+                    let_("isProvenSafeRead", TBool, bin("and",
+                        bin(">=", acc(id("ctx"), "provenSafe"), lit(0)),
+                        bin("and",
+                            bin("==", id("fkind"), lit("ident")),
+                            bin("and",
+                                bin("==", id("alen"), lit(2)),
+                                bin("and",
+                                    un("not", call("map_has", acc(id("st"), "locals"), id("fname"))),
+                                    bin("and",
+                                        call("is_proven_safe_op", id("fname")),
+                                        call("json_has", acc(id("ctx"), "provenSafe"), call("json_field_str", id("expr"), lit("id"))),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    )),
+                    if_(
+                        id("isProvenSafeRead"),
+                        [call("compile_proven_safe_read", id("fname"), id("args"), id("ctx"), id("st"), id("expEdict"))],
+                        [
                     let_("isDirect", TBool, bin("and",
                         bin("==", id("fkind"), lit("ident")),
                         bin("and",
@@ -5736,6 +5857,8 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                                     let_("cCall", TInt, call("bytes_push", call("encode_u32", call("bytes_push", id("cTbl"), lit(0x11)), id("tIdx")), lit(0x00))),
                                     updateFnState("sArgs", { code: id("cCall"), lastWasm: id("iRetW"), lastEdict: id("iRetE") }),
                                 ]),
+                        ],
+                    ),
                         ],
                     ),
                         ],
@@ -6764,6 +6887,11 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                         [call("json_field", id("nfaHostMod"), lit("__staticNfas"))],
                         [lit(-1)],
                     )),
+                    let_("provenSafeNode", TInt, if_(
+                        bin("and", bin(">=", id("nfaHostMod"), lit(0)), call("json_has", id("nfaHostMod"), lit("__provenSafe"))),
+                        [call("json_field", id("nfaHostMod"), lit("__provenSafe"))],
+                        [lit(-1)],
+                    )),
                     let_("scanBase", TScanRes, recExpr("ScanRes", {
                         bmeta: id("bmetaParsed"),
                         fnRetMap: id("fnRetMap0"),
@@ -6797,6 +6925,7 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                         hasFloatArr: lit(false),
                         hasInt64Arr: lit(false),
                         staticNfas: id("staticNfasNode"),
+                        provenSafe: id("provenSafeNode"),
                         checkIds: id("runChecks"),
                         err: lit(""),
                     })),
@@ -6856,6 +6985,7 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                         enumIdxEdict: call("map_new"),
                                         strOffsets: acc(acc(id("scan2"), "strTable"), "offsets"),
                                         staticNfas: id("staticNfasNode"),
+                                        provenSafe: id("provenSafeNode"),
                                         lamIdMap: acc(id("scan2"), "lamIdMap"),
                                         lamCapCount: acc(id("scan2"), "lamCapCount"),
                                         lamCapName: acc(id("scan2"), "lamCapName"),
@@ -7216,6 +7346,7 @@ const ALL_DEFINITIONS: Definition[] = [
     FN_STR_INTERN,
     FN_STR_INTERN_RAW,
     FN_REGEX_NFA_NAME,
+    FN_IS_PROVEN_SAFE_OP,
     FN_TYPE_TO_WASM,
     FN_COLON_PART,
     FN_PARSE_UINT,
@@ -7408,6 +7539,7 @@ const ALL_DEFINITIONS: Definition[] = [
     FN_COMPILE_EXPR_LIST,
     FN_COMPILE_CALL_ARGS,
     FN_COMPILE_STATIC_REGEX_ARGS,
+    FN_COMPILE_PROVEN_SAFE_READ,
     FN_COW_REFS_LIST,
     FN_COW_REFS_FIELDS,
     FN_COW_REFS_ARMS,

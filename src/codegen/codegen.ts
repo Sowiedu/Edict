@@ -81,8 +81,7 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
         && envBackend !== "typescript"
         && !options?.emitWat
         && !options?.debugMode
-        && options?.maxMemoryPages === undefined
-        && !options?.provenSafeNodes?.size;
+        && options?.maxMemoryPages === undefined;
 
     const abiManifest = buildAbiManifest(module);
 
