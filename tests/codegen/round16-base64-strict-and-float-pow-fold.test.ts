@@ -994,5 +994,14 @@ describe("p16-2: float_pow constant-base folding (IR optimize + WASM tree-shakin
         const ran = await runDirect(compiled.wasm);
         expect(ran.exitCode).toBe(0);
         expect(ran.returnValue).toBe(1);
+
+        // Stage 2 self-hosted compiler produces identical zero-import behavior
+        const s2 = compile(ck.module!);
+        expect(s2.ok).toBe(true);
+        if (!s2.ok) throw new Error(s2.errors.join(", "));
+        expect(WebAssembly.Module.imports(new WebAssembly.Module(s2.wasm as BufferSource))).toEqual([]);
+        const ranS2 = await runDirect(s2.wasm);
+        expect(ranS2.exitCode).toBe(0);
+        expect(ranS2.returnValue).toBe(1);
     });
 });

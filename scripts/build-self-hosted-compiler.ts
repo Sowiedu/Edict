@@ -73,6 +73,7 @@ import {
     WASM_NATIVE_ROUND8_CRYPTO_GENERATORS,
     WASM_NATIVE_ROUND9_BYTES_GENERATORS,
     WASM_NATIVE_ROUND15_GENERATORS,
+    WASM_NATIVE_ROUND16_GENERATORS,
 } from "../src/codegen/wasm-runtime-builtins.js";
 import {
     WASM_NATIVE_JSON_GENERATORS,
@@ -99,6 +100,7 @@ function nid(_prefix: string): string {
 }
 
 const TInt: TypeExpr = { kind: "basic", name: "Int" };
+const TFloat: TypeExpr = { kind: "basic", name: "Float" };
 const TBool: TypeExpr = { kind: "basic", name: "Bool" };
 const TStr: TypeExpr = { kind: "basic", name: "String" };
 const TNamed = (name: string): TypeExpr => ({ kind: "named", name });
@@ -1750,6 +1752,39 @@ const FN_SCAN_EXPR = fnDef("scan_expr", [
                                 id("isProvenSafeRead"),
                                 [call("scan_expr_list", id("r1"), id("args"), lit(0), id("alen"), id("caller"), id("sc"))],
                                 [
+                            let_("isFloatPowCall", TBool, bin("and",
+                                bin("==", id("fnKind"), lit("ident")),
+                                bin("and",
+                                    bin("==", id("fnName"), lit("float_pow")),
+                                    bin("and",
+                                        bin("==", id("alen"), lit(2)),
+                                        un("not", call("map_has", acc(id("sc"), "vars"), lit("float_pow"))),
+                                    ),
+                                ),
+                            )),
+                            let_("fpA0", TInt, if_(id("isFloatPowCall"), [call("json_at", id("args"), lit(0))], [lit(-1)])),
+                            let_("fpA1", TInt, if_(id("isFloatPowCall"), [call("json_at", id("args"), lit(1))], [lit(-1)])),
+                            let_("fpV0", TInt, if_(bin("and", id("isFloatPowCall"), bin("==", call("json_field_str", id("fpA0"), lit("kind")), lit("literal"))), [call("json_field", id("fpA0"), lit("value"))], [lit(-1)])),
+                            let_("fpV1", TInt, if_(bin("and", id("isFloatPowCall"), bin("==", call("json_field_str", id("fpA1"), lit("kind")), lit("literal"))), [call("json_field", id("fpA1"), lit("value"))], [lit(-1)])),
+                            let_("fpHasB0", TBool, bin("and", bin(">=", id("fpV0"), lit(0)), bin("==", call("json_kind", id("fpV0")), lit("number")))),
+                            let_("fpHasB1", TBool, bin("and", bin(">=", id("fpV1"), lit(0)), bin("==", call("json_kind", id("fpV1")), lit("number")))),
+                            let_("fpBase", TFloat, if_(id("fpHasB0"), [call("json_float", id("fpV0"))], [lit(0.0)])),
+                            let_("fpExpLit", TFloat, if_(id("fpHasB1"), [call("json_float", id("fpV1"))], [lit(0.0)])),
+                            let_("fpFinB0", TBool, bin("and", id("fpHasB0"), bin("==", bin("-", id("fpBase"), id("fpBase")), lit(0.0)))),
+                            let_("fpFinB1", TBool, bin("and", id("fpHasB1"), bin("==", bin("-", id("fpExpLit"), id("fpExpLit")), lit(0.0)))),
+                            let_("fpFoldVal", TFloat, if_(bin("and", id("fpFinB0"), id("fpFinB1")), [call("float_pow", id("fpBase"), id("fpExpLit"))], [lit(0.0)])),
+                            let_("isBothLitFloatPow", TBool, bin("and", bin("and", id("fpFinB0"), id("fpFinB1")), bin("==", bin("-", id("fpFoldVal"), id("fpFoldVal")), lit(0.0)))),
+                            let_("isConstPosBasePow", TBool, bin("and", id("fpFinB0"), bin(">", id("fpBase"), lit(0.0)))),
+                            if_(
+                                id("isBothLitFloatPow"),
+                                [id("r1")],
+                                [if_(
+                                    id("isConstPosBasePow"),
+                                    [
+                                        let_("rFpExp", TScanRes, call("scan_add_builtin", id("r1"), lit("float_exp"))),
+                                        call("scan_expr", id("rFpExp"), id("fpA1"), id("caller"), id("sc")),
+                                    ],
+                                    [
                             let_("r2", TScanRes, if_(
                                 bin("==", id("fnKind"), lit("ident")),
                                 [
@@ -1798,6 +1833,9 @@ const FN_SCAN_EXPR = fnDef("scan_expr", [
                                 [call("scan_add_ind_sig", id("r1"), bin("+", lit("i"), call("repeat_i", id("alen"), lit(""))), lit(0x7F))],
                             )),
                             call("scan_expr_list", id("r2"), id("args"), lit(0), id("alen"), id("caller"), id("sc")),
+                                    ],
+                                )],
+                            ),
                                 ],
                             ),
                         ],
@@ -3628,6 +3666,7 @@ const ROUND3_STAGE2_SPECS: Round3Stage2Spec[] = [
         ...Object.fromEntries(WASM_NATIVE_ROUND8_CRYPTO_GENERATORS),
         ...Object.fromEntries(WASM_NATIVE_ROUND9_BYTES_GENERATORS),
         ...Object.fromEntries(WASM_NATIVE_ROUND15_GENERATORS),
+        ...Object.fromEntries(WASM_NATIVE_ROUND16_GENERATORS),
         ...WASM_NATIVE_JSON_GENERATORS,
         ...WASM_NATIVE_JSON_BUILDER_GENERATORS,
         ...Object.fromEntries(WASM_NATIVE_REGEX_GENERATORS),
@@ -5756,6 +5795,50 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                         id("isProvenSafeRead"),
                         [call("compile_proven_safe_read", id("fname"), id("args"), id("ctx"), id("st"), id("expEdict"))],
                         [
+                    let_("isFloatPowCall", TBool, bin("and",
+                        bin("==", id("fkind"), lit("ident")),
+                        bin("and",
+                            bin("==", id("fname"), lit("float_pow")),
+                            bin("and",
+                                bin("==", id("alen"), lit(2)),
+                                un("not", call("map_has", acc(id("st"), "locals"), lit("float_pow"))),
+                            ),
+                        ),
+                    )),
+                    let_("fpA0", TInt, if_(id("isFloatPowCall"), [call("json_at", id("args"), lit(0))], [lit(-1)])),
+                    let_("fpA1", TInt, if_(id("isFloatPowCall"), [call("json_at", id("args"), lit(1))], [lit(-1)])),
+                    let_("fpV0", TInt, if_(bin("and", id("isFloatPowCall"), bin("==", call("json_field_str", id("fpA0"), lit("kind")), lit("literal"))), [call("json_field", id("fpA0"), lit("value"))], [lit(-1)])),
+                    let_("fpV1", TInt, if_(bin("and", id("isFloatPowCall"), bin("==", call("json_field_str", id("fpA1"), lit("kind")), lit("literal"))), [call("json_field", id("fpA1"), lit("value"))], [lit(-1)])),
+                    let_("fpHasB0", TBool, bin("and", bin(">=", id("fpV0"), lit(0)), bin("==", call("json_kind", id("fpV0")), lit("number")))),
+                    let_("fpHasB1", TBool, bin("and", bin(">=", id("fpV1"), lit(0)), bin("==", call("json_kind", id("fpV1")), lit("number")))),
+                    let_("fpBase", TFloat, if_(id("fpHasB0"), [call("json_float", id("fpV0"))], [lit(0.0)])),
+                    let_("fpExpLit", TFloat, if_(id("fpHasB1"), [call("json_float", id("fpV1"))], [lit(0.0)])),
+                    let_("fpFinB0", TBool, bin("and", id("fpHasB0"), bin("==", bin("-", id("fpBase"), id("fpBase")), lit(0.0)))),
+                    let_("fpFinB1", TBool, bin("and", id("fpHasB1"), bin("==", bin("-", id("fpExpLit"), id("fpExpLit")), lit(0.0)))),
+                    let_("fpFoldVal", TFloat, if_(bin("and", id("fpFinB0"), id("fpFinB1")), [call("float_pow", id("fpBase"), id("fpExpLit"))], [lit(0.0)])),
+                    let_("isBothLitFloatPow", TBool, bin("and", bin("and", id("fpFinB0"), id("fpFinB1")), bin("==", bin("-", id("fpFoldVal"), id("fpFoldVal")), lit(0.0)))),
+                    let_("isConstPosBasePow", TBool, bin("and", id("fpFinB0"), bin(">", id("fpBase"), lit(0.0)))),
+                    if_(
+                        id("isBothLitFloatPow"),
+                        [
+                            let_("cFpLit", TInt, call("bytes_concat", call("bytes_push", acc(id("st"), "code"), lit(0x44)), call("bytes_from_f64_le", id("fpFoldVal")))),
+                            updateFnState("st", { code: id("cFpLit"), lastWasm: lit(0x7C), lastEdict: lit("Float") }),
+                        ],
+                        [if_(
+                            id("isConstPosBasePow"),
+                            [
+                                let_("cFpLn", TInt, call("bytes_concat", call("bytes_push", acc(id("st"), "code"), lit(0x44)), call("bytes_from_f64_le", call("float_log", id("fpBase"))))),
+                                let_("sFpArg", TFnState, call("compile_expr", id("fpA1"), id("ctx"), updateFnState("st", { code: id("cFpLn") }), lit(false))),
+                                let_("cFpArg", TInt, if_(
+                                    bin("==", acc(id("sFpArg"), "lastWasm"), lit(0x7F)),
+                                    [call("bytes_push", acc(id("sFpArg"), "code"), lit(0xB7))],
+                                    [acc(id("sFpArg"), "code")],
+                                )),
+                                let_("cFpMul", TInt, call("bytes_push", id("cFpArg"), lit(0xA2))),
+                                let_("cFpCall", TInt, call("emit_call_op", id("cFpMul"), call("map_get", acc(id("ctx"), "fnIdx"), lit("float_exp"), lit(0)))),
+                                updateFnState("sFpArg", { code: id("cFpCall"), lastWasm: lit(0x7C), lastEdict: lit("Float") }),
+                            ],
+                            [
                     let_("isDirect", TBool, bin("and",
                         bin("==", id("fkind"), lit("ident")),
                         bin("and",
@@ -5885,6 +5968,9 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                                     updateFnState("sArgs", { code: id("cCall"), lastWasm: id("iRetW"), lastEdict: id("iRetE") }),
                                 ]),
                         ],
+                    ),
+                            ],
+                        )],
                     ),
                         ],
                     ),
