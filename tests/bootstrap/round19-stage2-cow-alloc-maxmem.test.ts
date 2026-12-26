@@ -771,14 +771,14 @@ describe("Round 19 P0-1b: Unsigned overflow-safe __alloc in Stage 0 and Stage 2"
 });
 
 describe("Round 19 P0-2: Stage 2 maxMemoryPages support", () => {
-    it("encodes exact maxMemoryPages (1024, 2048, default 256) identically across Stage 0 and all Stage 2 entry points", async () => {
+    it("encodes exact maxMemoryPages (256, 1024, 2048, default 4096) identically across Stage 0 and all Stage 2 entry points", async () => {
         expect(isSelfHostedCompilerAvailable()).toBe(true);
         const mod = buildMinimalModule();
         const ck = await check(mod);
         expect(ck.ok).toBe(true);
 
-        for (const pages of [undefined, 1024, 2048, 65536] as const) {
-            const expectedMax = pages ?? 256;
+        for (const pages of [undefined, 256, 1024, 2048, 65536] as const) {
+            const expectedMax = pages ?? 4096;
             const s0 = compile(ck.module!, {
                 typeInfo: ck.typeInfo,
                 backend: "typescript",
@@ -824,7 +824,7 @@ describe("Round 19 P0-2: Stage 2 maxMemoryPages support", () => {
         }
     });
 
-    it("allocates > 16 MB (20 MB) cleanly with maxMemoryPages: 1024 in Stage 2 while default 256 pages traps", async () => {
+    it("allocates > 16 MB (20 MB) cleanly with default 4096 pages and maxMemoryPages: 1024 in Stage 2 while explicit maxMemoryPages: 256 traps", async () => {
         expect(isSelfHostedCompilerAvailable()).toBe(true);
         const mod = buildMinimalModule();
 
@@ -850,16 +850,29 @@ describe("Round 19 P0-2: Stage 2 maxMemoryPages support", () => {
         expect(finalView[lastPtr]).toBe(20);
         expect(finalView[lastPtr + MB - 1]).toBe(219);
 
-        // Default (256 pages = 16 MB) must trap before reaching 20 MB
+        // Default (4096 pages = 256 MiB) also allocates 20 MB cleanly
         const resDefault = checkAndCompileWithSelfHosted(mod);
         expect(resDefault?.ok).toBe(true);
         if (!resDefault?.ok) return;
 
         const instDefault = instantiateWasm(resDefault.wasm);
         const allocDefault = instDefault.exports.__alloc as (size: number) => number;
+        const memDefault = instDefault.exports.memory as WebAssembly.Memory;
+        for (let i = 0; i < 20; i++) {
+            allocDefault(MB);
+        }
+        expect(memDefault.buffer.byteLength).toBeGreaterThanOrEqual(20 * MB);
+
+        // Explicit maxMemoryPages: 256 (16 MiB) must trap before reaching 20 MB
+        const resSmall = checkAndCompileWithSelfHosted(mod, { maxMemoryPages: 256 });
+        expect(resSmall?.ok).toBe(true);
+        if (!resSmall?.ok) return;
+
+        const instSmall = instantiateWasm(resSmall.wasm);
+        const allocSmall = instSmall.exports.__alloc as (size: number) => number;
         expect(() => {
             for (let i = 0; i < 20; i++) {
-                allocDefault(MB);
+                allocSmall(MB);
             }
         }).toThrow(WebAssembly.RuntimeError);
     });
@@ -870,11 +883,11 @@ describe("Round 19 P0-2: Stage 2 maxMemoryPages support", () => {
         const ck = await check(mod);
         expect(ck.ok).toBe(true);
 
-        // > 65536 clamps to 65536; <= 0 falls back to 256
+        // > 65536 clamps to 65536; <= 0 falls back to 4096
         for (const [input, expected] of [
             [100_000, 65536],
-            [0, 256],
-            [-10, 256],
+            [0, 4096],
+            [-10, 4096],
         ] as const) {
             const s0 = compile(ck.module!, { typeInfo: ck.typeInfo, backend: "typescript", maxMemoryPages: input });
             const s2 = compileWithSelfHosted(ck.module!, { maxMemoryPages: input });

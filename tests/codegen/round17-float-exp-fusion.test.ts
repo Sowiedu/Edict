@@ -543,13 +543,18 @@ describe("p17-3 Stage 0 IR: float_exp(a) * float_exp(b) -> float_exp(a + b)", ()
                 }
             }
         }
-        // Stage 0 WASM must keep 3 calls (1 __alloc for the lambda closure + 2 unfused calls, not fused to 1)
+        // Stage 0 WASM must keep only 1 direct call (__alloc for the lambda closure);
+        // both shadowed calls now properly dispatch via call_indirect (0 calls to float_exp/float_pow)
         const s0Shadow = compile(ckShadow.module!, { backend: "typescript", typeInfo: ckShadow.typeInfo });
         expect(s0Shadow.ok).toBe(true);
         if (!s0Shadow.ok) throw new Error("Stage 0 shadow compile failed");
         const p0Shadow = parseWasmModule(s0Shadow.wasm);
-        expect(decodeBodyCalls(resolveExportedInternalBody(p0Shadow, "shadow_exp")).length).toBe(3);
-        expect(decodeBodyCalls(resolveExportedInternalBody(p0Shadow, "shadow_pow")).length).toBe(3);
+        expect(decodeBodyCalls(resolveExportedInternalBody(p0Shadow, "shadow_exp")).length).toBe(1);
+        expect(decodeBodyCalls(resolveExportedInternalBody(p0Shadow, "shadow_pow")).length).toBe(1);
+        const inst0Shadow = await WebAssembly.instantiate(new WebAssembly.Module(s0Shadow.wasm as BufferSource), {});
+        const exp0Shadow = inst0Shadow.exports as Record<string, (...args: number[]) => number>;
+        expect(exp0Shadow.shadow_exp!(2.0, 3.0)).toBeCloseTo(12.0, 12);
+        expect(exp0Shadow.shadow_pow!(5.0, 7.0)).toBeCloseTo((0.88 + 5.0) * (0.5 + 7.0), 12);
 
         // Stage 2 WASM shadowing safety: Int-typed local closures shadowing float_exp & float_pow
         // execute the local closures and emit zero float_exp/float_pow builtins

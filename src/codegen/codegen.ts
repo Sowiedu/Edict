@@ -31,7 +31,8 @@ import {
 } from "./types.js";
 import { inferImportSignatures } from "./imports.js";
 import { compileIRExpr } from "./compile-ir-expr.js";
-import { findUniqueTcoParams } from "./ownership.js";
+import { registerTcoCowState } from "./compile-ir-calls.js";
+import { analyzeUniqueTcoParams, type CowLetBindingPlan } from "./ownership.js";
 import { wrapWithAcquire } from "./loop-inlining.js";
 import {
     i64Load,
@@ -55,7 +56,7 @@ import { buildAbiManifest } from "./ts-bridge.js";
 import { typeCheck } from "../checker/check.js";
 import { lowerModule } from "../ir/lower.js";
 import { optimize } from "../ir/optimize.js";
-import type { IRFunction, IRModule as IRModuleType, IRExpr } from "../ir/types.js";
+import type { IRCall, IRExpr, IRFunction, IRLet, IRModule as IRModuleType } from "../ir/types.js";
 
 // Re-export types for backwards compatibility
 export type { CompileResult, CompileSuccess, CompileFailure, CompileOptions };
@@ -256,12 +257,24 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
         }
 
         // Function table for indirect calls (call_indirect)
-        // Assign table indices to all IR functions (includes lifted lambdas)
+        // Assign collision-free internal WASM names when a user function shadows
+        // a builtin name, so both the user function and internal builtin calls
+        // (e.g. String '+' -> string_concat) coexist cleanly in the same module.
+        const userFnNames = new Set(irModule.functions.map(f => f.name));
+        const wasmFnNames = new Map<string, string>();
         const tableFunctions: string[] = [];
         const fnTableIndices = new Map<string, number>();
         for (const irFn of irModule.functions) {
+            let wasmName = irFn.name;
+            if (BUILTIN_FUNCTIONS.has(wasmName)) {
+                wasmName = `__user_${irFn.name}`;
+                while (userFnNames.has(wasmName) || BUILTIN_FUNCTIONS.has(wasmName)) {
+                    wasmName = `_${wasmName}`;
+                }
+            }
+            wasmFnNames.set(irFn.name, wasmName);
             fnTableIndices.set(irFn.name, tableFunctions.length);
-            tableFunctions.push(irFn.name);
+            tableFunctions.push(wasmName);
         }
 
         // Collect all referenced builtins (both host imports and WASM-native helpers)
@@ -360,7 +373,13 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
 
         // Compile each IR function
         for (const irFn of irModule.functions) {
-            compileFunctionFromIR(irFn, cc, options?.debugMode ? debugFnNamePtrs : undefined);
+            compileFunctionFromIR(
+                irFn,
+                irModule.functions,
+                wasmFnNames.get(irFn.name)!,
+                cc,
+                options?.debugMode ? debugFnNamePtrs : undefined,
+            );
         }
 
         // Generate internal WASM runtime helpers (__alloc with memory.grow, __string_eq, optional __string_cmp)
@@ -421,12 +440,13 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
                 ...userParamTypes.map((wt, i) => mod.local.get(i, wt)),
             ];
             const wrapperName = `__export_${irFn.name}`;
+            const targetWasmName = wasmFnNames.get(irFn.name) ?? irFn.name;
             mod.addFunction(
                 wrapperName,
                 wrapperParamType,
                 returnType,
                 [],
-                mod.call(irFn.name, callArgs, returnType),
+                mod.call(targetWasmName, callArgs, returnType),
             );
             mod.addFunctionExport(wrapperName, irFn.name);
         }
@@ -498,6 +518,8 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
  */
 function compileFunctionFromIR(
     irFn: IRFunction,
+    allFns: readonly IRFunction[],
+    wasmFnName: string,
     cc: CompilationContext,
     debugFnNamePtrs?: Map<string, number>,
 ): void {
@@ -560,6 +582,7 @@ function compileFunctionFromIR(
 
     let tco: TcoContext | undefined;
     const tcoInitExprs: binaryen.ExpressionRef[] = [];
+    let compiledBody: IRExpr[] = irFn.body;
     if (canTco) {
         const paramLocalIndices: number[] = [];
         const tempLocalIndices: number[] = [];
@@ -571,13 +594,27 @@ function compileFunctionFromIR(
             tempLocalIndices.push(ctx.addLocal(`__tco_arg_${i}`, wt));
             paramWasmTypes.push(wt);
         }
-        const uniqueSlots = findUniqueTcoParams(irFn);
+        const ownershipPlan = analyzeUniqueTcoParams(irFn, allFns);
         const ownedParams = new Map<number, { paramName: string; ownedLocalIdx: number }>();
-        for (const slot of uniqueSlots) {
+        for (const slot of ownershipPlan.eligibleSlots) {
             const p = irFn.params[slot]!;
             const ownedLocalIdx = ctx.addLocal(`__tco_owned_${slot}`, binaryen.i32);
             ownedParams.set(slot, { paramName: p.name, ownedLocalIdx });
             tcoInitExprs.push(mod.local.set(ownedLocalIdx, mod.i32.const(0)));
+        }
+        if (ownedParams.size > 0) {
+            const cowCallRewrites = new Map<
+                IRCall,
+                { readonly originalExpr: IRExpr; readonly paramSlot: number; readonly sourceVarName: string }
+            >();
+            if (ownershipPlan.cowLets.size > 0) {
+                compiledBody = rewriteCowLetsInBody(irFn.body, ownershipPlan.cowLets, cowCallRewrites);
+            }
+            registerTcoCowState(ctx, {
+                plan: ownershipPlan,
+                ownedParams,
+                cowCallRewrites,
+            });
         }
         tco = {
             fnName: irFn.name,
@@ -602,8 +639,8 @@ function compileFunctionFromIR(
     // Compile body from IR expressions
     const bodyExprs = [
         ...closureEnvLoads,
-        ...irFn.body.map((irExpr, i) => {
-            const isLast = i === irFn.body.length - 1;
+        ...compiledBody.map((irExpr, i) => {
+            const isLast = i === compiledBody.length - 1;
             const compiled = compileIRExpr(irExpr, cc, ctx, isLast ? tco : undefined);
             // Non-final expressions that produce values must be dropped (never drop void/none)
             if (!isLast && !isVoidWasmExpr(irExpr, cc)) {
@@ -615,8 +652,8 @@ function compileFunctionFromIR(
 
     // Fixup: if the last body expression is `ir_let` and the function returns a value,
     // append a local.get to re-read the just-bound variable
-    if (returnType !== binaryen.none && irFn.body.length > 0) {
-        const lastExpr = irFn.body[irFn.body.length - 1]!;
+    if (returnType !== binaryen.none && compiledBody.length > 0) {
+        const lastExpr = compiledBody[compiledBody.length - 1]!;
         if (lastExpr.kind === "ir_let") {
             const local = ctx.getLocal(lastExpr.name);
             if (local) bodyExprs.push(mod.local.get(local.index, local.type));
@@ -663,7 +700,90 @@ function compileFunctionFromIR(
             : looped;
     }
 
-    mod.addFunction(irFn.name, paramType, returnType, ctx.varTypes, body);
+    mod.addFunction(wasmFnName, paramType, returnType, ctx.varTypes, body);
+}
+
+/**
+ * Shallow-rewrite proven-safe COW `ir_let` nodes along the tail spine so their
+ * initializer delegates through `compileIRCall` to branch-aware COW emission,
+ * while preserving exact object identity on all self-tail-call `IRCall` nodes.
+ */
+function rewriteCowLetsInBody(
+    exprs: readonly IRExpr[],
+    cowLets: ReadonlyMap<IRLet, CowLetBindingPlan>,
+    cowCallRewrites: Map<
+        IRCall,
+        { readonly originalExpr: IRExpr; readonly paramSlot: number; readonly sourceVarName: string }
+    >,
+): IRExpr[] {
+    let changed = false;
+    const out = exprs.map(expr => {
+        const rewritten = rewriteCowLetExpr(expr, cowLets, cowCallRewrites);
+        if (rewritten !== expr) changed = true;
+        return rewritten;
+    });
+    return changed ? out : (exprs as IRExpr[]);
+}
+
+function rewriteCowLetExpr(
+    expr: IRExpr,
+    cowLets: ReadonlyMap<IRLet, CowLetBindingPlan>,
+    cowCallRewrites: Map<
+        IRCall,
+        { readonly originalExpr: IRExpr; readonly paramSlot: number; readonly sourceVarName: string }
+    >,
+): IRExpr {
+    if (expr.kind === "ir_let") {
+        const binding = cowLets.get(expr);
+        if (!binding) return expr;
+        const wrapperCall: IRCall = {
+            kind: "ir_call",
+            sourceId: expr.sourceId,
+            resolvedType: expr.value.resolvedType,
+            fn: {
+                kind: "ir_ident",
+                sourceId: expr.sourceId,
+                resolvedType: expr.value.resolvedType,
+                name: "__cow_let_eval",
+                scope: "function",
+            },
+            args: [],
+            callKind: "builtin",
+            stringParamIndices: [],
+            argCoercions: {},
+        };
+        cowCallRewrites.set(wrapperCall, {
+            originalExpr: expr.value,
+            paramSlot: binding.paramSlot,
+            sourceVarName: binding.sourceVarName,
+        });
+        return { ...expr, value: wrapperCall };
+    }
+    if (expr.kind === "ir_if" && expr.else.length > 0) {
+        const newThen = rewriteCowLetsInBody(expr.then, cowLets, cowCallRewrites);
+        const newElse = rewriteCowLetsInBody(expr.else, cowLets, cowCallRewrites);
+        if (newThen === expr.then && newElse === expr.else) return expr;
+        return { ...expr, then: newThen, else: newElse };
+    }
+    if (expr.kind === "ir_block") {
+        const newBody = rewriteCowLetsInBody(expr.body, cowLets, cowCallRewrites);
+        if (newBody === expr.body) return expr;
+        return { ...expr, body: newBody };
+    }
+    if (expr.kind === "ir_match") {
+        let armsChanged = false;
+        const newArms = expr.arms.map(arm => {
+            const newBody = rewriteCowLetsInBody(arm.body, cowLets, cowCallRewrites);
+            if (newBody !== arm.body) {
+                armsChanged = true;
+                return { ...arm, body: newBody };
+            }
+            return arm;
+        });
+        if (!armsChanged) return expr;
+        return { ...expr, arms: newArms };
+    }
+    return expr;
 }
 
 

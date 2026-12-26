@@ -96,6 +96,8 @@ interface FunctionScope {
     readonly locals: Map<string, TypeExpr>;
     /** Free variables captured from enclosing scope (when lowering lambdas) */
     readonly closureFreeVars: Set<string> | undefined;
+    /** Resolved types of captured free variables (when lowering lambdas) */
+    readonly closureFreeVarTypes?: Map<string, TypeExpr>;
 }
 
 // =============================================================================
@@ -558,7 +560,7 @@ function lowerCall(
     const resolvedType = resolveCallReturnType(expr, ctx, scope, args);
 
     // Find string param indices
-    const stringParamIndices = findStringParamIndices(expr, ctx);
+    const stringParamIndices = findStringParamIndices(expr, ctx, scope);
 
     // Arg coercions from print/println/toString auto-coercion
     const argCoercions: Record<number, string> = {};
@@ -886,16 +888,18 @@ function lowerLambda(
         });
     }
 
-    // Collect free variables
-    const freeVarNames = collectFreeVars(expr.body, lambdaParams, ctx);
+    // Collect free variables (preserving outer locals/params even when shadowing builtins/functions)
+    const freeVarNames = collectFreeVars(expr.body, lambdaParams, ctx, scope);
 
     // Build closure environment
     const closureEnv: IRClosureVar[] = [];
     const captures: IRClosureVar[] = [];
+    const closureFreeVarTypes = new Map<string, TypeExpr>();
     for (const name of freeVarNames) {
         const resolvedType = resolveIdentType(name, ctx, scope);
         closureEnv.push({ name, resolvedType });
         captures.push({ name, resolvedType });
+        closureFreeVarTypes.set(name, resolvedType);
     }
 
     // Create a new scope for the lambda body
@@ -903,6 +907,7 @@ function lowerLambda(
         params: lambdaParams,
         locals: new Map(),
         closureFreeVars: freeVarNames,
+        closureFreeVarTypes,
     };
 
     const body = lowerExprList(expr.body, ctx, lambdaScope);
@@ -985,15 +990,15 @@ function resolveIdentType(
     const paramType = scope.params.get(name);
     if (paramType) return paramType;
 
-    // 3. Module-level constants
+    // 3. Captured closure free variables
+    const closureType = scope.closureFreeVarTypes?.get(name);
+    if (closureType) return closureType;
+
+    // 4. Module-level constants
     const constDef = ctx.constDefs.get(name);
     if (constDef) return constDef.type;
 
-    // 4. Builtin functions
-    const builtin = ctx.builtinNames.get(name);
-    if (builtin) return builtin.type;
-
-    // 5. Top-level functions (as fn_type)
+    // 5. Top-level functions (as fn_type; shadows builtins of the same name)
     const fnDef = ctx.fnDefs.get(name);
     if (fnDef) {
         return {
@@ -1006,9 +1011,13 @@ function resolveIdentType(
         };
     }
 
-    // 6. Imported names
+    // 6. Imported names (shadows builtins of the same name)
     const importType = ctx.importTypes.get(name);
     if (importType) return importType;
+
+    // 7. Builtin functions
+    const builtin = ctx.builtinNames.get(name);
+    if (builtin) return builtin.type;
 
     return UNKNOWN_TYPE;
 }
@@ -1179,7 +1188,30 @@ function resolveCallReturnType(
     if (expr.fn.kind === "ident") {
         const name = expr.fn.name;
 
-        // Builtin: unify type variables (e.g. Array<T> -> T) with concrete argument types
+        // 1. Local variable, parameter, or captured closure (highest precedence)
+        if (scope.closureFreeVars?.has(name) || scope.locals.has(name) || scope.params.has(name)) {
+            const identType = unwrapRuntimeType(resolveIdentType(name, ctx, scope), ctx);
+            if (identType.kind === "fn_type") {
+                return resolveTypeAlias(identType.returnType, ctx);
+            }
+        }
+
+        // 2. User-defined top-level function (shadows builtins of the same name)
+        const fnDef = ctx.fnDefs.get(name);
+        if (fnDef) {
+            const ret = fnDef.returnType
+                ?? ctx.typeInfo.inferredReturnTypes.get(fnDef.id)
+                ?? UNKNOWN_TYPE;
+            return resolveTypeAlias(ret, ctx);
+        }
+
+        // 3. Imported function (shadows builtins of the same name)
+        const importType = ctx.importTypes.get(name);
+        if (importType && importType.kind === "fn_type") {
+            return resolveTypeAlias(importType.returnType, ctx);
+        }
+
+        // 4. Builtin: unify type variables (e.g. Array<T> -> T) with concrete argument types
         const builtin = ctx.builtinNames.get(name);
         if (builtin) {
             const retType = builtin.type.returnType;
@@ -1216,27 +1248,6 @@ function resolveCallReturnType(
                 }
             }
             return retType;
-        }
-
-        // User function
-        const fnDef = ctx.fnDefs.get(name);
-        if (fnDef) {
-            const ret = fnDef.returnType
-                ?? ctx.typeInfo.inferredReturnTypes.get(fnDef.id)
-                ?? UNKNOWN_TYPE;
-            return resolveTypeAlias(ret, ctx);
-        }
-
-        // Import
-        const importType = ctx.importTypes.get(name);
-        if (importType && importType.kind === "fn_type") {
-            return resolveTypeAlias(importType.returnType, ctx);
-        }
-
-        // Check if it's a local variable with fn_type
-        const identType = unwrapRuntimeType(resolveIdentType(name, ctx, scope), ctx);
-        if (identType.kind === "fn_type") {
-            return resolveTypeAlias(identType.returnType, ctx);
         }
     }
 
@@ -1297,14 +1308,11 @@ function classifyIdentScope(
     ctx: LoweringContext,
     scope: FunctionScope,
 ): IRIdentScope {
+    // Check if it's a local (let-bound) or parameter (shadows closure captures)
+    if (scope.locals.has(name) || scope.params.has(name)) return "local";
+
     // Check if it's a closure capture
     if (scope.closureFreeVars?.has(name)) return "closure";
-
-    // Check if it's a local (let-bound)
-    if (scope.locals.has(name)) return "local";
-
-    // Check if it's a parameter
-    if (scope.params.has(name)) return "local";
 
     // Check if it's a module-level constant
     if (ctx.constNames.has(name)) return "global";
@@ -1313,8 +1321,8 @@ function classifyIdentScope(
     if (ctx.fnNames.has(name)) return "function";
 
     // Builtins and imports are treated as function scope
-    if (ctx.builtinNames.has(name)) return "function";
     if (ctx.importedNames.has(name)) return "function";
+    if (ctx.builtinNames.has(name)) return "function";
 
     return "local"; // fallback
 }
@@ -1332,14 +1340,16 @@ function classifyCallKind(
 
     const name = expr.fn.name;
 
-    // Is it a builtin?
-    if (ctx.builtinNames.has(name)) return "builtin";
+    // 1. Local variable, parameter, or captured closure: indirect call (highest precedence)
+    if (scope.closureFreeVars?.has(name) || scope.locals.has(name) || scope.params.has(name)) {
+        return "indirect";
+    }
 
-    // Is it a known function or import?
+    // 2. Known top-level user function or module import: direct call (shadows builtins)
     if (ctx.fnNames.has(name) || ctx.importedNames.has(name)) return "direct";
 
-    // Check if it's a local variable (closure reference) — indirect
-    if (scope.locals.has(name) || scope.params.has(name)) return "indirect";
+    // 3. Builtin function
+    if (ctx.builtinNames.has(name)) return "builtin";
 
     return "direct"; // fallback for unrecognized names
 }
@@ -1351,27 +1361,33 @@ function classifyCallKind(
 function findStringParamIndices(
     expr: Expression & { kind: "call" },
     ctx: LoweringContext,
+    scope: FunctionScope,
 ): number[] {
     if (expr.fn.kind !== "ident") return [];
 
     const name = expr.fn.name;
     const indices: number[] = [];
 
-    // Get param types from builtin, function def, or import
+    // Resolve param types matching lexical precedence: local/param/closure -> fnDef -> import -> builtin
     let paramTypes: TypeExpr[] | undefined;
 
-    const builtin = ctx.builtinNames.get(name);
-    if (builtin) {
-        paramTypes = builtin.type.params;
+    if (scope.closureFreeVars?.has(name) || scope.locals.has(name) || scope.params.has(name)) {
+        const identType = unwrapRuntimeType(resolveIdentType(name, ctx, scope), ctx);
+        if (identType.kind === "fn_type") {
+            paramTypes = identType.params;
+        }
+    } else if (ctx.fnDefs.has(name)) {
+        const fnDef = ctx.fnDefs.get(name)!;
+        paramTypes = fnDef.params.map(p => p.type ?? UNKNOWN_TYPE);
+    } else if (ctx.importTypes.has(name)) {
+        const importType = ctx.importTypes.get(name)!;
+        if (importType.kind === "fn_type") {
+            paramTypes = importType.params;
+        }
     } else {
-        const fnDef = ctx.fnDefs.get(name);
-        if (fnDef) {
-            paramTypes = fnDef.params.map(p => p.type ?? UNKNOWN_TYPE);
-        } else {
-            const importType = ctx.importTypes.get(name);
-            if (importType && importType.kind === "fn_type") {
-                paramTypes = importType.params;
-            }
+        const builtin = ctx.builtinNames.get(name);
+        if (builtin) {
+            paramTypes = builtin.type.params;
         }
     }
 
@@ -1396,15 +1412,34 @@ function isStringType(type: TypeExpr): boolean {
 
 /**
  * Collect free variables in a lambda body — names not bound as params,
- * not locally defined, not global/function/builtin.
+ * not locally defined, and either bound in the enclosing lexical scope or not
+ * global/function/builtin.
  */
 function collectFreeVars(
     body: Expression[],
     params: Map<string, TypeExpr>,
     ctx: LoweringContext,
+    enclosingScope?: FunctionScope,
 ): Set<string> {
     const free = new Set<string>();
     const locallyDefined = new Set<string>();
+
+    const isOuterLocal = (name: string): boolean => Boolean(
+        enclosingScope
+        && (
+            enclosingScope.locals.has(name)
+            || enclosingScope.params.has(name)
+            || enclosingScope.closureFreeVars?.has(name)
+        ),
+    );
+
+    const isGlobalBinding = (name: string): boolean =>
+        !isOuterLocal(name) && (
+            ctx.constNames.has(name)
+            || ctx.fnNames.has(name)
+            || ctx.builtinNames.has(name)
+            || ctx.importedNames.has(name)
+        );
 
     for (const expr of body) {
         walkExpression(expr, {
@@ -1414,10 +1449,7 @@ function collectFreeVars(
                     if (
                         !params.has(name) &&
                         !locallyDefined.has(name) &&
-                        !ctx.constNames.has(name) &&
-                        !ctx.fnNames.has(name) &&
-                        !ctx.builtinNames.has(name) &&
-                        !ctx.importedNames.has(name) &&
+                        !isGlobalBinding(name) &&
                         !free.has(name)
                     ) {
                         free.add(name);
@@ -1430,15 +1462,12 @@ function collectFreeVars(
                     for (const p of node.params) {
                         innerParams.set(p.name, p.type ?? UNKNOWN_TYPE);
                     }
-                    const innerFree = collectFreeVars(node.body, innerParams, ctx);
+                    const innerFree = collectFreeVars(node.body, innerParams, ctx, enclosingScope);
                     for (const name of innerFree) {
                         if (
                             !params.has(name) &&
                             !locallyDefined.has(name) &&
-                            !ctx.constNames.has(name) &&
-                            !ctx.fnNames.has(name) &&
-                            !ctx.builtinNames.has(name) &&
-                            !ctx.importedNames.has(name)
+                            !isGlobalBinding(name)
                         ) {
                             free.add(name);
                         }
@@ -1520,11 +1549,12 @@ function bindPatternVars(
 // Scope Helpers
 // =============================================================================
 
-/** Create a child scope inheriting params and locals. */
+/** Create a child scope inheriting params, locals, and captured closure free variables. */
 function childScope(parent: FunctionScope): FunctionScope {
     return {
         params: parent.params,
         locals: new Map(parent.locals),
         closureFreeVars: parent.closureFreeVars,
+        closureFreeVarTypes: parent.closureFreeVarTypes,
     };
 }

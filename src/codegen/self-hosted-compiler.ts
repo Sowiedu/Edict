@@ -36,25 +36,28 @@ export interface SelfHostedCompileOptions {
      * (e.g., in-bounds `array_get` and `bytes_*_at` calls).
      */
     provenSafeNodes?: ReadonlySet<string>;
-    /** Maximum WASM memory pages (64KB each, valid range 1..65536). Default: 256 (= 16MB). */
+    /** Maximum WASM memory pages (64KB each, valid range 1..65536). Default: 4096 (= 256 MiB). */
     maxMemoryPages?: number;
     /** Emit disassembled WAT text alongside the unmodified WASM binary. Default: false. */
     emitWat?: boolean;
 }
 
+/** Default maximum WASM memory pages (4096 pages = 256 MiB, grown lazily from 1 page). */
+export const DEFAULT_MAX_MEMORY_PAGES = 4096;
+
 /**
  * Normalize and clamp `maxMemoryPages` to the valid WASM32 range `[1, 65536]`,
- * defaulting to `256` (16 MB) when omitted or invalid (`NaN`, non-finite, or `< 1`).
+ * defaulting to `4096` (256 MiB) when omitted or invalid (`NaN`, non-finite, or `< 1`).
  *
  * @param maxMemoryPages - Requested maximum WASM memory pages
  * @returns Validated maximum page count in `1..65536`
  */
 export function normalizeMaxMemoryPages(maxMemoryPages?: number): number {
     if (maxMemoryPages === undefined || !Number.isFinite(maxMemoryPages)) {
-        return 256;
+        return DEFAULT_MAX_MEMORY_PAGES;
     }
     const pages = Math.trunc(maxMemoryPages);
-    if (pages < 1) return 256;
+    if (pages < 1) return DEFAULT_MAX_MEMORY_PAGES;
     if (pages > 65536) return 65536;
     return pages;
 }
