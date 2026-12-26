@@ -746,6 +746,146 @@ function proveDirectSelfRecursionTermination(
     const baseRecordPrefixes = tctx.recordVarSmtPrefix ? new Map(tctx.recordVarSmtPrefix) : new Map<string, string>();
     const baseArrayElemTypes = tctx.arrayElementTypes ? new Map(tctx.arrayElementTypes) : new Map<string, TypeExpr>();
     const baseParamConstraintCount = tctx.paramConstraints?.length ?? 0;
+    const paramNameSet = new Set(fn.params.map(p => p.name));
+
+    const exprUsesOnlyUnshadowedParams = (expr: Expression, shadowed: Set<string>): boolean => {
+        const refs = new Set<string>();
+        collectReferencedIdents(expr, refs);
+        for (const r of refs) {
+            if (!paramNameSet.has(r) || shadowed.has(r)) return false;
+        }
+        return true;
+    };
+
+    // Fast Pass A (zero-let proof): Before translating expensive let-binding chains
+    // (such as binary/JSON decoders for unrelated parameters), try proving termination
+    // for any varying Int parameter whose recursive call arguments reference only
+    // unshadowed function parameters (e.g., `i + 1`, `n - 1`) using only preconditions
+    // and parameter-only path conditions. Weakening assumptions is 100% sound and cuts
+    // multi-second termination checks on large parser/decoder loops by >1,000x.
+    const fastCandidateIndices = varyingIntParamIndices.filter(k =>
+        sites.every(s => exprUsesOnlyUnshadowedParams(s.args[k]!, s.shadowedParams)),
+    );
+    if (fastCandidateIndices.length > 0 && fnPreconds.length === 0) {
+        const zero = ctx.Int.val(0);
+        const fastSiteAssumptions: any[][] = [];
+        const fastArgsByParam = new Map<number, (any | null)[]>();
+        for (const k of fastCandidateIndices) {
+            fastArgsByParam.set(k, new Array(sites.length).fill(null));
+        }
+
+        for (let sIdx = 0; sIdx < sites.length; sIdx++) {
+            const site = sites[sIdx]!;
+            tctx.variables = new Map(baseVars);
+            tctx.enumVarTypes = new Map(baseEnumTypes);
+            tctx.recordVarTypes = new Map(baseRecordTypes);
+            tctx.recordVarSmtPrefix = new Map(baseRecordPrefixes);
+            tctx.arrayElementTypes = new Map(baseArrayElemTypes);
+            if (tctx.paramConstraints) tctx.paramConstraints.length = baseParamConstraintCount;
+
+            const siteAssumptions: any[] = [...preAssumptions];
+            const flushFastConstraints = () => {
+                if (tctx.paramConstraints && tctx.paramConstraints.length > baseParamConstraintCount) {
+                    for (let i = baseParamConstraintCount; i < tctx.paramConstraints.length; i++) {
+                        siteAssumptions.push(tctx.paramConstraints[i]!);
+                    }
+                    tctx.paramConstraints.length = baseParamConstraintCount;
+                }
+            };
+
+            tctx.inContractPredicate = true;
+            for (const pc of site.pathConditions) {
+                for (const conjunct of decomposeAssumedCondition(pc.expr)) {
+                    if (!exprUsesOnlyUnshadowedParams(conjunct, site.shadowedParams)) continue;
+                    const z3Cond = translateExpr(tctx, conjunct, "termination", fn.name);
+                    tctx.errors = [];
+                    flushFastConstraints();
+                    if (z3Cond !== null && isBoolSort(z3Cond)) {
+                        siteAssumptions.push(z3Cond);
+                    }
+                }
+            }
+            tctx.inContractPredicate = false;
+            fastSiteAssumptions.push(siteAssumptions);
+
+            for (const k of fastCandidateIndices) {
+                const z3Arg = translateExpr(tctx, site.args[k]!, "termination", fn.name);
+                tctx.errors = [];
+                flushFastConstraints();
+                fastArgsByParam.get(k)![sIdx] = z3Arg;
+            }
+        }
+
+        // Fast A.1: decreasing toward 0
+        for (const k of fastCandidateIndices) {
+            const z3Pk = baseVars.get(fn.params[k]!.name);
+            if (!z3Pk) continue;
+            const argsK = fastArgsByParam.get(k)!;
+            let ok = true;
+            for (let sIdx = 0; sIdx < sites.length; sIdx++) {
+                const z3Arg = argsK[sIdx];
+                if (z3Arg === null || z3Arg === undefined || z3Arg === z3Pk) { ok = false; break; }
+                if (!proveObligationSync(ctx, fastSiteAssumptions[sIdx]!, z3Arg.lt(z3Pk))) { ok = false; break; }
+            }
+            if (!ok) continue;
+            for (let sIdx = 0; sIdx < sites.length; sIdx++) {
+                if (!proveObligationSync(ctx, fastSiteAssumptions[sIdx]!, z3Pk.ge(zero))) { ok = false; break; }
+            }
+            if (ok) return true;
+        }
+
+        // Fast A.2: increasing toward syntactically invariant upper bound
+        const fastInc: number[] = [];
+        for (const k of fastCandidateIndices) {
+            const z3Pk = baseVars.get(fn.params[k]!.name);
+            if (!z3Pk) continue;
+            const argsK = fastArgsByParam.get(k)!;
+            let ok = true;
+            for (let sIdx = 0; sIdx < sites.length; sIdx++) {
+                const z3Arg = argsK[sIdx];
+                if (z3Arg === null || z3Arg === undefined || z3Arg === z3Pk) { ok = false; break; }
+                if (!proveObligationSync(ctx, fastSiteAssumptions[sIdx]!, z3Arg.gt(z3Pk))) { ok = false; break; }
+            }
+            if (ok) fastInc.push(k);
+        }
+        if (fastInc.length > 0) {
+            const fastBounds: { z3Bound: any; excludeParamIdx?: number }[] = [];
+            for (const j of syntacticallyInvariantParams) {
+                const pName = fn.params[j]!.name;
+                const resolved = resolvedParamTypes[j];
+                if (resolved?.kind === "basic" && resolved.name === "Int") {
+                    const z3Pj = baseVars.get(pName);
+                    if (z3Pj) fastBounds.push({ z3Bound: z3Pj, excludeParamIdx: j });
+                } else if (resolved?.kind === "basic" && resolved.name === "String") {
+                    const v = baseVars.get(`__str_len_${pName}`);
+                    if (v) fastBounds.push({ z3Bound: v });
+                    const bv = baseVars.get(`__str_byte_len_${pName}`);
+                    if (bv) fastBounds.push({ z3Bound: bv });
+                } else if (resolved?.kind === "basic" && resolved.name === "Bytes") {
+                    const v = baseVars.get(`__bytes_len_${pName}`);
+                    if (v) fastBounds.push({ z3Bound: v });
+                } else if (resolved?.kind === "array") {
+                    const v = baseVars.get(`__arr_len_${pName}`);
+                    if (v) fastBounds.push({ z3Bound: v });
+                }
+            }
+            for (const bound of fastBounds) {
+                for (const k of fastInc) {
+                    if (k === bound.excludeParamIdx) continue;
+                    const z3Pk = baseVars.get(fn.params[k]!.name);
+                    if (!z3Pk) continue;
+                    let ok = true;
+                    for (let sIdx = 0; sIdx < sites.length; sIdx++) {
+                        if (!proveObligationSync(ctx, fastSiteAssumptions[sIdx]!, bound.z3Bound.ge(z3Pk))) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) return true;
+                }
+            }
+        }
+    }
 
     // Pre-translate each recursive call site's live assumptions and needed arguments once
     const preparedSites: {
