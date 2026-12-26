@@ -262,9 +262,9 @@ export function compileIRBinop(
             }
             return isFloat ? mod.f64.ge(left, right) : isInt64 ? mod.i64.ge_s(left, right) : mod.i32.ge_s(left, right);
         case "and":
-            return mod.i32.and(left, right);
+            return mod.if(left, right, mod.i32.const(0));
         case "or":
-            return mod.i32.or(left, right);
+            return mod.if(left, mod.i32.const(1), right);
         case "implies":
             // A implies B ≡ (not A) or B
             return mod.i32.or(mod.i32.eqz(left), right);

@@ -1070,8 +1070,12 @@ export function collectUsedWasmBuiltins(
     const visit = (expr: IRExpr): void => {
         switch (expr.kind) {
             case "ir_literal":
-            case "ir_ident":
             case "ir_lambda_ref":
+                break;
+            case "ir_ident":
+                if (expr.scope === "function" && expr.name === "string_byte_length") {
+                    used.add("string_byte_length");
+                }
                 break;
             case "ir_binop":
                 if (
@@ -1098,6 +1102,8 @@ export function collectUsedWasmBuiltins(
                         for (const a of expr.args) visit(a);
                         break;
                     }
+                    const isInlinedStringByteLength = expr.fn.name === "string_byte_length"
+                        && expr.args.length === 1;
                     const isInlinedArrayGet = expr.fn.name === "array_get"
                         && expr.args.length === 2
                         && Boolean(provenSafeNodes?.has(expr.sourceId));
@@ -1119,7 +1125,7 @@ export function collectUsedWasmBuiltins(
                     const arrCall = resolveArrayBuiltinCall(expr);
                     if (isStaticRegex) {
                         used.add(staticSpec.nfaFn);
-                    } else if (!isInlinedArrayGet && !isInlinedBytesAt) {
+                    } else if (!isInlinedStringByteLength && !isInlinedArrayGet && !isInlinedBytesAt) {
                         used.add(arrCall ? arrCall.targetName : expr.fn.name);
                     }
                     if (arrCall?.cowName) {
@@ -1130,7 +1136,9 @@ export function collectUsedWasmBuiltins(
                 for (const c of Object.values(expr.argCoercions)) {
                     if (c) used.add(c);
                 }
-                visit(expr.fn);
+                if (!(expr.callKind !== "indirect" && expr.fn.kind === "ir_ident")) {
+                    visit(expr.fn);
+                }
                 for (const a of expr.args) visit(a);
                 break;
             case "ir_if":

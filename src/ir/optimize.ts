@@ -57,8 +57,38 @@ interface FoldContext {
     readonly currentFnStringParams?: ReadonlyMap<number, string>;
 }
 
-/** Maximum IR expression node count for eligible leaf pure-helper inlining. */
+/** Maximum IR expression node count for general leaf pure-helper inlining. */
 const MAX_LEAF_INLINE_NODES = 15;
+
+/**
+ * Maximum IR expression node count for pure scalar-only leaf helpers
+ * (Int/Int64/Float/Bool params & return, zero allocations, no heap/composite
+ * types, and no calls to allocating builtins).
+ */
+const MAX_PURE_SCALAR_LEAF_INLINE_NODES = 32;
+
+/** Pure zero-allocation scalar builtins permitted inside extended-cap scalar leaf helpers. */
+const PURE_SCALAR_ZERO_ALLOC_BUILTINS = new Set<string>([
+    "bit_and",
+    "bit_or",
+    "bit_xor",
+    "bit_not",
+    "bit_shl",
+    "bit_shr",
+    "bit_ushr",
+    "intToFloat",
+    "floatToInt",
+    "sqrt",
+    "abs",
+    "min",
+    "max",
+    "float_abs",
+    "float_floor",
+    "float_ceil",
+    "float_trunc",
+    "int64_to_int",
+    "int_to_int64",
+]);
 
 // =============================================================================
 // Entry Point
@@ -970,6 +1000,34 @@ function tryIdentityFold(
     left: IRExpr,
     right: IRExpr,
 ): IRExpr | undefined {
+    // Short-circuit boolean identities:
+    //   `false and expr` → `false` (never evaluates `expr`, even when impure/trapping)
+    //   `true and expr`  → `expr`
+    //   `true or expr`   → `true`  (never evaluates `expr`, even when impure/trapping)
+    //   `false or expr`  → `expr`
+    if (expr.op === "and") {
+        if (left.kind === "ir_literal" && left.value === false) {
+            return mkLiteral(expr.sourceId, expr.resolvedType, false);
+        }
+        if (left.kind === "ir_literal" && left.value === true) return right;
+        if (right.kind === "ir_literal" && right.value === true) return left;
+        if (right.kind === "ir_literal" && right.value === false && !mayHaveSideEffects(left)) {
+            return mkLiteral(expr.sourceId, expr.resolvedType, false);
+        }
+        return undefined;
+    }
+    if (expr.op === "or") {
+        if (left.kind === "ir_literal" && left.value === true) {
+            return mkLiteral(expr.sourceId, expr.resolvedType, true);
+        }
+        if (left.kind === "ir_literal" && left.value === false) return right;
+        if (right.kind === "ir_literal" && right.value === false) return left;
+        if (right.kind === "ir_literal" && right.value === true && !mayHaveSideEffects(left)) {
+            return mkLiteral(expr.sourceId, expr.resolvedType, true);
+        }
+        return undefined;
+    }
+
     const isIntOp = expr.resolvedOperandType.kind === "basic" && expr.resolvedOperandType.name === "Int";
     const isFloatOp = expr.resolvedOperandType.kind === "basic" && expr.resolvedOperandType.name === "Float";
 
@@ -1049,10 +1107,21 @@ function typeExprWasmKind(t: TypeExpr): "i32" | "i64" | "f64" | "void" {
         return "i32";
     }
     if (t.kind === "unit_type") return t.base === "Float" ? "f64" : "i32";
-    if (t.kind === "confidence" || t.kind === "provenance" || t.kind === "fresh") {
+    if (t.kind === "refined" || t.kind === "confidence" || t.kind === "provenance" || t.kind === "fresh") {
         return typeExprWasmKind(t.base);
     }
     return "i32";
+}
+
+function isPureScalarType(t: TypeExpr): boolean {
+    if (t.kind === "basic") {
+        return t.name === "Int" || t.name === "Int64" || t.name === "Float" || t.name === "Bool";
+    }
+    if (t.kind === "unit_type") return true;
+    if (t.kind === "refined" || t.kind === "confidence" || t.kind === "provenance" || t.kind === "fresh") {
+        return isPureScalarType(t.base);
+    }
+    return false;
 }
 
 /**
@@ -1125,8 +1194,12 @@ function collectFirstClassFunctionRefs(functions: readonly IRFunction[]): Set<st
 }
 
 /**
- * Inspect a function body to verify it is a tiny true leaf (<= MAX_LEAF_INLINE_NODES,
- * no direct/indirect calls, no exit(), no closures/lambdas, no match bindings).
+ * Inspect a function body to verify it is a true leaf eligible for inlining:
+ * - General pure leaf helpers: <= MAX_LEAF_INLINE_NODES (15) IR nodes
+ * - Pure scalar-only leaf helpers (Int/Int64/Float/Bool params & return,
+ *   zero allocations, no heap/composite types or allocating builtin calls):
+ *   <= MAX_PURE_SCALAR_LEAF_INLINE_NODES (32) IR nodes
+ * Disallows direct/indirect user calls, exit(), closures/lambdas, and match bindings.
  */
 function isEligibleLeafPureHelper(
     fn: IRFunction,
@@ -1155,51 +1228,111 @@ function isEligibleLeafPureHelper(
         paramNames.add(p.name);
     }
 
+    let isPureScalarOnly =
+        isPureScalarType(fn.resolvedReturnType)
+        && fn.params.every(p => isPureScalarType(p.resolvedType));
+
     let nodeCount = 0;
     const inspect = (expr: IRExpr): boolean => {
         nodeCount++;
-        if (nodeCount > MAX_LEAF_INLINE_NODES) return false;
+        if (nodeCount > MAX_PURE_SCALAR_LEAF_INLINE_NODES) return false;
+        if (!isPureScalarOnly && nodeCount > MAX_LEAF_INLINE_NODES) return false;
+
         switch (expr.kind) {
             case "ir_literal":
-                return true;
+                if (typeof expr.value === "string" || !isPureScalarType(expr.resolvedType)) {
+                    isPureScalarOnly = false;
+                }
+                return isPureScalarOnly || nodeCount <= MAX_LEAF_INLINE_NODES;
             case "ir_ident":
                 // Closure captures are disallowed
-                return expr.scope !== "closure";
+                if (expr.scope === "closure") return false;
+                if (!isPureScalarType(expr.resolvedType)) {
+                    isPureScalarOnly = false;
+                }
+                return isPureScalarOnly || nodeCount <= MAX_LEAF_INLINE_NODES;
             case "ir_lambda_ref":
             case "ir_match":
                 return false;
             case "ir_binop":
+                if (!isPureScalarType(expr.resolvedOperandType) || !isPureScalarType(expr.resolvedType)) {
+                    isPureScalarOnly = false;
+                    if (nodeCount > MAX_LEAF_INLINE_NODES) return false;
+                }
                 return inspect(expr.left) && inspect(expr.right);
             case "ir_unop":
+                if (!isPureScalarType(expr.resolvedType)) {
+                    isPureScalarOnly = false;
+                    if (nodeCount > MAX_LEAF_INLINE_NODES) return false;
+                }
                 return inspect(expr.operand);
-            case "ir_call":
+            case "ir_call": {
                 // True leaf: only builtin calls allowed (never user direct/indirect calls or exit)
                 if (expr.callKind !== "builtin") return false;
                 if (expr.fn.kind === "ir_ident" && expr.fn.name === "exit") return false;
-                if (!inspect(expr.fn)) return false;
+                if (
+                    expr.fn.kind !== "ir_ident"
+                    || !PURE_SCALAR_ZERO_ALLOC_BUILTINS.has(expr.fn.name)
+                    || Object.keys(expr.argCoercions).length > 0
+                    || !isPureScalarType(expr.resolvedType)
+                ) {
+                    isPureScalarOnly = false;
+                    if (nodeCount > MAX_LEAF_INLINE_NODES) return false;
+                }
+                if (expr.fn.kind === "ir_ident") {
+                    if (expr.fn.scope === "closure") return false;
+                    nodeCount++;
+                    if (nodeCount > MAX_PURE_SCALAR_LEAF_INLINE_NODES) return false;
+                    if (!isPureScalarOnly && nodeCount > MAX_LEAF_INLINE_NODES) return false;
+                } else if (!inspect(expr.fn)) {
+                    return false;
+                }
                 return expr.args.every(inspect);
+            }
             case "ir_if":
+                // if-without-else allocates an Option on the heap
+                if (expr.else.length === 0 || !isPureScalarType(expr.resolvedType)) {
+                    isPureScalarOnly = false;
+                    if (nodeCount > MAX_LEAF_INLINE_NODES) return false;
+                }
                 return inspect(expr.condition)
                     && expr.then.every(inspect)
                     && expr.else.every(inspect);
             case "ir_let":
+                if (!isPureScalarType(expr.boundType)) {
+                    isPureScalarOnly = false;
+                    if (nodeCount > MAX_LEAF_INLINE_NODES) return false;
+                }
                 return inspect(expr.value);
             case "ir_block":
+                if (!isPureScalarType(expr.resolvedType)) {
+                    isPureScalarOnly = false;
+                    if (nodeCount > MAX_LEAF_INLINE_NODES) return false;
+                }
                 return expr.body.every(inspect);
             case "ir_array":
             case "ir_tuple":
+                isPureScalarOnly = false;
+                if (nodeCount > MAX_LEAF_INLINE_NODES) return false;
                 return expr.elements.every(inspect);
             case "ir_record":
             case "ir_enum_constructor":
+                isPureScalarOnly = false;
+                if (nodeCount > MAX_LEAF_INLINE_NODES) return false;
                 return expr.fields.every(f => inspect(f.value));
             case "ir_access":
+                isPureScalarOnly = false;
+                if (nodeCount > MAX_LEAF_INLINE_NODES) return false;
                 return inspect(expr.target);
             case "ir_string_interp":
+                isPureScalarOnly = false;
+                if (nodeCount > MAX_LEAF_INLINE_NODES) return false;
                 return expr.parts.every(p => inspect(p.expr));
         }
     };
 
-    return fn.body.every(inspect);
+    if (!fn.body.every(inspect)) return false;
+    return nodeCount <= (isPureScalarOnly ? MAX_PURE_SCALAR_LEAF_INLINE_NODES : MAX_LEAF_INLINE_NODES);
 }
 
 /**

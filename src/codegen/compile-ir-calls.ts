@@ -268,6 +268,7 @@ export function compileIRCall(
                 if (fnName === "intToFloat" && args.length === 1) return mod.f64.convert_s.i32(args[0]!);
                 if (fnName === "sqrt" && args.length === 1) return mod.f64.sqrt(args[0]!);
                 if (fnName === "array_length" && args.length === 1) return mod.i32.load(0, 0, args[0]!);
+                if (fnName === "string_byte_length" && args.length === 1) return mod.i32.load(0, 0, args[0]!);
                 if (ctx.isLoop && fnName === "floatToInt" && args.length === 1) {
                     return inlineFloatToInt(mod, ctx, args[0]!, expr.sourceId);
                 }

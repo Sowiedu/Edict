@@ -630,7 +630,7 @@ describe("Tiny non-recursive leaf pure-helper inlining", () => {
         expect(caller(3, 5)).toBe(1090);
     });
 
-    it("does NOT inline recursive, impure, oversized (>15 IR nodes), or closure-target helpers, and skips inlining in debugMode", async () => {
+    it("does NOT inline recursive, impure, oversized (>32 scalar IR nodes), or closure-target helpers, and skips inlining in debugMode", async () => {
         // 1. Recursive function (<= 15 nodes)
         const recFn: FunctionDef = {
             kind: "fn", id: nid("fn"), name: "countdown",
@@ -647,16 +647,25 @@ describe("Tiny non-recursive leaf pure-helper inlining", () => {
             body: [call("print", [lit(".")]), bin("*", id("x"), lit(2))],
         };
 
-        // 3. Oversized pure leaf (> 15 IR nodes: 9 terms = 17 IR nodes)
+        // 3. Oversized pure scalar leaf (> 32 IR nodes: 37 IR nodes; evaluates to 5*x + 10 for x=2 -> 20)
+        const zeroAtTwo = () => bin("-", id("x"), lit(2));
         const bigFn: FunctionDef = {
             kind: "fn", id: nid("fn"), name: "bigPure",
             params: [{ kind: "param", id: nid("p"), name: "x", type: TInt }],
             effects: ["pure"], returnType: TInt, contracts: [],
             body: [
                 bin("+",
-                    bin("+", bin("+", bin("+", id("x"), lit(1)), bin("+", id("x"), lit(2))),
-                             bin("+", bin("+", id("x"), lit(3)), bin("+", id("x"), lit(4)))),
-                    id("x"),
+                    bin("+",
+                        bin("+", bin("+", id("x"), lit(1)), bin("+", id("x"), lit(2))),
+                        bin("+", bin("+", id("x"), lit(3)), bin("+", id("x"), lit(4))),
+                    ),
+                    bin("+",
+                        id("x"),
+                        bin("+",
+                            bin("+", bin("+", zeroAtTwo(), zeroAtTwo()), bin("+", zeroAtTwo(), zeroAtTwo())),
+                            zeroAtTwo(),
+                        ),
+                    ),
                 ),
             ],
         };
@@ -740,7 +749,7 @@ describe("Tiny non-recursive leaf pure-helper inlining", () => {
                 ),
             ],
         };
-        // Oversized (>15 nodes) semantically identical helper to benchmark un-inlined call overhead
+        // Oversized (>32 scalar IR nodes: 39 IR nodes) semantically identical helper to benchmark un-inlined call overhead
         const isAlnumBigFn: FunctionDef = {
             kind: "fn", id: nid("fn"), name: "is_alnum_big",
             params: [{ kind: "param", id: nid("p"), name: "b", type: TInt }],
@@ -748,10 +757,16 @@ describe("Tiny non-recursive leaf pure-helper inlining", () => {
             body: [
                 bin("or",
                     bin("or",
-                        bin("and", bin(">=", id("b"), lit(48)), bin("<=", id("b"), lit(57))),
-                        bin("and", bin(">=", id("b"), lit(97)), bin("<=", id("b"), lit(122))),
+                        bin("or",
+                            bin("or",
+                                bin("and", bin(">=", id("b"), lit(48)), bin("<=", id("b"), lit(57))),
+                                bin("and", bin(">=", id("b"), lit(97)), bin("<=", id("b"), lit(122))),
+                            ),
+                            bin("and", bin("==", id("b"), lit(-999)), bin("==", id("b"), lit(-998))),
+                        ),
+                        bin("and", bin("==", id("b"), lit(-997)), bin("==", id("b"), lit(-996))),
                     ),
-                    bin("and", bin("==", id("b"), lit(-999)), bin("==", id("b"), lit(-998))),
+                    bin("and", bin("==", id("b"), lit(-995)), bin("==", id("b"), lit(-994))),
                 ),
             ],
         };
