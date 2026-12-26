@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.42.0](https://github.com/Sowiedu/Edict/compare/v1.41.0...v1.42.0) (2026-12-26)
+
+
+### Features
+
+* **bootstrap:** wire Round 16 builtins & Stage 2 float_pow constant-base fold (367,469 B fixed point) ([5ffc6f3](https://github.com/Sowiedu/Edict/commit/5ffc6f3c437d2339bf427f8ff2c138a0c9178e66))
+* **wasm,ir,contracts:** add string_byte_length, strict SWAR base64 validator, and float_pow constant-base folding ([de11d9a](https://github.com/Sowiedu/Edict/commit/de11d9ac7cd173c68cfc1a8087b6e3fb57a61501))
+
+
+### Performance Improvements
+
+* **regex:** add zero-PikeVM anchored full-string fast-path and single-i64 saves copies ([797863e](https://github.com/Sowiedu/Edict/commit/797863e1b31739463e9d950b9b98544579c2e46b))
+* **ts-bridge:** zero-alloc view sync and fast string marshaling (p16-3a) ([7cf49d4](https://github.com/Sowiedu/Edict/commit/7cf49d4ca4646e801e6d0a850b9f636c4eab9f35))
+
 ## [1.41.0](https://github.com/Sowiedu/Edict/compare/v1.40.0...v1.41.0) (2026-12-26)
 
 
