@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.44.0](https://github.com/Sowiedu/Edict/compare/v1.43.0...v1.44.0) (2026-12-26)
+
+
+### Features
+
+* **lint,checker:** warn on modules with zero exported functions (p18-4) ([b6734b9](https://github.com/Sowiedu/Edict/commit/b6734b9165fac3f87eabb206ba3ba025b5bd3444))
+
+
+### Performance Improvements
+
+* **codegen:** speed up pure-WASM JSON DOM parsing and key lookup (p18-2) ([f00bc1e](https://github.com/Sowiedu/Edict/commit/f00bc1e52f4708c2fd3bffb2df6bb9252979e72d))
+* **regex:** lazy 0-match zero-copy replace, bulk repl copy, and unanchored literal/class+ fast-paths ([5cd4654](https://github.com/Sowiedu/Edict/commit/5cd4654a6b0b7c74f5621980642e143eb933a0ca))
+* **ts-bridge:** fast __syncViews, inline ASCII __readString, tail-rewind skip, and pooled 8KB slab __readBytes (p18-1, p18-3) ([b43e653](https://github.com/Sowiedu/Edict/commit/b43e6533012c549112c21a5c059c225c2190b977))
+
 ## [1.43.0](https://github.com/Sowiedu/Edict/compare/v1.42.0...v1.43.0) (2026-12-26)
 
 
