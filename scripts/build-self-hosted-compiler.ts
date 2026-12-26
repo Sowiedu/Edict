@@ -89,10 +89,13 @@ import {
     WASM_NATIVE_REGEX_NFA_GENERATORS,
     WASM_NATIVE_REGEX_GENERATORS,
     WASM_NATIVE_REGEX_DEPS,
+    generateRegexPrecompileStatic,
     generateRegexExecCompiledLean,
     generateRegexExecCompiledCls,
     generateRegexExecCompiledNoLazy,
 } from "../src/codegen/wasm-regex-builtins.js";
+import { KEY_MAP, KIND_MAP, KIND_SYNONYMS } from "../src/compact/expand.js";
+import { CURRENT_SCHEMA_VERSION, MINIMUM_SCHEMA_VERSION } from "../src/migration/migrate.js";
 import { CHECKER_DEFINITIONS } from "./self-hosted-checker.js";
 
 // =============================================================================
@@ -108,6 +111,8 @@ const TInt: TypeExpr = { kind: "basic", name: "Int" };
 const TFloat: TypeExpr = { kind: "basic", name: "Float" };
 const TBool: TypeExpr = { kind: "basic", name: "Bool" };
 const TStr: TypeExpr = { kind: "basic", name: "String" };
+const TBytes: TypeExpr = { kind: "basic", name: "Bytes" };
+const TArrStr: TypeExpr = { kind: "array", element: TStr };
 const TNamed = (name: string): TypeExpr => ({ kind: "named", name });
 
 const lit = (value: number | string | boolean): Expression => ({
@@ -334,6 +339,8 @@ const TConcatList = TNamed("ConcatList");
 const TConcatEval = TNamed("ConcatEval");
 const TInlineBind = TNamed("InlineBind");
 const TCowPlan = TNamed("CowPlan");
+const TExpandRes = TNamed("ExpandRes");
+const TMigrateRes = TNamed("MigrateRes");
 
 const RECORDS: RecordDef[] = [
     recDef("StrTable", [
@@ -526,6 +533,16 @@ const RECORDS: RecordDef[] = [
         ["visited", TInt],
         ["bad", TStr],
     ]),
+    recDef("ExpandRes", [
+        ["node", TInt],
+        ["existingIds", TInt],
+        ["autoCounter", TInt],
+        ["bareCounter", TInt],
+    ]),
+    recDef("MigrateRes", [
+        ["node", TInt],
+        ["err", TStr],
+    ]),
 ];
 
 // =============================================================================
@@ -717,6 +734,495 @@ const FN_REGEX_NFA_NAME = fnDef("regex_nfa_name", [["name", TStr]], TStr, [
         arm(litPat("regexReplace"), lit("__regex_replace_nfa")),
         arm(wildPat(), lit("")),
     ),
+]);
+
+// Native Stage 2 compile-time regex NFA precompiler intrinsic:
+// Stage 0 compiles this stub; Stage 1/2/3 replace its body with a direct call
+// to the embedded pure-WASM `__regex_precompile_static` helper (zero TS bridge).
+const FN_REGEX_PRECOMPILE_STATIC = fnDef("__edict_regex_precompile_static", [["pat", TStr]], TBytes, [
+    if_(bin("<", call("string_length", id("pat")), lit(0)), [
+        let_("_r", TBool, call("regexTest", id("pat"), id("pat"))),
+        call("bytes_empty"),
+    ], [
+        call("bytes_empty"),
+    ]),
+]);
+
+const FN_COPY_WASM_BYTES_TO_ROPE = fnDef("copy_wasm_bytes_to_rope", [
+    ["src", TBytes], ["idx", TInt], ["len", TInt], ["dst", TInt],
+], TInt, [
+    if_(bin(">=", id("idx"), id("len")), [id("dst")], [
+        let_("u", TInt, call("bytes_u16_le_at", id("src"), id("idx"))),
+        let_("d1", TInt, call("bytes_push", id("dst"), call("bit_and", id("u"), lit(255)))),
+        let_("d2", TInt, if_(
+            bin("<", bin("+", id("idx"), lit(1)), id("len")),
+            [call("bytes_push", id("d1"), call("bit_and", call("bit_ushr", id("u"), lit(8)), lit(255)))],
+            [id("d1")],
+        )),
+        call("copy_wasm_bytes_to_rope", id("src"), bin("+", id("idx"), lit(2)), id("len"), id("d2")),
+    ]),
+]);
+
+// =============================================================================
+// 2b. Native Compact AST Expansion, Auto-ID Assignment & Schema Migration
+// =============================================================================
+
+const FN_COMPACT_MAP_KEY = fnDef("compact_map_key", [["k", TStr]], TStr, [
+    match_(
+        id("k"),
+        ...Object.entries(KEY_MAP).map(([shortK, fullK]) => arm(litPat(shortK), lit(fullK))),
+        arm(wildPat(), id("k")),
+    ),
+]);
+
+const FN_COMPACT_MAP_KIND = fnDef("compact_map_kind", [["k", TStr]], TStr, [
+    match_(
+        id("k"),
+        ...Object.entries(KIND_MAP).map(([shortK, fullK]) => arm(litPat(shortK), lit(fullK))),
+        arm(wildPat(), id("k")),
+    ),
+]);
+
+const FN_COMPACT_MAP_SYNONYM = fnDef("compact_map_synonym", [["k", TStr]], TStr, [
+    match_(
+        id("k"),
+        ...Object.entries(KIND_SYNONYMS).map(([syn, canon]) => arm(litPat(syn), lit(canon))),
+        arm(wildPat(), id("k")),
+    ),
+]);
+
+const COMPACT_NEEDS_ID_KINDS: readonly string[] = [
+    "module", "fragment", "import",
+    "fn", "type", "record", "enum", "const", "tool",
+    "param", "field", "variant", "pre", "post", "arm",
+    "literal", "ident", "binop", "unop", "call", "if", "let", "match",
+    "array", "tuple_expr", "record_expr", "enum_constructor", "access",
+    "lambda", "block", "string_interp", "forall", "exists", "tool_call",
+    "refined",
+];
+
+const FN_COMPACT_NEEDS_ID_KIND = fnDef("compact_needs_id_kind", [["k", TStr]], TBool, [
+    match_(
+        id("k"),
+        ...COMPACT_NEEDS_ID_KINDS.map((k) => arm(litPat(k), lit(true))),
+        arm(wildPat(), lit(false)),
+    ),
+]);
+
+const FN_COMPACT_INFER_BARE_KIND = fnDef("compact_infer_bare_kind", [["parentField", TStr], ["parentKind", TStr]], TStr, [
+    if_(bin("==", id("parentField"), lit("fields")), [
+        if_(bin("or", bin("==", id("parentKind"), lit("record")), bin("==", id("parentKind"), lit("variant"))), [lit("field")], [
+            if_(bin("or", bin("==", id("parentKind"), lit("record_expr")), bin("==", id("parentKind"), lit("enum_constructor"))), [lit("field_init")], [lit("")]),
+        ]),
+    ], [
+        match_(
+            id("parentField"),
+            arm(litPat("variants"), lit("variant")),
+            arm(litPat("params"), lit("param")),
+            arm(litPat("arms"), lit("arm")),
+            arm(wildPat(), lit("")),
+        ),
+    ]),
+]);
+
+const FN_COMPACT_IS_META_KEY = fnDef("compact_is_meta_key", [["k", TStr]], TBool, [
+    bin("or", bin("==", id("k"), lit("__provenSafe")),
+        bin("or", bin("==", id("k"), lit("__staticNfas")), bin("==", id("k"), lit("__maxMemoryPages")))),
+]);
+
+const FN_AST_NEEDS_EXPAND_ARR = fnDef("ast_needs_expand_arr", [
+    ["arr", TInt], ["idx", TInt], ["len", TInt], ["parentField", TStr], ["parentKind", TStr], ["depth", TInt],
+], TBool, [
+    if_(bin(">=", id("idx"), id("len")), [lit(false)], [
+        if_(call("ast_needs_expand", call("json_at", id("arr"), id("idx")), id("parentField"), id("parentKind"), bin("+", id("depth"), lit(1))),
+            [lit(true)],
+            [call("ast_needs_expand_arr", id("arr"), bin("+", id("idx"), lit(1)), id("len"), id("parentField"), id("parentKind"), id("depth"))]),
+    ]),
+]);
+
+const FN_AST_NEEDS_EXPAND_KEYS = fnDef("ast_needs_expand_keys", [
+    ["obj", TInt], ["keys", TArrStr], ["idx", TInt], ["len", TInt], ["curKind", TStr], ["depth", TInt],
+], TBool, [
+    if_(bin(">=", id("idx"), id("len")), [lit(false)], [
+        let_("k", TStr, call("array_get", id("keys"), id("idx"))),
+        if_(bin("or", bin("==", id("k"), lit("kind")), bin("or", bin("==", id("k"), lit("id")), call("compact_is_meta_key", id("k")))), [
+            call("ast_needs_expand_keys", id("obj"), id("keys"), bin("+", id("idx"), lit(1)), id("len"), id("curKind"), id("depth")),
+        ], [
+            let_("v", TInt, call("json_field", id("obj"), id("k"))),
+            let_("vk", TStr, call("json_kind", id("v"))),
+            if_(bin("and", bin("or", bin("==", id("vk"), lit("object")), bin("==", id("vk"), lit("array"))),
+                call("ast_needs_expand", id("v"), id("k"), id("curKind"), bin("+", id("depth"), lit(1)))),
+                [lit(true)],
+                [call("ast_needs_expand_keys", id("obj"), id("keys"), bin("+", id("idx"), lit(1)), id("len"), id("curKind"), id("depth"))]),
+        ]),
+    ]),
+]);
+
+const FN_AST_NEEDS_EXPAND = fnDef("ast_needs_expand", [
+    ["node", TInt], ["parentField", TStr], ["parentKind", TStr], ["depth", TInt],
+], TBool, [
+    let_("nk", TStr, call("json_kind", id("node"))),
+    if_(bin("==", id("nk"), lit("array")), [
+        call("ast_needs_expand_arr", id("node"), lit(0), call("json_len", id("node")), id("parentField"), id("parentKind"), id("depth")),
+    ], [if_(bin("==", id("nk"), lit("object")), [
+        let_("hasK", TBool, call("json_has", id("node"), lit("k"))),
+        let_("hasKind", TBool, call("json_has", id("node"), lit("kind"))),
+        if_(bin("and", id("hasK"), un("not", id("hasKind"))), [lit(true)], [
+            let_("bareKind", TStr, if_(un("not", id("hasKind")), [call("compact_infer_bare_kind", id("parentField"), id("parentKind"))], [lit("")])),
+            let_("isBareContract", TBool, bin("and", un("not", id("hasKind")), bin("==", id("parentField"), lit("contracts")))),
+            if_(bin("or", id("isBareContract"), bin("!=", id("bareKind"), lit(""))), [lit(true)], [
+                let_("curKind", TStr, if_(id("hasKind"), [call("json_field_str", id("node"), lit("kind"))], [lit("")])),
+                let_("mappedKind", TStr, if_(bin("!=", id("curKind"), lit("")), [call("compact_map_synonym", call("compact_map_kind", id("curKind")))], [lit("")])),
+                let_("kindChanged", TBool, bin("!=", id("mappedKind"), id("curKind"))),
+                let_("isArrType", TBool, bin("and",
+                    bin("==", id("curKind"), lit("array")),
+                    bin("and",
+                        bin("or", call("json_has", id("node"), lit("element")), call("json_has", id("node"), lit("et"))),
+                        bin("and", un("not", call("json_has", id("node"), lit("elements"))), un("not", call("json_has", id("node"), lit("es")))),
+                    ),
+                )),
+                let_("missingId", TBool, bin("and",
+                    bin("!=", id("curKind"), lit("")),
+                    bin("and",
+                        call("compact_needs_id_kind", id("curKind")),
+                        bin("and",
+                            un("not", id("isArrType")),
+                            bin("and",
+                                un("not", bin("and", bin("==", id("curKind"), lit("array")), bin("==", id("depth"), lit(0)))),
+                                un("not", call("json_has", id("node"), lit("id"))),
+                            ),
+                        ),
+                    ),
+                )),
+                let_("missingDef", TBool, bin("or",
+                    bin("and", bin("==", id("curKind"), lit("variant")), un("not", call("json_has", id("node"), lit("fields")))),
+                    bin("or",
+                        bin("and", bin("==", id("curKind"), lit("fn")), bin("or",
+                            un("not", call("json_has", id("node"), lit("effects"))),
+                            bin("or", un("not", call("json_has", id("node"), lit("contracts"))), un("not", call("json_has", id("node"), lit("returnType")))),
+                        )),
+                        bin("and", bin("==", id("curKind"), lit("arm")), un("not", call("json_has", id("node"), lit("pattern")))),
+                    ),
+                )),
+                if_(bin("or", id("kindChanged"), bin("or", id("missingId"), id("missingDef"))), [lit(true)], [
+                    let_("keys", TArrStr, call("json_keys", id("node"))),
+                    call("ast_needs_expand_keys", id("node"), id("keys"), lit(0), call("array_length", id("keys")), id("curKind"), id("depth")),
+                ]),
+            ]),
+        ]),
+    ], [lit(false)])]),
+]);
+
+const FN_COMPACT_COLLECT_IDS_ARR = fnDef("compact_collect_ids_arr", [
+    ["arr", TInt], ["idx", TInt], ["len", TInt], ["ids", TInt],
+], TInt, [
+    if_(bin(">=", id("idx"), id("len")), [id("ids")], [
+        let_("ids1", TInt, call("compact_collect_ids", call("json_at", id("arr"), id("idx")), id("ids"))),
+        call("compact_collect_ids_arr", id("arr"), bin("+", id("idx"), lit(1)), id("len"), id("ids1")),
+    ]),
+]);
+
+const FN_COMPACT_COLLECT_IDS_KEYS = fnDef("compact_collect_ids_keys", [
+    ["obj", TInt], ["keys", TArrStr], ["idx", TInt], ["len", TInt], ["ids", TInt],
+], TInt, [
+    if_(bin(">=", id("idx"), id("len")), [id("ids")], [
+        let_("k", TStr, call("array_get", id("keys"), id("idx"))),
+        if_(call("compact_is_meta_key", id("k")), [
+            call("compact_collect_ids_keys", id("obj"), id("keys"), bin("+", id("idx"), lit(1)), id("len"), id("ids")),
+        ], [
+            let_("v", TInt, call("json_field", id("obj"), id("k"))),
+            let_("vk", TStr, call("json_kind", id("v"))),
+            let_("ids1", TInt, if_(bin("or", bin("==", id("vk"), lit("object")), bin("==", id("vk"), lit("array"))),
+                [call("compact_collect_ids", id("v"), id("ids"))],
+                [id("ids")])),
+            call("compact_collect_ids_keys", id("obj"), id("keys"), bin("+", id("idx"), lit(1)), id("len"), id("ids1")),
+        ]),
+    ]),
+]);
+
+const FN_COMPACT_COLLECT_IDS = fnDef("compact_collect_ids", [["node", TInt], ["ids", TInt]], TInt, [
+    let_("nk", TStr, call("json_kind", id("node"))),
+    if_(bin("==", id("nk"), lit("array")), [
+        call("compact_collect_ids_arr", id("node"), lit(0), call("json_len", id("node")), id("ids")),
+    ], [if_(bin("==", id("nk"), lit("object")), [
+        let_("ids1", TInt, if_(bin("and", call("json_has", id("node"), lit("id")), bin("==", call("json_kind", call("json_field", id("node"), lit("id"))), lit("string"))), [
+            call("map_set", id("ids"), call("json_field_str", id("node"), lit("id")), lit(1)),
+        ], [id("ids")])),
+        let_("ids2", TInt, if_(bin("and", un("not", call("json_has", id("node"), lit("kind"))), bin("and", call("json_has", id("node"), lit("i")), bin("==", call("json_kind", call("json_field", id("node"), lit("i"))), lit("string")))), [
+            call("map_set", id("ids1"), call("json_field_str", id("node"), lit("i")), lit(1)),
+        ], [id("ids1")])),
+        let_("keys", TArrStr, call("json_keys", id("node"))),
+        call("compact_collect_ids_keys", id("node"), id("keys"), lit(0), call("array_length", id("keys")), id("ids2")),
+    ], [id("ids")])]),
+]);
+
+const FN_COMPACT_PAD3 = fnDef("compact_pad3", [["n", TInt]], TStr, [
+    if_(bin("<", id("n"), lit(10)), [bin("+", lit("00"), call("intToString", id("n")))], [
+        if_(bin("<", id("n"), lit(100)), [bin("+", lit("0"), call("intToString", id("n")))], [call("intToString", id("n"))]),
+    ]),
+]);
+
+const FN_COMPACT_NEXT_BARE_CNT = fnDef("compact_next_bare_cnt", [["kind", TStr], ["ids", TInt], ["cnt", TInt]], TInt, [
+    let_("c", TInt, bin("+", id("cnt"), lit(1))),
+    let_("cand", TStr, bin("+", bin("+", bin("+", lit("auto-"), id("kind")), lit("-")), call("compact_pad3", id("c")))),
+    if_(call("map_has", id("ids"), id("cand")), [call("compact_next_bare_cnt", id("kind"), id("ids"), id("c"))], [id("c")]),
+]);
+
+const FN_COMPACT_NEXT_AUTO_CNT = fnDef("compact_next_auto_cnt", [["ids", TInt], ["cnt", TInt]], TInt, [
+    let_("cand", TStr, bin("+", lit("auto_"), call("intToString", id("cnt")))),
+    if_(call("map_has", id("ids"), id("cand")), [call("compact_next_auto_cnt", id("ids"), bin("+", id("cnt"), lit(1)))], [id("cnt")]),
+]);
+
+const FN_COMPACT_COPY_KEYS = fnDef("compact_copy_keys", [
+    ["src", TInt], ["keys", TArrStr], ["idx", TInt], ["len", TInt], ["shouldExpand", TBool], ["dst", TInt],
+], TInt, [
+    if_(bin(">=", id("idx"), id("len")), [id("dst")], [
+        let_("key", TStr, call("array_get", id("keys"), id("idx"))),
+        let_("fullKey", TStr, if_(id("shouldExpand"), [call("compact_map_key", id("key"))], [id("key")])),
+        let_("rawVal", TInt, call("json_field", id("src"), id("key"))),
+        let_("valOut", TInt, if_(bin("and", bin("==", id("fullKey"), lit("kind")), bin("==", call("json_kind", id("rawVal")), lit("string"))), [
+            let_("rawK", TStr, call("json_str", id("rawVal"))),
+            let_("normK", TStr, call("compact_map_synonym", call("compact_map_kind", id("rawK")))),
+            if_(bin("==", id("normK"), id("rawK")), [id("rawVal")], [call("json_from_str", id("normK"))]),
+        ], [id("rawVal")])),
+        let_("dst1", TInt, call("json_obj_set", id("dst"), id("fullKey"), id("valOut"))),
+        call("compact_copy_keys", id("src"), id("keys"), bin("+", id("idx"), lit(1)), id("len"), id("shouldExpand"), id("dst1")),
+    ]),
+]);
+
+const FN_COMPACT_EXPAND_CHILDREN = fnDef("compact_expand_children", [
+    ["curObj", TInt], ["keys", TArrStr], ["idx", TInt], ["len", TInt], ["curKind", TStr], ["depth", TInt], ["st", TExpandRes],
+], TExpandRes, [
+    if_(bin(">=", id("idx"), id("len")), [
+        recExpr("ExpandRes", {
+            node: id("curObj"),
+            existingIds: acc(id("st"), "existingIds"),
+            autoCounter: acc(id("st"), "autoCounter"),
+            bareCounter: acc(id("st"), "bareCounter"),
+        }),
+    ], [
+        let_("k", TStr, call("array_get", id("keys"), id("idx"))),
+        if_(bin("or", bin("==", id("k"), lit("kind")), bin("or", bin("==", id("k"), lit("id")), call("compact_is_meta_key", id("k")))), [
+            call("compact_expand_children", id("curObj"), id("keys"), bin("+", id("idx"), lit(1)), id("len"), id("curKind"), id("depth"), id("st")),
+        ], [
+            let_("v", TInt, call("json_field", id("curObj"), id("k"))),
+            let_("vk", TStr, call("json_kind", id("v"))),
+            if_(bin("or", bin("==", id("vk"), lit("object")), bin("==", id("vk"), lit("array"))), [
+                let_("chRes", TExpandRes, call("compact_expand_node", id("v"), id("k"), id("curKind"), bin("+", id("depth"), lit(1)), id("st"))),
+                let_("nextObj", TInt, if_(bin("!=", acc(id("chRes"), "node"), id("v")), [call("json_obj_set", id("curObj"), id("k"), acc(id("chRes"), "node"))], [id("curObj")])),
+                call("compact_expand_children", id("nextObj"), id("keys"), bin("+", id("idx"), lit(1)), id("len"), id("curKind"), id("depth"), id("chRes")),
+            ], [
+                call("compact_expand_children", id("curObj"), id("keys"), bin("+", id("idx"), lit(1)), id("len"), id("curKind"), id("depth"), id("st")),
+            ]),
+        ]),
+    ]),
+]);
+
+const FN_COMPACT_EXPAND_ARR = fnDef("compact_expand_arr", [
+    ["arr", TInt], ["idx", TInt], ["len", TInt], ["parentField", TStr], ["parentKind", TStr], ["depth", TInt], ["dst", TInt], ["st", TExpandRes],
+], TExpandRes, [
+    if_(bin(">=", id("idx"), id("len")), [
+        recExpr("ExpandRes", {
+            node: id("dst"),
+            existingIds: acc(id("st"), "existingIds"),
+            autoCounter: acc(id("st"), "autoCounter"),
+            bareCounter: acc(id("st"), "bareCounter"),
+        }),
+    ], [
+        let_("el", TInt, call("json_at", id("arr"), id("idx"))),
+        let_("r1", TExpandRes, call("compact_expand_node", id("el"), id("parentField"), id("parentKind"), bin("+", id("depth"), lit(1)), id("st"))),
+        let_("dst1", TInt, call("json_arr_push", id("dst"), acc(id("r1"), "node"))),
+        call("compact_expand_arr", id("arr"), bin("+", id("idx"), lit(1)), id("len"), id("parentField"), id("parentKind"), id("depth"), id("dst1"), id("r1")),
+    ]),
+]);
+
+const FN_COMPACT_EXPAND_NODE = fnDef("compact_expand_node", [
+    ["node", TInt], ["parentField", TStr], ["parentKind", TStr], ["depth", TInt], ["st", TExpandRes],
+], TExpandRes, [
+    let_("nk", TStr, call("json_kind", id("node"))),
+    if_(bin("==", id("nk"), lit("array")), [
+        call("compact_expand_arr", id("node"), lit(0), call("json_len", id("node")), id("parentField"), id("parentKind"), id("depth"), call("json_arr_new"), id("st")),
+    ], [if_(bin("==", id("nk"), lit("object")), [
+        // Step 1 & 2: Expand compact keys, KIND_MAP, and KIND_SYNONYMS
+        let_("hasK", TBool, call("json_has", id("node"), lit("k"))),
+        let_("hasKind", TBool, call("json_has", id("node"), lit("kind"))),
+        let_("hasCompactKind", TBool, bin("and", id("hasK"), un("not", id("hasKind")))),
+        let_("inferredBare", TStr, if_(bin("and", un("not", id("hasK")), un("not", id("hasKind"))), [call("compact_infer_bare_kind", id("parentField"), id("parentKind"))], [lit("")])),
+        let_("isBareChild", TBool, bin("and", bin("and", un("not", id("hasK")), un("not", id("hasKind"))), bin("or", bin("==", id("parentField"), lit("contracts")), bin("!=", id("inferredBare"), lit(""))))),
+        let_("shouldExpand", TBool, bin("or", id("hasCompactKind"), id("isBareChild"))),
+        let_("srcKeys", TArrStr, call("json_keys", id("node"))),
+        let_("o1", TInt, call("compact_copy_keys", id("node"), id("srcKeys"), lit(0), call("array_length", id("srcKeys")), id("shouldExpand"), call("json_obj_new"))),
+
+        // Step 3: Auto-inject kind on bare child nodes
+        let_("looksLikeNode", TBool, if_(bin("==", id("inferredBare"), lit("arm")), [
+            bin("or", call("json_has", id("o1"), lit("pattern")), call("json_has", id("o1"), lit("body"))),
+        ], [
+            bin("or", call("json_has", id("o1"), lit("name")), call("json_has", id("o1"), lit("value"))),
+        ])),
+        let_("autoInjectedKind", TBool, bin("and", un("not", call("json_has", id("o1"), lit("kind"))), bin("and", bin("!=", id("inferredBare"), lit("")), id("looksLikeNode")))),
+        let_("o2", TInt, if_(id("autoInjectedKind"), [call("json_obj_set", id("o1"), lit("kind"), call("json_from_str", id("inferredBare")))], [id("o1")])),
+        let_("curKind", TStr, if_(bin("and", call("json_has", id("o2"), lit("kind")), bin("==", call("json_kind", call("json_field", id("o2"), lit("kind"))), lit("string"))), [call("json_field_str", id("o2"), lit("kind"))], [lit("")])),
+
+        // Step 4: Auto-inject collision-free ID when required and missing
+        let_("isArrType", TBool, bin("and",
+            bin("==", id("curKind"), lit("array")),
+            bin("and",
+                bin("or", call("json_has", id("o2"), lit("element")), call("json_has", id("o2"), lit("et"))),
+                bin("and", un("not", call("json_has", id("o2"), lit("elements"))), un("not", call("json_has", id("o2"), lit("es")))),
+            ),
+        )),
+        let_("needsId", TBool, bin("and",
+            bin("!=", id("curKind"), lit("")),
+            bin("and",
+                call("compact_needs_id_kind", id("curKind")),
+                bin("and",
+                    un("not", id("isArrType")),
+                    bin("and",
+                        un("not", bin("and", bin("==", id("curKind"), lit("array")), bin("==", id("depth"), lit(0)))),
+                        un("not", call("json_has", id("o2"), lit("id"))),
+                    ),
+                ),
+            ),
+        )),
+        let_("stId", TExpandRes, if_(
+            id("needsId"),
+            [if_(
+                id("autoInjectedKind"),
+                [
+                    let_("bc", TInt, call("compact_next_bare_cnt", id("curKind"), acc(id("st"), "existingIds"), acc(id("st"), "bareCounter"))),
+                    let_("bid", TStr, bin("+", bin("+", bin("+", lit("auto-"), id("curKind")), lit("-")), call("compact_pad3", id("bc")))),
+                    recExpr("ExpandRes", {
+                        node: call("json_obj_set", id("o2"), lit("id"), call("json_from_str", id("bid"))),
+                        existingIds: call("map_set", acc(id("st"), "existingIds"), id("bid"), lit(1)),
+                        autoCounter: acc(id("st"), "autoCounter"),
+                        bareCounter: id("bc"),
+                    }),
+                ],
+                [
+                    let_("ac", TInt, call("compact_next_auto_cnt", acc(id("st"), "existingIds"), acc(id("st"), "autoCounter"))),
+                    let_("aid", TStr, bin("+", lit("auto_"), call("intToString", id("ac")))),
+                    recExpr("ExpandRes", {
+                        node: call("json_obj_set", id("o2"), lit("id"), call("json_from_str", id("aid"))),
+                        existingIds: call("map_set", acc(id("st"), "existingIds"), id("aid"), lit(1)),
+                        autoCounter: bin("+", id("ac"), lit(1)),
+                        bareCounter: acc(id("st"), "bareCounter"),
+                    }),
+                ],
+            )],
+            [recExpr("ExpandRes", {
+                node: id("o2"),
+                existingIds: acc(id("st"), "existingIds"),
+                autoCounter: acc(id("st"), "autoCounter"),
+                bareCounter: acc(id("st"), "bareCounter"),
+            })],
+        )),
+
+        // Step 5: Auto-inject default empty arrays and default scalar values
+        let_("o3", TInt, acc(id("stId"), "node")),
+        let_("o4", TInt, if_(bin("and", bin("==", id("curKind"), lit("variant")), un("not", call("json_has", id("o3"), lit("fields")))), [call("json_obj_set", id("o3"), lit("fields"), call("json_arr_new"))], [id("o3")])),
+        let_("o5", TInt, if_(bin("==", id("curKind"), lit("fn")), [
+            let_("f1", TInt, if_(un("not", call("json_has", id("o4"), lit("effects"))), [call("json_obj_set", id("o4"), lit("effects"), call("json_arr_new"))], [id("o4")])),
+            let_("f2", TInt, if_(un("not", call("json_has", id("f1"), lit("contracts"))), [call("json_obj_set", id("f1"), lit("contracts"), call("json_arr_new"))], [id("f1")])),
+            let_("f3", TInt, if_(bin("and", id("hasCompactKind"), un("not", call("json_has", id("f2"), lit("params")))), [call("json_obj_set", id("f2"), lit("params"), call("json_arr_new"))], [id("f2")])),
+            if_(un("not", call("json_has", id("f3"), lit("returnType"))), [
+                let_("defRt", TInt, call("json_obj_set", call("json_obj_set", call("json_obj_new"), lit("kind"), call("json_from_str", lit("basic"))), lit("name"), call("json_from_str", lit("Int")))),
+                call("json_obj_set", id("f3"), lit("returnType"), id("defRt")),
+            ], [id("f3")]),
+        ], [id("o4")])),
+        let_("o6", TInt, if_(bin("and", bin("==", id("curKind"), lit("arm")), un("not", call("json_has", id("o5"), lit("pattern")))), [
+            let_("defPat", TInt, call("json_obj_set", call("json_obj_new"), lit("kind"), call("json_from_str", lit("wildcard")))),
+            call("json_obj_set", id("o5"), lit("pattern"), id("defPat")),
+        ], [id("o5")])),
+        let_("o7", TInt, if_(id("hasCompactKind"), [
+            let_("c1", TInt, if_(bin("and", bin("or", bin("==", id("curKind"), lit("module")), bin("==", id("curKind"), lit("fragment"))), un("not", call("json_has", id("o6"), lit("imports")))), [call("json_obj_set", id("o6"), lit("imports"), call("json_arr_new"))], [id("o6")])),
+            let_("c2", TInt, if_(bin("and", bin("==", id("curKind"), lit("call")), un("not", call("json_has", id("c1"), lit("args")))), [call("json_obj_set", id("c1"), lit("args"), call("json_arr_new"))], [id("c1")])),
+            let_("c3", TInt, if_(bin("and", bin("==", id("curKind"), lit("lambda")), un("not", call("json_has", id("c2"), lit("params")))), [call("json_obj_set", id("c2"), lit("params"), call("json_arr_new"))], [id("c2")])),
+            if_(bin("and", bin("==", id("curKind"), lit("enum_constructor")), un("not", call("json_has", id("c3"), lit("fields")))), [call("json_obj_set", id("c3"), lit("fields"), call("json_arr_new"))], [id("c3")]),
+        ], [id("o6")])),
+
+        // Step 6: Recurse into children
+        let_("expKeys", TArrStr, call("json_keys", id("o7"))),
+        call("compact_expand_children", id("o7"), id("expKeys"), lit(0), call("array_length", id("expKeys")), id("curKind"), id("depth"), id("stId")),
+    ], [
+        recExpr("ExpandRes", {
+            node: id("node"),
+            existingIds: acc(id("st"), "existingIds"),
+            autoCounter: acc(id("st"), "autoCounter"),
+            bareCounter: acc(id("st"), "bareCounter"),
+        }),
+    ])]),
+]);
+
+const FN_COMPACT_EXPAND_ROOT = fnDef("compact_expand_root", [["root", TInt]], TInt, [
+    if_(un("not", call("ast_needs_expand", id("root"), lit(""), lit(""), lit(0))), [id("root")], [
+        let_("ids", TInt, call("compact_collect_ids", id("root"), call("map_new"))),
+        let_("initSt", TExpandRes, recExpr("ExpandRes", {
+            node: id("root"),
+            existingIds: id("ids"),
+            autoCounter: lit(0),
+            bareCounter: lit(0),
+        })),
+        acc(call("compact_expand_node", id("root"), lit(""), lit(""), lit(0), id("initSt")), "node"),
+    ]),
+]);
+
+const FN_MIGRATE_MODULE_NODE = fnDef("migrate_module_node", [["modNode", TInt]], TMigrateRes, [
+    if_(bin("!=", call("json_kind", id("modNode")), lit("object")), [
+        recExpr("MigrateRes", { node: id("modNode"), err: lit("") }),
+    ], [
+        if_(un("not", call("json_has", id("modNode"), lit("schemaVersion"))), [
+            recExpr("MigrateRes", {
+                node: call("json_obj_set", id("modNode"), lit("schemaVersion"), call("json_from_str", lit(CURRENT_SCHEMA_VERSION))),
+                err: lit(""),
+            }),
+        ], [
+            let_("svNode", TInt, call("json_field", id("modNode"), lit("schemaVersion"))),
+            if_(bin("!=", call("json_kind", id("svNode")), lit("string")), [
+                recExpr("MigrateRes", {
+                    node: call("json_obj_set", id("modNode"), lit("schemaVersion"), call("json_from_str", lit(CURRENT_SCHEMA_VERSION))),
+                    err: lit(""),
+                }),
+            ], [
+                let_("ver", TStr, call("json_str", id("svNode"))),
+                if_(bin("==", id("ver"), lit(CURRENT_SCHEMA_VERSION)), [
+                    recExpr("MigrateRes", { node: id("modNode"), err: lit("") }),
+                ], [if_(bin("==", id("ver"), lit(MINIMUM_SCHEMA_VERSION)), [
+                    recExpr("MigrateRes", {
+                        node: call("json_obj_set", id("modNode"), lit("schemaVersion"), call("json_from_str", lit(CURRENT_SCHEMA_VERSION))),
+                        err: lit(""),
+                    }),
+                ], [
+                    recExpr("MigrateRes", {
+                        node: id("modNode"),
+                        err: bin("+", bin("+", bin("+", bin("+", lit("{\"error\":\"unsupported_schema_version\",\"version\":\""), id("ver")), lit("\",\"supportedRange\":{\"min\":\"" + MINIMUM_SCHEMA_VERSION + "\",\"max\":\"")), lit(CURRENT_SCHEMA_VERSION)), lit("\"}}")),
+                    }),
+                ])]),
+            ]),
+        ]),
+    ]),
+]);
+
+const FN_MIGRATE_MODULE_ARR = fnDef("migrate_module_arr", [
+    ["arr", TInt], ["idx", TInt], ["len", TInt], ["dst", TInt], ["changed", TBool],
+], TMigrateRes, [
+    if_(bin(">=", id("idx"), id("len")), [
+        recExpr("MigrateRes", { node: if_(id("changed"), [id("dst")], [id("arr")]), err: lit("") }),
+    ], [
+        let_("m", TInt, call("json_at", id("arr"), id("idx"))),
+        let_("mr", TMigrateRes, call("migrate_module_node", id("m"))),
+        if_(bin("!=", acc(id("mr"), "err"), lit("")), [id("mr")], [
+            let_("dst1", TInt, call("json_arr_push", id("dst"), acc(id("mr"), "node"))),
+            call("migrate_module_arr", id("arr"), bin("+", id("idx"), lit(1)), id("len"), id("dst1"), bin("or", id("changed"), bin("!=", acc(id("mr"), "node"), id("m")))),
+        ]),
+    ]),
+]);
+
+const FN_MIGRATE_AST_ROOT = fnDef("migrate_ast_root", [["root", TInt]], TMigrateRes, [
+    if_(bin("==", call("json_kind", id("root")), lit("array")), [
+        call("migrate_module_arr", id("root"), lit(0), call("json_len", id("root")), call("json_arr_new"), lit(false)),
+    ], [
+        call("migrate_module_node", id("root")),
+    ]),
 ]);
 
 const FN_IS_PROVEN_SAFE_OP = fnDef("is_proven_safe_op", [["name", TStr]], TBool, [
@@ -2065,17 +2571,14 @@ const FN_SCAN_EXPR = fnDef("scan_expr", [
                     let_("patIdx", TInt, if_(bin("!=", id("nfaFn"), lit("")), [if_(bin("==", id("fnName"), lit("regexReplace")), [lit(1)], [lit(0)])], [lit(-1)])),
                     let_("patNode", TInt, if_(bin("and", bin(">=", id("patIdx"), lit(0)), bin("<", id("patIdx"), id("alen"))), [call("json_at", id("args"), id("patIdx"))], [lit(-1)])),
                     let_("isStaticRegex", TBool, bin("and",
-                        bin(">=", acc(id("r1"), "staticNfas"), lit(0)),
+                        bin(">=", id("patNode"), lit(0)),
                         bin("and",
-                            bin(">=", id("patNode"), lit(0)),
+                            un("not", call("map_has", acc(id("sc"), "vars"), id("fnName"))),
                             bin("and",
-                                un("not", call("map_has", acc(id("sc"), "vars"), id("fnName"))),
+                                un("not", call("map_has", acc(id("r1"), "defNames"), id("fnName"))),
                                 bin("and",
                                     bin("==", call("json_field_str", id("patNode"), lit("kind")), lit("literal")),
-                                    bin("and",
-                                        bin("==", call("json_kind", call("json_field", id("patNode"), lit("value"))), lit("string")),
-                                        call("json_has", acc(id("r1"), "staticNfas"), call("json_field_str", id("patNode"), lit("value"))),
-                                    ),
+                                    bin("==", call("json_kind", call("json_field", id("patNode"), lit("value"))), lit("string")),
                                 ),
                             ),
                         ),
@@ -2084,16 +2587,28 @@ const FN_SCAN_EXPR = fnDef("scan_expr", [
                         id("isStaticRegex"),
                         [
                             let_("pat", TStr, call("json_field_str", id("patNode"), lit("value"))),
-                            let_("b64", TStr, call("json_field_str", acc(id("r1"), "staticNfas"), id("pat"))),
+                            let_("nfaKey", TStr, bin("+", lit("\0nfa:"), id("pat"))),
+                            let_("alreadyInterned", TBool, call("map_has", acc(acc(id("r1"), "strTable"), "offsets"), id("nfaKey"))),
                             let_("rb", TInt, if_(
-                                bin("!=", id("b64"), lit("")),
-                                [call("bytes_from_base64", id("b64"))],
+                                id("alreadyInterned"),
                                 [call("bytes_new")],
+                                [if_(
+                                    bin("and", bin(">=", acc(id("r1"), "staticNfas"), lit(0)), call("json_has", acc(id("r1"), "staticNfas"), id("pat"))),
+                                    [
+                                        let_("b64", TStr, call("json_field_str", acc(id("r1"), "staticNfas"), id("pat"))),
+                                        if_(bin("!=", id("b64"), lit("")), [call("bytes_from_base64", id("b64"))], [call("bytes_new")]),
+                                    ],
+                                    [
+                                        let_("rawNfa", TBytes, call("__edict_regex_precompile_static", id("pat"))),
+                                        let_("rawLen", TInt, call("bytes_length", id("rawNfa"))),
+                                        if_(bin(">", id("rawLen"), lit(0)), [call("copy_wasm_bytes_to_rope", id("rawNfa"), lit(0), id("rawLen"), call("bytes_new"))], [call("bytes_new")]),
+                                    ],
+                                )],
                             )),
                             let_("rlen", TInt, call("bytes_len", id("rb"))),
                             let_("stNext", TStrTable, if_(
                                 bin(">", id("rlen"), lit(0)),
-                                [call("str_intern_raw", acc(id("r1"), "strTable"), bin("+", lit("\0nfa:"), id("pat")), id("rb"))],
+                                [call("str_intern_raw", acc(id("r1"), "strTable"), id("nfaKey"), id("rb"))],
                                 [acc(id("r1"), "strTable")],
                             )),
                             let_("nfaFeat", TInt, if_(
@@ -2186,10 +2701,17 @@ const FN_SCAN_EXPR = fnDef("scan_expr", [
                             let_("r2", TScanRes, if_(
                                 bin("==", id("fnKind"), lit("ident")),
                                 [
-                                    let_("ra", TScanRes, if_(
+                                    let_("ra0", TScanRes, if_(
                                         un("not", call("map_has", acc(id("sc"), "vars"), id("fnName"))),
                                         [call("scan_add_builtin", id("r1"), id("fnName"))],
                                         [id("r1")],
+                                    )),
+                                    let_("ra", TScanRes, if_(
+                                        bin("and", bin("==", id("fnName"), lit("__edict_regex_precompile_static")), un("not", call("map_has", acc(id("sc"), "vars"), id("fnName")))),
+                                        [updateScan("ra0", {
+                                            hofs: call("map_set", call("map_set", acc(id("ra0"), "hofs"), lit("__regex_compile"), lit(1)), lit("__regex_precompile_static"), lit(1)),
+                                        })],
+                                        [id("ra0")],
                                     )),
                                     let_("rb", TScanRes, call("scan_add_edge", id("ra"), id("caller"), id("fnName"))),
                                     // Infer untyped external import arity if called
@@ -2492,7 +3014,9 @@ const FN_SCAN_DEF_MAP = fnDef("scan_def_map", [
                     let_("fnCowP", TInt, if_(bin(">", call("map_size", id("fnCowM")), lit(0)), [call("collect_param_names", id("ps"), lit(0), id("plen"), call("map_new"))], [call("map_new")])),
                     let_("fnScBase", TScopeInfo, recExpr("ScopeInfo", { vars: call("map_new"), wasmTypes: call("map_new"), edictTypes: call("map_new"), inTco: id("fnInTco"), cowMap: id("fnCowM"), cowParamNames: id("fnCowP"), cowLetSlot: acc(id("fnPlan"), "letSlot"), cowLetSrc: acc(id("fnPlan"), "letSrc"), cowCallVar: acc(id("fnPlan"), "callVar") })),
                     let_("fnSc", TScopeInfo, call("scope_add_params", id("fnScBase"), id("ps"), lit(0), id("plen"), acc(id("r1"), "fnRetMap"))),
-                    call("scan_expr_list", id("r1"), id("bd"), lit(0), call("json_len", id("bd")), id("fname"), id("fnSc")),
+                    if_(bin("==", id("fname"), lit("__edict_regex_precompile_static")), [id("r1")], [
+                        call("scan_expr_list", id("r1"), id("bd"), lit(0), call("json_len", id("bd")), id("fname"), id("fnSc")),
+                    ]),
                 )),
                 arm(litPat("const"), blk(
                     let_("r1", TScanRes, if_(call("json_has", id("d"), lit("type")), [
@@ -4074,6 +4598,7 @@ const INTERNAL_HELPER_SIGS: Record<string, { wasmParams: string; retWasm: number
     __md5_raw: { wasmParams: "iii", retWasm: 0x7F, retEdict: "Int", params: [binaryen.i32, binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: [] },
     __hmac_core: { wasmParams: "iiii", retWasm: 0x7F, retEdict: "String", params: [binaryen.i32, binaryen.i32, binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: ["__sha256_raw", "__md5_raw"] },
     __regex_compile: { wasmParams: "i", retWasm: 0x7F, retEdict: "Int", params: [binaryen.i32], ret: binaryen.i32, deps: [] },
+    __regex_precompile_static: { wasmParams: "i", retWasm: 0x7F, retEdict: "Bytes", params: [binaryen.i32], ret: binaryen.i32, deps: ["__regex_compile"] },
     __regex_exec_compiled: { wasmParams: "iii", retWasm: 0x7F, retEdict: "Int", params: [binaryen.i32, binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: [] },
     __regex_exec_compiled_lean: { wasmParams: "iii", retWasm: 0x7F, retEdict: "Int", params: [binaryen.i32, binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: [] },
     __regex_exec_compiled_cls: { wasmParams: "iii", retWasm: 0x7F, retEdict: "Int", params: [binaryen.i32, binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: [] },
@@ -4091,6 +4616,7 @@ const INTERNAL_HELPER_SPECS: Round3Stage2Spec[] = [
     ...WASM_NATIVE_CRYPTO_HELPERS.entries(),
     ...WASM_NATIVE_ROUND19_CRYPTO_HELPERS.entries(),
     ...WASM_NATIVE_REGEX_HELPERS.entries(),
+    ["__regex_precompile_static", generateRegexPrecompileStatic] as const,
     ["__regex_exec_compiled_lean", generateRegexExecCompiledLean] as const,
     ["__regex_exec_compiled_cls", generateRegexExecCompiledCls] as const,
     ["__regex_exec_compiled_nolazy", generateRegexExecCompiledNoLazy] as const,
@@ -7408,10 +7934,13 @@ const FN_COLLECT_LEAF_DEFS = fnDef("collect_leaf_defs", [
         let_("mNext", TInt, if_(bin("==", call("json_field_str", id("d"), lit("kind")), lit("fn")), [
             let_("fname", TStr, call("json_field_str", id("d"), lit("name"))),
             if_(bin("and",
-                call("map_has", acc(id("ctx"), "fnIdx"), id("fname")),
+                bin("!=", id("fname"), lit("__edict_regex_precompile_static")),
                 bin("and",
-                    bin("==", call("map_get", acc(id("ctx"), "fnIsUser"), id("fname"), lit(0)), lit(1)),
-                    un("not", call("map_has", id("firstClassFns"), id("fname"))),
+                    call("map_has", acc(id("ctx"), "fnIdx"), id("fname")),
+                    bin("and",
+                        bin("==", call("map_get", acc(id("ctx"), "fnIsUser"), id("fname"), lit(0)), lit(1)),
+                        un("not", call("map_has", id("firstClassFns"), id("fname"))),
+                    ),
                 ),
             ), [
                 let_("effs", TInt, call("json_field", id("d"), lit("effects"))),
@@ -7638,19 +8167,16 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                     let_("patIdx", TInt, if_(bin("!=", id("nfaFn"), lit("")), [if_(bin("==", id("fname"), lit("regexReplace")), [lit(1)], [lit(0)])], [lit(-1)])),
                     let_("patNode", TInt, if_(bin("and", bin(">=", id("patIdx"), lit(0)), bin("<", id("patIdx"), id("alen"))), [call("json_at", id("args"), id("patIdx"))], [lit(-1)])),
                     let_("isStaticRegex", TBool, bin("and",
-                        bin(">=", acc(id("ctx"), "staticNfas"), lit(0)),
+                        bin(">=", id("patNode"), lit(0)),
                         bin("and",
-                            bin(">=", id("patNode"), lit(0)),
+                            un("not", call("map_has", acc(id("st"), "locals"), id("fname"))),
                             bin("and",
-                                un("not", call("map_has", acc(id("st"), "locals"), id("fname"))),
+                                bin("==", call("map_get", acc(id("ctx"), "fnIsUser"), id("fname"), lit(0)), lit(0)),
                                 bin("and",
                                     call("map_has", acc(id("ctx"), "fnIdx"), id("nfaFn")),
                                     bin("and",
                                         bin("==", call("json_field_str", id("patNode"), lit("kind")), lit("literal")),
-                                        bin("and",
-                                            bin("==", call("json_kind", call("json_field", id("patNode"), lit("value"))), lit("string")),
-                                            call("json_has", acc(id("ctx"), "staticNfas"), call("json_field_str", id("patNode"), lit("value"))),
-                                        ),
+                                        bin("==", call("json_kind", call("json_field", id("patNode"), lit("value"))), lit("string")),
                                     ),
                                 ),
                             ),
@@ -8611,6 +9137,13 @@ const FN_ENCODE_LOCAL_DECLS = fnDef("encode_local_decls", [
 const FN_COMPILE_USER_FN = fnDef("compile_user_fn", [
     ["fname", TStr], ["ps", TInt], ["body", TInt], ["ctx", TModCtx], ["isLambda", TBool], ["isPure", TBool],
 ], TCompileOut, [
+    if_(
+        bin("and", bin("==", id("fname"), lit("__edict_regex_precompile_static")), call("map_has", acc(id("ctx"), "fnIdx"), lit("__regex_precompile_static"))),
+        [
+            let_("rcBody", TInt, call("bytes_push", call("emit_call_op", pushBytes(call("bytes_new"), 0x00, 0x20, 0x01), call("map_get", acc(id("ctx"), "fnIdx"), lit("__regex_precompile_static"), lit(0))), lit(0x0B))),
+            recExpr("CompileOut", { ok: lit(true), wasmBytes: call("wrap_func_body", id("rcBody")), err: lit("") }),
+        ],
+        [
     let_("plen", TInt, call("json_len", id("ps"))),
     let_("pstr", TStr, call("map_get", acc(id("ctx"), "fnParams"), id("fname"), lit(""))),
     let_("retW", TInt, call("map_get", acc(id("ctx"), "fnRetWasm"), id("fname"), lit(0x7F))),
@@ -8686,6 +9219,8 @@ const FN_COMPILE_USER_FN = fnDef("compile_user_fn", [
             )),
             let_("fullBody", TInt, call("bytes_push", call("bytes_concat", id("locDecls"), id("fnCode")), lit(0x0B))),
             recExpr("CompileOut", { ok: lit(true), wasmBytes: call("wrap_func_body", id("fullBody")), err: lit("") }),
+        ],
+    ),
         ],
     ),
 ]);
@@ -9060,7 +9595,14 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
             err: bin("+", bin("+", lit("{\"error\":\"invalid_json\",\"detail\":\""), call("unwrapErrOr", id("parsed"), lit("parse error"))), lit("\"}")),
         })],
         [
-            let_("root", TInt, call("unwrapOkOr", id("parsed"), lit(-1))),
+            let_("root0", TInt, call("unwrapOkOr", id("parsed"), lit(-1))),
+            let_("rootExp", TInt, call("compact_expand_root", id("root0"))),
+            let_("migRes", TMigrateRes, call("migrate_ast_root", id("rootExp"))),
+            if_(
+                bin("!=", acc(id("migRes"), "err"), lit("")),
+                [recExpr("CompileOut", { ok: lit(false), wasmBytes: call("bytes_new"), err: acc(id("migRes"), "err") })],
+                [
+            let_("root", TInt, acc(id("migRes"), "node")),
             let_("rk", TStr, call("json_kind", id("root"))),
             let_("isMulti", TBool, bin("==", id("rk"), lit("array"))),
             let_("isSingle", TBool, bin("and", bin("==", id("rk"), lit("object")), bin("==", call("json_field_str", id("root"), lit("kind")), lit("module")))),
@@ -9549,6 +10091,8 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                     ),
                 ],
             ),
+                ],
+            ),
         ],
     ),
 ]);
@@ -9606,6 +10150,31 @@ const ALL_DEFINITIONS: Definition[] = [
     FN_STR_INTERN,
     FN_STR_INTERN_RAW,
     FN_REGEX_NFA_NAME,
+    FN_REGEX_PRECOMPILE_STATIC,
+    FN_COPY_WASM_BYTES_TO_ROPE,
+    FN_COMPACT_MAP_KEY,
+    FN_COMPACT_MAP_KIND,
+    FN_COMPACT_MAP_SYNONYM,
+    FN_COMPACT_NEEDS_ID_KIND,
+    FN_COMPACT_INFER_BARE_KIND,
+    FN_COMPACT_IS_META_KEY,
+    FN_AST_NEEDS_EXPAND_ARR,
+    FN_AST_NEEDS_EXPAND_KEYS,
+    FN_AST_NEEDS_EXPAND,
+    FN_COMPACT_COLLECT_IDS_ARR,
+    FN_COMPACT_COLLECT_IDS_KEYS,
+    FN_COMPACT_COLLECT_IDS,
+    FN_COMPACT_PAD3,
+    FN_COMPACT_NEXT_BARE_CNT,
+    FN_COMPACT_NEXT_AUTO_CNT,
+    FN_COMPACT_COPY_KEYS,
+    FN_COMPACT_EXPAND_CHILDREN,
+    FN_COMPACT_EXPAND_ARR,
+    FN_COMPACT_EXPAND_NODE,
+    FN_COMPACT_EXPAND_ROOT,
+    FN_MIGRATE_MODULE_NODE,
+    FN_MIGRATE_MODULE_ARR,
+    FN_MIGRATE_AST_ROOT,
     FN_IS_PROVEN_SAFE_OP,
     FN_TYPE_TO_WASM,
     FN_COLON_PART,

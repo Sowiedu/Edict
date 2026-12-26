@@ -26,7 +26,6 @@ import { contractVerifySync } from "../contracts/verify.js";
 import { createSoundBuiltinSolver } from "../contracts/solver/sound-solver.js";
 import { verifyTermination } from "../contracts/termination.js";
 import { analyzeProvenSafeChecks, collectProvenSafeNodes } from "../contracts/proven-safe.js";
-import { REGEX_STATIC_NFA_MAP, precompileRegexNfaBytes } from "./wasm-regex-builtins.js";
 import { disassembleWasmToWat } from "./wasm-disassembler.js";
 
 /** Options for compiling with the self-hosted Stage 2 WASM compiler. */
@@ -137,48 +136,14 @@ function normalizeAst(ast: EdictModule | EdictModule[]): unknown {
         : expandCompact(ast);
 }
 
-function collectStaticRegexNfas(node: unknown, out: Record<string, string>): void {
-    if (!node || typeof node !== "object") return;
-    if (Array.isArray(node)) {
-        for (const item of node) collectStaticRegexNfas(item, out);
-        return;
-    }
-    const obj = node as Record<string, unknown>;
-    if (obj.kind === "call" && obj.fn && typeof obj.fn === "object" && Array.isArray(obj.args)) {
-        const fnObj = obj.fn as Record<string, unknown>;
-        if (fnObj.kind === "ident" && typeof fnObj.name === "string") {
-            const spec = REGEX_STATIC_NFA_MAP[fnObj.name];
-            if (spec) {
-                const patArg = obj.args[spec.patternArgIndex] as Record<string, unknown> | undefined;
-                if (patArg && patArg.kind === "literal" && typeof patArg.value === "string") {
-                    const pat = patArg.value;
-                    if (!(pat in out)) {
-                        const blob = precompileRegexNfaBytes(pat);
-                        out[pat] = blob !== null ? Buffer.from(blob).toString("base64") : "";
-                    }
-                }
-            }
-        }
-    }
-    for (const val of Object.values(obj)) {
-        if (val && typeof val === "object") collectStaticRegexNfas(val, out);
-    }
-}
-
 function attachCompilerMetadata(
-    normalizedAst: unknown,
+    ast: unknown,
     provenSafeNodes?: ReadonlySet<string>,
     maxMemoryPages?: number,
 ): unknown {
-    const nfas: Record<string, string> = {};
-    collectStaticRegexNfas(normalizedAst, nfas);
-
     const extras: Record<string, unknown> = {
         __maxMemoryPages: normalizeMaxMemoryPages(maxMemoryPages),
     };
-    if (Object.keys(nfas).length > 0) {
-        extras.__staticNfas = nfas;
-    }
     if (provenSafeNodes && provenSafeNodes.size > 0) {
         const provenSafeMap: Record<string, 1> = {};
         for (const nodeId of provenSafeNodes) {
@@ -187,17 +152,17 @@ function attachCompilerMetadata(
         extras.__provenSafe = provenSafeMap;
     }
 
-    if (Array.isArray(normalizedAst)) {
-        return normalizedAst.map((m, idx) =>
+    if (Array.isArray(ast)) {
+        return ast.map((m, idx) =>
             idx === 0 && m && typeof m === "object"
                 ? { ...(m as Record<string, unknown>), ...extras }
                 : m,
         );
     }
-    if (normalizedAst && typeof normalizedAst === "object") {
-        return { ...(normalizedAst as Record<string, unknown>), ...extras };
+    if (ast && typeof ast === "object") {
+        return { ...(ast as Record<string, unknown>), ...extras };
     }
-    return normalizedAst;
+    return ast;
 }
 
 function computeProvenSafeNodes(normalizedAst: unknown): Set<string> {
@@ -292,10 +257,11 @@ export function compileWithSelfHosted(
     const mod = loadCompilerModule();
     if (!mod) return null;
 
-    const normalizedAst = normalizeAst(ast);
+    // Stage 2 natively handles compact AST expansion, auto-ID assignment,
+    // schemaVersion migration, and static regex NFA precompilation in WASM.
     const res = runSelfHostedExportNormalized(
         mod,
-        normalizedAst,
+        ast,
         "compile_checked",
         options?.provenSafeNodes,
         options?.maxMemoryPages,
