@@ -619,8 +619,12 @@ describe("Position-independent contiguous NFA and precompileRegexNfaBytes", () =
             const nEx = nativeInst.exports as Record<string, unknown>;
             const iEx = interpInst.instance.exports;
 
-            // Collect all matches + byte offsets from a given static NFA address
-            const collectAll = (ex: Record<string, unknown>, nfaAddr: number): Array<Array<[number, number]>> => {
+            // Collect all matches + byte offsets from a given NFA address
+            const collectAll = (
+                ex: Record<string, unknown>,
+                nfaAddr: number,
+                expectZeroAlloc: boolean,
+            ): Array<Array<[number, number]>> => {
                 const exec = ex.__regex_exec_compiled as (nfa: number, s: number, start: number) => number;
                 const alloc = ex.__alloc as (n: number) => number;
                 const inBytes = encoder.encode(input);
@@ -636,8 +640,14 @@ describe("Position-independent contiguous NFA and precompileRegexNfaBytes", () =
                     pos = res.nextSearchByte;
                 }
                 const heapAfter = alloc(0);
-                // Executing a static NFA allocates 0 heap bytes!
-                expect(heapAfter).toBe(heapBefore);
+                if (expectZeroAlloc) {
+                    // Mutable heap NFA (scratchOff !== 0) allocates 0 heap bytes
+                    expect(heapAfter).toBe(heapBefore);
+                } else {
+                    // Immutable static NFA (scratchOff === 0) stays 100% read-only in data segment
+                    const mem = ex.memory as { buffer: ArrayBuffer };
+                    expect(new Uint8Array(mem.buffer, nfaAddr, nfaBytes!.byteLength).slice()).toEqual(nfaBytes);
+                }
                 return out;
             };
 
@@ -645,13 +655,13 @@ describe("Position-independent contiguous NFA and precompileRegexNfaBytes", () =
             const resetRef = H.nativeEx.__heap_reset as () => void;
             resetRef();
             const refNfa = (H.nativeEx.__regex_compile as (p: number) => number)(allocString(H.nativeEx, pat));
-            const refOffsets = collectAll(H.nativeEx, refNfa);
+            const refOffsets = collectAll(H.nativeEx, refNfa, true);
 
             // Static NFA at offA and offB in BOTH native WASM and pure-JS interpreter
-            const staticNativeA = collectAll(nEx, offA);
-            const staticNativeB = collectAll(nEx, offB);
-            const staticInterpA = collectAll(iEx, offA);
-            const staticInterpB = collectAll(iEx, offB);
+            const staticNativeA = collectAll(nEx, offA, false);
+            const staticNativeB = collectAll(nEx, offB, false);
+            const staticInterpA = collectAll(iEx, offA, false);
+            const staticInterpB = collectAll(iEx, offB, false);
 
             expect(staticNativeA, `native static offA (${pat})`).toEqual(refOffsets);
             expect(staticNativeB, `native static offB (${pat})`).toEqual(refOffsets);
@@ -660,7 +670,7 @@ describe("Position-independent contiguous NFA and precompileRegexNfaBytes", () =
 
             // Survives __heap_reset() cleanly and produces identical results on reuse
             (nEx.__heap_reset as () => void)();
-            expect(collectAll(nEx, offA), `after __heap_reset (${pat})`).toEqual(refOffsets);
+            expect(collectAll(nEx, offA, false), `after __heap_reset (${pat})`).toEqual(refOffsets);
         }
     });
 
@@ -687,15 +697,21 @@ describe("Position-independent contiguous NFA and precompileRegexNfaBytes", () =
         const progLen = view.getInt32(nfaPtr + 8, true);
         const clsOff = view.getInt32(nfaPtr + 32, true);
         const scratchOff = view.getInt32(nfaPtr + 36, true);
+        const scratchBytes = view.getInt32(nfaPtr + 44, true);
 
         expect(progOff).toBe(48);
         expect(clsOff).toBe(progOff + progLen * 16);
         expect(scratchOff).toBeGreaterThan(clsOff); // `\s` class occupies 20 bytes in clsPool
-        expect(totalBytes).toBeGreaterThan(scratchOff);
+        expect(totalBytes).toBe(scratchOff + scratchBytes);
 
-        // Exact byte-for-byte match with precompileRegexNfaBytes()
-        const heapSlice = new Uint8Array(mem.buffer, nfaPtr, totalBytes).slice();
+        // precompileRegexNfaBytes() strips trailing mutable scratch while keeping [header][prog][clsPool]
         const staticSlice = precompileRegexNfaBytes("(?m)^##\\s+(.+)$")!;
-        expect(staticSlice).toEqual(heapSlice);
+        const staticView = new DataView(staticSlice.buffer, staticSlice.byteOffset, staticSlice.byteLength);
+        expect(staticSlice.byteLength).toBe(scratchOff);
+        expect(staticView.getInt32(0, true)).toBe(staticSlice.byteLength);
+        expect(staticView.getInt32(36, true)).toBe(0); // scratchOff === 0 (immutable)
+        expect(staticView.getInt32(44, true)).toBe(scratchBytes);
+        // Program + class pool payload bytes match __regex_compile verbatim
+        expect(staticSlice.slice(48)).toEqual(new Uint8Array(mem.buffer, nfaPtr + 48, scratchOff - 48).slice());
     });
 });
