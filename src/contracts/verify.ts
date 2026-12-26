@@ -1487,7 +1487,18 @@ function collectCallSites(exprs: Expression[], module?: EdictModule): CallSiteIn
                 break;
             case "binop":
                 walk(expr.left, conditions, letBindings);
-                walk(expr.right, conditions, letBindings);
+                if (expr.op === "and" || expr.op === "implies") {
+                    walk(expr.right, [...conditions, expr.left], letBindings);
+                } else if (expr.op === "or") {
+                    walk(expr.right, [...conditions, {
+                        kind: "unop" as const,
+                        id: "synth-not",
+                        op: "not" as const,
+                        operand: expr.left,
+                    } satisfies Expression & { kind: "unop" }], letBindings);
+                } else {
+                    walk(expr.right, conditions, letBindings);
+                }
                 break;
             case "unop":
                 walk(expr.operand, conditions, letBindings);

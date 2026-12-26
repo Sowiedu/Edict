@@ -126,6 +126,30 @@ export function decomposeAssumedCondition(expr: Expression): Expression[] {
             ...decomposeAssumedCondition(expr.right),
         ];
     }
+    if (expr.kind === "binop" && (expr.op === "==" || expr.op === "!=")) {
+        if (expr.right.kind === "literal" && typeof expr.right.value === "boolean") {
+            const expectTrue = expr.op === "==" ? expr.right.value : !expr.right.value;
+            return expectTrue
+                ? decomposeAssumedCondition(expr.left)
+                : decomposeAssumedCondition({
+                    kind: "unop",
+                    id: "synth-bool-eq-not",
+                    op: "not",
+                    operand: expr.left,
+                });
+        }
+        if (expr.left.kind === "literal" && typeof expr.left.value === "boolean") {
+            const expectTrue = expr.op === "==" ? expr.left.value : !expr.left.value;
+            return expectTrue
+                ? decomposeAssumedCondition(expr.right)
+                : decomposeAssumedCondition({
+                    kind: "unop",
+                    id: "synth-bool-eq-not",
+                    op: "not",
+                    operand: expr.right,
+                });
+        }
+    }
     if (expr.kind === "unop" && expr.op === "not") {
         const inner = expr.operand;
         if (inner.kind === "binop" && inner.op === "or") {
@@ -145,6 +169,42 @@ export function decomposeAssumedCondition(expr: Expression): Expression[] {
                 ...decomposeAssumedCondition(notLeft),
                 ...decomposeAssumedCondition(notRight),
             ];
+        }
+        if (inner.kind === "binop" && inner.op === "implies") {
+            const notRight: Expression = {
+                kind: "unop",
+                id: "synth-demorgan-not-r",
+                op: "not",
+                operand: inner.right,
+            };
+            return [
+                ...decomposeAssumedCondition(inner.left),
+                ...decomposeAssumedCondition(notRight),
+            ];
+        }
+        if (inner.kind === "binop" && (inner.op === "==" || inner.op === "!=")) {
+            if (inner.right.kind === "literal" && typeof inner.right.value === "boolean") {
+                const expectTrue = inner.op === "==" ? !inner.right.value : inner.right.value;
+                return expectTrue
+                    ? decomposeAssumedCondition(inner.left)
+                    : decomposeAssumedCondition({
+                        kind: "unop",
+                        id: "synth-bool-eq-not",
+                        op: "not",
+                        operand: inner.left,
+                    });
+            }
+            if (inner.left.kind === "literal" && typeof inner.left.value === "boolean") {
+                const expectTrue = inner.op === "==" ? !inner.left.value : inner.left.value;
+                return expectTrue
+                    ? decomposeAssumedCondition(inner.right)
+                    : decomposeAssumedCondition({
+                        kind: "unop",
+                        id: "synth-bool-eq-not",
+                        op: "not",
+                        operand: inner.right,
+                    });
+            }
         }
         if (inner.kind === "unop" && inner.op === "not") {
             return decomposeAssumedCondition(inner.operand);
@@ -185,7 +245,7 @@ export function translateBranchCondition(
         return translateExpr(tctx, condExpr, contractId, functionName);
     }
 
-    if (condExpr.kind === "binop" && (condExpr.op === "and" || condExpr.op === "or")) {
+    if (condExpr.kind === "binop" && (condExpr.op === "and" || condExpr.op === "or" || condExpr.op === "implies")) {
         const leftErrStart = tctx.errors.length;
         const leftParamStart = tctx.paramConstraints?.length ?? 0;
         const rawLeft = translateBranchCondition(tctx, condExpr.left, contractId, functionName);
@@ -209,7 +269,11 @@ export function translateBranchCondition(
         }
         const left = leftValid ? rawLeft : freshCondBool(tctx);
         const right = rightValid ? rawRight : freshCondBool(tctx);
-        return condExpr.op === "and" ? tctx.ctx.And(left, right) : tctx.ctx.Or(left, right);
+        return condExpr.op === "and"
+            ? tctx.ctx.And(left, right)
+            : condExpr.op === "or"
+                ? tctx.ctx.Or(left, right)
+                : tctx.ctx.Implies(left, right);
     }
 
     if (condExpr.kind === "unop" && condExpr.op === "not") {
@@ -789,11 +853,11 @@ function translateBinop(
     let right = translateExpr(tctx, expr.right, contractId, functionName);
     const rightErrEnd = tctx.errors.length;
 
-    // Sound over-approximation inside body expressions: if one side of `and`/`or`
+    // Sound over-approximation inside body expressions: if one side of `and`/`or`/`implies`
     // is unmodeled (e.g. String comparison) and the other is a valid Bool expression,
     // abstract the unmodeled side with a fresh Bool SMT variable so the modeled
     // constraint (e.g. `detail == "ready" && state_code > 0`) is preserved.
-    if (!tctx.inContractPredicate && (expr.op === "and" || expr.op === "or")) {
+    if (!tctx.inContractPredicate && (expr.op === "and" || expr.op === "or" || expr.op === "implies")) {
         if (left === null && right !== null && isBoolSort(right)) {
             tctx.errors.splice(leftErrStart, leftErrEnd - leftErrStart);
             const seq = tctx.condCounter ?? 0;

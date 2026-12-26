@@ -1729,11 +1729,12 @@ function evalExact(expr: Expr, env: Map<string, ExactVal>): ExactVal | null {
                 }
                 return false;
             }
-            // implies
+            // implies (short-circuit: false ==> _ is true)
             const a = evalExact(expr.args[0]!, env);
+            if (a === false) return true;
+            if (typeof a !== "boolean") return null;
             const b = evalExact(expr.args[1]!, env);
-            if (typeof a !== "boolean" || typeof b !== "boolean") return null;
-            return !a || b;
+            return typeof b === "boolean" ? b : null;
         }
         case "ite": {
             const c = evalExact(expr.cond, env);

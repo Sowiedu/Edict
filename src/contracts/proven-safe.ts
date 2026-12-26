@@ -11,8 +11,11 @@
 //      introduce contradictory equalities.
 //   2. Monotonic weakening: any untranslatable precondition, guard, or binding
 //      is simply omitted (weaker premise), never guessed.
-//   3. Strict evaluation: `and`/`or`/`implies` in Edict codegen evaluate both
-//      operands unconditionally, so no short-circuit assumptions are made.
+//   3. Short-circuit evaluation: `and` and `implies` evaluate their RHS only
+//      when the LHS is `true`, and `or` evaluates its RHS only when the LHS is
+//      `false` (matching WASM codegen). Therefore, extracted LHS truth facts
+//      (for `and`/`implies`) or falsity facts (for `or`) are soundly propagated
+//      into the RHS.
 //   4. Truncating vs Euclidean div/mod: integer `/` and `%` are translated to
 //      SMT only when `left >= 0 && right > 0` is already proven (where WASM
 //      truncating arithmetic and SMT Euclidean arithmetic agree identically).
@@ -924,8 +927,36 @@ function walkExpr(
             return;
 
         case "binop": {
-            // Note: Edict codegen evaluates both operands eagerly (no short-circuit)
             walkExpr(expr.left, state, report);
+
+            if (expr.op === "and" || expr.op === "implies") {
+                const factState: AnalysisState = { ...state, allowAuxFacts: false };
+                const leftTrueFacts = extractTrueFacts(expr.left, factState);
+                const rightState: AnalysisState = leftTrueFacts.length > 0
+                    ? {
+                        ...state,
+                        env: new Map(state.env),
+                        pathFacts: [...state.pathFacts, ...leftTrueFacts],
+                    }
+                    : state;
+                walkExpr(expr.right, rightState, report);
+                return;
+            }
+
+            if (expr.op === "or") {
+                const factState: AnalysisState = { ...state, allowAuxFacts: false };
+                const leftFalseFacts = extractFalseFacts(expr.left, factState);
+                const rightState: AnalysisState = leftFalseFacts.length > 0
+                    ? {
+                        ...state,
+                        env: new Map(state.env),
+                        pathFacts: [...state.pathFacts, ...leftFalseFacts],
+                    }
+                    : state;
+                walkExpr(expr.right, rightState, report);
+                return;
+            }
+
             walkExpr(expr.right, state, report);
 
             if (expr.op === "/" || expr.op === "%") {
@@ -1238,7 +1269,14 @@ function isDivisorProvenNonZero(
     if (!divSmt) return false;
 
     if (divSmt.sort === "Int") {
-        return isNegatedObligationUnsat(queryState, divSmt.expr.eq(queryState.ctx.Int.val(0)));
+        if (isNegatedObligationUnsat(queryState, divSmt.expr.eq(queryState.ctx.Int.val(0)))) {
+            return true;
+        }
+        const exactState: AnalysisState = { ...state, pathFacts: [...state.pathFacts], allowAuxFacts: false };
+        const exactSmt = translateToSmt(divisorExpr, exactState);
+        return exactSmt !== null
+            && exactSmt.sort === "Int"
+            && isNegatedObligationUnsat(exactState, exactSmt.expr.eq(exactState.ctx.Int.val(0)));
     }
     if (divSmt.sort === "Real") {
         return isNegatedObligationUnsat(queryState, divSmt.expr.eq(queryState.ctx.Real.val(0)));
@@ -1278,9 +1316,13 @@ function isNegatedObligationUnsat(state: AnalysisState, negatedGoal: any): boole
  */
 function extractTrueFacts(cond: Expression, state: AnalysisState): any[] {
     if (cond.kind === "binop" && cond.op === "and") {
+        const leftFacts = extractTrueFacts(cond.left, state);
+        const rightState: AnalysisState = leftFacts.length > 0
+            ? { ...state, pathFacts: [...state.pathFacts, ...leftFacts], allowAuxFacts: false }
+            : state;
         return [
-            ...extractTrueFacts(cond.left, state),
-            ...extractTrueFacts(cond.right, state),
+            ...leftFacts,
+            ...extractTrueFacts(cond.right, rightState),
         ];
     }
     if (cond.kind === "unop" && cond.op === "not") {
@@ -1316,15 +1358,23 @@ function extractTrueFacts(cond: Expression, state: AnalysisState): any[] {
  */
 function extractFalseFacts(cond: Expression, state: AnalysisState): any[] {
     if (cond.kind === "binop" && cond.op === "or") {
+        const leftFacts = extractFalseFacts(cond.left, state);
+        const rightState: AnalysisState = leftFacts.length > 0
+            ? { ...state, pathFacts: [...state.pathFacts, ...leftFacts], allowAuxFacts: false }
+            : state;
         return [
-            ...extractFalseFacts(cond.left, state),
-            ...extractFalseFacts(cond.right, state),
+            ...leftFacts,
+            ...extractFalseFacts(cond.right, rightState),
         ];
     }
     if (cond.kind === "binop" && cond.op === "implies") {
+        const leftFacts = extractTrueFacts(cond.left, state);
+        const rightState: AnalysisState = leftFacts.length > 0
+            ? { ...state, pathFacts: [...state.pathFacts, ...leftFacts], allowAuxFacts: false }
+            : state;
         return [
-            ...extractTrueFacts(cond.left, state),
-            ...extractFalseFacts(cond.right, state),
+            ...leftFacts,
+            ...extractFalseFacts(cond.right, rightState),
         ];
     }
     if (cond.kind === "unop" && cond.op === "not") {
@@ -1679,6 +1729,25 @@ function translateToSmt(expr: Expression, state: AnalysisState): SmtExpr | null 
         }
 
         case "binop": {
+            if (expr.op === "and" || expr.op === "or" || expr.op === "implies") {
+                const left = translateToSmt(expr.left, state);
+                if (!left || left.sort !== "Bool") return null;
+                const rhsFact = expr.op === "or" ? ctx.Not(left.expr) : left.expr;
+                const rightState: AnalysisState = {
+                    ...state,
+                    pathFacts: [...state.pathFacts, rhsFact],
+                    allowAuxFacts: false,
+                };
+                const right = translateToSmt(expr.right, rightState);
+                if (!right || right.sort !== "Bool") return null;
+                const boolExpr = expr.op === "and"
+                    ? ctx.And(left.expr, right.expr)
+                    : expr.op === "or"
+                        ? ctx.Or(left.expr, right.expr)
+                        : ctx.Implies(left.expr, right.expr);
+                return { expr: boolExpr, sort: "Bool" };
+            }
+
             const left = translateToSmt(expr.left, state);
             const right = translateToSmt(expr.right, state);
             if (!left || !right) return null;
@@ -1783,18 +1852,6 @@ function translateToSmt(expr: Expression, state: AnalysisState): SmtExpr | null 
                                 ? left.expr.le(right.expr)
                                 : left.expr.ge(right.expr);
                     return { expr: cmpExpr, sort: "Bool" };
-                }
-
-                case "and":
-                case "or":
-                case "implies": {
-                    if (left.sort !== "Bool" || right.sort !== "Bool") return null;
-                    const boolExpr = expr.op === "and"
-                        ? ctx.And(left.expr, right.expr)
-                        : expr.op === "or"
-                            ? ctx.Or(left.expr, right.expr)
-                            : ctx.Implies(left.expr, right.expr);
-                    return { expr: boolExpr, sort: "Bool" };
                 }
 
                 default:
