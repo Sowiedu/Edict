@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.47.1](https://github.com/Sowiedu/Edict/compare/v1.47.0...v1.47.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **codegen:** support conditional/let TCO COW + read-only helpers, restore 4096-page default, fix shadowed builtins ([24f2da9](https://github.com/Sowiedu/Edict/commit/24f2da9e4b52d4ab7bd321f4a7d2e65dbe09cc31))
+* **contracts:** support string_byte_length in pre/post contracts and UTF-8 upper bound &lt;= 4 * string_length ([270e657](https://github.com/Sowiedu/Edict/commit/270e6576d312dc9804201ab9628089bfb09445e3))
+
+
+### Performance Improvements
+
+* **bootstrap:** mirror conditional/let TCO COW, read-only user helpers, and 4096-page default in Stage 2 ([bcbca64](https://github.com/Sowiedu/Edict/commit/bcbca646b83fc76a5cc574b6c9842729d5b794ee))
+* **bootstrap:** mirror N-ary string_concat fusion and tiny leaf-helper inlining in Stage 2 ([ee559e0](https://github.com/Sowiedu/Edict/commit/ee559e01993e1366925e7135841abbe72569b670))
+* **codegen:** fix scalar-fn heap reset OOM, add zero-crossing scratch writes and single-slab Array&lt;Record&gt; packing ([42bf128](https://github.com/Sowiedu/Edict/commit/42bf128fc9e71fea2e06777c20b251ace4a3a2be))
+
 ## [1.47.0](https://github.com/Sowiedu/Edict/compare/v1.46.0...v1.47.0) (2026-12-26)
 
 
