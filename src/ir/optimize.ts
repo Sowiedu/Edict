@@ -297,6 +297,10 @@ function foldExpr(expr: IRExpr): IRExpr {
             const identity = tryIdentityFold(expr, left, right);
             if (identity) return identity;
 
+            // Try algebraic float_exp product fusion: float_exp(a) * float_exp(b) -> float_exp(a + b)
+            const fusedExp = tryFuseFloatExpProduct(expr, left, right);
+            if (fusedExp) return fusedExp;
+
             // Try constant folding with two literals
             if (left.kind === "ir_literal" && right.kind === "ir_literal") {
                 const folded = foldBinop(expr.sourceId, expr.op, left, right, expr.resolvedType, expr.resolvedOperandType);
@@ -430,6 +434,7 @@ function foldBuiltinCall(
     if (
         expr.callKind !== "builtin" ||
         fn.kind !== "ir_ident" ||
+        fn.scope !== "function" ||
         fn.name !== "float_pow" ||
         args.length !== 2 ||
         Object.keys(expr.argCoercions).length > 0
@@ -489,6 +494,76 @@ function foldBuiltinCall(
     }
 
     return undefined;
+}
+
+function isUnshadowedFloatExpCall(expr: IRExpr): expr is IRExpr & { kind: "ir_call" } {
+    return (
+        expr.kind === "ir_call" &&
+        expr.callKind === "builtin" &&
+        expr.fn.kind === "ir_ident" &&
+        expr.fn.scope === "function" &&
+        expr.fn.name === "float_exp" &&
+        expr.args.length === 1 &&
+        Object.keys(expr.argCoercions).length === 0
+    );
+}
+
+/**
+ * Fuse products of pure builtin `float_exp` calls into a single call:
+ *   `float_exp(a) * float_exp(b)` -> `float_exp(a + b)`
+ *
+ * Because `foldExpr` runs bottom-up, constant-base `float_pow(c, e)` calls have
+ * already been lowered to `float_exp(ln(c) * e)`, and 3+ products cascade
+ * automatically: `(float_exp(a) * float_exp(b)) * float_exp(c)` -> `float_exp((a + b) + c)`.
+ */
+function tryFuseFloatExpProduct(
+    expr: IRExpr & { kind: "ir_binop" },
+    left: IRExpr,
+    right: IRExpr,
+): IRExpr | undefined {
+    if (
+        expr.op !== "*" ||
+        expr.resolvedOperandType.kind !== "basic" ||
+        expr.resolvedOperandType.name !== "Float"
+    ) {
+        return undefined;
+    }
+    if (!isUnshadowedFloatExpCall(left) || !isUnshadowedFloatExpCall(right)) {
+        return undefined;
+    }
+    const a = left.args[0]!;
+    const b = right.args[0]!;
+    const sumNode: IRExpr & { kind: "ir_binop" } = {
+        kind: "ir_binop",
+        sourceId: expr.sourceId,
+        resolvedType: FLOAT_TYPE,
+        op: "+",
+        left: a,
+        right: b,
+        resolvedOperandType: FLOAT_TYPE,
+    };
+    const summedExp =
+        tryIdentityFold(sumNode, a, b) ??
+        (a.kind === "ir_literal" && b.kind === "ir_literal"
+            ? foldBinop(expr.sourceId, "+", a, b, FLOAT_TYPE, FLOAT_TYPE)
+            : undefined) ??
+        sumNode;
+    return {
+        kind: "ir_call",
+        sourceId: expr.sourceId,
+        resolvedType: expr.resolvedType,
+        fn: {
+            kind: "ir_ident",
+            sourceId: left.fn.sourceId,
+            resolvedType: FLOAT_EXP_FN_TYPE,
+            name: "float_exp",
+            scope: "function",
+        },
+        args: [summedExp],
+        callKind: "builtin",
+        stringParamIndices: [],
+        argCoercions: {},
+    };
 }
 
 // =============================================================================
