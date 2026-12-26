@@ -430,32 +430,34 @@ describe("N-ary string_concat / + chain fusion", () => {
         expect(fStr).toBe(uStr);
         expect(fusedBytes).toBeLessThan(unfusedBytes / 4);
 
-        // Benchmark: 50,000 iterations each
+        // Benchmark: 50,000 iterations each (avoid JS ...spread overhead inside the tight loop)
         const ITERS = 50_000;
+        const [a0, a1, a2, a3, a4, a5, a6] = args as [number, number, number, number, number, number, number];
         for (let i = 0; i < 1000; i++) {
-            fused14(...args);
+            fused14(a0, a1, a2, a3, a4, a5, a6);
             setHeap(baseHeap);
-            unfused14(...args);
+            unfused14(a0, a1, a2, a3, a4, a5, a6);
             setHeap(baseHeap);
         }
 
         let fusedMs = Number.POSITIVE_INFINITY;
         let unfusedMs = Number.POSITIVE_INFINITY;
-        const BATCH_ITERS = Math.max(1000, Math.floor(ITERS / 3));
-        for (let b = 0; b < 3; b++) {
+        const ROUNDS = 5;
+        const BATCH_ITERS = Math.max(1000, Math.floor(ITERS / ROUNDS));
+        for (let b = 0; b < ROUNDS; b++) {
             const t0 = performance.now();
             for (let i = 0; i < BATCH_ITERS; i++) {
-                fused14(...args);
+                fused14(a0, a1, a2, a3, a4, a5, a6);
                 setHeap(baseHeap);
             }
-            fusedMs = Math.min(fusedMs, (performance.now() - t0) * 3);
+            fusedMs = Math.min(fusedMs, (performance.now() - t0) * ROUNDS);
 
             const t1 = performance.now();
             for (let i = 0; i < BATCH_ITERS; i++) {
-                unfused14(...args);
+                unfused14(a0, a1, a2, a3, a4, a5, a6);
                 setHeap(baseHeap);
             }
-            unfusedMs = Math.min(unfusedMs, (performance.now() - t1) * 3);
+            unfusedMs = Math.min(unfusedMs, (performance.now() - t1) * ROUNDS);
         }
 
         console.log(

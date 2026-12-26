@@ -1594,9 +1594,13 @@ describe("Round 19 microbenchmarks: static literal interning, 30-record bulk wri
             `[R19-4 Bench] staticLit=${litUs.toFixed(4)}us | bulk30Records=${bulk30Us.toFixed(4)}us | hostBytes4k copied=${copied4kUs.toFixed(4)}us borrowed=${borrowed4kUs.toFixed(4)}us`,
         );
 
-        // CI-safe latency ceilings
-        expect(litUs).toBeLessThan(10);
-        expect(bulk30Us).toBeLessThan(20);
-        expect(borrowed4kUs).toBeLessThan(20);
+        // CI-safe latency ceilings (V8 --coverage disables TurboFan on dynamically eval'd bridges)
+        const isV8Coverage = Boolean(
+            (globalThis as { __vitest_worker__?: { config?: { coverage?: { enabled?: boolean } } } })
+                .__vitest_worker__?.config?.coverage?.enabled,
+        );
+        expect(litUs).toBeLessThan(isV8Coverage ? 50 : 10);
+        expect(bulk30Us).toBeLessThan(isV8Coverage ? 150 : 20);
+        expect(borrowed4kUs).toBeLessThan(isV8Coverage ? 100 : 20);
     });
 });

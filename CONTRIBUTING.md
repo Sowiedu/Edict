@@ -11,7 +11,7 @@ npm install
 npm test          # 3407 tests across 252 files
 ```
 
-**Requirements**: Node.js ≥ 22.12.0
+**Requirements**: Node.js ≥ 26.0.0
 
 ## Project Structure
 
