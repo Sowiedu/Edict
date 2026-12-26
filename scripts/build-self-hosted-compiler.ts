@@ -77,6 +77,7 @@ import {
     WASM_NATIVE_ROUND16_GENERATORS,
     WASM_NATIVE_ROUND19_CRYPTO_HELPERS,
     WASM_NATIVE_ROUND19_CRYPTO_GENERATORS,
+    WASM_NATIVE_ROUND20_STRING_GENERATORS,
 } from "../src/codegen/wasm-runtime-builtins.js";
 import {
     WASM_NATIVE_JSON_GENERATORS,
@@ -676,6 +677,7 @@ const FN_IS_PROVEN_SAFE_OP = fnDef("is_proven_safe_op", [["name", TStr]], TBool,
         id("name"),
         arm(litPat("array_get"), lit(true)),
         arm(litPat("bytes_byte_at"), lit(true)),
+        arm(litPat("string_byte_at"), lit(true)),
         arm(litPat("bytes_u16_le_at"), lit(true)),
         arm(litPat("bytes_u32_le_at"), lit(true)),
         arm(litPat("bytes_u16_be_at"), lit(true)),
@@ -3721,6 +3723,7 @@ const ROUND3_STAGE2_SPECS: Round3Stage2Spec[] = [
         ...Object.fromEntries(WASM_NATIVE_ROUND15_GENERATORS),
         ...Object.fromEntries(WASM_NATIVE_ROUND16_GENERATORS),
         ...Object.fromEntries(WASM_NATIVE_ROUND19_CRYPTO_GENERATORS),
+        ...Object.fromEntries(WASM_NATIVE_ROUND20_STRING_GENERATORS),
         ...WASM_NATIVE_JSON_GENERATORS,
         ...WASM_NATIVE_JSON_BUILDER_GENERATORS,
         ...Object.fromEntries(WASM_NATIVE_REGEX_GENERATORS),
@@ -5164,6 +5167,11 @@ const FN_COMPILE_PROVEN_SAFE_READ = fnDef("compile_proven_safe_read", [
             updateFnState("s1", { code: id("cLoad"), lastWasm: id("ew"), lastEdict: id("el") }),
         )),
         arm(litPat("bytes_byte_at"), updateFnState("s1", {
+            code: pushBytes(acc(id("s1"), "code"), 0x6A, 0x2D, 0x00, 0x04),
+            lastWasm: lit(0x7F),
+            lastEdict: lit("Int"),
+        })),
+        arm(litPat("string_byte_at"), updateFnState("s1", {
             code: pushBytes(acc(id("s1"), "code"), 0x6A, 0x2D, 0x00, 0x04),
             lastWasm: lit(0x7F),
             lastEdict: lit("Int"),

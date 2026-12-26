@@ -439,19 +439,24 @@ describe("N-ary string_concat / + chain fusion", () => {
             setHeap(baseHeap);
         }
 
-        const t0 = performance.now();
-        for (let i = 0; i < ITERS; i++) {
-            fused14(...args);
-            setHeap(baseHeap);
-        }
-        const fusedMs = performance.now() - t0;
+        let fusedMs = Number.POSITIVE_INFINITY;
+        let unfusedMs = Number.POSITIVE_INFINITY;
+        const BATCH_ITERS = Math.max(1000, Math.floor(ITERS / 3));
+        for (let b = 0; b < 3; b++) {
+            const t0 = performance.now();
+            for (let i = 0; i < BATCH_ITERS; i++) {
+                fused14(...args);
+                setHeap(baseHeap);
+            }
+            fusedMs = Math.min(fusedMs, (performance.now() - t0) * 3);
 
-        const t1 = performance.now();
-        for (let i = 0; i < ITERS; i++) {
-            unfused14(...args);
-            setHeap(baseHeap);
+            const t1 = performance.now();
+            for (let i = 0; i < BATCH_ITERS; i++) {
+                unfused14(...args);
+                setHeap(baseHeap);
+            }
+            unfusedMs = Math.min(unfusedMs, (performance.now() - t1) * 3);
         }
-        const unfusedMs = performance.now() - t1;
 
         console.log(
             `[p19-2b benchmark] 14-part concat (${ITERS} iters): fused=${fusedMs.toFixed(2)}ms (${fusedBytes}B/call) vs unfused=${unfusedMs.toFixed(2)}ms (${unfusedBytes}B/call), speedup=${(unfusedMs / Math.max(fusedMs, 0.001)).toFixed(2)}x`,
@@ -829,13 +834,18 @@ describe("Tiny non-recursive leaf pure-helper inlining", () => {
         }
 
         const RUNS = 200;
-        const t0 = performance.now();
-        for (let r = 0; r < RUNS; r++) scanInlined(bufPtr, 0, SIZE, 0);
-        const inlinedMs = performance.now() - t0;
+        const BATCH_RUNS = 70;
+        let inlinedMs = Number.POSITIVE_INFINITY;
+        let calledMs = Number.POSITIVE_INFINITY;
+        for (let b = 0; b < 3; b++) {
+            const t0 = performance.now();
+            for (let r = 0; r < BATCH_RUNS; r++) scanInlined(bufPtr, 0, SIZE, 0);
+            inlinedMs = Math.min(inlinedMs, (performance.now() - t0) * (RUNS / BATCH_RUNS));
 
-        const t1 = performance.now();
-        for (let r = 0; r < RUNS; r++) scanCalled(bufPtr, 0, SIZE, 0);
-        const calledMs = performance.now() - t1;
+            const t1 = performance.now();
+            for (let r = 0; r < BATCH_RUNS; r++) scanCalled(bufPtr, 0, SIZE, 0);
+            calledMs = Math.min(calledMs, (performance.now() - t1) * (RUNS / BATCH_RUNS));
+        }
 
         console.log(
             `[p19-3b benchmark] ${(SIZE * RUNS / 1e6).toFixed(2)}M byte classifications: inlined=${inlinedMs.toFixed(2)}ms vs called=${calledMs.toFixed(2)}ms, speedup=${(calledMs / Math.max(inlinedMs, 0.001)).toFixed(2)}x`,
