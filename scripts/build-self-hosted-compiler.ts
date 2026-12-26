@@ -339,6 +339,7 @@ const RECORDS: RecordDef[] = [
         ["vars", TInt],
         ["wasmTypes", TInt],
         ["edictTypes", TInt],
+        ["inTco", TBool],
     ]),
     recDef("ScanRes", [
         ["bmeta", TInt],
@@ -457,6 +458,8 @@ const RECORDS: RecordDef[] = [
         ["tcoCowMap", TInt],
         ["tcoParamNames", TInt],
         ["tcoDepth", TInt],
+        ["tcoAcquireSlot", TInt],
+        ["tcoAcquireMap", TInt],
         ["err", TStr],
     ]),
     recDef("CompileOut", [
@@ -519,7 +522,7 @@ const FN_STATE_FIELDS = [
     "code", "locals", "localWasm", "localEdict", "localFnRetW", "localFnRetE",
     "varTypes", "nextLocal",
     "lastWasm", "lastEdict", "fnRetWasm", "fnRetEdict",
-    "tcoFnName", "tcoParamCount", "tcoTempBase", "tcoOwnedBase", "tcoCowMap", "tcoParamNames", "tcoDepth", "err",
+    "tcoFnName", "tcoParamCount", "tcoTempBase", "tcoOwnedBase", "tcoCowMap", "tcoParamNames", "tcoDepth", "tcoAcquireSlot", "tcoAcquireMap", "err",
 ] as const;
 
 function rawUpdateFnState(baseVar: string, overrides: Partial<Record<typeof FN_STATE_FIELDS[number], Expression>>): Expression {
@@ -1215,6 +1218,7 @@ const FN_SCOPE_ADD_PARAMS = fnDef("scope_add_params", [["sc", TScopeInfo], ["ps"
             vars: call("map_set", acc(id("sc"), "vars"), id("pn"), lit(1)),
             wasmTypes: call("map_set", acc(id("sc"), "wasmTypes"), id("pn"), call("type_to_wasm", id("pt"), id("fnRetMap"))),
             edictTypes: call("map_set", acc(id("sc"), "edictTypes"), id("pn"), if_(bin(">=", id("pt"), lit(0)), [call("type_to_edict", id("pt"), id("fnRetMap"))], [lit("")])),
+            inTco: acc(id("sc"), "inTco"),
         })),
         call("scope_add_params", id("scNext"), id("ps"), bin("+", id("idx"), lit(1)), id("len"), id("fnRetMap")),
     ]),
@@ -1249,6 +1253,7 @@ const FN_SCAN_EXPR_LIST = fnDef("scan_expr_list", [
                         vars: call("map_set", acc(id("sc"), "vars"), id("ln"), lit(1)),
                         wasmTypes: call("map_set", acc(id("sc"), "wasmTypes"), id("ln"), id("letW")),
                         edictTypes: call("map_set", acc(id("sc"), "edictTypes"), id("ln"), id("letEt")),
+                        inTco: acc(id("sc"), "inTco"),
                     }),
                 ],
                 [id("sc")],
@@ -1300,6 +1305,7 @@ const FN_SCAN_BIND_PAT = fnDef("scan_bind_pat", [
             vars: call("map_set", acc(id("sc"), "vars"), id("bn"), lit(1)),
             wasmTypes: call("map_set", acc(id("sc"), "wasmTypes"), id("bn"), call("edict_to_wasm", id("tgtEt"))),
             edictTypes: call("map_set", acc(id("sc"), "edictTypes"), id("bn"), id("tgtEt")),
+            inTco: acc(id("sc"), "inTco"),
         }),
     ], [if_(bin("==", id("pk"), lit("constructor")), [
         let_("fs", TInt, call("json_field", id("pat"), lit("fields"))),
@@ -1319,6 +1325,7 @@ const FN_SCAN_BIND_PAT = fnDef("scan_bind_pat", [
                     vars: call("map_set", acc(id("sc"), "vars"), id("bn0"), lit(1)),
                     wasmTypes: call("map_set", acc(id("sc"), "wasmTypes"), id("bn0"), call("edict_to_wasm", id("ft"))),
                     edictTypes: call("map_set", acc(id("sc"), "edictTypes"), id("bn0"), id("ft")),
+                    inTco: acc(id("sc"), "inTco"),
                 }),
             ]),
         ]),
@@ -1759,6 +1766,26 @@ const FN_SCAN_EXPR = fnDef("scan_expr", [
                                 id("isProvenSafeRead"),
                                 [call("scan_expr_list", id("r1"), id("args"), lit(0), id("alen"), id("caller"), id("sc"))],
                                 [
+                            let_("isInlineBuiltin", TBool, bin("and",
+                                bin("==", id("fnKind"), lit("ident")),
+                                bin("and",
+                                    un("not", call("map_has", acc(id("sc"), "vars"), id("fnName"))),
+                                    bin("or",
+                                        bin("and", bin("==", id("alen"), lit(1)), bin("or",
+                                            bin("==", id("fnName"), lit("intToFloat")),
+                                            bin("or", bin("==", id("fnName"), lit("sqrt")), bin("or",
+                                                bin("==", id("fnName"), lit("array_length")),
+                                                bin("and", acc(id("sc"), "inTco"), bin("==", id("fnName"), lit("floatToInt"))),
+                                            )),
+                                        )),
+                                        bin("and", acc(id("sc"), "inTco"), bin("and", bin("==", id("alen"), lit(2)), bin("==", id("fnName"), lit("array_get")))),
+                                    ),
+                                ),
+                            )),
+                            if_(
+                                id("isInlineBuiltin"),
+                                [call("scan_expr_list", id("r1"), id("args"), lit(0), id("alen"), id("caller"), id("sc"))],
+                                [
                             let_("isFloatPowCall", TBool, bin("and",
                                 bin("==", id("fnKind"), lit("ident")),
                                 bin("and",
@@ -1795,7 +1822,11 @@ const FN_SCAN_EXPR = fnDef("scan_expr", [
                             let_("r2", TScanRes, if_(
                                 bin("==", id("fnKind"), lit("ident")),
                                 [
-                                    let_("ra", TScanRes, call("scan_add_builtin", id("r1"), id("fnName"))),
+                                    let_("ra", TScanRes, if_(
+                                        un("not", call("map_has", acc(id("sc"), "vars"), id("fnName"))),
+                                        [call("scan_add_builtin", id("r1"), id("fnName"))],
+                                        [id("r1")],
+                                    )),
                                     let_("rb", TScanRes, call("scan_add_edge", id("ra"), id("caller"), id("fnName"))),
                                     // Infer untyped external import arity if called
                                     let_("rc", TScanRes, if_(
@@ -1842,6 +1873,8 @@ const FN_SCAN_EXPR = fnDef("scan_expr", [
                             call("scan_expr_list", id("r2"), id("args"), lit(0), id("alen"), id("caller"), id("sc")),
                                     ],
                                 )],
+                            ),
+                                ],
                             ),
                                 ],
                             ),
@@ -1979,8 +2012,14 @@ const FN_SCAN_EXPR = fnDef("scan_expr", [
                     let_("inMap", TInt, call("add_params_inner", call("map_new"), id("ps"), lit(0), id("plen"))),
                     let_("lbd", TInt, call("json_field", id("expr"), lit("body"))),
                     let_("r3", TScanRes, call("collect_cap_list", id("r2"), id("lName"), id("sc"), id("inMap"), id("lbd"), lit(0), call("json_len", id("lbd")))),
-                    // Scan lambda body with combined scope (for nested lambdas!)
-                    let_("lamSc", TScopeInfo, call("scope_add_params", id("sc"), id("ps"), lit(0), id("plen"), acc(id("r3"), "fnRetMap"))),
+                    // Scan lambda body with combined scope (for nested lambdas!; lambdas are never TCO)
+                    let_("lamScBase", TScopeInfo, recExpr("ScopeInfo", {
+                        vars: acc(id("sc"), "vars"),
+                        wasmTypes: acc(id("sc"), "wasmTypes"),
+                        edictTypes: acc(id("sc"), "edictTypes"),
+                        inTco: lit(false),
+                    })),
+                    let_("lamSc", TScopeInfo, call("scope_add_params", id("lamScBase"), id("ps"), lit(0), id("plen"), acc(id("r3"), "fnRetMap"))),
                     call("scan_expr_list", id("r3"), id("lbd"), lit(0), call("json_len", id("lbd")), id("lName"), id("lamSc")),
                 )),
                 arm(litPat("tool_call"), blk(
@@ -2023,7 +2062,7 @@ const FN_SCAN_DEF_MAP = fnDef("scan_def_map", [
             let_("d", TInt, call("map_get", id("defMap"), call("intToString", id("idx")), lit(-1))),
             let_("r0", TScanRes, call("scan_id", id("res"), id("d"))),
             let_("k", TStr, call("json_field_str", id("d"), lit("kind"))),
-            let_("emptySc", TScopeInfo, recExpr("ScopeInfo", { vars: call("map_new"), wasmTypes: call("map_new"), edictTypes: call("map_new") })),
+            let_("emptySc", TScopeInfo, recExpr("ScopeInfo", { vars: call("map_new"), wasmTypes: call("map_new"), edictTypes: call("map_new"), inTco: lit(false) })),
             let_("rNext", TScanRes, match_(
                 id("k"),
                 arm(litPat("fn"), blk(
@@ -2035,8 +2074,9 @@ const FN_SCAN_DEF_MAP = fnDef("scan_def_map", [
                     let_("r1", TScanRes, if_(call("json_has", id("d"), lit("returnType")), [
                         call("scan_type_arr64", id("r1b"), call("json_field", id("d"), lit("returnType"))),
                     ], [id("r1b")])),
-                    let_("fnSc", TScopeInfo, call("scope_add_params", id("emptySc"), id("ps"), lit(0), id("plen"), acc(id("r1"), "fnRetMap"))),
                     let_("bd", TInt, call("json_field", id("d"), lit("body"))),
+                    let_("fnScBase", TScopeInfo, recExpr("ScopeInfo", { vars: call("map_new"), wasmTypes: call("map_new"), edictTypes: call("map_new"), inTco: call("has_tco_body", id("bd"), id("fname")) })),
+                    let_("fnSc", TScopeInfo, call("scope_add_params", id("fnScBase"), id("ps"), lit(0), id("plen"), acc(id("r1"), "fnRetMap"))),
                     call("scan_expr_list", id("r1"), id("bd"), lit(0), call("json_len", id("bd")), id("fname"), id("fnSc")),
                 )),
                 arm(litPat("const"), blk(
@@ -2105,6 +2145,20 @@ const FN_HAS_IO_EFFECT = fnDef("has_io_effect", [["effs", TInt], ["idx", TInt], 
                 bin("==", call("json_str", call("json_at", id("effs"), id("idx"))), lit("io")),
                 [lit(true)],
                 [call("has_io_effect", id("effs"), bin("+", id("idx"), lit(1)), id("len"))],
+            ),
+        ],
+    ),
+]);
+
+const FN_IS_PURE_EFFECTS = fnDef("is_pure_effects", [["effs", TInt], ["idx", TInt], ["len", TInt]], TBool, [
+    if_(
+        bin(">=", id("idx"), id("len")),
+        [lit(true)],
+        [
+            if_(
+                bin("!=", call("json_str", call("json_at", id("effs"), id("idx"))), lit("pure")),
+                [lit(false)],
+                [call("is_pure_effects", id("effs"), bin("+", id("idx"), lit(1)), id("len"))],
             ),
         ],
     ),
@@ -4732,7 +4786,9 @@ const FN_INFER_EXPR_EDICT = fnDef("infer_expr_edict", [
                         let_("nfaCn", TStr, call("regex_nfa_name", id("cn"))),
                         if_(bin("and", bin("!=", id("nfaCn"), lit("")), call("map_has", acc(id("ctx"), "fnRetEdict"), id("nfaCn"))), [
                             call("map_get", acc(id("ctx"), "fnRetEdict"), id("nfaCn"), lit("Int")),
-                        ], [if_(bin("or", bin("==", id("cn"), lit("bytes_u32_le_at")), bin("==", id("cn"), lit("bytes_u32_be_at"))), [lit("Int64")], [lit("Int")])]),
+                        ], [if_(bin("or", bin("==", id("cn"), lit("intToFloat")), bin("==", id("cn"), lit("sqrt"))), [lit("Float")], [
+                            if_(bin("or", bin("==", id("cn"), lit("bytes_u32_le_at")), bin("==", id("cn"), lit("bytes_u32_be_at"))), [lit("Int64")], [lit("Int")]),
+                        ])]),
                     ])])])]),
                 ], [lit("Int")]),
             )),
@@ -5002,6 +5058,84 @@ const FN_COMPILE_EXP_SUM = fnDef("compile_exp_sum", [
             updateFnState("sFpArg", { code: id("cFpMul"), lastWasm: lit(0x7C), lastEdict: lit("Float") }),
         ]),
     ]),
+]);
+
+const FN_IS_SELECT_OPERAND = fnDef("is_select_operand", [["e", TInt], ["locals", TInt]], TBool, [
+    let_("k", TStr, call("json_field_str", id("e"), lit("kind"))),
+    if_(bin("==", id("k"), lit("ident")), [
+        call("map_has", id("locals"), call("json_field_str", id("e"), lit("name"))),
+    ], [
+        if_(bin("==", id("k"), lit("literal")), [
+            bin("!=", call("json_kind", call("json_field", id("e"), lit("value"))), lit("string")),
+        ], [lit(false)]),
+    ]),
+]);
+
+// Exact inline floatToInt (JS Math.trunc(x) | 0) inside TCO loops (zero helper call)
+const FN_COMPILE_INLINE_FLOAT_TO_INT = fnDef("compile_inline_float_to_int", [
+    ["arg0", TInt], ["ctx", TModCtx], ["st", TFnState],
+], TFnState, [
+    let_("s0", TFnState, call("compile_expr_exp", id("arg0"), id("ctx"), id("st"), lit(false), lit("Float"))),
+    let_("c0", TInt, if_(
+        bin("==", acc(id("s0"), "lastWasm"), lit(0x7F)),
+        [call("bytes_push", acc(id("s0"), "code"), lit(0xB7))],
+        [acc(id("s0"), "code")],
+    )),
+    let_("valLoc", TInt, acc(id("s0"), "nextLocal")),
+    let_("s1", TFnState, call("alloc_local", updateFnState("s0", { code: id("c0") }), lit(0x7C))),
+    let_("resLoc", TInt, acc(id("s1"), "nextLocal")),
+    let_("s2", TFnState, call("alloc_local", id("s1"), lit(0x7F))),
+    let_("c1", TInt, call("emit_local_set", acc(id("s2"), "code"), id("valLoc"))),
+    let_("c2", TInt, call("emit_local_set", pushBytes(call("emit_local_get", id("c1"), id("valLoc")), 0xFC, 0x02), id("resLoc"))),
+    let_("c3", TInt, pushBytes(call("emit_i32_const", pushBytes(call("emit_i32_const", call("emit_local_get", id("c2"), id("resLoc")), lit(2147483647)), 0x6B), lit(2)), 0x49, 0x04, 0x40)),
+    let_("c4", TInt, call("emit_local_set", call("bytes_push", call("emit_local_get", id("c3"), id("valLoc")), lit(0x9D)), id("valLoc"))),
+    let_("c5", TInt, pushBytes(
+        call("emit_local_get", call("emit_local_get", id("c4"), id("valLoc")), id("valLoc")),
+        0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x41, // f64.const 4294967296.0
+        0xA3, 0x9D,                                           // f64.div; f64.trunc
+        0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x41, // f64.const 4294967296.0
+        0xA2, 0xA1, 0xFC, 0x06, 0xA7,                         // f64.mul; f64.sub; i64.trunc_sat_f64_s; i32.wrap_i64
+    )),
+    let_("c6", TInt, call("emit_local_get", call("bytes_push", call("emit_local_set", id("c5"), id("resLoc")), lit(0x0B)), id("resLoc"))),
+    updateFnState("s2", { code: id("c6"), lastWasm: lit(0x7F), lastEdict: lit("Int") }),
+]);
+
+// Bounds-checked inline array_get inside TCO loops (zero helper call; returns 0 out of bounds)
+const FN_COMPILE_INLINE_ARRAY_GET = fnDef("compile_inline_array_get", [
+    ["args", TInt], ["ctx", TModCtx], ["st", TFnState], ["expEdict", TStr],
+], TFnState, [
+    let_("s0", TFnState, call("compile_expr", call("json_at", id("args"), lit(0)), id("ctx"), id("st"), lit(false))),
+    let_("arrLoc", TInt, acc(id("s0"), "nextLocal")),
+    let_("s0a", TFnState, call("alloc_local", id("s0"), lit(0x7F))),
+    let_("c0", TInt, call("emit_local_set", acc(id("s0a"), "code"), id("arrLoc"))),
+    let_("s1", TFnState, call("compile_expr", call("json_at", id("args"), lit(1)), id("ctx"), updateFnState("s0a", { code: id("c0") }), lit(false))),
+    let_("idxLoc", TInt, acc(id("s1"), "nextLocal")),
+    let_("s1a", TFnState, call("alloc_local", id("s1"), lit(0x7F))),
+    let_("c1", TInt, call("emit_local_set", acc(id("s1a"), "code"), id("idxLoc"))),
+    let_("el0", TStr, call("arr_elem_edict", acc(id("s0"), "lastEdict"))),
+    let_("el", TStr, if_(bin("!=", id("el0"), lit("")), [id("el0")], [if_(bin("!=", id("expEdict"), lit("")), [id("expEdict")], [lit("Int")])])),
+    let_("ew", TInt, call("edict_to_wasm", id("el"))),
+    let_("shAmt", TInt, if_(bin("or", bin("==", id("ew"), lit(0x7C)), bin("==", id("ew"), lit(0x7E))), [lit(3)], [lit(2)])),
+    let_("cCond", TInt, pushBytes(
+        call("emit_load", call("emit_local_get", call("emit_local_get", id("c1"), id("idxLoc")), id("arrLoc")), lit(0x7F), lit(0)),
+        0x49, 0x04,
+    )),
+    let_("cIf", TInt, call("bytes_push", id("cCond"), id("ew"))),
+    let_("cAddr", TInt, pushBytes(
+        call("emit_i32_const", call("emit_local_get", call("emit_local_get", id("cIf"), id("arrLoc")), id("idxLoc")), id("shAmt")),
+        0x74, 0x6A,
+    )),
+    let_("cThen", TInt, call("bytes_push", call("emit_load", id("cAddr"), id("ew"), lit(4)), lit(0x05))),
+    let_("cElse", TInt, if_(
+        bin("==", id("ew"), lit(0x7C)),
+        [pushBytes(id("cThen"), 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0B)],
+        [if_(
+            bin("==", id("ew"), lit(0x7E)),
+            [pushBytes(id("cThen"), 0x42, 0x00, 0x0B)],
+            [pushBytes(id("cThen"), 0x41, 0x00, 0x0B)],
+        )],
+    )),
+    updateFnState("s1a", { code: id("cElse"), lastWasm: id("ew"), lastEdict: id("el") }),
 ]);
 
 const FN_COMPILE_PROVEN_SAFE_READ = fnDef("compile_proven_safe_read", [
@@ -5345,8 +5479,92 @@ const FN_COLLECT_PARAM_NAMES = fnDef("collect_param_names", [["ps", TInt], ["i",
     ]),
 ]);
 
+const FN_IS_TCO_UNCHANGED = fnDef("is_tco_unchanged", [["a", TInt], ["idx", TInt], ["locals", TInt]], TBool, [
+    if_(bin("!=", call("json_field_str", id("a"), lit("kind")), lit("ident")), [lit(false)], [
+        let_("nm", TStr, call("json_field_str", id("a"), lit("name"))),
+        bin("and",
+            call("map_has", id("locals"), id("nm")),
+            bin("==", call("map_get", id("locals"), id("nm"), lit(-1)), bin("+", id("idx"), lit(1))),
+        ),
+    ]),
+]);
+
+const FN_IS_TCO_INLINE_SET = fnDef("is_tco_inline_set", [
+    ["a", TInt], ["idx", TInt], ["ctx", TModCtx], ["st", TFnState],
+], TBool, [
+    if_(bin("<", acc(id("st"), "tcoAcquireSlot"), lit(0)), [lit(false)], [
+        let_("pname", TStr, call("map_get", acc(id("st"), "tcoParamNames"), call("intToString", id("idx")), lit(""))),
+        if_(bin("or", bin("==", id("pname"), lit("")), un("not", call("map_has", acc(id("st"), "tcoCowMap"), id("pname")))), [lit(false)], [
+            let_("pEd", TStr, call("map_get", acc(id("st"), "localEdict"), id("pname"), lit(""))),
+            if_(bin("or", bin("==", id("pEd"), lit("String")), bin("==", id("pEd"), lit("Array:Int64"))), [lit(false)], [
+                if_(bin("or", call("map_has", acc(id("st"), "locals"), lit("array_set")), bin("!=", call("map_get", acc(id("ctx"), "fnIsUser"), lit("array_set"), lit(0)), lit(0))), [lit(false)], [
+                    if_(bin("!=", call("map_get", acc(id("st"), "locals"), id("pname"), lit(-1)), bin("+", id("idx"), lit(1))), [lit(false)], [
+                        if_(bin("and", bin("==", call("json_field_str", id("a"), lit("kind")), lit("call")), call("cow_is_consuming", id("a"), id("pname"), lit(false))), [
+                            let_("fnN", TInt, call("json_field", id("a"), lit("fn"))),
+                            bin("and", bin("==", call("json_field_str", id("fnN"), lit("kind")), lit("ident")), bin("==", call("json_field_str", id("fnN"), lit("name")), lit("array_set"))),
+                        ], [lit(false)]),
+                    ]),
+                ]),
+            ]),
+        ]),
+    ]),
+]);
+
+// Emit leaveToAcquire checks before any in-place write in a pure TCO self-call
+const FN_EMIT_TCO_ACQUIRES = fnDef("emit_tco_acquires", [
+    ["args", TInt], ["idx", TInt], ["len", TInt], ["ctx", TModCtx], ["st", TFnState],
+], TFnState, [
+    if_(
+        bin("or", bin("<", acc(id("st"), "tcoAcquireSlot"), lit(0)), bin(">=", id("idx"), id("len"))),
+        [id("st")],
+        [
+            let_("a", TInt, call("json_at", id("args"), id("idx"))),
+            let_("sNext", TFnState, if_(call("is_tco_inline_set", id("a"), id("idx"), id("ctx"), id("st")), [
+                let_("pname", TStr, call("map_get", acc(id("st"), "tcoParamNames"), call("intToString", id("idx")), lit(""))),
+                let_("pEd", TStr, call("map_get", acc(id("st"), "localEdict"), id("pname"), lit(""))),
+                let_("ew", TInt, if_(bin("==", id("pEd"), lit("Array:Float")), [lit(0x7C)], [lit(0x7F)])),
+                let_("ownLoc", TInt, bin("+", acc(id("st"), "tcoOwnedBase"), id("idx"))),
+                let_("c1", TInt, pushBytes(call("emit_local_get", acc(id("st"), "code"), id("ownLoc")), 0x45, 0x04, 0x40)),
+                let_("c2", TInt, call("emit_local_set", call("emit_i32_const", id("c1"), bin("+", id("idx"), lit(1))), acc(id("st"), "tcoAcquireSlot"))),
+                let_("c3", TInt, call("bytes_push", call("encode_u32", call("bytes_push", id("c2"), lit(0x0C)), bin("+", acc(id("st"), "tcoDepth"), lit(2))), lit(0x0B))),
+                updateFnState("st", {
+                    code: id("c3"),
+                    tcoAcquireMap: call("map_set", acc(id("st"), "tcoAcquireMap"), call("intToString", id("idx")), id("ew")),
+                }),
+            ], [id("st")])),
+            call("emit_tco_acquires", id("args"), bin("+", id("idx"), lit(1)), id("len"), id("ctx"), id("sNext")),
+        ],
+    ),
+]);
+
+// Emit out-of-loop copy handlers for wrapWithAcquire (one per acquired slot, deterministic numeric order)
+const FN_EMIT_TCO_ACQUIRE_COPIES = fnDef("emit_tco_acquire_copies", [
+    ["b", TInt], ["slot", TInt], ["plen", TInt], ["acqMap", TInt], ["acqSlot", TInt], ["ownedBase", TInt], ["ctx", TModCtx],
+], TInt, [
+    if_(bin(">=", id("slot"), id("plen")), [id("b")], [
+        let_("key", TStr, call("intToString", id("slot"))),
+        let_("bNext", TInt, if_(call("map_has", id("acqMap"), id("key")), [
+            let_("ew", TInt, call("map_get", id("acqMap"), id("key"), lit(0x7F))),
+            let_("cowName", TStr, if_(bin("==", id("ew"), lit(0x7C)), [lit("__array_set_f64_cow")], [lit("__array_set_cow")])),
+            let_("cowIdx", TInt, call("map_get", acc(id("ctx"), "fnIdx"), id("cowName"), lit(0))),
+            let_("pLoc", TInt, bin("+", id("slot"), lit(1))),
+            let_("ownLoc", TInt, bin("+", id("ownedBase"), id("slot"))),
+            let_("c1", TInt, pushBytes(call("emit_i32_const", call("emit_local_get", id("b"), id("acqSlot")), id("pLoc")), 0x46, 0x04, 0x40)),
+            let_("c2", TInt, pushBytes(call("emit_local_get", id("c1"), id("pLoc")), 0x41, 0x7F)), // paramLocal, -1
+            let_("c3", TInt, if_(
+                bin("==", id("ew"), lit(0x7C)),
+                [pushBytes(id("c2"), 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x00)],
+                [pushBytes(id("c2"), 0x41, 0x00, 0x41, 0x00)],
+            )),
+            let_("c4", TInt, call("emit_local_set", call("emit_call_op", id("c3"), id("cowIdx")), id("pLoc"))),
+            call("bytes_push", call("emit_local_set", pushBytes(id("c4"), 0x41, 0x01), id("ownLoc")), lit(0x0B)),
+        ], [id("b")])),
+        call("emit_tco_acquire_copies", id("bNext"), bin("+", id("slot"), lit(1)), id("plen"), id("acqMap"), id("acqSlot"), id("ownedBase"), id("ctx")),
+    ]),
+]);
+
 // Compile TCO args into temps, then copy to user param locals 1..plen (preserving local 0 = __env!)
-// For linearly-owned Array/String params (present in tcoCowMap), route consuming ops to COW helpers.
+// Skips unchanged params, inlines owned array_set when acquire is enabled, and routes other COW ops to helpers.
 const FN_COMPILE_TCO_ARGS = fnDef("compile_tco_args", [
     ["args", TInt], ["idx", TInt], ["len", TInt], ["pstr", TStr], ["ctx", TModCtx], ["st", TFnState],
 ], TFnState, [
@@ -5355,94 +5573,144 @@ const FN_COMPILE_TCO_ARGS = fnDef("compile_tco_args", [
         [id("st")],
         [
             let_("a", TInt, call("json_at", id("args"), id("idx"))),
-            let_("tmpIdx", TInt, bin("+", acc(id("st"), "tcoTempBase"), id("idx"))),
-            let_("pname", TStr, if_(
-                bin(">", call("map_size", acc(id("st"), "tcoCowMap")), lit(0)),
-                [call("map_get", acc(id("st"), "tcoParamNames"), call("intToString", id("idx")), lit(""))],
-                [lit("")],
-            )),
-            let_("isCow", TBool, bin("and", bin("!=", id("pname"), lit("")), call("map_has", acc(id("st"), "tcoCowMap"), id("pname")))),
-            let_("sNext", TFnState, if_(id("isCow"), [
-                let_("ownLoc", TInt, bin("+", acc(id("st"), "tcoOwnedBase"), id("idx"))),
+            let_("sNext", TFnState, if_(call("is_tco_unchanged", id("a"), id("idx"), acc(id("st"), "locals")), [
+                id("st"),
+            ], [if_(call("is_tco_inline_set", id("a"), id("idx"), id("ctx"), id("st")), [
+                let_("pname", TStr, call("map_get", acc(id("st"), "tcoParamNames"), call("intToString", id("idx")), lit(""))),
                 let_("pEd", TStr, call("map_get", acc(id("st"), "localEdict"), id("pname"), lit(""))),
-                let_("isStrP", TBool, bin("==", id("pEd"), lit("String"))),
-                if_(call("cow_is_consuming", id("a"), id("pname"), id("isStrP")), [
-                    let_("ak", TStr, call("json_field_str", id("a"), lit("kind"))),
-                    if_(bin("==", id("ak"), lit("call")), [
-                        let_("cfn", TStr, call("json_field_str", call("json_field", id("a"), lit("fn")), lit("name"))),
-                        let_("cargs", TInt, call("json_field", id("a"), lit("args"))),
-                        if_(bin("==", id("cfn"), lit("array_push")), [
-                            let_("cowPushFn", TStr, if_(bin("==", id("pEd"), lit("Array:Float")), [lit("__array_push_f64_cow")], [if_(bin("==", id("pEd"), lit("Array:Int64")), [lit("__array_push_i64_cow")], [lit("__array_push_cow")])])),
-                            let_("valExpP", TStr, if_(bin("==", id("pEd"), lit("Array:Float")), [lit("Float")], [lit("")])),
-                            let_("s1", TFnState, call("compile_expr", call("json_at", id("cargs"), lit(0)), id("ctx"), id("st"), lit(false))),
-                            let_("s2", TFnState, call("compile_expr_exp", call("json_at", id("cargs"), lit(1)), id("ctx"), id("s1"), lit(false), id("valExpP"))),
-                            let_("c1", TInt, call("emit_call_op", call("emit_local_get", acc(id("s2"), "code"), id("ownLoc")), call("map_get", acc(id("ctx"), "fnIdx"), id("cowPushFn"), lit(0)))),
-                            let_("c2", TInt, call("emit_local_set", call("emit_i32_const", call("emit_local_set", id("c1"), id("tmpIdx")), lit(1)), id("ownLoc"))),
-                            updateFnState("s2", { code: id("c2") }),
-                        ], [if_(bin("==", id("cfn"), lit("array_set")), [
-                            let_("cowSetFn", TStr, if_(bin("==", id("pEd"), lit("Array:Float")), [lit("__array_set_f64_cow")], [if_(bin("==", id("pEd"), lit("Array:Int64")), [lit("__array_set_i64_cow")], [lit("__array_set_cow")])])),
-                            let_("valExpS", TStr, if_(bin("==", id("pEd"), lit("Array:Float")), [lit("Float")], [lit("")])),
-                            let_("s1", TFnState, call("compile_expr", call("json_at", id("cargs"), lit(0)), id("ctx"), id("st"), lit(false))),
-                            let_("s2", TFnState, call("compile_expr", call("json_at", id("cargs"), lit(1)), id("ctx"), id("s1"), lit(false))),
-                            let_("s3", TFnState, call("compile_expr_exp", call("json_at", id("cargs"), lit(2)), id("ctx"), id("s2"), lit(false), id("valExpS"))),
-                            let_("c1", TInt, call("emit_call_op", call("emit_local_get", acc(id("s3"), "code"), id("ownLoc")), call("map_get", acc(id("ctx"), "fnIdx"), id("cowSetFn"), lit(0)))),
-                            let_("c2", TInt, call("emit_local_set", call("emit_i32_const", call("emit_local_set", id("c1"), id("tmpIdx")), lit(1)), id("ownLoc"))),
-                            updateFnState("s3", { code: id("c2") }),
-                        ], [if_(bin("==", id("cfn"), lit("array_pop")), [
-                            let_("cowPopFn", TStr, if_(bin("==", id("pEd"), lit("Array:Float")), [lit("__array_pop_f64_cow")], [if_(bin("==", id("pEd"), lit("Array:Int64")), [lit("__array_pop_i64_cow")], [lit("__array_pop_cow")])])),
-                            let_("s1", TFnState, call("compile_expr", call("json_at", id("cargs"), lit(0)), id("ctx"), id("st"), lit(false))),
-                            let_("c1", TInt, call("emit_call_op", call("emit_local_get", acc(id("s1"), "code"), id("ownLoc")), call("map_get", acc(id("ctx"), "fnIdx"), id("cowPopFn"), lit(0)))),
-                            let_("c2", TInt, call("emit_local_set", call("emit_i32_const", call("emit_local_set", id("c1"), id("tmpIdx")), lit(1)), id("ownLoc"))),
-                            updateFnState("s1", { code: id("c2") }),
+                let_("isF64", TBool, bin("==", id("pEd"), lit("Array:Float"))),
+                let_("valExpS", TStr, if_(id("isF64"), [lit("Float")], [lit("")])),
+                let_("cargs", TInt, call("json_field", id("a"), lit("args"))),
+                let_("pLoc", TInt, bin("+", id("idx"), lit(1))),
+                let_("s1", TFnState, call("compile_expr", call("json_at", id("cargs"), lit(1)), id("ctx"), id("st"), lit(false))),
+                let_("idxLoc", TInt, acc(id("s1"), "nextLocal")),
+                let_("s1a", TFnState, call("alloc_local", id("s1"), lit(0x7F))),
+                let_("c1", TInt, call("emit_local_set", acc(id("s1a"), "code"), id("idxLoc"))),
+                let_("s2", TFnState, call("compile_expr_exp", call("json_at", id("cargs"), lit(2)), id("ctx"), updateFnState("s1a", { code: id("c1") }), lit(false), id("valExpS"))),
+                let_("c2a", TInt, if_(
+                    bin("and", id("isF64"), bin("==", acc(id("s2"), "lastWasm"), lit(0x7F))),
+                    [call("bytes_push", acc(id("s2"), "code"), lit(0xB7))],
+                    [acc(id("s2"), "code")],
+                )),
+                let_("valLoc", TInt, acc(id("s2"), "nextLocal")),
+                let_("valW", TInt, if_(id("isF64"), [lit(0x7C)], [lit(0x7F)])),
+                let_("s2a", TFnState, call("alloc_local", updateFnState("s2", { code: id("c2a") }), id("valW"))),
+                let_("c2", TInt, call("emit_local_set", acc(id("s2a"), "code"), id("valLoc"))),
+                let_("isProven", TBool, bin("and",
+                    bin(">=", acc(id("ctx"), "provenSafe"), lit(0)),
+                    call("json_has", acc(id("ctx"), "provenSafe"), call("json_field_str", id("a"), lit("id"))),
+                )),
+                let_("shAmt", TInt, if_(id("isF64"), [lit(3)], [lit(2)])),
+                let_("cPre", TInt, if_(id("isProven"), [id("c2")], [
+                    pushBytes(
+                        call("emit_load", call("emit_local_get", call("emit_local_get", id("c2"), id("idxLoc")), id("pLoc")), lit(0x7F), lit(0)),
+                        0x49, 0x04, 0x40,
+                    ),
+                ])),
+                let_("cAddr", TInt, pushBytes(
+                    call("emit_i32_const", call("emit_local_get", call("emit_local_get", id("cPre"), id("pLoc")), id("idxLoc")), id("shAmt")),
+                    0x74, 0x6A,
+                )),
+                let_("cStore", TInt, call("emit_store", call("emit_local_get", id("cAddr"), id("valLoc")), id("valW"), lit(4))),
+                let_("cDone", TInt, if_(id("isProven"), [id("cStore")], [call("bytes_push", id("cStore"), lit(0x0B))])),
+                updateFnState("s2a", { code: id("cDone") }),
+            ], [
+                let_("tmpIdx", TInt, bin("+", acc(id("st"), "tcoTempBase"), id("idx"))),
+                let_("pname", TStr, if_(
+                    bin(">", call("map_size", acc(id("st"), "tcoCowMap")), lit(0)),
+                    [call("map_get", acc(id("st"), "tcoParamNames"), call("intToString", id("idx")), lit(""))],
+                    [lit("")],
+                )),
+                let_("isCow", TBool, bin("and", bin("!=", id("pname"), lit("")), call("map_has", acc(id("st"), "tcoCowMap"), id("pname")))),
+                if_(id("isCow"), [
+                    let_("ownLoc", TInt, bin("+", acc(id("st"), "tcoOwnedBase"), id("idx"))),
+                    let_("pEd", TStr, call("map_get", acc(id("st"), "localEdict"), id("pname"), lit(""))),
+                    let_("isStrP", TBool, bin("==", id("pEd"), lit("String"))),
+                    if_(call("cow_is_consuming", id("a"), id("pname"), id("isStrP")), [
+                        let_("ak", TStr, call("json_field_str", id("a"), lit("kind"))),
+                        if_(bin("==", id("ak"), lit("call")), [
+                            let_("cfn", TStr, call("json_field_str", call("json_field", id("a"), lit("fn")), lit("name"))),
+                            let_("cargs", TInt, call("json_field", id("a"), lit("args"))),
+                            if_(bin("==", id("cfn"), lit("array_push")), [
+                                let_("cowPushFn", TStr, if_(bin("==", id("pEd"), lit("Array:Float")), [lit("__array_push_f64_cow")], [if_(bin("==", id("pEd"), lit("Array:Int64")), [lit("__array_push_i64_cow")], [lit("__array_push_cow")])])),
+                                let_("valExpP", TStr, if_(bin("==", id("pEd"), lit("Array:Float")), [lit("Float")], [lit("")])),
+                                let_("s1", TFnState, call("compile_expr", call("json_at", id("cargs"), lit(0)), id("ctx"), id("st"), lit(false))),
+                                let_("s2", TFnState, call("compile_expr_exp", call("json_at", id("cargs"), lit(1)), id("ctx"), id("s1"), lit(false), id("valExpP"))),
+                                let_("c1", TInt, call("emit_call_op", call("emit_local_get", acc(id("s2"), "code"), id("ownLoc")), call("map_get", acc(id("ctx"), "fnIdx"), id("cowPushFn"), lit(0)))),
+                                let_("c2", TInt, call("emit_local_set", call("emit_i32_const", call("emit_local_set", id("c1"), id("tmpIdx")), lit(1)), id("ownLoc"))),
+                                updateFnState("s2", { code: id("c2") }),
+                            ], [if_(bin("==", id("cfn"), lit("array_set")), [
+                                let_("cowSetFn", TStr, if_(bin("==", id("pEd"), lit("Array:Float")), [lit("__array_set_f64_cow")], [if_(bin("==", id("pEd"), lit("Array:Int64")), [lit("__array_set_i64_cow")], [lit("__array_set_cow")])])),
+                                let_("valExpS", TStr, if_(bin("==", id("pEd"), lit("Array:Float")), [lit("Float")], [lit("")])),
+                                let_("s1", TFnState, call("compile_expr", call("json_at", id("cargs"), lit(0)), id("ctx"), id("st"), lit(false))),
+                                let_("s2", TFnState, call("compile_expr", call("json_at", id("cargs"), lit(1)), id("ctx"), id("s1"), lit(false))),
+                                let_("s3", TFnState, call("compile_expr_exp", call("json_at", id("cargs"), lit(2)), id("ctx"), id("s2"), lit(false), id("valExpS"))),
+                                let_("c1", TInt, call("emit_call_op", call("emit_local_get", acc(id("s3"), "code"), id("ownLoc")), call("map_get", acc(id("ctx"), "fnIdx"), id("cowSetFn"), lit(0)))),
+                                let_("c2", TInt, call("emit_local_set", call("emit_i32_const", call("emit_local_set", id("c1"), id("tmpIdx")), lit(1)), id("ownLoc"))),
+                                updateFnState("s3", { code: id("c2") }),
+                            ], [if_(bin("==", id("cfn"), lit("array_pop")), [
+                                let_("cowPopFn", TStr, if_(bin("==", id("pEd"), lit("Array:Float")), [lit("__array_pop_f64_cow")], [if_(bin("==", id("pEd"), lit("Array:Int64")), [lit("__array_pop_i64_cow")], [lit("__array_pop_cow")])])),
+                                let_("s1", TFnState, call("compile_expr", call("json_at", id("cargs"), lit(0)), id("ctx"), id("st"), lit(false))),
+                                let_("c1", TInt, call("emit_call_op", call("emit_local_get", acc(id("s1"), "code"), id("ownLoc")), call("map_get", acc(id("ctx"), "fnIdx"), id("cowPopFn"), lit(0)))),
+                                let_("c2", TInt, call("emit_local_set", call("emit_i32_const", call("emit_local_set", id("c1"), id("tmpIdx")), lit(1)), id("ownLoc"))),
+                                updateFnState("s1", { code: id("c2") }),
+                            ], [
+                                // string_concat
+                                let_("s1", TFnState, call("compile_expr", call("json_at", id("cargs"), lit(0)), id("ctx"), id("st"), lit(false))),
+                                let_("s2", TFnState, call("compile_expr", call("json_at", id("cargs"), lit(1)), id("ctx"), id("s1"), lit(false))),
+                                let_("c1", TInt, call("emit_call_op", call("emit_local_get", acc(id("s2"), "code"), id("ownLoc")), call("map_get", acc(id("ctx"), "fnIdx"), lit("__string_concat_cow"), lit(0)))),
+                                let_("c2", TInt, call("emit_local_set", call("emit_i32_const", call("emit_local_set", id("c1"), id("tmpIdx")), lit(1)), id("ownLoc"))),
+                                updateFnState("s2", { code: id("c2") }),
+                            ])])]),
                         ], [
-                            // string_concat
-                            let_("s1", TFnState, call("compile_expr", call("json_at", id("cargs"), lit(0)), id("ctx"), id("st"), lit(false))),
-                            let_("s2", TFnState, call("compile_expr", call("json_at", id("cargs"), lit(1)), id("ctx"), id("s1"), lit(false))),
+                            // binop "+" on String
+                            let_("s1", TFnState, call("compile_expr", call("json_field", id("a"), lit("left")), id("ctx"), id("st"), lit(false))),
+                            let_("s2", TFnState, call("compile_expr", call("json_field", id("a"), lit("right")), id("ctx"), id("s1"), lit(false))),
                             let_("c1", TInt, call("emit_call_op", call("emit_local_get", acc(id("s2"), "code"), id("ownLoc")), call("map_get", acc(id("ctx"), "fnIdx"), lit("__string_concat_cow"), lit(0)))),
                             let_("c2", TInt, call("emit_local_set", call("emit_i32_const", call("emit_local_set", id("c1"), id("tmpIdx")), lit(1)), id("ownLoc"))),
                             updateFnState("s2", { code: id("c2") }),
-                        ])])]),
+                        ]),
                     ], [
-                        // binop "+" on String
-                        let_("s1", TFnState, call("compile_expr", call("json_field", id("a"), lit("left")), id("ctx"), id("st"), lit(false))),
-                        let_("s2", TFnState, call("compile_expr", call("json_field", id("a"), lit("right")), id("ctx"), id("s1"), lit(false))),
-                        let_("c1", TInt, call("emit_call_op", call("emit_local_get", acc(id("s2"), "code"), id("ownLoc")), call("map_get", acc(id("ctx"), "fnIdx"), lit("__string_concat_cow"), lit(0)))),
-                        let_("c2", TInt, call("emit_local_set", call("emit_i32_const", call("emit_local_set", id("c1"), id("tmpIdx")), lit(1)), id("ownLoc"))),
-                        updateFnState("s2", { code: id("c2") }),
+                        let_("s1", TFnState, call("compile_expr", id("a"), id("ctx"), id("st"), lit(false))),
+                        let_("cSet", TInt, call("emit_local_set", acc(id("s1"), "code"), id("tmpIdx"))),
+                        let_("ak2", TStr, call("json_field_str", id("a"), lit("kind"))),
+                        let_("cOwn", TInt, if_(bin("and", bin("==", id("ak2"), lit("ident")), bin("==", call("json_field_str", id("a"), lit("name")), id("pname"))), [id("cSet")], [
+                            if_(bin("==", id("ak2"), lit("array")),
+                                [call("emit_local_set", call("emit_i32_const", id("cSet"), lit(1)), id("ownLoc"))],
+                                [call("emit_local_set", call("emit_i32_const", id("cSet"), lit(0)), id("ownLoc"))]),
+                        ])),
+                        updateFnState("s1", { code: id("cOwn") }),
                     ]),
                 ], [
-                    let_("s1", TFnState, call("compile_expr", id("a"), id("ctx"), id("st"), lit(false))),
-                    let_("cSet", TInt, call("emit_local_set", acc(id("s1"), "code"), id("tmpIdx"))),
-                    let_("ak2", TStr, call("json_field_str", id("a"), lit("kind"))),
-                    let_("cOwn", TInt, if_(bin("and", bin("==", id("ak2"), lit("ident")), bin("==", call("json_field_str", id("a"), lit("name")), id("pname"))), [id("cSet")], [
-                        if_(bin("==", id("ak2"), lit("array")),
-                            [call("emit_local_set", call("emit_i32_const", id("cSet"), lit(1)), id("ownLoc"))],
-                            [call("emit_local_set", call("emit_i32_const", id("cSet"), lit(0)), id("ownLoc"))]),
-                    ])),
-                    updateFnState("s1", { code: id("cOwn") }),
+                    let_("pChar", TInt, call("string_charCodeAt", id("pstr"), id("idx"))),
+                    let_("s1", TFnState, call("compile_expr_exp", id("a"), id("ctx"), id("st"), lit(false), if_(bin("==", id("pChar"), lit(102)), [lit("Float")], [lit("")]))),
+                    let_("c1", TInt, if_(
+                        bin("and", bin("==", id("pChar"), lit(102)), bin("==", acc(id("s1"), "lastWasm"), lit(0x7F))),
+                        [call("bytes_push", acc(id("s1"), "code"), lit(0xB7))],
+                        [acc(id("s1"), "code")],
+                    )),
+                    updateFnState("s1", { code: call("emit_local_set", id("c1"), id("tmpIdx")) }),
                 ]),
-            ], [
-                let_("pChar", TInt, call("string_charCodeAt", id("pstr"), id("idx"))),
-                let_("s1", TFnState, call("compile_expr_exp", id("a"), id("ctx"), id("st"), lit(false), if_(bin("==", id("pChar"), lit(102)), [lit("Float")], [lit("")]))),
-                let_("c1", TInt, if_(
-                    bin("and", bin("==", id("pChar"), lit(102)), bin("==", acc(id("s1"), "lastWasm"), lit(0x7F))),
-                    [call("bytes_push", acc(id("s1"), "code"), lit(0xB7))],
-                    [acc(id("s1"), "code")],
-                )),
-                updateFnState("s1", { code: call("emit_local_set", id("c1"), id("tmpIdx")) }),
-            ])),
+            ])])),
             call("compile_tco_args", id("args"), bin("+", id("idx"), lit(1)), id("len"), id("pstr"), id("ctx"), id("sNext")),
         ],
     ),
 ]);
 
 const FN_COPY_TCO_TEMPS = fnDef("copy_tco_temps", [
-    ["b", TInt], ["idx", TInt], ["len", TInt], ["tempBase", TInt],
+    ["b", TInt], ["args", TInt], ["idx", TInt], ["len", TInt], ["tempBase", TInt], ["ctx", TModCtx], ["st", TFnState],
 ], TInt, [
     if_(bin(">=", id("idx"), id("len")), [id("b")], [
-        let_("b1", TInt, call("emit_local_get", id("b"), bin("+", id("tempBase"), id("idx")))),
-        let_("b2", TInt, call("emit_local_set", id("b1"), bin("+", id("idx"), lit(1)))), // +1 skips __env!
-        call("copy_tco_temps", id("b2"), bin("+", id("idx"), lit(1)), id("len"), id("tempBase")),
+        let_("a", TInt, call("json_at", id("args"), id("idx"))),
+        let_("bNext", TInt, if_(
+            bin("or", call("is_tco_unchanged", id("a"), id("idx"), acc(id("st"), "locals")), call("is_tco_inline_set", id("a"), id("idx"), id("ctx"), id("st"))),
+            [id("b")],
+            [
+                let_("b1", TInt, call("emit_local_get", id("b"), bin("+", id("tempBase"), id("idx")))),
+                call("emit_local_set", id("b1"), bin("+", id("idx"), lit(1))), // +1 skips __env!
+            ],
+        )),
+        call("copy_tco_temps", id("bNext"), id("args"), bin("+", id("idx"), lit(1)), id("len"), id("tempBase"), id("ctx"), id("st")),
     ]),
 ]);
 
@@ -5691,6 +5959,7 @@ const FN_COMPILE_MATCH_ARMS = fnDef("compile_match_arms", [
                         varTypes: acc(id("sArm0"), "varTypes"),
                         nextLocal: acc(id("sArm0"), "nextLocal"),
                         tcoDepth: bin("+", acc(id("st"), "tcoDepth"), lit(1)),
+                        tcoAcquireMap: acc(id("sArm0"), "tcoAcquireMap"),
                         err: acc(id("sArm0"), "err"),
                     })),
                     let_("sRest0", TFnState, call("compile_match_arms", id("arms"), bin("+", id("idx"), lit(1)), id("len"), id("tgtLocal"), id("tgtWasm"), id("tgtEdict"), id("ctx"), id("sRestBase0"), id("inTail"), id("restExp"))),
@@ -5703,6 +5972,7 @@ const FN_COMPILE_MATCH_ARMS = fnDef("compile_match_arms", [
                             varTypes: acc(id("sArm"), "varTypes"),
                             nextLocal: acc(id("sArm"), "nextLocal"),
                             tcoDepth: bin("+", acc(id("st"), "tcoDepth"), lit(1)),
+                            tcoAcquireMap: acc(id("sArm"), "tcoAcquireMap"),
                             err: acc(id("sArm"), "err"),
                         })),
                         call("compile_match_arms", id("arms"), bin("+", id("idx"), lit(1)), id("len"), id("tgtLocal"), id("tgtWasm"), id("tgtEdict"), id("ctx"), id("sRestBaseR"), id("inTail"), lit("Float")),
@@ -5718,6 +5988,7 @@ const FN_COMPILE_MATCH_ARMS = fnDef("compile_match_arms", [
                         code: id("c5"),
                         varTypes: acc(id("sRest"), "varTypes"),
                         nextLocal: acc(id("sRest"), "nextLocal"),
+                        tcoAcquireMap: acc(id("sRest"), "tcoAcquireMap"),
                         lastWasm: id("resW"),
                         lastEdict: id("resE"),
                         err: acc(id("sRest"), "err"),
@@ -5884,6 +6155,29 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                         id("isProvenSafeRead"),
                         [call("compile_proven_safe_read", id("fname"), id("args"), id("ctx"), id("st"), id("expEdict"))],
                         [
+                    let_("isUnshadowedBuiltin", TBool, bin("and",
+                        bin("==", id("fkind"), lit("ident")),
+                        bin("and",
+                            un("not", call("map_has", acc(id("st"), "locals"), id("fname"))),
+                            bin("==", call("map_get", acc(id("ctx"), "fnIsUser"), id("fname"), lit(0)), lit(0)),
+                        ),
+                    )),
+                    let_("inTcoFn", TBool, bin("!=", acc(id("st"), "tcoFnName"), lit(""))),
+                    if_(bin("and", id("isUnshadowedBuiltin"), bin("and", bin("==", id("fname"), lit("intToFloat")), bin("==", id("alen"), lit(1)))), [
+                        let_("sItf", TFnState, call("compile_expr", call("json_at", id("args"), lit(0)), id("ctx"), id("st"), lit(false))),
+                        updateFnState("sItf", { code: call("bytes_push", acc(id("sItf"), "code"), lit(0xB7)), lastWasm: lit(0x7C), lastEdict: lit("Float") }),
+                    ], [if_(bin("and", id("isUnshadowedBuiltin"), bin("and", bin("==", id("fname"), lit("sqrt")), bin("==", id("alen"), lit(1)))), [
+                        let_("sSq", TFnState, call("compile_expr_exp", call("json_at", id("args"), lit(0)), id("ctx"), id("st"), lit(false), lit("Float"))),
+                        let_("cSq0", TInt, if_(bin("==", acc(id("sSq"), "lastWasm"), lit(0x7F)), [call("bytes_push", acc(id("sSq"), "code"), lit(0xB7))], [acc(id("sSq"), "code")])),
+                        updateFnState("sSq", { code: call("bytes_push", id("cSq0"), lit(0x9F)), lastWasm: lit(0x7C), lastEdict: lit("Float") }),
+                    ], [if_(bin("and", id("isUnshadowedBuiltin"), bin("and", bin("==", id("fname"), lit("array_length")), bin("==", id("alen"), lit(1)))), [
+                        let_("sAl", TFnState, call("compile_expr", call("json_at", id("args"), lit(0)), id("ctx"), id("st"), lit(false))),
+                        updateFnState("sAl", { code: call("emit_load", acc(id("sAl"), "code"), lit(0x7F), lit(0)), lastWasm: lit(0x7F), lastEdict: lit("Int") }),
+                    ], [if_(bin("and", id("isUnshadowedBuiltin"), bin("and", id("inTcoFn"), bin("and", bin("==", id("fname"), lit("floatToInt")), bin("==", id("alen"), lit(1))))), [
+                        call("compile_inline_float_to_int", call("json_at", id("args"), lit(0)), id("ctx"), id("st")),
+                    ], [if_(bin("and", id("isUnshadowedBuiltin"), bin("and", id("inTcoFn"), bin("and", bin("==", id("fname"), lit("array_get")), bin("==", id("alen"), lit(2))))), [
+                        call("compile_inline_array_get", id("args"), id("ctx"), id("st"), id("expEdict")),
+                    ], [
                     let_("isFloatPowCall", TBool, bin("and",
                         bin("==", id("fkind"), lit("ident")),
                         bin("and",
@@ -5945,8 +6239,9 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                             if_(
                                 bin("and", id("inTail"), bin("and", bin("==", id("fname"), acc(id("st"), "tcoFnName")), bin("==", id("alen"), acc(id("st"), "tcoParamCount")))),
                                 [
-                                    let_("sT1", TFnState, call("compile_tco_args", id("args"), lit(0), id("alen"), id("pstr"), id("ctx"), id("st"))),
-                                    let_("cT1", TInt, call("copy_tco_temps", acc(id("sT1"), "code"), lit(0), id("alen"), acc(id("sT1"), "tcoTempBase"))),
+                                    let_("sT0", TFnState, call("emit_tco_acquires", id("args"), lit(0), id("alen"), id("ctx"), id("st"))),
+                                    let_("sT1", TFnState, call("compile_tco_args", id("args"), lit(0), id("alen"), id("pstr"), id("ctx"), id("sT0"))),
+                                    let_("cT1", TInt, call("copy_tco_temps", acc(id("sT1"), "code"), id("args"), lit(0), id("alen"), acc(id("sT1"), "tcoTempBase"), id("ctx"), id("sT1"))),
                                     let_("cT2", TInt, call("encode_u32", call("bytes_push", id("cT1"), lit(0x0C)), acc(id("sT1"), "tcoDepth"))),
                                     updateFnState("sT1", { code: id("cT2"), lastWasm: id("retW"), lastEdict: id("retE") }),
                                 ],
@@ -6061,6 +6356,7 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                             ],
                         )],
                     ),
+                    ])])])])]),
                         ],
                     ),
                         ],
@@ -6297,6 +6593,62 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                             updateFnState("sOpt", { locals: acc(id("st"), "locals"), localWasm: acc(id("st"), "localWasm"), localEdict: acc(id("st"), "localEdict") }),
                         ],
                         [
+                            // Pure trivial scalar if/else -> branch-free WASM select (0x1B)
+                            let_("elSel", TInt, if_(id("hasElse"), [call("json_field", id("expr"), lit("else"))], [lit(-1)])),
+                            let_("canTrySel", TBool, bin("and",
+                                id("hasElse"),
+                                bin("and",
+                                    bin("==", call("json_len", id("th")), lit(1)),
+                                    bin("and",
+                                        bin("==", call("json_len", id("elSel")), lit(1)),
+                                        bin("and",
+                                            bin("or", un("not", id("inTail")), bin("!=", acc(id("st"), "fnRetWasm"), lit(0x40))),
+                                            bin("and",
+                                                call("is_select_operand", call("json_at", id("th"), lit(0)), acc(id("st"), "locals")),
+                                                call("is_select_operand", call("json_at", id("elSel"), lit(0)), acc(id("st"), "locals")),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            )),
+                            let_("selThN", TInt, if_(id("canTrySel"), [call("json_at", id("th"), lit(0))], [lit(-1)])),
+                            let_("selElN", TInt, if_(id("canTrySel"), [call("json_at", id("elSel"), lit(0))], [lit(-1)])),
+                            let_("selThInf", TStr, if_(id("canTrySel"), [call("infer_expr_edict", id("selThN"), id("ctx"), id("st"))], [lit("")])),
+                            let_("selElInf", TStr, if_(id("canTrySel"), [call("infer_expr_edict", id("selElN"), id("ctx"), id("st"))], [lit("")])),
+                            let_("selExp", TStr, if_(bin("!=", id("expEdict"), lit("")), [id("expEdict")], [
+                                if_(bin("and", id("inTail"), bin("==", acc(id("st"), "fnRetEdict"), lit("Float"))), [lit("Float")], [
+                                    if_(bin("or", bin("==", id("selThInf"), lit("Float")), bin("==", id("selElInf"), lit("Float"))), [lit("Float")], [lit("")]),
+                                ]),
+                            ])),
+                            let_("sSelBase", TFnState, updateFnState("st", { code: call("bytes_new"), lastWasm: lit(0x40), lastEdict: lit("Void") })),
+                            let_("sSelTh", TFnState, if_(id("canTrySel"), [call("compile_expr_exp", id("selThN"), id("ctx"), id("sSelBase"), lit(false), id("selExp"))], [id("sSelBase")])),
+                            let_("sSelEl", TFnState, if_(id("canTrySel"), [call("compile_expr_exp", id("selElN"), id("ctx"), id("sSelBase"), lit(false), id("selExp"))], [id("sSelBase")])),
+                            let_("doSel", TBool, bin("and",
+                                id("canTrySel"),
+                                bin("and",
+                                    bin("!=", acc(id("sSelTh"), "lastWasm"), lit(0x40)),
+                                    bin("and",
+                                        bin("==", acc(id("sSelTh"), "lastWasm"), acc(id("sSelEl"), "lastWasm")),
+                                        bin("and",
+                                            bin("or", un("not", id("inTail")), bin("==", acc(id("sSelTh"), "lastWasm"), acc(id("st"), "fnRetWasm"))),
+                                            bin("and", bin("==", acc(id("sSelTh"), "err"), lit("")), bin("==", acc(id("sSelEl"), "err"), lit(""))),
+                                        ),
+                                    ),
+                                ),
+                            )),
+                            if_(
+                                id("doSel"),
+                                [
+                                    let_("cSelOps", TInt, call("bytes_concat", call("bytes_concat", acc(id("st"), "code"), acc(id("sSelTh"), "code")), acc(id("sSelEl"), "code"))),
+                                    let_("sSelCond", TFnState, call("compile_expr", id("cNode"), id("ctx"), updateFnState("st", { code: id("cSelOps") }), lit(false))),
+                                    let_("selResE", TStr, if_(id("inTail"), [acc(id("st"), "fnRetEdict")], [acc(id("sSelTh"), "lastEdict")])),
+                                    updateFnState("sSelCond", {
+                                        code: call("bytes_push", acc(id("sSelCond"), "code"), lit(0x1B)),
+                                        lastWasm: acc(id("sSelTh"), "lastWasm"),
+                                        lastEdict: id("selResE"),
+                                    }),
+                                ],
+                                [
                             let_("sCond", TFnState, call("compile_expr", id("cNode"), id("ctx"), id("st"), lit(false))),
                             if_(
                                 id("hasElse"),
@@ -6313,6 +6665,7 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                                         varTypes: acc(id("sTh0"), "varTypes"),
                                         nextLocal: acc(id("sTh0"), "nextLocal"),
                                         tcoDepth: bin("+", acc(id("sCond"), "tcoDepth"), lit(1)),
+                                        tcoAcquireMap: acc(id("sTh0"), "tcoAcquireMap"),
                                         lastWasm: lit(0x40),
                                         lastEdict: lit("Void"),
                                         err: acc(id("sTh0"), "err"),
@@ -6327,6 +6680,7 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                                             varTypes: acc(id("sTh"), "varTypes"),
                                             nextLocal: acc(id("sTh"), "nextLocal"),
                                             tcoDepth: bin("+", acc(id("sCond"), "tcoDepth"), lit(1)),
+                                            tcoAcquireMap: acc(id("sTh"), "tcoAcquireMap"),
                                             lastWasm: lit(0x40),
                                             lastEdict: lit("Void"),
                                             err: acc(id("sTh"), "err"),
@@ -6344,6 +6698,7 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                                         code: id("c5"),
                                         varTypes: acc(id("sEl"), "varTypes"),
                                         nextLocal: acc(id("sEl"), "nextLocal"),
+                                        tcoAcquireMap: acc(id("sEl"), "tcoAcquireMap"),
                                         lastWasm: id("resW"),
                                         lastEdict: id("resE"),
                                         err: acc(id("sEl"), "err"),
@@ -6359,6 +6714,7 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                                             code: id("cV2"),
                                             varTypes: acc(id("sTh2"), "varTypes"),
                                             nextLocal: acc(id("sTh2"), "nextLocal"),
+                                            tcoAcquireMap: acc(id("sTh2"), "tcoAcquireMap"),
                                             lastWasm: lit(0x40),
                                             lastEdict: lit("Void"),
                                             err: acc(id("sTh2"), "err"),
@@ -6368,6 +6724,7 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                                         let_("sA", TFnState, call("alloc_local", updateFnState("sCond", {
                                             varTypes: acc(id("sTh2"), "varTypes"),
                                             nextLocal: acc(id("sTh2"), "nextLocal"),
+                                            tcoAcquireMap: acc(id("sTh2"), "tcoAcquireMap"),
                                             err: acc(id("sTh2"), "err"),
                                         }), lit(0x7F))),
                                         let_("c1", TInt, pushBytes(acc(id("sA"), "code"), 0x04, 0x40)),
@@ -6384,6 +6741,8 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                                             lastEdict: lit("Option"),
                                         }),
                                     ]),
+                                ],
+                            ),
                                 ],
                             ),
                         ],
@@ -6673,7 +7032,7 @@ const FN_ENCODE_LOCAL_DECLS = fnDef("encode_local_decls", [
 ]);
 
 const FN_COMPILE_USER_FN = fnDef("compile_user_fn", [
-    ["fname", TStr], ["ps", TInt], ["body", TInt], ["ctx", TModCtx], ["isLambda", TBool],
+    ["fname", TStr], ["ps", TInt], ["body", TInt], ["ctx", TModCtx], ["isLambda", TBool], ["isPure", TBool],
 ], TCompileOut, [
     let_("plen", TInt, call("json_len", id("ps"))),
     let_("pstr", TStr, call("map_get", acc(id("ctx"), "fnParams"), id("fname"), lit(""))),
@@ -6683,6 +7042,7 @@ const FN_COMPILE_USER_FN = fnDef("compile_user_fn", [
     let_("useTco", TBool, bin("and", un("not", id("isLambda")), call("has_tco_body", id("body"), id("fname")))),
     let_("cowMap", TInt, if_(id("useTco"), [call("cow_compute_map", id("ps"), lit(0), id("plen"), id("body"), id("fname"), call("map_new"))], [call("map_new")])),
     let_("hasCow", TBool, bin(">", call("map_size", id("cowMap")), lit(0))),
+    let_("canAcquire", TBool, bin("and", id("hasCow"), bin("and", id("isPure"), bin("!=", id("retW"), lit(0x40))))),
     let_("tcoNames", TInt, if_(id("hasCow"), [call("collect_param_names", id("ps"), lit(0), id("plen"), call("map_new"))], [call("map_new")])),
     let_("s0", TFnState, recExpr("FnState", {
         code: call("bytes_new"),
@@ -6704,6 +7064,8 @@ const FN_COMPILE_USER_FN = fnDef("compile_user_fn", [
         tcoCowMap: id("cowMap"),
         tcoParamNames: id("tcoNames"),
         tcoDepth: lit(0),
+        tcoAcquireSlot: if_(id("canAcquire"), [bin("+", bin("*", id("plen"), lit(3)), lit(1))], [lit(-1)]),
+        tcoAcquireMap: call("map_new"),
         err: lit(""),
     })),
     let_("s1", TFnState, call("bind_params", id("ps"), lit(0), id("plen"), acc(id("ctx"), "recFieldEdict"), id("s0"))),
@@ -6712,7 +7074,8 @@ const FN_COMPILE_USER_FN = fnDef("compile_user_fn", [
         [call("unpack_captures", id("fname"), lit(0), call("map_get", acc(id("ctx"), "lamCapCount"), id("fname"), lit(0)), id("ctx"), id("s1"))],
         [if_(id("useTco"), [
             let_("sT", TFnState, call("alloc_tco_temps", id("pstr"), lit(0), id("plen"), id("s1"))),
-            if_(id("hasCow"), [call("alloc_tco_owned", lit(0), id("plen"), id("sT"))], [id("sT")]),
+            let_("sO", TFnState, if_(id("hasCow"), [call("alloc_tco_owned", lit(0), id("plen"), id("sT"))], [id("sT")])),
+            if_(id("canAcquire"), [call("alloc_local", id("sO"), lit(0x7F))], [id("sO")]),
         ], [id("s1")])],
     )),
     let_("s3", TFnState, call("compile_expr_list_exp", id("body"), lit(0), id("blen"), id("ctx"), id("s2"), id("useTco"), id("retE"))),
@@ -6720,11 +7083,25 @@ const FN_COMPILE_USER_FN = fnDef("compile_user_fn", [
         bin("!=", acc(id("s3"), "err"), lit("")),
         [recExpr("CompileOut", { ok: lit(false), wasmBytes: call("bytes_new"), err: acc(id("s3"), "err") })],
         [
-            let_("locDecls", TInt, call("encode_local_decls", acc(id("s3"), "varTypes"), lit(0), call("bytes_len", acc(id("s3"), "varTypes")), lit(0), lit(0), lit(0), call("bytes_new"))),
-            let_("fnCode", TInt, if_(
+            let_("hasAcq", TBool, bin("and", id("canAcquire"), bin(">", call("map_size", acc(id("s3"), "tcoAcquireMap")), lit(0)))),
+            let_("resLoc", TInt, acc(id("s3"), "nextLocal")),
+            let_("s4", TFnState, if_(id("hasAcq"), [call("alloc_local", id("s3"), id("retW"))], [id("s3")])),
+            let_("locDecls", TInt, call("encode_local_decls", acc(id("s4"), "varTypes"), lit(0), call("bytes_len", acc(id("s4"), "varTypes")), lit(0), lit(0), lit(0), call("bytes_new"))),
+            let_("loopCode", TInt, if_(
                 id("useTco"),
-                [call("bytes_push", call("bytes_concat", call("bytes_push", call("bytes_push", call("bytes_new"), lit(0x03)), id("retW")), acc(id("s3"), "code")), lit(0x0B))],
-                [acc(id("s3"), "code")],
+                [call("bytes_push", call("bytes_concat", call("bytes_push", call("bytes_push", call("bytes_new"), lit(0x03)), id("retW")), acc(id("s4"), "code")), lit(0x0B))],
+                [acc(id("s4"), "code")],
+            )),
+            let_("fnCode", TInt, if_(
+                id("hasAcq"),
+                [
+                    let_("w0", TInt, pushBytes(call("bytes_new"), 0x02, 0x40, 0x03, 0x40, 0x02, 0x40)), // block $__tco_done; loop $__tco_restart; block $__tco_acquire
+                    let_("w1", TInt, call("bytes_concat", id("w0"), id("loopCode"))),
+                    let_("w2", TInt, pushBytes(call("emit_local_set", id("w1"), id("resLoc")), 0x0C, 0x02, 0x0B)), // local.set resLoc; br 2; end $__tco_acquire
+                    let_("w3", TInt, call("emit_tco_acquire_copies", id("w2"), lit(0), id("plen"), acc(id("s4"), "tcoAcquireMap"), acc(id("s4"), "tcoAcquireSlot"), acc(id("s4"), "tcoOwnedBase"), id("ctx"))),
+                    call("emit_local_get", pushBytes(id("w3"), 0x0C, 0x00, 0x0B, 0x0B), id("resLoc")), // br 0; end loop; end block; local.get resLoc
+                ],
+                [id("loopCode")],
             )),
             let_("fullBody", TInt, call("bytes_push", call("bytes_concat", id("locDecls"), id("fnCode")), lit(0x0B))),
             recExpr("CompileOut", { ok: lit(true), wasmBytes: call("wrap_func_body", id("fullBody")), err: lit("") }),
@@ -6740,7 +7117,9 @@ const FN_COMPILE_ALL_FNS = fnDef("compile_all_fns", [
         if_(bin("==", call("json_field_str", id("d"), lit("kind")), lit("fn")), [
             let_("fname", TStr, call("json_field_str", id("d"), lit("name"))),
             if_(call("map_has", acc(id("ctx"), "fnIdx"), id("fname")), [
-                let_("out", TCompileOut, call("compile_user_fn", id("fname"), call("json_field", id("d"), lit("params")), call("json_field", id("d"), lit("body")), id("ctx"), lit(false))),
+                let_("effs", TInt, call("json_field", id("d"), lit("effects"))),
+                let_("isPure", TBool, call("is_pure_effects", id("effs"), lit(0), call("json_len", id("effs")))),
+                let_("out", TCompileOut, call("compile_user_fn", id("fname"), call("json_field", id("d"), lit("params")), call("json_field", id("d"), lit("body")), id("ctx"), lit(false), id("isPure"))),
                 if_(un("not", acc(id("out"), "ok")), [id("out")], [
                     call("compile_all_fns", id("defMap"), bin("+", id("idx"), lit(1)), id("len"), id("ctx"), call("bytes_concat", id("accBytes"), acc(id("out"), "wasmBytes"))),
                 ]),
@@ -6757,7 +7136,7 @@ const FN_COMPILE_ALL_LAMS = fnDef("compile_all_lams", [
         let_("lName", TStr, call("map_get", acc(id("scan"), "lamNames"), id("idxS"), lit(""))),
         if_(call("map_has", acc(id("ctx"), "fnIdx"), id("lName")), [
             let_("lNode", TInt, call("map_get", acc(id("scan"), "lamNodes"), id("idxS"), lit(-1))),
-            let_("out", TCompileOut, call("compile_user_fn", id("lName"), call("json_field", id("lNode"), lit("params")), call("json_field", id("lNode"), lit("body")), id("ctx"), lit(true))),
+            let_("out", TCompileOut, call("compile_user_fn", id("lName"), call("json_field", id("lNode"), lit("params")), call("json_field", id("lNode"), lit("body")), id("ctx"), lit(true), lit(false))),
             if_(un("not", acc(id("out"), "ok")), [id("out")], [
                 call("compile_all_lams", id("scan"), bin("+", id("idx"), lit(1)), id("len"), id("ctx"), call("bytes_concat", id("accBytes"), acc(id("out"), "wasmBytes"))),
             ]),
@@ -7685,6 +8064,7 @@ const ALL_DEFINITIONS: Definition[] = [
     FN_BUILD_PARAM_STR,
     FN_BUILD_FNTYPE_PARAMS,
     FN_HAS_IO_EFFECT,
+    FN_IS_PURE_EFFECTS,
     FN_SCAN_IMP_NAMES,
     FN_SCAN_IMP_MAP,
     FN_COPY_ARR_TO_MAP,
@@ -7831,6 +8211,9 @@ const ALL_DEFINITIONS: Definition[] = [
     FN_COMPILE_STATIC_REGEX_ARGS,
     FN_IS_EXP_FACTOR,
     FN_COMPILE_EXP_SUM,
+    FN_IS_SELECT_OPERAND,
+    FN_COMPILE_INLINE_FLOAT_TO_INT,
+    FN_COMPILE_INLINE_ARRAY_GET,
     FN_COMPILE_PROVEN_SAFE_READ,
     FN_COW_REFS_LIST,
     FN_COW_REFS_FIELDS,
@@ -7847,6 +8230,10 @@ const ALL_DEFINITIONS: Definition[] = [
     FN_COW_COMPUTE_MAP,
     FN_ALLOC_TCO_OWNED,
     FN_COLLECT_PARAM_NAMES,
+    FN_IS_TCO_UNCHANGED,
+    FN_IS_TCO_INLINE_SET,
+    FN_EMIT_TCO_ACQUIRES,
+    FN_EMIT_TCO_ACQUIRE_COPIES,
     FN_COMPILE_TCO_ARGS,
     FN_COPY_TCO_TEMPS,
     FN_STORE_CAPTURES,
