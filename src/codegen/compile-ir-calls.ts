@@ -24,6 +24,7 @@ import { allocClosurePair } from "./closures.js";
 import { compileIRExpr, irExprWasmType } from "./compile-ir-expr.js";
 import { isCowConsumingUpdate } from "./ownership.js";
 import { i64Load, i64Store, resolveArrayBuiltinCall } from "./wasm-array64-builtins.js";
+import { REGEX_STATIC_NFA_MAP, precompileRegexNfaBytes } from "./wasm-regex-builtins.js";
 
 
 // =============================================================================
@@ -186,6 +187,29 @@ export function compileIRCall(
                 return mod.block(null, stmts, tco.returnType);
             }
 
+            const staticRegexSpec = !isUserFn && expr.callKind === "builtin"
+                ? REGEX_STATIC_NFA_MAP[fnName]
+                : undefined;
+            const staticRegexPatArg = staticRegexSpec ? expr.args[staticRegexSpec.patternArgIndex] : undefined;
+            const isStaticRegexCall = staticRegexSpec !== undefined
+                && staticRegexPatArg?.kind === "ir_literal"
+                && typeof staticRegexPatArg.value === "string";
+
+            if (isStaticRegexCall) {
+                const staticArgs = expr.args.map((argExpr, idx) => {
+                    if (idx === staticRegexSpec.patternArgIndex) {
+                        const patStr = staticRegexPatArg.value as string;
+                        const blob = precompileRegexNfaBytes(patStr);
+                        const nfaOffset = blob !== null
+                            ? cc.strings.internRawBytes(`\0nfa:${patStr}`, blob, 4)
+                            : 0;
+                        return mod.i32.const(nfaOffset);
+                    }
+                    return compileArg(argExpr, idx);
+                });
+                return mod.call(staticRegexSpec.nfaFn, staticArgs, binaryen.i32);
+            }
+
             const args = expr.args.map(compileArg);
 
             // Inline 32-bit bitwise builtins as single WASM instructions (zero host call)
@@ -223,6 +247,19 @@ export function compileIRCall(
                         4,
                         0,
                         mod.i32.add(args[0]!, mod.i32.shl(args[1]!, mod.i32.const(2))),
+                    );
+                }
+                // Proof-guided bounds-check elimination: inline proven-safe bytes_byte_at
+                // as a direct unchecked load8_u (zero function call, zero bounds branch)
+                if (
+                    fnName === "bytes_byte_at"
+                    && args.length === 2
+                    && cc.provenSafeNodes?.has(expr.sourceId)
+                ) {
+                    return mod.i32.load8_u(
+                        4,
+                        0,
+                        mod.i32.add(args[0]!, args[1]!),
                     );
                 }
             }

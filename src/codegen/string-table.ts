@@ -26,6 +26,7 @@ interface CachedInternedString {
 
 export class StringTable {
     private strings: Map<string, CachedInternedString> = new Map();
+    private rawSegments: Map<string, { offset: number; bytes: Uint8Array }> = new Map();
     private nextOffset: number;
 
     /**
@@ -56,7 +57,25 @@ export class StringTable {
     }
 
     /**
-     * Total bytes used by all interned strings (including length headers).
+     * Intern a raw read-only byte blob (such as a precompiled static regex NFA)
+     * at an aligned byte offset in linear memory. Deduplicates by `key`.
+     */
+    internRawBytes(key: string, bytes: Uint8Array, align: number = 4): number {
+        const existing = this.rawSegments.get(key);
+        if (existing) return existing.offset;
+
+        const mask = align > 1 ? align - 1 : 0;
+        if (mask > 0) {
+            this.nextOffset = (this.nextOffset + mask) & ~mask;
+        }
+        const offset = this.nextOffset;
+        this.rawSegments.set(key, { offset, bytes });
+        this.nextOffset += bytes.length;
+        return offset;
+    }
+
+    /**
+     * Total bytes used by all interned strings and raw data blobs.
      */
     get totalBytes(): number {
         return this.nextOffset;
@@ -84,6 +103,13 @@ export class StringTable {
             segments.push({
                 offset: mod.i32.const(info.offset),
                 data: buf,
+                passive: false,
+            });
+        }
+        for (const { offset, bytes } of this.rawSegments.values()) {
+            segments.push({
+                offset: mod.i32.const(offset),
+                data: bytes,
                 passive: false,
             });
         }

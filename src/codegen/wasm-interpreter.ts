@@ -246,15 +246,41 @@ function parseMemorySection(r: BinaryReader, mod: ParsedModule): void {
     }
 }
 
+function readInitExpr(r: BinaryReader): Uint8Array {
+    const start = r.pos;
+    while (true) {
+        const op = r.readByte();
+        if (op === 0x0B) {
+            return r.buf.slice(start, r.pos - 1);
+        }
+        switch (op) {
+            case 0x41: // i32.const
+                r.readI32();
+                break;
+            case 0x42: // i64.const
+                r.readI64();
+                break;
+            case 0x43: // f32.const (4 bytes)
+                r.readBytes(4);
+                break;
+            case 0x44: // f64.const (8 bytes)
+                r.readBytes(8);
+                break;
+            case 0x23: // global.get
+                r.readU32();
+                break;
+            default:
+                throw new Error("wasm_invalid: unsupported const expr opcode 0x" + op.toString(16));
+        }
+    }
+}
+
 function parseGlobalSection(r: BinaryReader, mod: ParsedModule): void {
     const count = r.readU32();
     for (let i = 0; i < count; i++) {
         const type = r.readByte();
         const mutable = r.readByte() === 1;
-        const start = r.pos;
-        // Skip init expr to find END (0x0B)
-        while (r.readByte() !== 0x0B) { /* skip */ }
-        const initExpr = r.buf.slice(start, r.pos - 1);
+        const initExpr = readInitExpr(r);
         mod.globals.push({ type, mutable, initExpr });
     }
 }
@@ -273,9 +299,7 @@ function parseElementSection(r: BinaryReader, mod: ParsedModule): void {
     const count = r.readU32();
     for (let i = 0; i < count; i++) {
         const tableIdx = r.readU32(); // always 0 for MVP active segments
-        const start = r.pos;
-        while (r.readByte() !== 0x0B) { /* skip offset expr */ }
-        const offsetExpr = r.buf.slice(start, r.pos - 1);
+        const offsetExpr = readInitExpr(r);
         const numFuncs = r.readU32();
         const funcIndices: number[] = [];
         for (let j = 0; j < numFuncs; j++) funcIndices.push(r.readU32());
@@ -305,9 +329,7 @@ function parseDataSection(r: BinaryReader, mod: ParsedModule): void {
     const count = r.readU32();
     for (let i = 0; i < count; i++) {
         const memIdx = r.readU32(); // always 0
-        const start = r.pos;
-        while (r.readByte() !== 0x0B) { /* skip offset expr */ }
-        const offsetExpr = r.buf.slice(start, r.pos - 1);
+        const offsetExpr = readInitExpr(r);
         const dataLen = r.readU32();
         const data = r.readBytes(dataLen);
         mod.dataSegments.push({ memIdx, offsetExpr, data });

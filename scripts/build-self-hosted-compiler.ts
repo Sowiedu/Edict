@@ -71,6 +71,7 @@ import {
     WASM_NATIVE_BYTES_PUBLIC_GENERATORS,
     WASM_NATIVE_ROUND8_BYTES_GENERATORS,
     WASM_NATIVE_ROUND8_CRYPTO_GENERATORS,
+    WASM_NATIVE_ROUND9_BYTES_GENERATORS,
 } from "../src/codegen/wasm-runtime-builtins.js";
 import {
     WASM_NATIVE_JSON_GENERATORS,
@@ -78,6 +79,7 @@ import {
 } from "../src/codegen/wasm-json-builtins.js";
 import {
     WASM_NATIVE_REGEX_HELPERS,
+    WASM_NATIVE_REGEX_NFA_GENERATORS,
     WASM_NATIVE_REGEX_GENERATORS,
     WASM_NATIVE_REGEX_DEPS,
 } from "../src/codegen/wasm-regex-builtins.js";
@@ -361,6 +363,7 @@ const RECORDS: RecordDef[] = [
         ["callEdgeCnt", TInt],   // map: caller -> count
         ["hasFloatArr", TBool],  // true if module uses Array<Float>
         ["hasInt64Arr", TBool],  // true if module uses Array<Int64>
+        ["staticNfas", TInt],    // optional JSON object handle: pattern -> base64 static NFA blob (or -1)
         ["checkIds", TBool],     // false in compile_checked() to skip duplicate_id
         ["err", TStr],
     ]),
@@ -401,6 +404,7 @@ const RECORDS: RecordDef[] = [
         ["enumIdxWasm", TInt],
         ["enumIdxEdict", TInt],
         ["strOffsets", TInt],
+        ["staticNfas", TInt],    // optional JSON object handle: pattern -> base64 static NFA blob (or -1)
         ["lamIdMap", TInt],
         ["lamCapCount", TInt],
         ["lamCapName", TInt],
@@ -470,7 +474,7 @@ const SCAN_FIELDS = [
     "extImps", "extImpMod", "extImpParams", "extImpRetW", "extImpRetE", "extImpList", "extImpCount",
     "lamIdMap", "lamNodes", "lamNames", "lamCapCount", "lamCapName", "lamCapWasm", "lamCapEdict", "lamCount",
     "indSigs", "indSigList", "indSigRet", "indSigCount",
-    "callEdges", "callEdgeCnt", "hasFloatArr", "hasInt64Arr", "checkIds", "err",
+    "callEdges", "callEdgeCnt", "hasFloatArr", "hasInt64Arr", "staticNfas", "checkIds", "err",
 ] as const;
 
 function updateScan(baseVar: string, overrides: Partial<Record<typeof SCAN_FIELDS[number], Expression>>): Expression {
@@ -485,7 +489,7 @@ const MOD_CTX_FIELDS = [
     "recSize", "recFieldOff", "recFieldWasm", "recFieldEdict",
     "enumTag", "enumSize", "enumFieldOff", "enumFieldWasm",
     "enumIdxOff", "enumIdxWasm", "enumIdxEdict",
-    "strOffsets",
+    "strOffsets", "staticNfas",
     "lamIdMap", "lamCapCount", "lamCapName", "lamCapWasm", "lamCapEdict",
     "typeSigMap", "allNames", "allNameCnt",
     "allocFnIdx", "strEqFnIdx", "strConcatFnIdx",
@@ -615,6 +619,40 @@ const FN_STR_INTERN = fnDef("str_intern", [["st", TStrTable], ["s", TStr]], TStr
                 nextOff: bin("+", id("off"), bin("+", id("rawSize"), id("pad"))),
             }),
         ],
+    ),
+]);
+
+const FN_STR_INTERN_RAW = fnDef("str_intern_raw", [["st", TStrTable], ["key", TStr], ["rb", TInt]], TStrTable, [
+    if_(
+        call("map_has", acc(id("st"), "offsets"), id("key")),
+        [id("st")],
+        [
+            let_("off", TInt, acc(id("st"), "nextOff")),
+            let_("rlen", TInt, call("bytes_len", id("rb"))),
+            let_("d1", TInt, call("bytes_concat", acc(id("st"), "data"), id("rb"))),
+            let_("rem", TInt, bin("%", id("rlen"), lit(4))),
+            let_("pad", TInt, if_(bin("==", id("rem"), lit(0)), [lit(0)], [bin("-", lit(4), id("rem"))])),
+            let_("d2", TInt, call("pad_zero", id("d1"), id("pad"))),
+            recExpr("StrTable", {
+                offsets: call("map_set", acc(id("st"), "offsets"), id("key"), id("off")),
+                data: id("d2"),
+                nextOff: bin("+", id("off"), bin("+", id("rlen"), id("pad"))),
+            }),
+        ],
+    ),
+]);
+
+const FN_REGEX_NFA_NAME = fnDef("regex_nfa_name", [["name", TStr]], TStr, [
+    match_(
+        id("name"),
+        arm(litPat("regexTest"), lit("__regex_test_nfa")),
+        arm(litPat("regexMatch"), lit("__regex_match_nfa")),
+        arm(litPat("regexCaptures"), lit("__regex_captures_nfa")),
+        arm(litPat("regexCapturesAt"), lit("__regex_captures_at_nfa")),
+        arm(litPat("regexMatchAll"), lit("__regex_match_all_nfa")),
+        arm(litPat("regexFindAllCaptures"), lit("__regex_find_all_captures_nfa")),
+        arm(litPat("regexReplace"), lit("__regex_replace_nfa")),
+        arm(wildPat(), lit("")),
     ),
 ]);
 
@@ -929,7 +967,9 @@ const FN_SCAN_ADD_BUILTIN = fnDef("scan_add_builtin", [["res", TScanRes], ["name
                                                         call("map_set", call("map_set", id("h1"), lit("__sha256_raw"), lit(1)), lit("__md5_raw"), lit(1)),
                                                     ], [
                                                         if_(call("string_startsWith", id("name"), lit("regex")), [
-                                                            call("map_set", call("map_set", id("h1"), lit("__regex_compile"), lit(1)), lit("__regex_exec_compiled"), lit(1)),
+                                                            let_("nfaDep", TStr, call("regex_nfa_name", id("name"))),
+                                                            let_("hr", TInt, call("map_set", call("map_set", id("h1"), lit("__regex_compile"), lit(1)), lit("__regex_exec_compiled"), lit(1))),
+                                                            if_(bin("!=", id("nfaDep"), lit("")), [call("map_set", id("hr"), id("nfaDep"), lit(1))], [id("hr")]),
                                                         ], [id("h1")]),
                                                     ]),
                                                 ]),
@@ -1185,6 +1225,24 @@ const FN_SCAN_EXPR_LIST = fnDef("scan_expr_list", [
                 [id("sc")],
             )),
             call("scan_expr_list", id("r1"), id("arr"), bin("+", id("idx"), lit(1)), id("len"), id("caller"), id("scNext")),
+        ],
+    ),
+]);
+
+const FN_SCAN_EXPR_LIST_SKIP = fnDef("scan_expr_list_skip", [
+    ["res", TScanRes], ["arr", TInt], ["idx", TInt], ["len", TInt], ["skipIdx", TInt], ["caller", TStr], ["sc", TScopeInfo],
+], TScanRes, [
+    if_(
+        bin("or", bin(">=", id("idx"), id("len")), bin("!=", acc(id("res"), "err"), lit(""))),
+        [id("res")],
+        [
+            let_("e", TInt, call("json_at", id("arr"), id("idx"))),
+            let_("r1", TScanRes, if_(
+                bin("==", id("idx"), id("skipIdx")),
+                [call("scan_id", id("res"), id("e"))],
+                [call("scan_expr", id("res"), id("e"), id("caller"), id("sc"))],
+            )),
+            call("scan_expr_list_skip", id("r1"), id("arr"), bin("+", id("idx"), lit(1)), id("len"), id("skipIdx"), id("caller"), id("sc")),
         ],
     ),
 ]);
@@ -1603,54 +1661,90 @@ const FN_SCAN_EXPR = fnDef("scan_expr", [
                     let_("fnName", TStr, call("json_field_str", id("fnNode"), lit("name"))),
                     let_("args", TInt, call("json_field", id("expr"), lit("args"))),
                     let_("alen", TInt, call("json_len", id("args"))),
-                    let_("r2", TScanRes, if_(
-                        bin("==", id("fnKind"), lit("ident")),
-                        [
-                            let_("ra", TScanRes, call("scan_add_builtin", id("r1"), id("fnName"))),
-                            let_("rb", TScanRes, call("scan_add_edge", id("ra"), id("caller"), id("fnName"))),
-                            // Infer untyped external import arity if called
-                            let_("rc", TScanRes, if_(
+                    let_("nfaFn", TStr, if_(bin("==", id("fnKind"), lit("ident")), [call("regex_nfa_name", id("fnName"))], [lit("")])),
+                    let_("patIdx", TInt, if_(bin("!=", id("nfaFn"), lit("")), [if_(bin("==", id("fnName"), lit("regexReplace")), [lit(1)], [lit(0)])], [lit(-1)])),
+                    let_("patNode", TInt, if_(bin("and", bin(">=", id("patIdx"), lit(0)), bin("<", id("patIdx"), id("alen"))), [call("json_at", id("args"), id("patIdx"))], [lit(-1)])),
+                    let_("isStaticRegex", TBool, bin("and",
+                        bin(">=", acc(id("r1"), "staticNfas"), lit(0)),
+                        bin("and",
+                            bin(">=", id("patNode"), lit(0)),
+                            bin("and",
+                                un("not", call("map_has", acc(id("sc"), "vars"), id("fnName"))),
                                 bin("and",
-                                    call("map_has", acc(id("rb"), "extImps"), id("fnName")),
-                                    un("not", call("map_has", acc(id("rb"), "extImpParams"), id("fnName"))),
+                                    bin("==", call("json_field_str", id("patNode"), lit("kind")), lit("literal")),
+                                    bin("and",
+                                        bin("==", call("json_kind", call("json_field", id("patNode"), lit("value"))), lit("string")),
+                                        call("json_has", acc(id("r1"), "staticNfas"), call("json_field_str", id("patNode"), lit("value"))),
+                                    ),
                                 ),
-                                [updateScan("rb", {
-                                    extImpParams: call("map_set", acc(id("rb"), "extImpParams"), id("fnName"), call("repeat_i", id("alen"), lit(""))),
-                                    extImpRetW: call("map_set", acc(id("rb"), "extImpRetW"), id("fnName"), lit(0x7F)),
-                                    extImpRetE: call("map_set", acc(id("rb"), "extImpRetE"), id("fnName"), lit("Int")),
-                                })],
-                                [id("rb")],
-                            )),
-                            // If local variable or non-direct fn -> record indirect call signature
-                            let_("rd", TScanRes, if_(
-                                call("map_has", acc(id("sc"), "vars"), id("fnName")),
-                                [call("scan_add_ind_sig", id("rc"), bin("+", lit("i"), call("repeat_i", id("alen"), lit(""))), lit(0x7F))],
-                                [id("rc")],
-                            )),
-                            if_(
-                                bin("or", bin("==", id("fnName"), lit("print")), bin("or", bin("==", id("fnName"), lit("println")), bin("==", id("fnName"), lit("toString")))),
-                                [
-                                    let_("rp1", TScanRes, call("scan_add_builtin", id("rd"), lit("intToString"))),
-                                    let_("rp2", TScanRes, call("scan_add_builtin", id("rp1"), lit("floatToString"))),
-                                    let_("rp3", TScanRes, call("scan_add_builtin", id("rp2"), lit("boolToString"))),
-                                    call("scan_add_builtin", id("rp3"), lit("int64ToString")),
-                                ],
-                                [if_(bin("and", bin("==", id("fnName"), lit("array_push")), bin(">=", id("alen"), lit(2))), [
-                                    let_("vh", TInt, call("scan_expr_wasm_hint", call("json_at", id("args"), lit(1)), id("sc"), acc(id("rd"), "fnRetMap"), acc(id("rd"), "bmeta"))),
-                                    if_(bin("==", id("vh"), lit(0x7C)), [updateScan("rd", { hasFloatArr: lit(true) })], [
-                                        if_(bin("==", id("vh"), lit(0x7E)), [updateScan("rd", { hasInt64Arr: lit(true) })], [id("rd")]),
-                                    ]),
-                                ], [if_(bin("and", bin("==", id("fnName"), lit("array_set")), bin(">=", id("alen"), lit(3))), [
-                                    let_("vh2", TInt, call("scan_expr_wasm_hint", call("json_at", id("args"), lit(2)), id("sc"), acc(id("rd"), "fnRetMap"), acc(id("rd"), "bmeta"))),
-                                    if_(bin("==", id("vh2"), lit(0x7C)), [updateScan("rd", { hasFloatArr: lit(true) })], [
-                                        if_(bin("==", id("vh2"), lit(0x7E)), [updateScan("rd", { hasInt64Arr: lit(true) })], [id("rd")]),
-                                    ]),
-                                ], [id("rd")])])],
                             ),
-                        ],
-                        [call("scan_add_ind_sig", id("r1"), bin("+", lit("i"), call("repeat_i", id("alen"), lit(""))), lit(0x7F))],
+                        ),
                     )),
-                    call("scan_expr_list", id("r2"), id("args"), lit(0), id("alen"), id("caller"), id("sc")),
+                    if_(
+                        id("isStaticRegex"),
+                        [
+                            let_("pat", TStr, call("json_field_str", id("patNode"), lit("value"))),
+                            let_("b64", TStr, call("json_field_str", acc(id("r1"), "staticNfas"), id("pat"))),
+                            let_("stNext", TStrTable, if_(
+                                bin("!=", id("b64"), lit("")),
+                                [call("str_intern_raw", acc(id("r1"), "strTable"), bin("+", lit("\0nfa:"), id("pat")), call("bytes_from_base64", id("b64")))],
+                                [acc(id("r1"), "strTable")],
+                            )),
+                            let_("hNext", TInt, call("map_set", call("map_set", acc(id("r1"), "hofs"), lit("__regex_exec_compiled"), lit(1)), id("nfaFn"), lit(1))),
+                            let_("rSr", TScanRes, updateScan("r1", { strTable: id("stNext"), hofs: id("hNext") })),
+                            call("scan_expr_list_skip", id("rSr"), id("args"), lit(0), id("alen"), id("patIdx"), id("caller"), id("sc")),
+                        ],
+                        [
+                            let_("r2", TScanRes, if_(
+                                bin("==", id("fnKind"), lit("ident")),
+                                [
+                                    let_("ra", TScanRes, call("scan_add_builtin", id("r1"), id("fnName"))),
+                                    let_("rb", TScanRes, call("scan_add_edge", id("ra"), id("caller"), id("fnName"))),
+                                    // Infer untyped external import arity if called
+                                    let_("rc", TScanRes, if_(
+                                        bin("and",
+                                            call("map_has", acc(id("rb"), "extImps"), id("fnName")),
+                                            un("not", call("map_has", acc(id("rb"), "extImpParams"), id("fnName"))),
+                                        ),
+                                        [updateScan("rb", {
+                                            extImpParams: call("map_set", acc(id("rb"), "extImpParams"), id("fnName"), call("repeat_i", id("alen"), lit(""))),
+                                            extImpRetW: call("map_set", acc(id("rb"), "extImpRetW"), id("fnName"), lit(0x7F)),
+                                            extImpRetE: call("map_set", acc(id("rb"), "extImpRetE"), id("fnName"), lit("Int")),
+                                        })],
+                                        [id("rb")],
+                                    )),
+                                    // If local variable or non-direct fn -> record indirect call signature
+                                    let_("rd", TScanRes, if_(
+                                        call("map_has", acc(id("sc"), "vars"), id("fnName")),
+                                        [call("scan_add_ind_sig", id("rc"), bin("+", lit("i"), call("repeat_i", id("alen"), lit(""))), lit(0x7F))],
+                                        [id("rc")],
+                                    )),
+                                    if_(
+                                        bin("or", bin("==", id("fnName"), lit("print")), bin("or", bin("==", id("fnName"), lit("println")), bin("==", id("fnName"), lit("toString")))),
+                                        [
+                                            let_("rp1", TScanRes, call("scan_add_builtin", id("rd"), lit("intToString"))),
+                                            let_("rp2", TScanRes, call("scan_add_builtin", id("rp1"), lit("floatToString"))),
+                                            let_("rp3", TScanRes, call("scan_add_builtin", id("rp2"), lit("boolToString"))),
+                                            call("scan_add_builtin", id("rp3"), lit("int64ToString")),
+                                        ],
+                                        [if_(bin("and", bin("==", id("fnName"), lit("array_push")), bin(">=", id("alen"), lit(2))), [
+                                            let_("vh", TInt, call("scan_expr_wasm_hint", call("json_at", id("args"), lit(1)), id("sc"), acc(id("rd"), "fnRetMap"), acc(id("rd"), "bmeta"))),
+                                            if_(bin("==", id("vh"), lit(0x7C)), [updateScan("rd", { hasFloatArr: lit(true) })], [
+                                                if_(bin("==", id("vh"), lit(0x7E)), [updateScan("rd", { hasInt64Arr: lit(true) })], [id("rd")]),
+                                            ]),
+                                        ], [if_(bin("and", bin("==", id("fnName"), lit("array_set")), bin(">=", id("alen"), lit(3))), [
+                                            let_("vh2", TInt, call("scan_expr_wasm_hint", call("json_at", id("args"), lit(2)), id("sc"), acc(id("rd"), "fnRetMap"), acc(id("rd"), "bmeta"))),
+                                            if_(bin("==", id("vh2"), lit(0x7C)), [updateScan("rd", { hasFloatArr: lit(true) })], [
+                                                if_(bin("==", id("vh2"), lit(0x7E)), [updateScan("rd", { hasInt64Arr: lit(true) })], [id("rd")]),
+                                            ]),
+                                        ], [id("rd")])])],
+                                    ),
+                                ],
+                                [call("scan_add_ind_sig", id("r1"), bin("+", lit("i"), call("repeat_i", id("alen"), lit(""))), lit(0x7F))],
+                            )),
+                            call("scan_expr_list", id("r2"), id("args"), lit(0), id("alen"), id("caller"), id("sc")),
+                        ],
+                    ),
                 )),
                 arm(litPat("let"), blk(
                     let_("tf", TInt, call("json_field", id("expr"), lit("type"))),
@@ -3419,11 +3513,19 @@ const INTERNAL_HELPER_SIGS: Record<string, { wasmParams: string; retWasm: number
     __hmac_core: { wasmParams: "iiii", retWasm: 0x7F, retEdict: "String", params: [binaryen.i32, binaryen.i32, binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: ["__sha256_raw", "__md5_raw"] },
     __regex_compile: { wasmParams: "i", retWasm: 0x7F, retEdict: "Int", params: [binaryen.i32], ret: binaryen.i32, deps: [] },
     __regex_exec_compiled: { wasmParams: "iii", retWasm: 0x7F, retEdict: "Int", params: [binaryen.i32, binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: [] },
+    __regex_test_nfa: { wasmParams: "ii", retWasm: 0x7F, retEdict: "Bool", params: [binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: ["__regex_exec_compiled"] },
+    __regex_match_nfa: { wasmParams: "ii", retWasm: 0x7F, retEdict: "String", params: [binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: ["__regex_exec_compiled"] },
+    __regex_captures_nfa: { wasmParams: "ii", retWasm: 0x7F, retEdict: "Array:String", params: [binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: ["__regex_exec_compiled"] },
+    __regex_captures_at_nfa: { wasmParams: "iii", retWasm: 0x7F, retEdict: "Array:String", params: [binaryen.i32, binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: ["__regex_exec_compiled"] },
+    __regex_match_all_nfa: { wasmParams: "ii", retWasm: 0x7F, retEdict: "Array:String", params: [binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: ["__regex_exec_compiled"] },
+    __regex_find_all_captures_nfa: { wasmParams: "ii", retWasm: 0x7F, retEdict: "Array:Array:String", params: [binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: ["__regex_exec_compiled"] },
+    __regex_replace_nfa: { wasmParams: "iii", retWasm: 0x7F, retEdict: "String", params: [binaryen.i32, binaryen.i32, binaryen.i32], ret: binaryen.i32, deps: ["__regex_exec_compiled"] },
 };
 
 const INTERNAL_HELPER_SPECS: Round3Stage2Spec[] = [
     ...WASM_NATIVE_CRYPTO_HELPERS.entries(),
     ...WASM_NATIVE_REGEX_HELPERS.entries(),
+    ...WASM_NATIVE_REGEX_NFA_GENERATORS.entries(),
 ].map(([name, genFn]) => {
     const sig = INTERNAL_HELPER_SIGS[name];
     if (!sig) throw new Error(`Missing INTERNAL_HELPER_SIGS entry for '${name}'`);
@@ -3461,6 +3563,7 @@ const ROUND3_STAGE2_SPECS: Round3Stage2Spec[] = [
         ...Object.fromEntries(WASM_NATIVE_BYTES_PUBLIC_GENERATORS),
         ...Object.fromEntries(WASM_NATIVE_ROUND8_BYTES_GENERATORS),
         ...Object.fromEntries(WASM_NATIVE_ROUND8_CRYPTO_GENERATORS),
+        ...Object.fromEntries(WASM_NATIVE_ROUND9_BYTES_GENERATORS),
         ...WASM_NATIVE_JSON_GENERATORS,
         ...WASM_NATIVE_JSON_BUILDER_GENERATORS,
         ...Object.fromEntries(WASM_NATIVE_REGEX_GENERATORS),
@@ -4522,7 +4625,12 @@ const FN_INFER_EXPR_EDICT = fnDef("infer_expr_edict", [
                     ], [if_(call("map_has", acc(id("ctx"), "fnRetEdict"), id("cn")), [
                         let_("re2", TStr, call("map_get", acc(id("ctx"), "fnRetEdict"), id("cn"), lit("Int"))),
                         id("re2"),
-                    ], [lit("Int")])])])]),
+                    ], [
+                        let_("nfaCn", TStr, call("regex_nfa_name", id("cn"))),
+                        if_(bin("and", bin("!=", id("nfaCn"), lit("")), call("map_has", acc(id("ctx"), "fnRetEdict"), id("nfaCn"))), [
+                            call("map_get", acc(id("ctx"), "fnRetEdict"), id("nfaCn"), lit("Int")),
+                        ], [lit("Int")]),
+                    ])])])]),
                 ], [lit("Int")]),
             )),
             arm(litPat("access"), blk(
@@ -4687,6 +4795,24 @@ const FN_COMPILE_CALL_ARGS = fnDef("compile_call_args", [
                 )],
             )),
             call("compile_call_args", id("args"), bin("+", id("idx"), lit(1)), id("len"), id("pstr"), id("isPrint"), id("callee"), id("ctx"), id("s2")),
+        ],
+    ),
+]);
+
+const FN_COMPILE_STATIC_REGEX_ARGS = fnDef("compile_static_regex_args", [
+    ["args", TInt], ["idx", TInt], ["len", TInt], ["patIdx", TInt], ["nfaOff", TInt],
+    ["ctx", TModCtx], ["st", TFnState],
+], TFnState, [
+    if_(
+        bin("or", bin(">=", id("idx"), id("len")), bin("!=", acc(id("st"), "err"), lit(""))),
+        [id("st")],
+        [
+            let_("s1", TFnState, if_(
+                bin("==", id("idx"), id("patIdx")),
+                [updateFnState("st", { code: call("emit_i32_const", acc(id("st"), "code"), id("nfaOff")), lastWasm: lit(0x7F), lastEdict: lit("Int") })],
+                [call("compile_expr", call("json_at", id("args"), id("idx")), id("ctx"), id("st"), lit(false))],
+            )),
+            call("compile_static_regex_args", id("args"), bin("+", id("idx"), lit(1)), id("len"), id("patIdx"), id("nfaOff"), id("ctx"), id("s1")),
         ],
     ),
 ]);
@@ -5445,6 +5571,43 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                     let_("fname", TStr, call("json_field_str", id("fnode"), lit("name"))),
                     let_("args", TInt, call("json_field", id("expr"), lit("args"))),
                     let_("alen", TInt, call("json_len", id("args"))),
+                    let_("nfaFn", TStr, if_(bin("==", id("fkind"), lit("ident")), [call("regex_nfa_name", id("fname"))], [lit("")])),
+                    let_("patIdx", TInt, if_(bin("!=", id("nfaFn"), lit("")), [if_(bin("==", id("fname"), lit("regexReplace")), [lit(1)], [lit(0)])], [lit(-1)])),
+                    let_("patNode", TInt, if_(bin("and", bin(">=", id("patIdx"), lit(0)), bin("<", id("patIdx"), id("alen"))), [call("json_at", id("args"), id("patIdx"))], [lit(-1)])),
+                    let_("isStaticRegex", TBool, bin("and",
+                        bin(">=", acc(id("ctx"), "staticNfas"), lit(0)),
+                        bin("and",
+                            bin(">=", id("patNode"), lit(0)),
+                            bin("and",
+                                un("not", call("map_has", acc(id("st"), "locals"), id("fname"))),
+                                bin("and",
+                                    call("map_has", acc(id("ctx"), "fnIdx"), id("nfaFn")),
+                                    bin("and",
+                                        bin("==", call("json_field_str", id("patNode"), lit("kind")), lit("literal")),
+                                        bin("and",
+                                            bin("==", call("json_kind", call("json_field", id("patNode"), lit("value"))), lit("string")),
+                                            call("json_has", acc(id("ctx"), "staticNfas"), call("json_field_str", id("patNode"), lit("value"))),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    )),
+                    if_(
+                        id("isStaticRegex"),
+                        [
+                            let_("pat", TStr, call("json_field_str", id("patNode"), lit("value"))),
+                            let_("nfaOff", TInt, call("map_get", acc(id("ctx"), "strOffsets"), bin("+", lit("\0nfa:"), id("pat")), lit(0))),
+                            let_("sSrArgs", TFnState, call("compile_static_regex_args", id("args"), lit(0), id("alen"), id("patIdx"), id("nfaOff"), id("ctx"), id("st"))),
+                            let_("nfaIdx", TInt, call("map_get", acc(id("ctx"), "fnIdx"), id("nfaFn"), lit(0))),
+                            let_("nfaRetE", TStr, call("map_get", acc(id("ctx"), "fnRetEdict"), id("nfaFn"), lit("Int"))),
+                            updateFnState("sSrArgs", {
+                                code: call("emit_call_op", acc(id("sSrArgs"), "code"), id("nfaIdx")),
+                                lastWasm: lit(0x7F),
+                                lastEdict: id("nfaRetE"),
+                            }),
+                        ],
+                        [
                     let_("isDirect", TBool, bin("and",
                         bin("==", id("fkind"), lit("ident")),
                         bin("and",
@@ -5573,6 +5736,8 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                                     let_("cCall", TInt, call("bytes_push", call("encode_u32", call("bytes_push", id("cTbl"), lit(0x11)), id("tIdx")), lit(0x00))),
                                     updateFnState("sArgs", { code: id("cCall"), lastWasm: id("iRetW"), lastEdict: id("iRetE") }),
                                 ]),
+                        ],
+                    ),
                         ],
                     ),
                 )),
@@ -6591,6 +6756,14 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                         nextOff: lit(8),
                     })),
                     let_("bmetaParsed", TInt, call("unwrapOkOr", call("json_parse", lit(BUILTIN_META_JSON)), lit(-1))),
+                    let_("nfaHostMod", TInt, if_(id("isMulti"),
+                        [if_(bin(">", call("json_len", id("root")), lit(0)), [call("json_at", id("root"), lit(0))], [lit(-1)])],
+                        [id("root")])),
+                    let_("staticNfasNode", TInt, if_(
+                        bin("and", bin(">=", id("nfaHostMod"), lit(0)), call("json_has", id("nfaHostMod"), lit("__staticNfas"))),
+                        [call("json_field", id("nfaHostMod"), lit("__staticNfas"))],
+                        [lit(-1)],
+                    )),
                     let_("scanBase", TScanRes, recExpr("ScanRes", {
                         bmeta: id("bmetaParsed"),
                         fnRetMap: id("fnRetMap0"),
@@ -6623,6 +6796,7 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                         callEdgeCnt: call("map_new"),
                         hasFloatArr: lit(false),
                         hasInt64Arr: lit(false),
+                        staticNfas: id("staticNfasNode"),
                         checkIds: id("runChecks"),
                         err: lit(""),
                     })),
@@ -6681,6 +6855,7 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                         enumIdxWasm: call("map_new"),
                                         enumIdxEdict: call("map_new"),
                                         strOffsets: acc(acc(id("scan2"), "strTable"), "offsets"),
+                                        staticNfas: id("staticNfasNode"),
                                         lamIdMap: acc(id("scan2"), "lamIdMap"),
                                         lamCapCount: acc(id("scan2"), "lamCapCount"),
                                         lamCapName: acc(id("scan2"), "lamCapName"),
@@ -7039,6 +7214,8 @@ const ALL_DEFINITIONS: Definition[] = [
     FN_ENCODE_SECTION,
     FN_PAD_ZERO,
     FN_STR_INTERN,
+    FN_STR_INTERN_RAW,
+    FN_REGEX_NFA_NAME,
     FN_TYPE_TO_WASM,
     FN_COLON_PART,
     FN_PARSE_UINT,
@@ -7068,6 +7245,7 @@ const ALL_DEFINITIONS: Definition[] = [
     FN_COLLECT_CAP_EXPR,
     FN_SCOPE_ADD_PARAMS,
     FN_SCAN_EXPR_LIST,
+    FN_SCAN_EXPR_LIST_SKIP,
     FN_SCAN_FIELD_INITS,
     FN_SCAN_BIND_PAT,
     FN_SCAN_MATCH_ARMS,
@@ -7229,6 +7407,7 @@ const ALL_DEFINITIONS: Definition[] = [
     FN_COMPILE_EXPR_LIST_EXP,
     FN_COMPILE_EXPR_LIST,
     FN_COMPILE_CALL_ARGS,
+    FN_COMPILE_STATIC_REGEX_ARGS,
     FN_COW_REFS_LIST,
     FN_COW_REFS_FIELDS,
     FN_COW_REFS_ARMS,

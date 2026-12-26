@@ -25,6 +25,7 @@ import { validateNormalized } from "../validator/validate.js";
 import { contractVerifySync } from "../contracts/verify.js";
 import { createSoundBuiltinSolver } from "../contracts/solver/sound-solver.js";
 import { verifyTermination } from "../contracts/termination.js";
+import { REGEX_STATIC_NFA_MAP, precompileRegexNfaBytes } from "./wasm-regex-builtins.js";
 
 /* eslint-disable @typescript-eslint/no-namespace */
 declare namespace WebAssembly {
@@ -101,12 +102,57 @@ function normalizeAst(ast: EdictModule | EdictModule[]): unknown {
         : expandCompact(ast);
 }
 
+function collectStaticRegexNfas(node: unknown, out: Record<string, string>): void {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+        for (const item of node) collectStaticRegexNfas(item, out);
+        return;
+    }
+    const obj = node as Record<string, unknown>;
+    if (obj.kind === "call" && obj.fn && typeof obj.fn === "object" && Array.isArray(obj.args)) {
+        const fnObj = obj.fn as Record<string, unknown>;
+        if (fnObj.kind === "ident" && typeof fnObj.name === "string") {
+            const spec = REGEX_STATIC_NFA_MAP[fnObj.name];
+            if (spec) {
+                const patArg = obj.args[spec.patternArgIndex] as Record<string, unknown> | undefined;
+                if (patArg && patArg.kind === "literal" && typeof patArg.value === "string") {
+                    const pat = patArg.value;
+                    if (!(pat in out)) {
+                        const blob = precompileRegexNfaBytes(pat);
+                        out[pat] = blob !== null ? Buffer.from(blob).toString("base64") : "";
+                    }
+                }
+            }
+        }
+    }
+    for (const val of Object.values(obj)) {
+        if (val && typeof val === "object") collectStaticRegexNfas(val, out);
+    }
+}
+
+function attachStaticRegexNfas(normalizedAst: unknown): unknown {
+    const nfas: Record<string, string> = {};
+    collectStaticRegexNfas(normalizedAst, nfas);
+    if (Object.keys(nfas).length === 0) return normalizedAst;
+    if (Array.isArray(normalizedAst)) {
+        return normalizedAst.map((m, idx) =>
+            idx === 0 && m && typeof m === "object"
+                ? { ...(m as Record<string, unknown>), __staticNfas: nfas }
+                : m,
+        );
+    }
+    if (normalizedAst && typeof normalizedAst === "object") {
+        return { ...(normalizedAst as Record<string, unknown>), __staticNfas: nfas };
+    }
+    return normalizedAst;
+}
+
 function runSelfHostedExportNormalized(
     mod: WebAssembly.Module,
     normalizedAst: unknown,
     exportName: "compile_checked" | "main",
 ): CompileResult {
-    const serializedAst = JSON.stringify(normalizedAst);
+    const serializedAst = JSON.stringify(attachStaticRegexNfas(normalizedAst));
     const state: RuntimeState = {
         outputParts: [],
         instance: null,

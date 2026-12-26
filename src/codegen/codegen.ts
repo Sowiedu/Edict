@@ -38,6 +38,11 @@ import {
     resolveArrayBuiltinCall,
 } from "./wasm-array64-builtins.js";
 import { generateStringCmp } from "./wasm-runtime-builtins.js";
+import {
+    REGEX_STATIC_NFA_MAP,
+    WASM_NATIVE_REGEX_NFA_GENERATORS,
+    precompileRegexNfaBytes,
+} from "./wasm-regex-builtins.js";
 import { compileWithSelfHosted } from "./self-hosted-compiler.js";
 import { buildAbiManifest } from "./ts-bridge.js";
 import { lowerModule } from "../ir/lower.js";
@@ -344,6 +349,12 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
         generateWasmBuiltins(mod, usedBuiltins);
         // Generate referenced 64-bit scalar array WASM-native builtins (Float / Int64)
         generateWasmArray64Builtins(mod, usedBuiltins);
+        // Generate referenced static-NFA regex wrappers (skips __regex_compile when all patterns are literals)
+        for (const [nfaName, genFn] of WASM_NATIVE_REGEX_NFA_GENERATORS) {
+            if (usedBuiltins.has(nfaName)) {
+                genFn(mod);
+            }
+        }
 
         // Build function table for indirect calls (call_indirect)
         mod.addTable("__fn_table", tableFunctions.length, tableFunctions.length);
@@ -782,10 +793,27 @@ function collectIRStringExpr(expr: IRExpr, strings: StringTable): void {
         case "ir_unop":
             collectIRStringExpr(expr.operand, strings);
             break;
-        case "ir_call":
+        case "ir_call": {
             collectIRStringExpr(expr.fn, strings);
-            for (const a of expr.args) collectIRStringExpr(a, strings);
+            const staticSpec = expr.callKind === "builtin" && expr.fn.kind === "ir_ident"
+                ? REGEX_STATIC_NFA_MAP[expr.fn.name]
+                : undefined;
+            const patArg = staticSpec ? expr.args[staticSpec.patternArgIndex] : undefined;
+            const isStaticRegex = staticSpec !== undefined
+                && patArg?.kind === "ir_literal"
+                && typeof patArg.value === "string";
+            if (isStaticRegex) {
+                const blob = precompileRegexNfaBytes(patArg.value as string);
+                if (blob !== null) {
+                    strings.internRawBytes(`\0nfa:${patArg.value as string}`, blob, 4);
+                }
+            }
+            for (let i = 0; i < expr.args.length; i++) {
+                if (isStaticRegex && i === staticSpec.patternArgIndex) continue;
+                collectIRStringExpr(expr.args[i]!, strings);
+            }
             break;
+        }
         case "ir_if":
             collectIRStringExpr(expr.condition, strings);
             for (const e of expr.then) collectIRStringExpr(e, strings);
@@ -861,8 +889,18 @@ function collectUsedWasmBuiltins(
                     const isInlinedArrayGet = expr.fn.name === "array_get"
                         && expr.args.length === 2
                         && Boolean(provenSafeNodes?.has(expr.sourceId));
+                    const isInlinedBytesAt = expr.fn.name === "bytes_byte_at"
+                        && expr.args.length === 2
+                        && Boolean(provenSafeNodes?.has(expr.sourceId));
+                    const staticSpec = REGEX_STATIC_NFA_MAP[expr.fn.name];
+                    const patArg = staticSpec ? expr.args[staticSpec.patternArgIndex] : undefined;
+                    const isStaticRegex = staticSpec !== undefined
+                        && patArg?.kind === "ir_literal"
+                        && typeof patArg.value === "string";
                     const arrCall = resolveArrayBuiltinCall(expr);
-                    if (!isInlinedArrayGet) {
+                    if (isStaticRegex) {
+                        used.add(staticSpec.nfaFn);
+                    } else if (!isInlinedArrayGet && !isInlinedBytesAt) {
                         used.add(arrCall ? arrCall.targetName : expr.fn.name);
                     }
                     if (arrCall?.cowName) {
