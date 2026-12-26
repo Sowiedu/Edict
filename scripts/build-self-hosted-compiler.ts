@@ -4920,6 +4920,90 @@ const FN_COMPILE_STATIC_REGEX_ARGS = fnDef("compile_static_regex_args", [
     ),
 ]);
 
+// Algebraic float_exp(a) * float_exp(b) -> float_exp(a + b) fusion helpers (matches Stage 0 IR optimize.ts)
+const FN_IS_EXP_FACTOR = fnDef("is_exp_factor", [
+    ["expr", TInt], ["locals", TInt], ["fnIsUser", TInt],
+], TBool, [
+    if_(bin("<", id("expr"), lit(0)), [lit(false)], [
+        let_("k", TStr, call("json_field_str", id("expr"), lit("kind"))),
+        if_(bin("==", id("k"), lit("call")), [
+            let_("fnode", TInt, call("json_field", id("expr"), lit("fn"))),
+            let_("fkind", TStr, call("json_field_str", id("fnode"), lit("kind"))),
+            let_("fname", TStr, call("json_field_str", id("fnode"), lit("name"))),
+            let_("args", TInt, call("json_field", id("expr"), lit("args"))),
+            let_("alen", TInt, call("json_len", id("args"))),
+            let_("unshadowed", TBool, bin("and",
+                bin("==", id("fkind"), lit("ident")),
+                bin("and",
+                    un("not", call("map_has", id("locals"), id("fname"))),
+                    bin("==", call("map_get", id("fnIsUser"), id("fname"), lit(0)), lit(0)),
+                ),
+            )),
+            if_(bin("and", id("unshadowed"), bin("and", bin("==", id("fname"), lit("float_exp")), bin("==", id("alen"), lit(1)))), [lit(true)], [
+                if_(bin("and", id("unshadowed"), bin("and", bin("==", id("fname"), lit("float_pow")), bin("==", id("alen"), lit(2)))), [
+                    let_("a0", TInt, call("json_at", id("args"), lit(0))),
+                    let_("a1", TInt, call("json_at", id("args"), lit(1))),
+                    let_("v0", TInt, if_(bin("==", call("json_field_str", id("a0"), lit("kind")), lit("literal")), [call("json_field", id("a0"), lit("value"))], [lit(-1)])),
+                    let_("v1", TInt, if_(bin("==", call("json_field_str", id("a1"), lit("kind")), lit("literal")), [call("json_field", id("a1"), lit("value"))], [lit(-1)])),
+                    let_("hasB0", TBool, bin("and", bin(">=", id("v0"), lit(0)), bin("==", call("json_kind", id("v0")), lit("number")))),
+                    let_("hasB1", TBool, bin("and", bin(">=", id("v1"), lit(0)), bin("==", call("json_kind", id("v1")), lit("number")))),
+                    let_("base", TFloat, if_(id("hasB0"), [call("json_float", id("v0"))], [lit(0.0)])),
+                    let_("expLit", TFloat, if_(id("hasB1"), [call("json_float", id("v1"))], [lit(0.0)])),
+                    let_("finB0", TBool, bin("and", id("hasB0"), bin("==", bin("-", id("base"), id("base")), lit(0.0)))),
+                    let_("finB1", TBool, bin("and", id("hasB1"), bin("==", bin("-", id("expLit"), id("expLit")), lit(0.0)))),
+                    let_("foldVal", TFloat, if_(bin("and", id("finB0"), id("finB1")), [call("float_pow", id("base"), id("expLit"))], [lit(0.0)])),
+                    let_("bothLit", TBool, bin("and", bin("and", id("finB0"), id("finB1")), bin("==", bin("-", id("foldVal"), id("foldVal")), lit(0.0)))),
+                    bin("and", bin("and", id("finB0"), bin(">", id("base"), lit(0.0))), un("not", id("bothLit"))),
+                ], [lit(false)]),
+            ]),
+        ], [
+            if_(bin("and", bin("==", id("k"), lit("binop")), bin("==", call("json_field_str", id("expr"), lit("op")), lit("*"))), [
+                bin("and",
+                    call("is_exp_factor", call("json_field", id("expr"), lit("left")), id("locals"), id("fnIsUser")),
+                    call("is_exp_factor", call("json_field", id("expr"), lit("right")), id("locals"), id("fnIsUser")),
+                ),
+            ], [lit(false)]),
+        ]),
+    ]),
+]);
+
+const FN_COMPILE_EXP_SUM = fnDef("compile_exp_sum", [
+    ["expr", TInt], ["ctx", TModCtx], ["st", TFnState],
+], TFnState, [
+    let_("k", TStr, call("json_field_str", id("expr"), lit("kind"))),
+    if_(bin("==", id("k"), lit("binop")), [
+        let_("sL", TFnState, call("compile_exp_sum", call("json_field", id("expr"), lit("left")), id("ctx"), id("st"))),
+        let_("sR", TFnState, call("compile_exp_sum", call("json_field", id("expr"), lit("right")), id("ctx"), id("sL"))),
+        updateFnState("sR", {
+            code: call("bytes_push", acc(id("sR"), "code"), lit(0xA0)),
+            lastWasm: lit(0x7C),
+            lastEdict: lit("Float"),
+        }),
+    ], [
+        let_("fname", TStr, call("json_field_str", call("json_field", id("expr"), lit("fn")), lit("name"))),
+        let_("args", TInt, call("json_field", id("expr"), lit("args"))),
+        if_(bin("==", id("fname"), lit("float_exp")), [
+            let_("sA0", TFnState, call("compile_expr_exp", call("json_at", id("args"), lit(0)), id("ctx"), id("st"), lit(false), lit("Float"))),
+            if_(
+                bin("==", acc(id("sA0"), "lastWasm"), lit(0x7F)),
+                [updateFnState("sA0", { code: call("bytes_push", acc(id("sA0"), "code"), lit(0xB7)), lastWasm: lit(0x7C), lastEdict: lit("Float") })],
+                [id("sA0")],
+            ),
+        ], [
+            let_("fpBase", TFloat, call("json_float", call("json_field", call("json_at", id("args"), lit(0)), lit("value")))),
+            let_("cFpLn", TInt, call("bytes_concat", call("bytes_push", acc(id("st"), "code"), lit(0x44)), call("bytes_from_f64_le", call("float_log", id("fpBase"))))),
+            let_("sFpArg", TFnState, call("compile_expr_exp", call("json_at", id("args"), lit(1)), id("ctx"), updateFnState("st", { code: id("cFpLn") }), lit(false), lit("Float"))),
+            let_("cFpArg", TInt, if_(
+                bin("==", acc(id("sFpArg"), "lastWasm"), lit(0x7F)),
+                [call("bytes_push", acc(id("sFpArg"), "code"), lit(0xB7))],
+                [acc(id("sFpArg"), "code")],
+            )),
+            let_("cFpMul", TInt, call("bytes_push", id("cFpArg"), lit(0xA2))),
+            updateFnState("sFpArg", { code: id("cFpMul"), lastWasm: lit(0x7C), lastEdict: lit("Float") }),
+        ]),
+    ]),
+]);
+
 const FN_COMPILE_PROVEN_SAFE_READ = fnDef("compile_proven_safe_read", [
     ["fname", TStr], ["args", TInt], ["ctx", TModCtx], ["st", TFnState], ["expEdict", TStr],
 ], TFnState, [
@@ -6054,6 +6138,24 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                             let_("rEd", TStr, call("infer_expr_edict", id("rNode"), id("ctx"), id("st"))),
                             let_("isLogOp", TBool, bin("or", bin("==", id("op"), lit("and")), bin("or", bin("==", id("op"), lit("or")), bin("==", id("op"), lit("implies"))))),
                             let_("isFloatBin", TBool, bin("and", un("not", id("isLogOp")), bin("or", bin("==", id("lEd"), lit("Float")), bin("==", id("rEd"), lit("Float"))))),
+                            let_("isFusedExp", TBool, bin("and",
+                                bin("==", id("op"), lit("*")),
+                                bin("and",
+                                    call("map_has", acc(id("ctx"), "fnIdx"), lit("float_exp")),
+                                    bin("and",
+                                        call("is_exp_factor", id("lNode"), acc(id("st"), "locals"), acc(id("ctx"), "fnIsUser")),
+                                        call("is_exp_factor", id("rNode"), acc(id("st"), "locals"), acc(id("ctx"), "fnIsUser")),
+                                    ),
+                                ),
+                            )),
+                            if_(
+                                id("isFusedExp"),
+                                [
+                                    let_("sFusedSum", TFnState, call("compile_exp_sum", id("expr"), id("ctx"), id("st"))),
+                                    let_("cFusedCall", TInt, call("emit_call_op", acc(id("sFusedSum"), "code"), call("map_get", acc(id("ctx"), "fnIdx"), lit("float_exp"), lit(0)))),
+                                    updateFnState("sFusedSum", { code: id("cFusedCall"), lastWasm: lit(0x7C), lastEdict: lit("Float") }),
+                                ],
+                                [
                             let_("canIntOpt", TBool, bin("and", id("rIsInt"), bin("and", un("not", id("isFloatBin")), bin("!=", id("lEd"), lit("Int64"))))),
                             // Algebraic identities & strength reduction when right operand is an Int literal (Int-only!)
                             let_("rvOpt", TInt, if_(id("rIsInt"), [call("json_int", call("json_field", id("rNode"), lit("value")))], [lit(-999999)])),
@@ -6160,6 +6262,8 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                                         ),
                                     ],
                                 )],
+                            ),
+                                ],
                             ),
                         ],
                     ),
@@ -7705,6 +7809,8 @@ const ALL_DEFINITIONS: Definition[] = [
     FN_COMPILE_EXPR_LIST,
     FN_COMPILE_CALL_ARGS,
     FN_COMPILE_STATIC_REGEX_ARGS,
+    FN_IS_EXP_FACTOR,
+    FN_COMPILE_EXP_SUM,
     FN_COMPILE_PROVEN_SAFE_READ,
     FN_COW_REFS_LIST,
     FN_COW_REFS_FIELDS,
