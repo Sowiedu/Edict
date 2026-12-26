@@ -45,15 +45,36 @@ export interface ProvenSafeReport {
      */
     provenArrayGetIds: Set<string>;
     /**
+     * AST node IDs of `bytes_byte_at(buf, idx)` call expressions mathematically
+     * proven to satisfy `0 <= idx && idx < bytes_length(buf)`.
+     */
+    provenBytesAtIds: Set<string>;
+    /**
      * AST node IDs of `/` and `%` binary operations mathematically proven to
      * satisfy `divisor != 0`.
      */
     provenDivIds: Set<string>;
     /**
-     * Total number of `array_get` calls and `/` / `%` operations checked
-     * across all functions in the module.
+     * Total number of `array_get` calls, `bytes_byte_at` calls, and `/` / `%`
+     * operations checked across all functions in the module.
      */
     totalChecked: number;
+}
+
+/**
+ * Collect all proven-safe AST node IDs (`array_get`, `bytes_byte_at`, and
+ * `/` / `%`) from a `ProvenSafeReport` into a single set for downstream
+ * codegen and verification consumers.
+ *
+ * @param report - Result returned by `analyzeProvenSafeChecks`
+ * @returns Set containing all proven-safe node IDs
+ */
+export function collectProvenSafeNodes(report: ProvenSafeReport): Set<string> {
+    return new Set<string>([
+        ...report.provenArrayGetIds,
+        ...report.provenBytesAtIds,
+        ...report.provenDivIds,
+    ]);
 }
 
 // =============================================================================
@@ -61,7 +82,7 @@ export interface ProvenSafeReport {
 // =============================================================================
 
 type SmtSort = "Int" | "Bool" | "Real";
-type TrackedSort = SmtSort | "Array" | "Unknown";
+type TrackedSort = SmtSort | "Array" | "Bytes" | "Unknown";
 
 interface SmtExpr {
     readonly expr: any;
@@ -109,6 +130,7 @@ interface AnalysisState {
 export function analyzeProvenSafeChecks(module: EdictModule): ProvenSafeReport {
     const report: ProvenSafeReport = {
         provenArrayGetIds: new Set<string>(),
+        provenBytesAtIds: new Set<string>(),
         provenDivIds: new Set<string>(),
         totalChecked: 0,
     };
@@ -215,6 +237,8 @@ function typeExprToSort(
                     return "Real";
                 case "Bool":
                     return "Bool";
+                case "Bytes":
+                    return "Bytes";
                 default:
                     return "Unknown";
             }
@@ -288,6 +312,11 @@ function allocateBinding(name: string, sort: TrackedSort, state: AnalysisState):
         state.lenInvariants.push(lenVar.ge(ctx.Int.val(0)));
         return { ssaName, sort, lenVar };
     }
+    if (sort === "Bytes") {
+        const lenVar = ctx.Int.const(`__bytes_len_${ssaName}`);
+        state.lenInvariants.push(lenVar.ge(ctx.Int.val(0)));
+        return { ssaName, sort, lenVar };
+    }
     return { ssaName, sort: "Unknown" };
 }
 
@@ -299,6 +328,18 @@ function allocateBinding(name: string, sort: TrackedSort, state: AnalysisState):
 function ensureLenVar(binding: VarBinding, state: AnalysisState): any {
     if (!binding.lenVar) {
         binding.lenVar = state.ctx.Int.const(`__len_${binding.ssaName}`);
+        state.lenInvariants.push(binding.lenVar.ge(state.ctx.Int.val(0)));
+    }
+    return binding.lenVar;
+}
+
+/**
+ * Ensure a `Bytes`-typed (or untyped) variable binding has an associated
+ * non-negative SMT byte-length variable (`>= 0`).
+ */
+function ensureBytesLenVar(binding: VarBinding, state: AnalysisState): any {
+    if (!binding.lenVar) {
+        binding.lenVar = state.ctx.Int.const(`__bytes_len_${binding.ssaName}`);
         state.lenInvariants.push(binding.lenVar.ge(state.ctx.Int.val(0)));
     }
     return binding.lenVar;
@@ -317,6 +358,7 @@ function bindValue(
 ): void {
     const smtVal = translateToSmt(value, state);
     const arrLen = translateArrayLength(value, state);
+    const bytesLen = arrLen === null ? translateBytesLength(value, state) : null;
 
     const declaredSort = declaredType
         ? typeExprToSort(declaredType, state.typeAliases)
@@ -327,6 +369,8 @@ function bindValue(
         sort = declaredSort;
     } else if (arrLen !== null) {
         sort = "Array";
+    } else if (bytesLen !== null) {
+        sort = "Bytes";
     } else if (smtVal !== null) {
         sort = smtVal.sort;
     } else {
@@ -340,9 +384,14 @@ function bindValue(
         state.pathFacts.push(binding.smtVar.eq(smtVal.expr));
     }
 
-    if (arrLen !== null) {
+    if (arrLen !== null && binding.sort !== "Bytes") {
         const lenVar = ensureLenVar(binding, state);
         state.pathFacts.push(lenVar.eq(arrLen.expr));
+    }
+
+    if (bytesLen !== null && binding.sort !== "Array") {
+        const lenVar = ensureBytesLenVar(binding, state);
+        state.pathFacts.push(lenVar.eq(bytesLen.expr));
     }
 
     if (declaredType) {
@@ -413,6 +462,17 @@ function walkExpr(
                     report.provenArrayGetIds.add(expr.id);
                 }
             }
+
+            if (
+                expr.fn.kind === "ident"
+                && expr.fn.name === "bytes_byte_at"
+                && expr.args.length === 2
+            ) {
+                report.totalChecked++;
+                if (isBytesAtProvenInBounds(expr.args[0]!, expr.args[1]!, state)) {
+                    report.provenBytesAtIds.add(expr.id);
+                }
+            }
             return;
         }
 
@@ -459,6 +519,7 @@ function walkExpr(
             walkExpr(expr.target, state, report);
             const targetSmt = translateToSmt(expr.target, state);
             const targetArrLen = translateArrayLength(expr.target, state);
+            const targetBytesLen = targetArrLen === null ? translateBytesLength(expr.target, state) : null;
             const priorNegations: any[] = [];
 
             for (const arm of expr.arms) {
@@ -477,9 +538,11 @@ function walkExpr(
                 } else if (arm.pattern.kind === "binding") {
                     const sort: TrackedSort = targetArrLen !== null
                         ? "Array"
-                        : targetSmt !== null
-                            ? targetSmt.sort
-                            : "Unknown";
+                        : targetBytesLen !== null
+                            ? "Bytes"
+                            : targetSmt !== null
+                                ? targetSmt.sort
+                                : "Unknown";
                     const binding = allocateBinding(arm.pattern.name, sort, armState);
                     armState.env.set(arm.pattern.name, binding);
                     if (targetSmt && binding.smtVar !== undefined && targetSmt.sort === binding.sort) {
@@ -488,6 +551,9 @@ function walkExpr(
                     if (targetArrLen !== null) {
                         const lenVar = ensureLenVar(binding, armState);
                         armState.pathFacts.push(lenVar.eq(targetArrLen.expr));
+                    } else if (targetBytesLen !== null) {
+                        const lenVar = ensureBytesLenVar(binding, armState);
+                        armState.pathFacts.push(lenVar.eq(targetBytesLen.expr));
                     }
                 } else if (arm.pattern.kind === "constructor") {
                     bindPatternShadowVars(arm.pattern.fields, armState);
@@ -593,6 +659,29 @@ function isArrayGetProvenInBounds(
 
     const zero = queryState.ctx.Int.val(0);
     // Both lower bound (0 <= idx) and upper bound (idx < len) must be proven unsat when negated
+    if (!isNegatedObligationUnsat(queryState, idxSmt.expr.lt(zero))) {
+        return false;
+    }
+    return isNegatedObligationUnsat(queryState, idxSmt.expr.ge(lenSmt.expr));
+}
+
+/**
+ * Prove `0 <= idx && idx < bytes_length(buf)` under `state.pathFacts`.
+ * Checks both `UNSAT(facts ∧ idx < 0)` and `UNSAT(facts ∧ idx >= len)`.
+ */
+function isBytesAtProvenInBounds(
+    bytesExpr: Expression,
+    idxExpr: Expression,
+    state: AnalysisState,
+): boolean {
+    const queryState: AnalysisState = { ...state, pathFacts: [...state.pathFacts] };
+    const lenSmt = translateBytesLength(bytesExpr, queryState);
+    if (!lenSmt) return false;
+
+    const idxSmt = translateToSmt(idxExpr, queryState);
+    if (!idxSmt || idxSmt.sort !== "Int") return false;
+
+    const zero = queryState.ctx.Int.val(0);
     if (!isNegatedObligationUnsat(queryState, idxSmt.expr.lt(zero))) {
         return false;
     }
@@ -725,12 +814,15 @@ function translateArrayLength(expr: Expression, state: AnalysisState): SmtExpr |
 
     if (expr.kind === "ident") {
         const binding = state.env.get(expr.name);
-        if (!binding) return null;
+        if (!binding || binding.sort === "Bytes") return null;
         return { expr: ensureLenVar(binding, state), sort: "Int" };
     }
 
     if (expr.kind === "call" && expr.fn.kind === "ident") {
         const name = expr.fn.name;
+        if (name === "bytes_to_array" && expr.args.length === 1) {
+            return translateBytesLength(expr.args[0]!, state);
+        }
         if (name === "array_push" && expr.args.length === 2) {
             const base = translateArrayLength(expr.args[0]!, state);
             return base ? { expr: base.expr.add(ctx.Int.val(1)), sort: "Int" } : null;
@@ -758,6 +850,181 @@ function translateArrayLength(expr: Expression, state: AnalysisState): SmtExpr |
     }
 
     return null;
+}
+
+/** Pure-JS UTF-8 byte length of a string literal (Node/browser/QuickJS compatible). */
+function utf8ByteLength(str: string): number {
+    let bytes = 0;
+    for (let i = 0; i < str.length; i++) {
+        const code = str.charCodeAt(i);
+        if (code < 0x80) {
+            bytes += 1;
+        } else if (code < 0x800) {
+            bytes += 2;
+        } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+            const next = str.charCodeAt(i + 1);
+            if (next >= 0xdc00 && next <= 0xdfff) {
+                bytes += 4;
+                i++;
+            } else {
+                bytes += 3;
+            }
+        } else {
+            bytes += 3;
+        }
+    }
+    return bytes;
+}
+
+/**
+ * Translate the byte length of a `Bytes` expression into an `Int` SMT expression.
+ * Returns `null` if the expression's byte length cannot be soundly represented.
+ */
+function translateBytesLength(expr: Expression, state: AnalysisState): SmtExpr | null {
+    const { ctx } = state;
+
+    if (expr.kind === "ident") {
+        const binding = state.env.get(expr.name);
+        if (
+            !binding
+            || binding.sort === "Array"
+            || binding.sort === "Int"
+            || binding.sort === "Bool"
+            || binding.sort === "Real"
+        ) {
+            return null;
+        }
+        return { expr: ensureBytesLenVar(binding, state), sort: "Int" };
+    }
+
+    if (expr.kind === "call" && expr.fn.kind === "ident") {
+        const name = expr.fn.name;
+        if (name === "bytes_empty" && expr.args.length === 0) {
+            return { expr: ctx.Int.val(0), sort: "Int" };
+        }
+        if (name === "bytes_append" && expr.args.length === 2) {
+            const left = translateBytesLength(expr.args[0]!, state);
+            const right = translateBytesLength(expr.args[1]!, state);
+            return left && right ? { expr: left.expr.add(right.expr), sort: "Int" } : null;
+        }
+        if (name === "bytes_slice" && expr.args.length === 3) {
+            const base = translateBytesLength(expr.args[0]!, state);
+            if (!base) return null;
+            const zero = ctx.Int.val(0);
+            const startSmt = translateToSmt(expr.args[1]!, state);
+            const endSmt = translateToSmt(expr.args[2]!, state);
+            if (startSmt?.sort === "Int" && endSmt?.sort === "Int") {
+                if (expr.args[1]!.kind === "literal" && expr.args[1]!.value === 0) {
+                    return {
+                        expr: ctx.If(endSmt.expr.lt(zero), zero, ctx.If(endSmt.expr.gt(base.expr), base.expr, endSmt.expr)),
+                        sort: "Int",
+                    };
+                }
+                if (state.allowAuxFacts !== false) {
+                    const id = state.nextId.value++;
+                    const sVar = ctx.Int.const(`__bslice_s_${id}`);
+                    const eVar = ctx.Int.const(`__bslice_e_${id}`);
+                    state.pathFacts.push(
+                        sVar.eq(ctx.If(startSmt.expr.lt(zero), zero, ctx.If(startSmt.expr.gt(base.expr), base.expr, startSmt.expr))),
+                        eVar.eq(ctx.If(endSmt.expr.lt(zero), zero, ctx.If(endSmt.expr.gt(base.expr), base.expr, endSmt.expr))),
+                    );
+                    return { expr: ctx.If(eVar.ge(sVar), eVar.sub(sVar), zero), sort: "Int" };
+                }
+                const sClamped = ctx.If(startSmt.expr.lt(zero), zero, ctx.If(startSmt.expr.gt(base.expr), base.expr, startSmt.expr));
+                const eClamped = ctx.If(endSmt.expr.lt(zero), zero, ctx.If(endSmt.expr.gt(base.expr), base.expr, endSmt.expr));
+                return { expr: ctx.If(eClamped.ge(sClamped), eClamped.sub(sClamped), zero), sort: "Int" };
+            }
+            if (state.allowAuxFacts !== false) {
+                const sliceLen = ctx.Int.const(`__bytes_slice_len_${state.nextId.value++}`);
+                state.pathFacts.push(sliceLen.ge(zero), sliceLen.le(base.expr));
+                return { expr: sliceLen, sort: "Int" };
+            }
+            return null;
+        }
+        if (name === "bytes_from_array" && expr.args.length === 1) {
+            return translateArrayLength(expr.args[0]!, state);
+        }
+        if (name === "string_to_bytes" && expr.args.length === 1) {
+            const arg = expr.args[0]!;
+            if (arg.kind === "literal" && typeof arg.value === "string") {
+                return { expr: ctx.Int.val(utf8ByteLength(arg.value)), sort: "Int" };
+            }
+            if (state.allowAuxFacts !== false) {
+                const lenVar = ctx.Int.const(`__str_to_bytes_len_${state.nextId.value++}`);
+                state.lenInvariants.push(lenVar.ge(ctx.Int.val(0)));
+                return { expr: lenVar, sort: "Int" };
+            }
+            return null;
+        }
+        if (name === "hmac_bytes_raw" && expr.args.length === 3) {
+            if (state.allowAuxFacts !== false) {
+                const lenVar = ctx.Int.const(`__hmac_bytes_len_${state.nextId.value++}`);
+                state.lenInvariants.push(lenVar.ge(ctx.Int.val(0)));
+                return { expr: lenVar, sort: "Int" };
+            }
+            return null;
+        }
+    }
+
+    if (expr.kind === "if" && expr.else && expr.else.length > 0) {
+        const cond = translateToSmt(expr.condition, state);
+        if (!cond || cond.sort !== "Bool") return null;
+        const thenState: AnalysisState = {
+            ...state,
+            env: new Map(state.env),
+            pathFacts: [...state.pathFacts, cond.expr],
+            allowAuxFacts: false,
+        };
+        const elseState: AnalysisState = {
+            ...state,
+            env: new Map(state.env),
+            pathFacts: [...state.pathFacts, ctx.Not(cond.expr)],
+            allowAuxFacts: false,
+        };
+        const thenLen = translateExprListBytesLength(expr.then, thenState);
+        const elseLen = translateExprListBytesLength(expr.else, elseState);
+        if (!thenLen || !elseLen) return null;
+        return { expr: ctx.If(cond.expr, thenLen.expr, elseLen.expr), sort: "Int" };
+    }
+
+    if (expr.kind === "block") {
+        const blockState: AnalysisState = {
+            ...state,
+            env: new Map(state.env),
+            pathFacts: [...state.pathFacts],
+            allowAuxFacts: false,
+        };
+        return translateExprListBytesLength(expr.body, blockState);
+    }
+
+    return null;
+}
+
+function translateExprListBytesLength(exprs: readonly Expression[], state: AnalysisState): SmtExpr | null {
+    if (exprs.length === 0) return null;
+    for (let i = 0; i < exprs.length - 1; i++) {
+        const e = exprs[i]!;
+        if (e.kind === "let") {
+            const smtVal = translateToSmt(e.value, state);
+            const arrLen = translateArrayLength(e.value, state);
+            const bytesLen = arrLen === null ? translateBytesLength(e.value, state) : null;
+            const ssaName = `${e.name}#${state.nextId.value++}`;
+            if (smtVal !== null) {
+                state.env.set(e.name, {
+                    ssaName,
+                    sort: smtVal.sort,
+                    smtVar: smtVal.expr,
+                });
+            } else if (arrLen !== null) {
+                state.env.set(e.name, { ssaName, sort: "Array", lenVar: arrLen.expr });
+            } else if (bytesLen !== null) {
+                state.env.set(e.name, { ssaName, sort: "Bytes", lenVar: bytesLen.expr });
+            } else {
+                state.env.set(e.name, { ssaName, sort: "Unknown" });
+            }
+        }
+    }
+    return translateBytesLength(exprs[exprs.length - 1]!, state);
 }
 
 /**
@@ -930,6 +1197,9 @@ function translateToSmt(expr: Expression, state: AnalysisState): SmtExpr | null 
                 if (!len) return null;
                 return { expr: len.expr.eq(ctx.Int.val(0)), sort: "Bool" };
             }
+            if (expr.fn.name === "bytes_length" && expr.args.length === 1) {
+                return translateBytesLength(expr.args[0]!, state);
+            }
             return null;
         }
 
@@ -985,6 +1255,7 @@ function translateExprListValue(exprs: readonly Expression[], state: AnalysisSta
         if (e.kind === "let") {
             const smtVal = translateToSmt(e.value, state);
             const arrLen = translateArrayLength(e.value, state);
+            const bytesLen = arrLen === null ? translateBytesLength(e.value, state) : null;
             const ssaName = `${e.name}#${state.nextId.value++}`;
             if (smtVal !== null) {
                 state.env.set(e.name, {
@@ -998,6 +1269,12 @@ function translateExprListValue(exprs: readonly Expression[], state: AnalysisSta
                     ssaName,
                     sort: "Array",
                     lenVar: arrLen.expr,
+                });
+            } else if (bytesLen !== null) {
+                state.env.set(e.name, {
+                    ssaName,
+                    sort: "Bytes",
+                    lenVar: bytesLen.expr,
                 });
             } else {
                 // Shadow with an unconstrained unknown binding so outer bindings never leak

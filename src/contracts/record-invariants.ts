@@ -47,6 +47,7 @@ import {
     findUniqueEnumForVariant,
     isBoolSort,
     resolveParamType,
+    translateBytesLengthExpr,
     translateExpr,
     type LetBindingInput,
     type TranslationContext,
@@ -301,10 +302,12 @@ function extractRecordCounterexample(
     fieldZ3Exprs: Map<string, any>,
     fieldStrLens: Map<string, any>,
     fieldArrLens: Map<string, any>,
+    fieldBytesLens: Map<string, any>,
     params: Param[],
     baseParamVars: Map<string, any>,
     baseStringParams: Set<string>,
     baseArrayParams: Set<string>,
+    baseBytesParams: Set<string>,
 ): Record<string, unknown> {
     const counterexample: Record<string, unknown> = {};
 
@@ -332,6 +335,15 @@ function extractRecordCounterexample(
                         counterexample[`array_length(${field.name})`] = model.eval(arrLenExpr, true).toString();
                     } catch {
                         counterexample[`array_length(${field.name})`] = "?";
+                    }
+                } else {
+                    const bytesLenExpr = fieldBytesLens.get(field.name);
+                    if (bytesLenExpr !== undefined) {
+                        try {
+                            counterexample[`bytes_length(${field.name})`] = model.eval(bytesLenExpr, true).toString();
+                        } catch {
+                            counterexample[`bytes_length(${field.name})`] = "?";
+                        }
                     }
                 }
             }
@@ -364,6 +376,15 @@ function extractRecordCounterexample(
                     counterexample[`array_length(${p.name})`] = model.eval(lenVar, true).toString();
                 } catch {
                     counterexample[`array_length(${p.name})`] = "?";
+                }
+            }
+        } else if (baseBytesParams.has(p.name)) {
+            const lenVar = baseParamVars.get(`__bytes_len_${p.name}`);
+            if (lenVar !== undefined) {
+                try {
+                    counterexample[`bytes_length(${p.name})`] = model.eval(lenVar, true).toString();
+                } catch {
+                    counterexample[`bytes_length(${p.name})`] = "?";
                 }
             }
         }
@@ -423,6 +444,7 @@ async function checkSingleInvariant(
     const baseParamVars = new Map(enclosingTctx.variables);
     const baseStringParams = new Set(enclosingTctx.stringParams ?? []);
     const baseArrayParams = new Set(enclosingTctx.arrayParams ?? []);
+    const baseBytesParams = new Set(enclosingTctx.bytesParams ?? []);
 
     // Apply enclosing let bindings and path conditions in exact lexical order
     let appliedLets = 0;
@@ -471,10 +493,12 @@ async function checkSingleInvariant(
     const invArrayElemTypes = new Map<string, TypeExpr>();
     const invStringParams = new Set<string>();
     const invArrayParams = new Set<string>();
+    const invBytesParams = new Set<string>();
     const invUnsupportedParams = new Set<string>();
     const fieldZ3Exprs = new Map<string, any>();
     const fieldStrLens = new Map<string, any>();
     const fieldArrLens = new Map<string, any>();
+    const fieldBytesLens = new Map<string, any>();
 
     const accessKey = (expr: Expression): string | null => {
         if (expr.kind !== "access") return null;
@@ -529,6 +553,24 @@ async function checkSingleInvariant(
                         fieldStrLens.set(fieldDef.name, lenVal);
                     }
                 }
+            }
+            continue;
+        }
+
+        if (resolvedFieldType?.kind === "basic" && resolvedFieldType.name === "Bytes") {
+            invBytesParams.add(fieldDef.name);
+            const lenVal = translateBytesLengthExpr(
+                enclosingTctx,
+                init,
+                inv.id,
+                site.enclosingName,
+                enclosingFacts,
+            );
+            enclosingTctx.errors = [];
+            syncNewParamConstraints();
+            if (lenVal !== null && lenVal !== undefined) {
+                invVars.set(`__bytes_len_${fieldDef.name}`, lenVal);
+                fieldBytesLens.set(fieldDef.name, lenVal);
             }
             continue;
         }
@@ -593,6 +635,7 @@ async function checkSingleInvariant(
                         const srcDot = `${init.name}.`;
                         const srcStr = `__str_len_${init.name}.`;
                         const srcArr = `__arr_len_${init.name}.`;
+                        const srcBytes = `__bytes_len_${init.name}.`;
                         for (const [k, v] of enclosingTctx.variables) {
                             if (k.startsWith(srcDot)) {
                                 invVars.set(`${fieldDef.name}.${k.slice(srcDot.length)}`, v);
@@ -600,6 +643,8 @@ async function checkSingleInvariant(
                                 invVars.set(`__str_len_${fieldDef.name}.${k.slice(srcStr.length)}`, v);
                             } else if (k.startsWith(srcArr)) {
                                 invVars.set(`__arr_len_${fieldDef.name}.${k.slice(srcArr.length)}`, v);
+                            } else if (k.startsWith(srcBytes)) {
+                                invVars.set(`__bytes_len_${fieldDef.name}.${k.slice(srcBytes.length)}`, v);
                             }
                         }
                         if (enclosingTctx.enumVarTypes) {
@@ -628,6 +673,7 @@ async function checkSingleInvariant(
         arrayElementTypes: invArrayElemTypes,
         stringParams: invStringParams,
         arrayParams: invArrayParams,
+        bytesParams: invBytesParams,
         unsupportedParams: invUnsupportedParams,
         paramConstraints: [],
         builtinCounter: enclosingTctx.builtinCounter ?? 0,
@@ -681,10 +727,12 @@ async function checkSingleInvariant(
             fieldZ3Exprs,
             fieldStrLens,
             fieldArrLens,
+            fieldBytesLens,
             allParams,
             baseParamVars,
             baseStringParams,
             baseArrayParams,
+            baseBytesParams,
         );
         return { status: "sat", counterexample };
     }

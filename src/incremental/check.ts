@@ -20,6 +20,7 @@ import type { TypedModuleInfo } from "../checker/check.js";
 import { complexityCheck } from "../checker/complexity.js";
 import { effectCheck } from "../effects/effect-check.js";
 import { contractVerify } from "../contracts/verify.js";
+import { analyzeProvenSafeChecks, collectProvenSafeNodes } from "../contracts/proven-safe.js";
 import { computeVerificationCoverage } from "../check-browser.js";
 import type { EdictModule, FunctionDef, Definition } from "../ast/nodes.js";
 import { buildDepGraph, updateDepGraph, transitiveDependents, type DepGraph } from "./dep-graph.js";
@@ -52,6 +53,8 @@ export interface IncrementalCheckResult {
     coverage?: VerificationCoverage;
     /** Cache hit/miss statistics for contract verification */
     cacheStats?: { hits: number; misses: number };
+    /** Node IDs of array_get, bytes_byte_at, and div/mod operations statically proven safe */
+    provenSafeNodes?: ReadonlySet<string>;
     /** Definitions that were re-verified by Z3 */
     rechecked: string[];
     /** Definitions for which Z3 verification was skipped (unchanged) */
@@ -185,6 +188,7 @@ async function tryFastIncrementalCheck(
         // Only if definitions aren't identical references; fast ID check is only needed if IDs changed.
         const allFnNames = after.definitions.filter(d => d.kind === "fn").map(d => d.name);
         const coverage = computeVerificationCoverage(after, beforeCache.effectDiagnostics, []);
+        const provenSafe = analyzeProvenSafeChecks(after);
         cacheCheckedModule(after, {
             module: after,
             typeInfo: beforeCache.typeInfo,
@@ -199,6 +203,7 @@ async function tryFastIncrementalCheck(
             typeInfo: beforeCache.typeInfo,
             diagnostics: beforeCache.effectDiagnostics,
             coverage,
+            provenSafeNodes: collectProvenSafeNodes(provenSafe),
             rechecked: [],
             skipped: allFnNames,
         };
@@ -327,6 +332,7 @@ async function finishPhase4(
 
     if (affectedNames.size === 0) {
         const coverage = computeVerificationCoverage(module, effectDiagnostics, []);
+        const provenSafe = analyzeProvenSafeChecks(module);
         cacheCheckedModule(module, {
             module,
             typeInfo,
@@ -341,6 +347,7 @@ async function finishPhase4(
             typeInfo,
             diagnostics: effectDiagnostics,
             coverage,
+            provenSafeNodes: collectProvenSafeNodes(provenSafe),
             rechecked: [],
             skipped: allFnNames,
         };
@@ -378,6 +385,7 @@ async function finishPhase4(
         effectDiagnostics,
         contractResult.diagnostics,
     );
+    const provenSafe = analyzeProvenSafeChecks(module);
 
     cacheCheckedModule(module, {
         module,
@@ -395,6 +403,7 @@ async function finishPhase4(
         diagnostics: allDiagnostics,
         coverage,
         cacheStats: contractResult.cacheStats,
+        provenSafeNodes: collectProvenSafeNodes(provenSafe),
         rechecked,
         skipped,
     };

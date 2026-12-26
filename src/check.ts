@@ -14,7 +14,7 @@ import { effectCheck } from "./effects/effect-check.js";
 import { contractVerify } from "./contracts/verify.js";
 import { verifyRecordInvariants } from "./contracts/record-invariants.js";
 import { verifyTermination } from "./contracts/termination.js";
-import { analyzeProvenSafeChecks } from "./contracts/proven-safe.js";
+import { analyzeProvenSafeChecks, collectProvenSafeNodes } from "./contracts/proven-safe.js";
 import { buildVerificationVerdict, type VerificationVerdict } from "./contracts/verdict.js";
 import type { EdictModule } from "./ast/nodes.js";
 import { expandCompact } from "./compact/expand.js";
@@ -34,7 +34,7 @@ export interface CheckResult {
     coverage?: VerificationCoverage;
     /** Contract verification cache statistics */
     cacheStats?: { hits: number; misses: number };
-    /** Node IDs of array_get calls statically proven in-bounds (enables bounds-check erasure) */
+    /** Node IDs of array_get, bytes_byte_at, and div/mod operations statically proven safe */
     provenSafeNodes?: ReadonlySet<string>;
     /** Tamper-evident verification verdict & trust certificate */
     verdict?: VerificationVerdict;
@@ -128,7 +128,7 @@ export async function check(ast: unknown): Promise<CheckResult> {
         diagnostics,
         errors: [],
         totalFunctions: terminationResult.totalFunctions,
-        boundsChecksEliminated: provenSafe.provenArrayGetIds.size,
+        boundsChecksEliminated: provenSafe.provenArrayGetIds.size + provenSafe.provenBytesAtIds.size,
         divChecksEliminated: provenSafe.provenDivIds.size,
     });
 
@@ -152,7 +152,7 @@ export async function check(ast: unknown): Promise<CheckResult> {
         diagnostics,
         coverage,
         cacheStats: contractResult.cacheStats,
-        provenSafeNodes: provenSafe.provenArrayGetIds,
+        provenSafeNodes: collectProvenSafeNodes(provenSafe),
         verdict,
     };
 }

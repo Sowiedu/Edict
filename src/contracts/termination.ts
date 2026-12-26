@@ -27,7 +27,7 @@ import type {
 } from "../ast/nodes.js";
 import type { StructuredError } from "../errors/structured-errors.js";
 import { terminationNotProven } from "../errors/structured-errors.js";
-import { BUILTIN_FUNCTIONS } from "../builtins/builtins.js";
+import { BUILTIN_FUNCTIONS } from "../builtins/builtin-meta.js";
 import { createSoundBuiltinSolver } from "./solver/sound-solver.js";
 import {
     applyLetBinding,
@@ -718,8 +718,76 @@ function proveDirectSelfRecursionTermination(fn: FunctionDef, module: EdictModul
     }
 
     const zero = ctx.Int.val(0);
+    const negOne = ctx.Int.val(-1);
+    const fnPreconds = fn.contracts.filter(c => c.kind === "pre" && c.condition);
 
-    // 1. Search for a single Int parameter p_k that decreases toward 0 at EVERY recursive call site
+    // Helper: check whether all preconditions of `fn` hold for a recursive call site's arguments
+    const allPresHoldAtSite = (site: typeof preparedSites[number]): boolean => {
+        if (fnPreconds.length === 0) return true;
+        const callVars = new Map<string, any>();
+        const callEnumTypes = new Map<string, EnumDef>();
+        const callRecordTypes = new Map<string, RecordDef>();
+        const callArrayElemTypes = new Map<string, TypeExpr>();
+        const callStringParams = new Set<string>();
+        const callArrayParams = new Set<string>();
+        const callBytesParams = new Set<string>();
+        const callUnsupportedParams = new Set<string>();
+
+        for (let i = 0; i < fn.params.length; i++) {
+            const p = fn.params[i]!;
+            const resolved = resolveParamType(p.type, module);
+            const rawArg = site.rawArgs[i];
+            if (resolved?.kind === "basic" && resolved.name === "String") {
+                callStringParams.add(p.name);
+                if (rawArg?.kind === "ident" && baseVars.has(`__str_len_${rawArg.name}`)) {
+                    callVars.set(`__str_len_${p.name}`, baseVars.get(`__str_len_${rawArg.name}`));
+                }
+            } else if (resolved?.kind === "basic" && resolved.name === "Bytes") {
+                callBytesParams.add(p.name);
+                if (rawArg?.kind === "ident" && baseVars.has(`__bytes_len_${rawArg.name}`)) {
+                    callVars.set(`__bytes_len_${p.name}`, baseVars.get(`__bytes_len_${rawArg.name}`));
+                }
+            } else if (resolved?.kind === "array") {
+                callArrayParams.add(p.name);
+                callArrayElemTypes.set(p.name, resolved.element);
+                if (rawArg?.kind === "ident" && baseVars.has(`__arr_len_${rawArg.name}`)) {
+                    callVars.set(`__arr_len_${p.name}`, baseVars.get(`__arr_len_${rawArg.name}`));
+                }
+            } else if (site.translatedArgs[i] !== null && site.translatedArgs[i] !== undefined) {
+                callVars.set(p.name, site.translatedArgs[i]);
+            } else {
+                callUnsupportedParams.add(p.name);
+            }
+        }
+
+        const preTctx: TranslationContext = {
+            ctx,
+            variables: callVars,
+            errors: [],
+            module,
+            visitedFunctions: new Set([fn.name]),
+            paramConstraints: [],
+            stringParams: callStringParams,
+            arrayParams: callArrayParams,
+            bytesParams: callBytesParams,
+            unsupportedParams: callUnsupportedParams,
+            enumVarTypes: callEnumTypes,
+            recordVarTypes: callRecordTypes,
+            arrayElementTypes: callArrayElemTypes,
+            inContractPredicate: true,
+        };
+
+        for (const pre of fnPreconds) {
+            const z3Pre = translateExpr(preTctx, pre.condition!, pre.id, fn.name);
+            preTctx.errors = [];
+            if (z3Pre === null || !isBoolSort(z3Pre)) return false;
+            if (!proveObligationSync(ctx, site.assumptions, z3Pre)) return false;
+        }
+        return true;
+    };
+
+    // 1. Search for a single Int parameter p_k that decreases toward 0 (or -1 via shifted
+    //    natural-number measure M = p_k + 1 >= 0 when preconditions hold at recursive sites)
     for (const k of intParamIndices) {
         const paramName = fn.params[k]!.name;
         const z3Pk = baseVars.get(paramName);
@@ -733,14 +801,9 @@ function proveDirectSelfRecursionTermination(fn: FunctionDef, module: EdictModul
                 break;
             }
 
-            // Prove p_k >= 0 AND 0 <= arg_k < p_k under preconditions + branch guards
+            // Prove p_k >= 0 AND arg_k < p_k AND (arg_k >= 0 OR (arg_k >= -1 && pre holds at call))
             const pkNonNeg = proveObligationSync(ctx, site.assumptions, z3Pk.ge(zero));
             if (!pkNonNeg) {
-                allSitesProven = false;
-                break;
-            }
-            const argNonNeg = proveObligationSync(ctx, site.assumptions, z3Arg.ge(zero));
-            if (!argNonNeg) {
                 allSitesProven = false;
                 break;
             }
@@ -748,6 +811,16 @@ function proveDirectSelfRecursionTermination(fn: FunctionDef, module: EdictModul
             if (!argStrictlyDecreases) {
                 allSitesProven = false;
                 break;
+            }
+            const argNonNeg = proveObligationSync(ctx, site.assumptions, z3Arg.ge(zero));
+            if (!argNonNeg) {
+                const argShiftedNonNeg =
+                    proveObligationSync(ctx, site.assumptions, z3Arg.ge(negOne)) &&
+                    allPresHoldAtSite(site);
+                if (!argShiftedNonNeg) {
+                    allSitesProven = false;
+                    break;
+                }
             }
         }
 
@@ -757,8 +830,9 @@ function proveDirectSelfRecursionTermination(fn: FunctionDef, module: EdictModul
     }
 
     // 2. Search for an increasing Int parameter p_k bounded above by a loop-invariant
-    //    upper bound U (another unchanged Int param, array_length(arrParam), or
-    //    json_len(handleParam)), giving decreasing natural measure M = U - p_k >= 0.
+    //    upper bound U (another unchanged Int param, array_length(arrParam),
+    //    bytes_length(bytesParam), or json_len(handleParam)), giving decreasing
+    //    natural measure M = U - p_k >= 0.
     const invariantUpperBounds: { z3Bound: any; excludeParamIdx?: number }[] = [];
     for (let j = 0; j < fn.params.length; j++) {
         const pName = fn.params[j]!.name;
@@ -781,6 +855,16 @@ function proveDirectSelfRecursionTermination(fn: FunctionDef, module: EdictModul
                 if (jsonLenVar) {
                     invariantUpperBounds.push({ z3Bound: jsonLenVar });
                 }
+            }
+        } else if (resolved?.kind === "basic" && resolved.name === "Bytes") {
+            const bytesLenVar = baseVars.get(`__bytes_len_${pName}`);
+            if (!bytesLenVar) continue;
+            const isInvariant = preparedSites.every(site => {
+                const rawArg = site.rawArgs[j];
+                return rawArg?.kind === "ident" && rawArg.name === pName;
+            });
+            if (isInvariant) {
+                invariantUpperBounds.push({ z3Bound: bytesLenVar });
             }
         } else if (resolved?.kind === "array") {
             const arrLenVar = baseVars.get(`__arr_len_${pName}`);
@@ -832,6 +916,63 @@ function proveDirectSelfRecursionTermination(fn: FunctionDef, module: EdictModul
 // =============================================================================
 // Public Entry Point
 // =============================================================================
+
+/**
+ * Check whether a pure, directly self-recursive function is proven terminating
+ * by a well-founded decreasing measure and is not part of a mutual recursion
+ * cycle. Used by contract verification to enable sound well-founded inductive
+ * postcondition proofs on terminating self-recursive functions.
+ *
+ * @param fn - The function definition to inspect
+ * @param module - The containing Edict module
+ * @returns `true` iff `fn` is pure, directly self-recursive, non-mutually-recursive, and proven terminating
+ */
+export function isDirectSelfRecursionProvenTotal(
+    fn: FunctionDef,
+    module: EdictModule,
+): boolean {
+    if (!isPureFunction(fn)) return false;
+
+    const userFns = new Map<string, FunctionDef>();
+    for (const def of module.definitions) {
+        if (def.kind === "fn") userFns.set(def.name, def);
+    }
+
+    const importedNames = new Set<string>();
+    for (const imp of module.imports) {
+        for (const name of imp.names) importedNames.add(name);
+    }
+
+    const analysis = analyzeFunctionCalls(fn, userFns, importedNames);
+    if (!analysis.userCallees.has(fn.name) || analysis.hasOpaqueSelfRecursion) {
+        return false;
+    }
+
+    // Reject mutual recursion cycles: ensure no other callee can reach `fn.name`
+    const visited = new Set<string>();
+    const queue: string[] = [];
+    for (const callee of analysis.userCallees) {
+        if (callee !== fn.name) {
+            visited.add(callee);
+            queue.push(callee);
+        }
+    }
+    while (queue.length > 0) {
+        const cur = queue.shift()!;
+        const curDef = userFns.get(cur);
+        if (!curDef) continue;
+        const curAnalysis = analyzeFunctionCalls(curDef, userFns, importedNames);
+        if (curAnalysis.userCallees.has(fn.name)) return false;
+        for (const next of curAnalysis.userCallees) {
+            if (!visited.has(next)) {
+                visited.add(next);
+                queue.push(next);
+            }
+        }
+    }
+
+    return proveDirectSelfRecursionTermination(fn, module);
+}
 
 /**
  * Statically verify termination of all functions in an Edict module.

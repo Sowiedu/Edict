@@ -8,6 +8,7 @@
 import type { StructuredError, AnalysisDiagnostic, VerificationCoverage } from "./errors/structured-errors.js";
 import { checkBrowser, computeVerificationCoverage, type CheckBrowserResult } from "./check-browser.js";
 import { contractVerifySync } from "./contracts/verify.js";
+import { analyzeProvenSafeChecks, collectProvenSafeNodes } from "./contracts/proven-safe.js";
 import { createSoundBuiltinSolver } from "./contracts/solver/sound-solver.js";
 import type { EdictModule } from "./ast/nodes.js";
 import type { TypedModuleInfo } from "./checker/check.js";
@@ -27,6 +28,8 @@ export interface CheckBrowserFullSuccess {
     diagnostics: AnalysisDiagnostic[];
     /** Verification coverage summary */
     coverage: VerificationCoverage;
+    /** Node IDs of array_get, bytes_byte_at, and div/mod operations statically proven safe */
+    provenSafeNodes?: ReadonlySet<string>;
 }
 
 export interface CheckBrowserFullFailure {
@@ -74,6 +77,9 @@ export function checkBrowserFull(ast: unknown): CheckBrowserFullResult {
         };
     }
 
+    // Phase 4d: Proof-guided bounds-check & div-zero safety analysis
+    const provenSafe = analyzeProvenSafeChecks(checkResult.module);
+
     // Compute verification coverage (includes skipped effect checks accurately)
     const coverage = computeVerificationCoverage(
         checkResult.module,
@@ -88,5 +94,6 @@ export function checkBrowserFull(ast: unknown): CheckBrowserFullResult {
         typeInfo: checkResult.typeInfo,
         diagnostics: [...checkResult.diagnostics, ...contractResult.diagnostics],
         coverage,
+        provenSafeNodes: collectProvenSafeNodes(provenSafe),
     };
 }

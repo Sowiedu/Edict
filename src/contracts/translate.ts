@@ -21,12 +21,14 @@ export interface TranslationContext {
     callDepth?: number;
     /** Functions currently being inlined to prevent recursion */
     visitedFunctions?: Set<string>;
-    /** Implicit solver constraints from parameter types (enum tag bounds, string_length >= 0, array_length >= 0) */
+    /** Implicit solver constraints from parameter types (enum tag bounds, string_length >= 0, array_length >= 0, bytes_length >= 0) */
     paramConstraints?: any[];
     /** String-typed parameters (length modeled via __str_len_<name> >= 0) */
     stringParams?: Set<string>;
     /** Array-typed parameters (length modeled via __arr_len_<name> >= 0) */
     arrayParams?: Set<string>;
+    /** Bytes-typed parameters (length modeled via __bytes_len_<name> >= 0) */
+    bytesParams?: Set<string>;
     /** Uninterpreted parameters whose types cannot be modeled directly (Record, payload Enum, etc.) */
     unsupportedParams?: Set<string>;
     /** EnumDef lookup by variable name for enum-typed parameters and let bindings */
@@ -376,6 +378,7 @@ export function createParamVariables(
     if (!tctx.paramConstraints) tctx.paramConstraints = [];
     if (!tctx.stringParams) tctx.stringParams = new Set();
     if (!tctx.arrayParams) tctx.arrayParams = new Set();
+    if (!tctx.bytesParams) tctx.bytesParams = new Set();
     if (!tctx.unsupportedParams) tctx.unsupportedParams = new Set();
     if (!tctx.enumVarTypes) tctx.enumVarTypes = new Map();
     if (!tctx.recordVarTypes) tctx.recordVarTypes = new Map();
@@ -407,6 +410,14 @@ export function createParamVariables(
                     tctx.variables.set(`__str_len_${p.name}`, lenVar);
                     tctx.paramConstraints.push(lenVar.ge(ctx.Int.val(0)));
                     tctx.stringParams.add(p.name);
+                    allSupported = false;
+                    break;
+                }
+                case "Bytes": {
+                    const lenVar = ctx.Int.const(`__bytes_len_${p.name}`);
+                    tctx.variables.set(`__bytes_len_${p.name}`, lenVar);
+                    tctx.paramConstraints.push(lenVar.ge(ctx.Int.val(0)));
+                    tctx.bytesParams.add(p.name);
                     allSupported = false;
                     break;
                 }
@@ -590,11 +601,12 @@ function translateIdent(
     const v = tctx.variables.get(name);
     if (v !== undefined) return v;
 
-    // Track whether this missing identifier is an unsupported/string/array parameter or record binding
+    // Track whether this missing identifier is an unsupported/string/array/bytes parameter or record binding
     const isUnsupportedParam =
         tctx.unsupportedParams?.has(name) ||
         tctx.stringParams?.has(name) ||
         tctx.arrayParams?.has(name) ||
+        tctx.bytesParams?.has(name) ||
         tctx.recordVarTypes?.has(name);
     tctx.errors.push({
         contractId,
@@ -995,7 +1007,7 @@ function resolveAccessChain(
 
 function getOrCreateFieldLengthVar(
     tctx: TranslationContext,
-    prefix: "__str_len_" | "__arr_len_",
+    prefix: "__str_len_" | "__arr_len_" | "__bytes_len_",
     varName: string,
     smtName: string = varName,
 ): any {
@@ -1057,6 +1069,16 @@ function translateAccess(
                         contractId,
                         functionName,
                         unsupportedNodeKind: "access:string_field",
+                        ...(rootIsUnsupported ? { unsupportedParam: blamedParam ?? rootName } : {}),
+                    });
+                    return null;
+                }
+                case "Bytes": {
+                    getOrCreateFieldLengthVar(tctx, "__bytes_len_", varName, smtName);
+                    tctx.errors.push({
+                        contractId,
+                        functionName,
+                        unsupportedNodeKind: "access:bytes_field",
                         ...(rootIsUnsupported ? { unsupportedParam: blamedParam ?? rootName } : {}),
                     });
                     return null;
@@ -1164,6 +1186,9 @@ function inferFallbackLetType(
             if (enumDef) return { kind: "named", name: enumDef.name };
             const arrElem = tctx?.arrayElementTypes?.get(expr.name);
             if (arrElem) return { kind: "array", element: arrElem };
+            if (tctx?.bytesParams?.has(expr.name) || tctx?.variables.has(`__bytes_len_${expr.name}`)) {
+                return { kind: "basic", name: "Bytes" };
+            }
             return undefined;
         }
         case "access": {
@@ -1236,6 +1261,14 @@ function inferFallbackLetType(
                     (d): d is FunctionDef => d.kind === "fn" && d.name === fnName,
                 );
                 if (fnDef?.returnType) return fnDef.returnType;
+            }
+            if (
+                fnName === "bytes_u16_le_at" ||
+                fnName === "bytes_u32_le_at" ||
+                fnName === "bytes_u16_be_at" ||
+                fnName === "bytes_u32_be_at"
+            ) {
+                return { kind: "basic", name: "Int" };
             }
             const builtin = BUILTIN_FUNCTIONS.get(fnName);
             if (builtin && builtin.type.returnType.kind !== "type_var") {
@@ -1330,17 +1363,23 @@ function assertCalleePostconditions(
     contractId: string,
     enclosingFnName: string,
     constraintsTarget: any[],
+    allowInductiveSelf: boolean = false,
 ): void {
     const module = callerTctx.module;
     if (!module || callExpr.fn.kind !== "ident") return;
 
     const calleeName = callExpr.fn.name;
-    // Prevent direct or mutual circular postcondition self-assumption
-    if (
-        calleeName === enclosingFnName ||
-        callerTctx.visitedFunctions?.has(calleeName) ||
-        calleeCanReach(module, calleeName, enclosingFnName)
-    ) {
+    // Prevent direct or mutual circular postcondition self-assumption unless
+    // explicitly authorized by a proven well-founded termination measure.
+    if (!allowInductiveSelf) {
+        if (
+            calleeName === enclosingFnName ||
+            callerTctx.visitedFunctions?.has(calleeName) ||
+            calleeCanReach(module, calleeName, enclosingFnName)
+        ) {
+            return;
+        }
+    } else if (calleeName !== callerTctx.inductiveTargetFn) {
         return;
     }
 
@@ -1359,6 +1398,7 @@ function assertCalleePostconditions(
     const calleeArrayElemTypes = new Map<string, TypeExpr>();
     const calleeStringParams = new Set<string>();
     const calleeArrayParams = new Set<string>();
+    const calleeBytesParams = new Set<string>();
     const calleeUnsupportedParams = new Set<string>();
 
     const savedErrLen = callerTctx.errors.length;
@@ -1371,6 +1411,19 @@ function assertCalleePostconditions(
             calleeStringParams.add(param.name);
             const lenExpr = resolveKnownLengthExpr(callerTctx, arg, "string");
             if (lenExpr !== null) calleeVars.set(`__str_len_${param.name}`, lenExpr);
+            continue;
+        }
+
+        if (resolvedParamType?.kind === "basic" && resolvedParamType.name === "Bytes") {
+            calleeBytesParams.add(param.name);
+            const lenExpr = translateBytesLengthExpr(
+                callerTctx,
+                arg,
+                contractId,
+                enclosingFnName,
+                constraintsTarget,
+            );
+            if (lenExpr !== null) calleeVars.set(`__bytes_len_${param.name}`, lenExpr);
             continue;
         }
 
@@ -1412,6 +1465,7 @@ function assertCalleePostconditions(
         paramConstraints: constraintsTarget,
         stringParams: calleeStringParams,
         arrayParams: calleeArrayParams,
+        bytesParams: calleeBytesParams,
         unsupportedParams: calleeUnsupportedParams,
         enumVarTypes: calleeEnumTypes,
         recordVarTypes: calleeRecordTypes,
@@ -1459,8 +1513,14 @@ function clearRecordFieldVars(tctx: TranslationContext, name: string): void {
     const dotPrefix = `${name}.`;
     const strPrefix = `__str_len_${name}.`;
     const arrPrefix = `__arr_len_${name}.`;
+    const bytesPrefix = `__bytes_len_${name}.`;
     for (const key of [...tctx.variables.keys()]) {
-        if (key.startsWith(dotPrefix) || key.startsWith(strPrefix) || key.startsWith(arrPrefix)) {
+        if (
+            key.startsWith(dotPrefix) ||
+            key.startsWith(strPrefix) ||
+            key.startsWith(arrPrefix) ||
+            key.startsWith(bytesPrefix)
+        ) {
             tctx.variables.delete(key);
         }
     }
@@ -1505,6 +1565,7 @@ export function applyLetBinding(
         const srcDot = `${srcName}.`;
         const srcStr = `__str_len_${srcName}.`;
         const srcArr = `__arr_len_${srcName}.`;
+        const srcBytes = `__bytes_len_${srcName}.`;
         const copiedVars: [string, any][] = [];
         for (const [k, v] of tctx.variables) {
             if (k.startsWith(srcDot)) {
@@ -1513,6 +1574,8 @@ export function applyLetBinding(
                 copiedVars.push([`__str_len_${name}.${k.slice(srcStr.length)}`, v]);
             } else if (k.startsWith(srcArr)) {
                 copiedVars.push([`__arr_len_${name}.${k.slice(srcArr.length)}`, v]);
+            } else if (k.startsWith(srcBytes)) {
+                copiedVars.push([`__bytes_len_${name}.${k.slice(srcBytes.length)}`, v]);
             }
         }
         const copiedEnums: [string, EnumDef][] = [];
@@ -1528,6 +1591,7 @@ export function applyLetBinding(
         tctx.variables.delete(name);
         tctx.variables.delete(`__str_len_${name}`);
         tctx.variables.delete(`__arr_len_${name}`);
+        tctx.variables.delete(`__bytes_len_${name}`);
         tctx.enumVarTypes?.delete(name);
         tctx.arrayElementTypes?.delete(name);
         tctx.recordVarTypes.set(name, srcRecDef);
@@ -1560,6 +1624,7 @@ export function applyLetBinding(
         tctx.variables.set(`__str_len_${name}`, ctx.Int.val(valueExpr.value.length));
         tctx.variables.delete(name);
         tctx.variables.delete(`__arr_len_${name}`);
+        tctx.variables.delete(`__bytes_len_${name}`);
         tctx.enumVarTypes?.delete(name);
         tctx.recordVarTypes?.delete(name);
         tctx.arrayElementTypes?.delete(name);
@@ -1573,6 +1638,23 @@ export function applyLetBinding(
         tctx.variables.set(`__str_len_${name}`, tctx.variables.get(`__str_len_${valueExpr.name}`));
         tctx.variables.delete(name);
         tctx.variables.delete(`__arr_len_${name}`);
+        tctx.variables.delete(`__bytes_len_${name}`);
+        tctx.enumVarTypes?.delete(name);
+        tctx.recordVarTypes?.delete(name);
+        tctx.arrayElementTypes?.delete(name);
+        return;
+    }
+
+    // Preserve Bytes length for let-bound Bytes identifiers
+    if (
+        valueExpr.kind === "ident" &&
+        !tctx.variables.has(valueExpr.name) &&
+        tctx.variables.has(`__bytes_len_${valueExpr.name}`)
+    ) {
+        tctx.variables.set(`__bytes_len_${name}`, tctx.variables.get(`__bytes_len_${valueExpr.name}`));
+        tctx.variables.delete(name);
+        tctx.variables.delete(`__str_len_${name}`);
+        tctx.variables.delete(`__arr_len_${name}`);
         tctx.enumVarTypes?.delete(name);
         tctx.recordVarTypes?.delete(name);
         tctx.arrayElementTypes?.delete(name);
@@ -1584,6 +1666,7 @@ export function applyLetBinding(
         tctx.variables.set(`__arr_len_${name}`, ctx.Int.val(valueExpr.elements.length));
         tctx.variables.delete(name);
         tctx.variables.delete(`__str_len_${name}`);
+        tctx.variables.delete(`__bytes_len_${name}`);
         tctx.enumVarTypes?.delete(name);
         tctx.recordVarTypes?.delete(name);
         const resolvedArrType = resolveParamType(lb.type ?? inferFallbackLetType(valueExpr, tctx.module, tctx), tctx.module);
@@ -1603,6 +1686,7 @@ export function applyLetBinding(
         tctx.variables.set(`__arr_len_${name}`, tctx.variables.get(`__arr_len_${valueExpr.name}`));
         tctx.variables.delete(name);
         tctx.variables.delete(`__str_len_${name}`);
+        tctx.variables.delete(`__bytes_len_${name}`);
         tctx.enumVarTypes?.delete(name);
         tctx.recordVarTypes?.delete(name);
         const elemType = tctx.arrayElementTypes?.get(valueExpr.name);
@@ -1621,6 +1705,7 @@ export function applyLetBinding(
         tctx.variables.delete(name);
         tctx.variables.delete(`__str_len_${name}`);
         tctx.variables.delete(`__arr_len_${name}`);
+        tctx.variables.delete(`__bytes_len_${name}`);
         tctx.enumVarTypes?.delete(name);
         tctx.arrayElementTypes?.delete(name);
         if (recDef) {
@@ -1649,6 +1734,20 @@ export function applyLetBinding(
                                 );
                             }
                         }
+                    }
+                    continue;
+                }
+                if (ft?.kind === "basic" && ft.name === "Bytes") {
+                    const bytesLen = translateBytesLengthExpr(
+                        tctx,
+                        init,
+                        contractId,
+                        functionName,
+                        constraintsTarget,
+                    );
+                    tctx.errors.length = savedErrLen;
+                    if (bytesLen !== null) {
+                        tctx.variables.set(`__bytes_len_${name}.${f.name}`, bytesLen);
                     }
                     continue;
                 }
@@ -1702,6 +1801,7 @@ export function applyLetBinding(
         tctx.variables.set(name, val);
         tctx.variables.delete(`__str_len_${name}`);
         tctx.variables.delete(`__arr_len_${name}`);
+        tctx.variables.delete(`__bytes_len_${name}`);
         tctx.recordVarTypes?.delete(name);
         tctx.arrayElementTypes?.delete(name);
         if (valueExpr.kind === "enum_constructor") {
@@ -1761,10 +1861,33 @@ export function applyLetBinding(
                 tctx.variables.set(`__str_len_${name}`, lenVar);
                 tctx.variables.delete(name);
                 tctx.variables.delete(`__arr_len_${name}`);
+                tctx.variables.delete(`__bytes_len_${name}`);
                 tctx.enumVarTypes?.delete(name);
                 tctx.recordVarTypes?.delete(name);
                 tctx.arrayElementTypes?.delete(name);
                 constraintsTarget.push(lenVar.ge(ctx.Int.val(0)));
+                tctx.errors.length = prevErrLen;
+                return;
+            }
+            case "Bytes": {
+                const computedLen = translateBytesLengthExpr(
+                    tctx,
+                    valueExpr,
+                    contractId,
+                    functionName,
+                    constraintsTarget,
+                );
+                const lenVar = computedLen ?? ctx.Int.const(`__bytes_len_${freshName}`);
+                tctx.variables.set(`__bytes_len_${name}`, lenVar);
+                tctx.variables.delete(name);
+                tctx.variables.delete(`__str_len_${name}`);
+                tctx.variables.delete(`__arr_len_${name}`);
+                tctx.enumVarTypes?.delete(name);
+                tctx.recordVarTypes?.delete(name);
+                tctx.arrayElementTypes?.delete(name);
+                if (computedLen === null) {
+                    constraintsTarget.push(lenVar.ge(ctx.Int.val(0)));
+                }
                 tctx.errors.length = prevErrLen;
                 return;
             }
@@ -1781,6 +1904,7 @@ export function applyLetBinding(
         tctx.variables.set(`__arr_len_${name}`, lenVar);
         tctx.variables.delete(name);
         tctx.variables.delete(`__str_len_${name}`);
+        tctx.variables.delete(`__bytes_len_${name}`);
         tctx.enumVarTypes?.delete(name);
         tctx.recordVarTypes?.delete(name);
         if (!tctx.arrayElementTypes) tctx.arrayElementTypes = new Map();
@@ -1791,7 +1915,7 @@ export function applyLetBinding(
         tctx.errors.length = prevErrLen;
         return;
     } else if (resolvedType === undefined) {
-        // Handle length-tracked array operations whose element type could not be inferred (e.g., array_map)
+        // Handle length-tracked array or Bytes operations whose type could not be inferred
         const computedLen = translateArrayLengthExpr(
             tctx,
             valueExpr,
@@ -1803,6 +1927,25 @@ export function applyLetBinding(
             tctx.variables.set(`__arr_len_${name}`, computedLen);
             tctx.variables.delete(name);
             tctx.variables.delete(`__str_len_${name}`);
+            tctx.variables.delete(`__bytes_len_${name}`);
+            tctx.enumVarTypes?.delete(name);
+            tctx.recordVarTypes?.delete(name);
+            tctx.arrayElementTypes?.delete(name);
+            tctx.errors.length = prevErrLen;
+            return;
+        }
+        const computedBytesLen = translateBytesLengthExpr(
+            tctx,
+            valueExpr,
+            contractId,
+            functionName,
+            constraintsTarget,
+        );
+        if (computedBytesLen !== null) {
+            tctx.variables.set(`__bytes_len_${name}`, computedBytesLen);
+            tctx.variables.delete(name);
+            tctx.variables.delete(`__str_len_${name}`);
+            tctx.variables.delete(`__arr_len_${name}`);
             tctx.enumVarTypes?.delete(name);
             tctx.recordVarTypes?.delete(name);
             tctx.arrayElementTypes?.delete(name);
@@ -1825,6 +1968,7 @@ export function applyLetBinding(
                 tctx.variables.delete(name);
                 tctx.variables.delete(`__str_len_${name}`);
                 tctx.variables.delete(`__arr_len_${name}`);
+                tctx.variables.delete(`__bytes_len_${name}`);
                 tctx.enumVarTypes?.delete(name);
                 tctx.arrayElementTypes?.delete(name);
                 if (!tctx.recordVarTypes) tctx.recordVarTypes = new Map();
@@ -1839,6 +1983,7 @@ export function applyLetBinding(
                     const srcDot = `${arrRec.rootName}.`;
                     const srcStr = `__str_len_${arrRec.rootName}.`;
                     const srcArr = `__arr_len_${arrRec.rootName}.`;
+                    const srcBytes = `__bytes_len_${arrRec.rootName}.`;
                     for (const [k, v] of [...tctx.variables.entries()]) {
                         if (k.startsWith(srcDot)) {
                             tctx.variables.set(`${name}.${k.slice(srcDot.length)}`, v);
@@ -1846,6 +1991,8 @@ export function applyLetBinding(
                             tctx.variables.set(`__str_len_${name}.${k.slice(srcStr.length)}`, v);
                         } else if (k.startsWith(srcArr)) {
                             tctx.variables.set(`__arr_len_${name}.${k.slice(srcArr.length)}`, v);
+                        } else if (k.startsWith(srcBytes)) {
+                            tctx.variables.set(`__bytes_len_${name}.${k.slice(srcBytes.length)}`, v);
                         }
                     }
                     if (tctx.enumVarTypes) {
@@ -1891,6 +2038,7 @@ export function applyLetBinding(
         tctx.variables.set(name, freshVar);
         tctx.variables.delete(`__str_len_${name}`);
         tctx.variables.delete(`__arr_len_${name}`);
+        tctx.variables.delete(`__bytes_len_${name}`);
         tctx.recordVarTypes?.delete(name);
         tctx.arrayElementTypes?.delete(name);
         if (freshEnumDef) {
@@ -1907,6 +2055,7 @@ export function applyLetBinding(
     tctx.variables.delete(name);
     tctx.variables.delete(`__str_len_${name}`);
     tctx.variables.delete(`__arr_len_${name}`);
+    tctx.variables.delete(`__bytes_len_${name}`);
     tctx.enumVarTypes?.delete(name);
     tctx.recordVarTypes?.delete(name);
     tctx.arrayElementTypes?.delete(name);
@@ -2006,6 +2155,9 @@ function registerRecordResultVariables(
                 case "String":
                     getOrCreateFieldLengthVar(tctx, "__str_len_", varName, smtName);
                     break;
+                case "Bytes":
+                    getOrCreateFieldLengthVar(tctx, "__bytes_len_", varName, smtName);
+                    break;
             }
         } else if (ft.kind === "array") {
             getOrCreateFieldLengthVar(tctx, "__arr_len_", varName, smtName);
@@ -2034,20 +2186,25 @@ function registerRecordResultVariables(
 }
 
 /**
- * Resolve a known SMT length expression for a String or Array expression
- * (literals, length-tracked identifiers, or record field accesses).
+ * Resolve a known SMT length expression for a String, Array, or Bytes expression
+ * (literals, length-tracked identifiers, record field accesses, or length-tracked calls).
  *
  * @param tctx - Active translation context
- * @param expr - String or Array expression
- * @param kind - `"string"` or `"array"`
+ * @param expr - String, Array, or Bytes expression
+ * @param kind - `"string"`, `"array"`, or `"bytes"`
  * @returns SMT Int expression for the length, or `null` if unknown
  */
 export function resolveKnownLengthExpr(
     tctx: TranslationContext,
     expr: Expression,
-    kind: "string" | "array",
+    kind: "string" | "array" | "bytes",
 ): any | null {
-    const prefix = kind === "string" ? "__str_len_" : "__arr_len_";
+    const prefix =
+        kind === "string"
+            ? "__str_len_"
+            : kind === "array"
+                ? "__arr_len_"
+                : "__bytes_len_";
     if (kind === "string" && expr.kind === "literal" && typeof expr.value === "string") {
         return tctx.ctx.Int.val(expr.value.length);
     }
@@ -2065,13 +2222,18 @@ export function resolveKnownLengthExpr(
         const matchesKind =
             kind === "string"
                 ? resAcc.fieldType?.kind === "basic" && resAcc.fieldType.name === "String"
-                : resAcc.fieldType?.kind === "array";
+                : kind === "bytes"
+                    ? resAcc.fieldType?.kind === "basic" && resAcc.fieldType.name === "Bytes"
+                    : resAcc.fieldType?.kind === "array";
         if (matchesKind) {
             return getOrCreateFieldLengthVar(tctx, prefix, resAcc.varName, resAcc.smtName);
         }
     }
     if (kind === "array") {
         return translateArrayLengthExpr(tctx, expr, "array_len", "array_len");
+    }
+    if (kind === "bytes") {
+        return translateBytesLengthExpr(tctx, expr, "bytes_len", "bytes_len");
     }
     return null;
 }
@@ -2162,6 +2324,7 @@ function translateModularArrayCalleeLength(
     const calleeArrayElemTypes = new Map<string, TypeExpr>();
     const calleeStringParams = new Set<string>();
     const calleeArrayParams = new Set<string>(["result"]);
+    const calleeBytesParams = new Set<string>();
     const calleeUnsupportedParams = new Set<string>();
     const out: any[] = [];
 
@@ -2181,6 +2344,12 @@ function translateModularArrayCalleeLength(
             calleeStringParams.add(param.name);
             const lenExpr = resolveKnownLengthExpr(callerTctx, arg, "string");
             if (lenExpr !== null) calleeVars.set(`__str_len_${param.name}`, lenExpr);
+            continue;
+        }
+        if (resolvedParamType?.kind === "basic" && resolvedParamType.name === "Bytes") {
+            calleeBytesParams.add(param.name);
+            const lenExpr = translateBytesLengthExpr(callerTctx, arg, contractId, enclosingFnName, out);
+            if (lenExpr !== null) calleeVars.set(`__bytes_len_${param.name}`, lenExpr);
             continue;
         }
         if (resolvedParamType?.kind === "array") {
@@ -2218,6 +2387,7 @@ function translateModularArrayCalleeLength(
         paramConstraints: out,
         stringParams: calleeStringParams,
         arrayParams: calleeArrayParams,
+        bytesParams: calleeBytesParams,
         unsupportedParams: calleeUnsupportedParams,
         enumVarTypes: calleeEnumTypes,
         recordVarTypes: calleeRecordTypes,
@@ -2475,6 +2645,10 @@ function translateArrayLengthExpr(
             if (expr.fn.kind !== "ident") return null;
             const calleeName = expr.fn.name;
 
+            if (calleeName === "bytes_to_array" && expr.args.length === 1) {
+                return translateBytesLengthExpr(tctx, expr.args[0]!, contractId, functionName, constraintsTarget);
+            }
+
             if (calleeName === "array_push" && expr.args.length === 2) {
                 const aLen = translateArrayLengthExpr(tctx, expr.args[0]!, contractId, functionName, constraintsTarget);
                 return aLen !== null ? aLen.add(ctx.Int.val(1)) : null;
@@ -2593,6 +2767,7 @@ function translateArrayLengthExpr(
             const savedArrayElemTypes = tctx.arrayElementTypes ? new Map(tctx.arrayElementTypes) : undefined;
             const savedStringParams = tctx.stringParams ? new Set(tctx.stringParams) : undefined;
             const savedArrayParams = tctx.arrayParams ? new Set(tctx.arrayParams) : undefined;
+            const savedBytesParams = tctx.bytesParams ? new Set(tctx.bytesParams) : undefined;
             const savedUnsupportedParams = tctx.unsupportedParams ? new Set(tctx.unsupportedParams) : undefined;
             const savedInContractPredicate = tctx.inContractPredicate;
             const savedDepth = tctx.callDepth;
@@ -2605,6 +2780,7 @@ function translateArrayLengthExpr(
             const nextArrayElemTypes = new Map<string, TypeExpr>();
             const nextStringParams = new Set<string>();
             const nextArrayParams = new Set<string>();
+            const nextBytesParams = new Set<string>();
             const nextUnsupportedParams = new Set<string>();
             let aborted = false;
 
@@ -2617,6 +2793,12 @@ function translateArrayLengthExpr(
                     nextStringParams.add(param.name);
                     const lenExpr = resolveKnownLengthExpr(tctx, arg, "string");
                     if (lenExpr !== null) nextVars.set(`__str_len_${param.name}`, lenExpr);
+                    continue;
+                }
+                if (resolvedType?.kind === "basic" && resolvedType.name === "Bytes") {
+                    nextBytesParams.add(param.name);
+                    const lenExpr = translateBytesLengthExpr(tctx, arg, contractId, functionName, constraintsTarget);
+                    if (lenExpr !== null) nextVars.set(`__bytes_len_${param.name}`, lenExpr);
                     continue;
                 }
                 if (resolvedType?.kind === "array") {
@@ -2676,6 +2858,7 @@ function translateArrayLengthExpr(
             tctx.arrayElementTypes = nextArrayElemTypes;
             tctx.stringParams = nextStringParams;
             tctx.arrayParams = nextArrayParams;
+            tctx.bytesParams = nextBytesParams;
             tctx.unsupportedParams = nextUnsupportedParams;
             tctx.inContractPredicate = false;
             tctx.callDepth = depth + 1;
@@ -2697,6 +2880,7 @@ function translateArrayLengthExpr(
             tctx.arrayElementTypes = savedArrayElemTypes;
             tctx.stringParams = savedStringParams;
             tctx.arrayParams = savedArrayParams;
+            tctx.bytesParams = savedBytesParams;
             tctx.unsupportedParams = savedUnsupportedParams;
             tctx.inContractPredicate = savedInContractPredicate;
             tctx.callDepth = savedDepth;
@@ -2767,6 +2951,753 @@ export function translateArrayBodyLengthConstraints(
     return [...localConstraints, resLenVar.eq(bodyLen)];
 }
 
+// ---------------------------------------------------------------------------
+// Bytes-returning expression length tracking (`bytes_length(result)`)
+// ---------------------------------------------------------------------------
+
+/** Pure-JS UTF-8 byte length of a string (Node/browser/QuickJS compatible). */
+function utf8ByteLength(str: string): number {
+    let bytes = 0;
+    for (let i = 0; i < str.length; i++) {
+        const code = str.charCodeAt(i);
+        if (code < 0x80) {
+            bytes += 1;
+        } else if (code < 0x800) {
+            bytes += 2;
+        } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+            const next = str.charCodeAt(i + 1);
+            if (next >= 0xdc00 && next <= 0xdfff) {
+                bytes += 4;
+                i++;
+            } else {
+                bytes += 3;
+            }
+        } else {
+            bytes += 3;
+        }
+    }
+    return bytes;
+}
+
+function translateBytesLengthList(
+    tctx: TranslationContext,
+    exprs: Expression[],
+    contractId: string,
+    functionName: string,
+    outConstraints?: any[],
+): any | null {
+    if (exprs.length === 0) return null;
+
+    const savedVars = new Map(tctx.variables);
+    const savedEnumTypes = tctx.enumVarTypes ? new Map(tctx.enumVarTypes) : undefined;
+    const savedRecordTypes = tctx.recordVarTypes ? new Map(tctx.recordVarTypes) : undefined;
+    const savedRecordPrefixes = tctx.recordVarSmtPrefix ? new Map(tctx.recordVarSmtPrefix) : undefined;
+    const savedArrayElemTypes = tctx.arrayElementTypes ? new Map(tctx.arrayElementTypes) : undefined;
+
+    const constraintsTarget = outConstraints ?? (tctx.paramConstraints ??= []);
+    for (let i = 0; i < exprs.length - 1; i++) {
+        const e = exprs[i]!;
+        if (e.kind === "let") {
+            const errBefore = tctx.errors.length;
+            applyLetBinding(
+                tctx,
+                { name: e.name, type: e.type, value: e.value },
+                contractId,
+                functionName,
+                constraintsTarget,
+            );
+            tctx.errors.length = errBefore;
+        }
+    }
+
+    const tailLen = translateBytesLengthExpr(
+        tctx,
+        exprs[exprs.length - 1]!,
+        contractId,
+        functionName,
+        constraintsTarget,
+    );
+
+    tctx.variables = savedVars;
+    tctx.enumVarTypes = savedEnumTypes;
+    tctx.recordVarTypes = savedRecordTypes;
+    tctx.recordVarSmtPrefix = savedRecordPrefixes;
+    tctx.arrayElementTypes = savedArrayElemTypes;
+
+    return tailLen;
+}
+
+function translateModularBytesCalleeLength(
+    callerTctx: TranslationContext,
+    callExpr: Expression & { kind: "call" },
+    calleeDef: FunctionDef,
+    contractId: string,
+    enclosingFnName: string,
+    constraintsTarget: any[],
+    allowInductiveSelf: boolean = false,
+): any | null {
+    const module = callerTctx.module;
+    if (!module || calleeDef.params.length !== callExpr.args.length) return null;
+    const calleeName = calleeDef.name;
+    if (!allowInductiveSelf) {
+        if (
+            calleeName === enclosingFnName ||
+            callerTctx.visitedFunctions?.has(calleeName) ||
+            calleeCanReach(module, calleeName, enclosingFnName)
+        ) {
+            return null;
+        }
+    } else if (calleeName !== callerTctx.inductiveTargetFn) {
+        return null;
+    }
+
+    const calleePosts = calleeDef.contracts.filter(c => c.kind === "post" && c.condition);
+    if (calleePosts.length === 0) return null;
+
+    const { ctx } = callerTctx;
+    const seq = callerTctx.letCounter ?? 0;
+    callerTctx.letCounter = seq + 1;
+    const resLenVar = ctx.Int.const(`__call_bytes_len_${calleeName}_${seq}`);
+
+    const calleeVars = new Map<string, any>();
+    const calleeEnumTypes = new Map<string, EnumDef>();
+    const calleeRecordTypes = new Map<string, RecordDef>();
+    const calleeRecordPrefixes = new Map<string, string>();
+    const calleeArrayElemTypes = new Map<string, TypeExpr>();
+    const calleeStringParams = new Set<string>();
+    const calleeArrayParams = new Set<string>();
+    const calleeBytesParams = new Set<string>(["result"]);
+    const calleeUnsupportedParams = new Set<string>();
+    const out: any[] = [];
+
+    calleeVars.set("__bytes_len_result", resLenVar);
+
+    const savedErrLen = callerTctx.errors.length;
+    for (let i = 0; i < calleeDef.params.length; i++) {
+        const param = calleeDef.params[i]!;
+        const arg = callExpr.args[i]!;
+        const resolvedParamType = resolveParamType(param.type, module);
+
+        if (resolvedParamType?.kind === "basic" && resolvedParamType.name === "String") {
+            calleeStringParams.add(param.name);
+            const lenExpr = resolveKnownLengthExpr(callerTctx, arg, "string");
+            if (lenExpr !== null) calleeVars.set(`__str_len_${param.name}`, lenExpr);
+            continue;
+        }
+        if (resolvedParamType?.kind === "basic" && resolvedParamType.name === "Bytes") {
+            calleeBytesParams.add(param.name);
+            const lenExpr = translateBytesLengthExpr(callerTctx, arg, contractId, enclosingFnName, out);
+            if (lenExpr !== null) calleeVars.set(`__bytes_len_${param.name}`, lenExpr);
+            continue;
+        }
+        if (resolvedParamType?.kind === "array") {
+            calleeArrayParams.add(param.name);
+            calleeArrayElemTypes.set(param.name, resolvedParamType.element);
+            const lenExpr = translateArrayLengthExpr(callerTctx, arg, contractId, enclosingFnName, out);
+            if (lenExpr !== null) calleeVars.set(`__arr_len_${param.name}`, lenExpr);
+            continue;
+        }
+
+        const z3Arg = translateExpr(callerTctx, arg, contractId, enclosingFnName);
+        callerTctx.errors.length = savedErrLen;
+        if (z3Arg !== null) {
+            calleeVars.set(param.name, z3Arg);
+            if (resolvedParamType?.kind === "named") {
+                const enumDef = findEnumDef(module, resolvedParamType.name);
+                if (isUnitEnumDef(enumDef)) calleeEnumTypes.set(param.name, enumDef);
+            }
+        } else {
+            if (resolvedParamType?.kind === "named") {
+                const recDef = findRecordDef(module, resolvedParamType.name);
+                if (recDef) calleeRecordTypes.set(param.name, recDef);
+            }
+            calleeUnsupportedParams.add(param.name);
+        }
+    }
+
+    const calleeTctx: TranslationContext = {
+        ctx,
+        variables: calleeVars,
+        errors: [],
+        module,
+        callDepth: (callerTctx.callDepth ?? 0) + 1,
+        visitedFunctions: new Set([...(callerTctx.visitedFunctions ?? []), calleeName]),
+        paramConstraints: out,
+        stringParams: calleeStringParams,
+        arrayParams: calleeArrayParams,
+        bytesParams: calleeBytesParams,
+        unsupportedParams: calleeUnsupportedParams,
+        enumVarTypes: calleeEnumTypes,
+        recordVarTypes: calleeRecordTypes,
+        recordVarSmtPrefix: calleeRecordPrefixes,
+        arrayElementTypes: calleeArrayElemTypes,
+        letCounter: callerTctx.letCounter ?? 0,
+        condCounter: callerTctx.condCounter ?? 0,
+        inContractPredicate: true,
+    };
+
+    const calleePres = calleeDef.contracts.filter(c => c.kind === "pre" && c.condition);
+    const z3Pres: any[] = [];
+    for (const pre of calleePres) {
+        const z3Pre = translateExpr(calleeTctx, pre.condition!, pre.id, calleeName);
+        calleeTctx.errors = [];
+        if (z3Pre === null || !isBoolSort(z3Pre)) {
+            callerTctx.letCounter = calleeTctx.letCounter;
+            return null;
+        }
+        z3Pres.push(z3Pre);
+    }
+
+    const preConj =
+        z3Pres.length === 0
+            ? null
+            : z3Pres.length === 1
+                ? z3Pres[0]
+                : ctx.And(...z3Pres);
+
+    let addedPost = false;
+    for (const post of calleePosts) {
+        const z3Post = translateExpr(calleeTctx, post.condition!, post.id, calleeName);
+        calleeTctx.errors = [];
+        if (z3Post !== null && isBoolSort(z3Post)) {
+            out.push(preConj !== null ? ctx.Implies(preConj, z3Post) : z3Post);
+            addedPost = true;
+        }
+    }
+
+    callerTctx.letCounter = calleeTctx.letCounter;
+    callerTctx.condCounter = calleeTctx.condCounter;
+    if (!addedPost) return null;
+
+    constraintsTarget.push(resLenVar.ge(ctx.Int.val(0)), ...out);
+    return resLenVar;
+}
+
+/**
+ * Compute an SMT Int expression representing the byte length of a `Bytes`-valued
+ * expression (`ident`, record field `access`, `bytes_empty`, `bytes_append`,
+ * `bytes_slice`, `bytes_from_array`, `string_to_bytes`, `hmac_bytes_raw`,
+ * `if`/`else`, `match`, `block`, and pure or contracted user helper calls).
+ *
+ * @param tctx - Active translation context
+ * @param expr - Bytes-valued AST expression
+ * @param contractId - Contract node ID for error attribution
+ * @param functionName - Enclosing function name
+ * @param outConstraints - Optional constraint sink instead of `tctx.paramConstraints`
+ * @returns SMT Int expression for the byte length, or `null` if unmodeled
+ */
+export function translateBytesLengthExpr(
+    tctx: TranslationContext,
+    expr: Expression,
+    contractId: string,
+    functionName: string,
+    outConstraints?: any[],
+): any | null {
+    const { ctx } = tctx;
+    const constraintsTarget = outConstraints ?? (tctx.paramConstraints ??= []);
+    const zero = ctx.Int.val(0);
+
+    switch (expr.kind) {
+        case "ident":
+            return tctx.variables.get(`__bytes_len_${expr.name}`) ?? null;
+
+        case "access": {
+            const resAcc = resolveAccessChain(tctx, expr);
+            if (!resAcc) return null;
+            const existing = tctx.variables.get(`__bytes_len_${resAcc.varName}`);
+            if (existing !== undefined) return existing;
+            if (resAcc.fieldType?.kind === "basic" && resAcc.fieldType.name === "Bytes") {
+                return getOrCreateFieldLengthVar(tctx, "__bytes_len_", resAcc.varName, resAcc.smtName);
+            }
+            return null;
+        }
+
+        case "block":
+            return translateBytesLengthList(tctx, expr.body, contractId, functionName, constraintsTarget);
+
+        case "if": {
+            if (!expr.else || expr.else.length === 0) return null;
+
+            const condErrBefore = tctx.errors.length;
+            const condParamBefore = tctx.paramConstraints?.length ?? 0;
+            const rawCond = translateExpr(tctx, expr.condition, contractId, functionName);
+            tctx.errors.length = condErrBefore;
+            const condValid = rawCond !== null && isBoolSort(rawCond);
+
+            if (condValid && outConstraints && outConstraints !== tctx.paramConstraints && tctx.paramConstraints && tctx.paramConstraints.length > condParamBefore) {
+                outConstraints.push(...tctx.paramConstraints.splice(condParamBefore));
+            } else if (!condValid && tctx.paramConstraints) {
+                tctx.paramConstraints.length = condParamBefore;
+            }
+
+            if (!condValid && tctx.inContractPredicate) return null;
+
+            const thenLen = translateBytesLengthList(tctx, expr.then, contractId, functionName, constraintsTarget);
+            const elseLen = translateBytesLengthList(tctx, expr.else, contractId, functionName, constraintsTarget);
+            if (thenLen === null || elseLen === null) return null;
+
+            let cond = rawCond;
+            if (!condValid) {
+                const seq = tctx.condCounter ?? 0;
+                tctx.condCounter = seq + 1;
+                cond = ctx.Bool.const(`__cond_${seq}`);
+            }
+            return ctx.If(cond, thenLen, elseLen);
+        }
+
+        case "match": {
+            if (expr.arms.length === 0) return null;
+
+            const targetErrBefore = tctx.errors.length;
+            const targetParamBefore = tctx.paramConstraints?.length ?? 0;
+            const target = translateExpr(tctx, expr.target, contractId, functionName);
+            tctx.errors.length = targetErrBefore;
+            if (target !== null && outConstraints && outConstraints !== tctx.paramConstraints && tctx.paramConstraints && tctx.paramConstraints.length > targetParamBefore) {
+                outConstraints.push(...tctx.paramConstraints.splice(targetParamBefore));
+            } else if (target === null && tctx.paramConstraints) {
+                tctx.paramConstraints.length = targetParamBefore;
+            }
+
+            const translateArmLen = (arm: { pattern: Pattern; body: Expression[] }, bindTarget: boolean, enumDef?: EnumDef): any | null => {
+                const savedVars = new Map(tctx.variables);
+                const savedEnumTypes = tctx.enumVarTypes ? new Map(tctx.enumVarTypes) : undefined;
+                const savedRecordTypes = tctx.recordVarTypes ? new Map(tctx.recordVarTypes) : undefined;
+                const savedRecordPrefixes = tctx.recordVarSmtPrefix ? new Map(tctx.recordVarSmtPrefix) : undefined;
+                const savedArrayElemTypes = tctx.arrayElementTypes ? new Map(tctx.arrayElementTypes) : undefined;
+                if (bindTarget && arm.pattern.kind === "binding" && target !== null) {
+                    tctx.variables.set(arm.pattern.name, target);
+                    if (enumDef) {
+                        if (!tctx.enumVarTypes) tctx.enumVarTypes = new Map();
+                        tctx.enumVarTypes.set(arm.pattern.name, enumDef);
+                    }
+                } else if (!bindTarget) {
+                    deletePatternBindings(tctx, arm.pattern);
+                }
+                const armLen = translateBytesLengthList(tctx, arm.body, contractId, functionName, constraintsTarget);
+                tctx.variables = savedVars;
+                tctx.enumVarTypes = savedEnumTypes;
+                tctx.recordVarTypes = savedRecordTypes;
+                tctx.recordVarSmtPrefix = savedRecordPrefixes;
+                tctx.arrayElementTypes = savedArrayElemTypes;
+                return armLen;
+            };
+
+            if (target === null) {
+                if (tctx.inContractPredicate) return null;
+                const armLens: any[] = [];
+                for (const arm of expr.arms) {
+                    const len = translateArmLen(arm, false);
+                    if (len === null) return null;
+                    armLens.push(len);
+                }
+                let result = armLens[armLens.length - 1]!;
+                for (let i = armLens.length - 2; i >= 0; i--) {
+                    const seq = tctx.condCounter ?? 0;
+                    tctx.condCounter = seq + 1;
+                    result = ctx.If(ctx.Bool.const(`__cond_${seq}`), armLens[i]!, result);
+                }
+                return result;
+            }
+
+            const valueArms: { condVal: any; arm: typeof expr.arms[number]; tagIndex?: number }[] = [];
+            let defaultArm: typeof expr.arms[number] | null = null;
+            let enumDef: EnumDef | undefined;
+            let allModeled = true;
+
+            for (const arm of expr.arms) {
+                if (arm.pattern.kind === "literal_pattern") {
+                    const litErr = tctx.errors.length;
+                    const litVal = translateLiteral(tctx, arm.pattern.value, contractId, functionName);
+                    tctx.errors.length = litErr;
+                    if (litVal === null) {
+                        allModeled = false;
+                        break;
+                    }
+                    valueArms.push({ condVal: litVal, arm });
+                } else if (arm.pattern.kind === "constructor" && arm.pattern.fields.length === 0) {
+                    if (!enumDef) enumDef = resolveMatchEnumDef(tctx, expr);
+                    if (!enumDef) {
+                        allModeled = false;
+                        break;
+                    }
+                    const tagIdx = enumDef.variants.findIndex(v => v.name === (arm.pattern as { kind: "constructor"; name: string }).name);
+                    if (tagIdx < 0) {
+                        allModeled = false;
+                        break;
+                    }
+                    valueArms.push({ condVal: ctx.Int.val(tagIdx), arm, tagIndex: tagIdx });
+                } else if (arm.pattern.kind === "wildcard" || arm.pattern.kind === "binding") {
+                    defaultArm = arm;
+                    break;
+                } else {
+                    allModeled = false;
+                    break;
+                }
+            }
+
+            if (allModeled) {
+                let defaultLen: any | null = null;
+                let remaining = valueArms;
+                if (defaultArm) {
+                    defaultLen = translateArmLen(defaultArm, true, enumDef);
+                } else if (enumDef && valueArms.length > 0 && valueArms.every(a => a.tagIndex !== undefined)) {
+                    const seenTags = new Set<number>();
+                    const deduped: typeof valueArms = [];
+                    for (const a of valueArms) {
+                        if (!seenTags.has(a.tagIndex!)) {
+                            seenTags.add(a.tagIndex!);
+                            deduped.push(a);
+                        }
+                    }
+                    if (seenTags.size === enumDef.variants.length) {
+                        defaultLen = translateArmLen(deduped[deduped.length - 1]!.arm, false, enumDef);
+                        remaining = deduped.slice(0, -1);
+                    }
+                }
+                if (defaultLen !== null) {
+                    let result = defaultLen;
+                    for (let i = remaining.length - 1; i >= 0; i--) {
+                        const a = remaining[i]!;
+                        const armLen = translateArmLen(a.arm, false, enumDef);
+                        if (armLen === null) return null;
+                        result = ctx.If(target.eq(a.condVal), armLen, result);
+                    }
+                    return result;
+                }
+            }
+
+            if (tctx.inContractPredicate) return null;
+            const armLens: any[] = [];
+            for (const arm of expr.arms) {
+                const len = translateArmLen(arm, false);
+                if (len === null) return null;
+                armLens.push(len);
+            }
+            let result = armLens[armLens.length - 1]!;
+            for (let i = armLens.length - 2; i >= 0; i--) {
+                const seq = tctx.condCounter ?? 0;
+                tctx.condCounter = seq + 1;
+                result = ctx.If(ctx.Bool.const(`__cond_${seq}`), armLens[i]!, result);
+            }
+            return result;
+        }
+
+        case "call": {
+            if (expr.fn.kind !== "ident") return null;
+            const calleeName = expr.fn.name;
+
+            if (calleeName === "bytes_empty" && expr.args.length === 0) {
+                return zero;
+            }
+
+            if (calleeName === "bytes_append" && expr.args.length === 2) {
+                const aLen = translateBytesLengthExpr(tctx, expr.args[0]!, contractId, functionName, constraintsTarget);
+                const bLen = translateBytesLengthExpr(tctx, expr.args[1]!, contractId, functionName, constraintsTarget);
+                return aLen !== null && bLen !== null ? aLen.add(bLen) : null;
+            }
+
+            if (calleeName === "bytes_slice" && expr.args.length === 3) {
+                const bLen = translateBytesLengthExpr(tctx, expr.args[0]!, contractId, functionName, constraintsTarget);
+                if (bLen === null) return null;
+
+                const errBefore = tctx.errors.length;
+                const paramBefore = tctx.paramConstraints?.length ?? 0;
+                const startZ3 = translateExpr(tctx, expr.args[1]!, contractId, functionName);
+                const endZ3 = translateExpr(tctx, expr.args[2]!, contractId, functionName);
+                tctx.errors.length = errBefore;
+
+                if (
+                    startZ3 !== null &&
+                    endZ3 !== null &&
+                    !isBoolSort(startZ3) &&
+                    !isBoolSort(endZ3) &&
+                    startZ3.sort?.name?.() === "Int" &&
+                    endZ3.sort?.name?.() === "Int"
+                ) {
+                    if (outConstraints && outConstraints !== tctx.paramConstraints && tctx.paramConstraints && tctx.paramConstraints.length > paramBefore) {
+                        outConstraints.push(...tctx.paramConstraints.splice(paramBefore));
+                    }
+                    // Fast path for prefix slice `bytes_slice(b, 0, end)`
+                    if (expr.args[1]!.kind === "literal" && expr.args[1]!.value === 0) {
+                        return ctx.If(endZ3.lt(zero), zero, ctx.If(endZ3.gt(bLen), bLen, endZ3));
+                    }
+                    const seq = tctx.builtinCounter ?? 0;
+                    tctx.builtinCounter = seq + 1;
+                    const sVar = ctx.Int.const(`__bslice_s_${seq}`);
+                    const eVar = ctx.Int.const(`__bslice_e_${seq}`);
+                    constraintsTarget.push(
+                        sVar.eq(ctx.If(startZ3.lt(zero), zero, ctx.If(startZ3.gt(bLen), bLen, startZ3))),
+                        eVar.eq(ctx.If(endZ3.lt(zero), zero, ctx.If(endZ3.gt(bLen), bLen, endZ3))),
+                    );
+                    return ctx.If(eVar.ge(sVar), eVar.sub(sVar), zero);
+                }
+
+                if (tctx.paramConstraints) tctx.paramConstraints.length = paramBefore;
+                const seq = tctx.builtinCounter ?? 0;
+                tctx.builtinCounter = seq + 1;
+                const sliceLen = ctx.Int.const(`__bytes_slice_len_${seq}`);
+                constraintsTarget.push(sliceLen.ge(zero), sliceLen.le(bLen));
+                return sliceLen;
+            }
+
+            if (calleeName === "bytes_from_array" && expr.args.length === 1) {
+                const arrLen = translateArrayLengthExpr(tctx, expr.args[0]!, contractId, functionName, constraintsTarget);
+                if (arrLen !== null) return arrLen;
+                const seq = tctx.builtinCounter ?? 0;
+                tctx.builtinCounter = seq + 1;
+                const v = ctx.Int.const(`__bytes_from_arr_len_${seq}`);
+                constraintsTarget.push(v.ge(zero));
+                return v;
+            }
+
+            if (calleeName === "string_to_bytes" && expr.args.length === 1) {
+                const arg = expr.args[0]!;
+                if (arg.kind === "literal" && typeof arg.value === "string") {
+                    return ctx.Int.val(utf8ByteLength(arg.value));
+                }
+                const seq = tctx.builtinCounter ?? 0;
+                tctx.builtinCounter = seq + 1;
+                const v = ctx.Int.const(`__str_to_bytes_len_${seq}`);
+                constraintsTarget.push(v.ge(zero));
+                return v;
+            }
+
+            if (calleeName === "hmac_bytes_raw" && expr.args.length === 3) {
+                const seq = tctx.builtinCounter ?? 0;
+                tctx.builtinCounter = seq + 1;
+                const v = ctx.Int.const(`__hmac_bytes_len_${seq}`);
+                constraintsTarget.push(v.ge(zero));
+                return v;
+            }
+
+            // User-defined helper returning Bytes: inline or apply modular/inductive postconditions
+            if (!tctx.module) return null;
+            const calleeDef = tctx.module.definitions.find(
+                (d): d is FunctionDef => d.kind === "fn" && d.name === calleeName,
+            );
+            if (!calleeDef || expr.args.length !== calleeDef.params.length) return null;
+            const resolvedCalleeRet = resolveParamType(calleeDef.returnType, tctx.module);
+            if (resolvedCalleeRet?.kind !== "basic" || resolvedCalleeRet.name !== "Bytes") return null;
+
+            if (tctx.inductiveTargetFn !== undefined && calleeName === tctx.inductiveTargetFn) {
+                return translateModularBytesCalleeLength(
+                    tctx,
+                    expr,
+                    calleeDef,
+                    contractId,
+                    functionName,
+                    constraintsTarget,
+                    true,
+                );
+            }
+
+            const depth = tctx.callDepth ?? 0;
+            const visited = tctx.visitedFunctions ?? new Set<string>();
+            const canInline =
+                calleeDef.effects.includes("pure") &&
+                calleeDef.body.length > 0 &&
+                depth < MAX_CALL_DEPTH &&
+                !visited.has(calleeName);
+
+            if (!canInline) {
+                return translateModularBytesCalleeLength(
+                    tctx,
+                    expr,
+                    calleeDef,
+                    contractId,
+                    functionName,
+                    constraintsTarget,
+                );
+            }
+
+            const savedVars = new Map(tctx.variables);
+            const savedEnumTypes = tctx.enumVarTypes ? new Map(tctx.enumVarTypes) : undefined;
+            const savedRecordTypes = tctx.recordVarTypes ? new Map(tctx.recordVarTypes) : undefined;
+            const savedRecordPrefixes = tctx.recordVarSmtPrefix ? new Map(tctx.recordVarSmtPrefix) : undefined;
+            const savedArrayElemTypes = tctx.arrayElementTypes ? new Map(tctx.arrayElementTypes) : undefined;
+            const savedStringParams = tctx.stringParams ? new Set(tctx.stringParams) : undefined;
+            const savedArrayParams = tctx.arrayParams ? new Set(tctx.arrayParams) : undefined;
+            const savedBytesParams = tctx.bytesParams ? new Set(tctx.bytesParams) : undefined;
+            const savedUnsupportedParams = tctx.unsupportedParams ? new Set(tctx.unsupportedParams) : undefined;
+            const savedInContractPredicate = tctx.inContractPredicate;
+            const savedDepth = tctx.callDepth;
+            const savedVisited = tctx.visitedFunctions;
+
+            const nextVars = new Map<string, any>();
+            const nextEnumTypes = new Map<string, EnumDef>();
+            const nextRecordTypes = new Map<string, RecordDef>();
+            const nextRecordPrefixes = new Map<string, string>();
+            const nextArrayElemTypes = new Map<string, TypeExpr>();
+            const nextStringParams = new Set<string>();
+            const nextArrayParams = new Set<string>();
+            const nextBytesParams = new Set<string>();
+            const nextUnsupportedParams = new Set<string>();
+            let aborted = false;
+
+            for (let i = 0; i < calleeDef.params.length; i++) {
+                const param = calleeDef.params[i]!;
+                const arg = expr.args[i]!;
+                const resolvedType = resolveParamType(param.type, tctx.module);
+
+                if (resolvedType?.kind === "basic" && resolvedType.name === "String") {
+                    nextStringParams.add(param.name);
+                    const lenExpr = resolveKnownLengthExpr(tctx, arg, "string");
+                    if (lenExpr !== null) nextVars.set(`__str_len_${param.name}`, lenExpr);
+                    continue;
+                }
+                if (resolvedType?.kind === "basic" && resolvedType.name === "Bytes") {
+                    nextBytesParams.add(param.name);
+                    const lenExpr = translateBytesLengthExpr(tctx, arg, contractId, functionName, constraintsTarget);
+                    if (lenExpr !== null) nextVars.set(`__bytes_len_${param.name}`, lenExpr);
+                    continue;
+                }
+                if (resolvedType?.kind === "array") {
+                    nextArrayParams.add(param.name);
+                    nextArrayElemTypes.set(param.name, resolvedType.element);
+                    const lenExpr = translateArrayLengthExpr(tctx, arg, contractId, functionName, constraintsTarget);
+                    if (lenExpr !== null) nextVars.set(`__arr_len_${param.name}`, lenExpr);
+                    continue;
+                }
+
+                const errBefore = tctx.errors.length;
+                const z3Arg = translateExpr(tctx, arg, contractId, functionName);
+                tctx.errors.length = errBefore;
+                if (z3Arg !== null) {
+                    nextVars.set(param.name, z3Arg);
+                    if (resolvedType?.kind === "named") {
+                        const enumDef = findEnumDef(tctx.module, resolvedType.name);
+                        if (isUnitEnumDef(enumDef)) nextEnumTypes.set(param.name, enumDef);
+                    }
+                } else {
+                    const enumDefForParam =
+                        resolvedType?.kind === "named" ? findEnumDef(tctx.module, resolvedType.name) : undefined;
+                    const isScalarOrEnum =
+                        (resolvedType?.kind === "basic" &&
+                            (resolvedType.name === "Int" ||
+                                resolvedType.name === "Int64" ||
+                                resolvedType.name === "Float" ||
+                                resolvedType.name === "Bool")) ||
+                        isUnitEnumDef(enumDefForParam);
+                    if (isScalarOrEnum) {
+                        aborted = true;
+                        break;
+                    }
+                    if (resolvedType?.kind === "named") {
+                        const recDef = findRecordDef(tctx.module, resolvedType.name);
+                        if (recDef) nextRecordTypes.set(param.name, recDef);
+                    }
+                    nextUnsupportedParams.add(param.name);
+                }
+            }
+
+            if (aborted) {
+                return translateModularBytesCalleeLength(
+                    tctx,
+                    expr,
+                    calleeDef,
+                    contractId,
+                    functionName,
+                    constraintsTarget,
+                );
+            }
+
+            tctx.variables = nextVars;
+            tctx.enumVarTypes = nextEnumTypes;
+            tctx.recordVarTypes = nextRecordTypes;
+            tctx.recordVarSmtPrefix = nextRecordPrefixes;
+            tctx.arrayElementTypes = nextArrayElemTypes;
+            tctx.stringParams = nextStringParams;
+            tctx.arrayParams = nextArrayParams;
+            tctx.bytesParams = nextBytesParams;
+            tctx.unsupportedParams = nextUnsupportedParams;
+            tctx.inContractPredicate = false;
+            tctx.callDepth = depth + 1;
+            tctx.visitedFunctions = new Set(visited);
+            tctx.visitedFunctions.add(calleeName);
+
+            const inlinedLen = translateBytesLengthList(
+                tctx,
+                calleeDef.body,
+                contractId,
+                calleeName,
+                constraintsTarget,
+            );
+
+            tctx.variables = savedVars;
+            tctx.enumVarTypes = savedEnumTypes;
+            tctx.recordVarTypes = savedRecordTypes;
+            tctx.recordVarSmtPrefix = savedRecordPrefixes;
+            tctx.arrayElementTypes = savedArrayElemTypes;
+            tctx.stringParams = savedStringParams;
+            tctx.arrayParams = savedArrayParams;
+            tctx.bytesParams = savedBytesParams;
+            tctx.unsupportedParams = savedUnsupportedParams;
+            tctx.inContractPredicate = savedInContractPredicate;
+            tctx.callDepth = savedDepth;
+            tctx.visitedFunctions = savedVisited;
+
+            if (inlinedLen !== null) return inlinedLen;
+            return translateModularBytesCalleeLength(
+                tctx,
+                expr,
+                calleeDef,
+                contractId,
+                functionName,
+                constraintsTarget,
+            );
+        }
+
+        default:
+            return null;
+    }
+}
+
+/**
+ * Register `"result"` as a `Bytes` variable with non-negative SMT length
+ * `__bytes_len_result >= 0` and translate a `Bytes`-returning function body
+ * into SMT constraints binding `__bytes_len_result` to the returned buffer's
+ * byte length.
+ *
+ * Enables postconditions referencing `bytes_length(result)` (such as
+ * `bytes_length(result) <= cap` or `bytes_length(result) == bytes_length(a) + bytes_length(b)`)
+ * to verify across both Tier-1 synchronous and Tier-2 Z3 solvers.
+ *
+ * @param tctx - Active translation context
+ * @param body - Function body expressions
+ * @param contractId - Contract node ID for error attribution
+ * @param functionName - Enclosing function name
+ * @returns Array of Bool SMT constraints binding `__bytes_len_result`, or `null` if body length could not be extracted
+ */
+export function translateBytesBodyLengthConstraints(
+    tctx: TranslationContext,
+    body: Expression[],
+    contractId: string,
+    functionName: string,
+): any[] | null {
+    const { ctx } = tctx;
+    if (!tctx.bytesParams) tctx.bytesParams = new Set();
+    tctx.bytesParams.add("result");
+
+    const resLenVar = ctx.Int.const("__bytes_len_result");
+    tctx.variables.set("__bytes_len_result", resLenVar);
+    if (!tctx.paramConstraints) tctx.paramConstraints = [];
+    tctx.paramConstraints.push(resLenVar.ge(ctx.Int.val(0)));
+
+    if (body.length === 0) return null;
+
+    const localConstraints: any[] = [];
+    const bodyLen = translateBytesLengthList(
+        tctx,
+        body,
+        contractId,
+        functionName,
+        localConstraints,
+    );
+    if (bodyLen === null) return null;
+
+    return [...localConstraints, resLenVar.eq(bodyLen)];
+}
+
 function emitRecordCopyConstraints(
     tctx: TranslationContext,
     srcVarPrefix: string,
@@ -2793,6 +3724,18 @@ function emitRecordCopyConstraints(
             }
             if (srcLen !== undefined) {
                 const dstLen = getOrCreateFieldLengthVar(tctx, "__str_len_", dstVarName, dstVarName);
+                out.push(dstLen.eq(srcLen));
+            }
+            continue;
+        }
+
+        if (ft.kind === "basic" && ft.name === "Bytes") {
+            let srcLen = tctx.variables.get(`__bytes_len_${srcVarName}`);
+            if (srcLen === undefined && srcIsBacked) {
+                srcLen = getOrCreateFieldLengthVar(tctx, "__bytes_len_", srcVarName, srcSmtName);
+            }
+            if (srcLen !== undefined) {
+                const dstLen = getOrCreateFieldLengthVar(tctx, "__bytes_len_", dstVarName, dstVarName);
                 out.push(dstLen.eq(srcLen));
             }
             continue;
@@ -2923,6 +3866,7 @@ function emitRecordListConstraints(
                     const tmpDot = `${tempTarget}.`;
                     const tmpStr = `__str_len_${tempTarget}.`;
                     const tmpArr = `__arr_len_${tempTarget}.`;
+                    const tmpBytes = `__bytes_len_${tempTarget}.`;
                     const movedVars: [string, any][] = [];
                     const movedEnums: [string, EnumDef][] = [];
                     for (const [k, v] of [...tctx.variables.entries()]) {
@@ -2934,6 +3878,9 @@ function emitRecordListConstraints(
                             tctx.variables.delete(k);
                         } else if (k.startsWith(tmpArr)) {
                             movedVars.push([`__arr_len_${e.name}.${k.slice(tmpArr.length)}`, v]);
+                            tctx.variables.delete(k);
+                        } else if (k.startsWith(tmpBytes)) {
+                            movedVars.push([`__bytes_len_${e.name}.${k.slice(tmpBytes.length)}`, v]);
                             tctx.variables.delete(k);
                         }
                     }
@@ -2953,6 +3900,7 @@ function emitRecordListConstraints(
                         tctx.variables.delete(e.name);
                         tctx.variables.delete(`__str_len_${e.name}`);
                         tctx.variables.delete(`__arr_len_${e.name}`);
+                        tctx.variables.delete(`__bytes_len_${e.name}`);
                         tctx.enumVarTypes?.delete(e.name);
                         tctx.arrayElementTypes?.delete(e.name);
                         if (!tctx.recordVarTypes) tctx.recordVarTypes = new Map();
@@ -3058,12 +4006,14 @@ function emitModularRecordCalleeConstraints(
     const calleeArrayElemTypes = new Map<string, TypeExpr>();
     const calleeStringParams = new Set<string>();
     const calleeArrayParams = new Set<string>();
+    const calleeBytesParams = new Set<string>();
     const calleeUnsupportedParams = new Set<string>();
     const freshRecordParamsToAssume: { paramName: string; recDef: RecordDef }[] = [];
 
     const dotPrefix = `${targetPrefix}.`;
     const strPrefix = `__str_len_${targetPrefix}.`;
     const arrPrefix = `__arr_len_${targetPrefix}.`;
+    const bytesPrefix = `__bytes_len_${targetPrefix}.`;
     for (const [k, v] of callerTctx.variables) {
         if (k.startsWith(dotPrefix)) {
             calleeVars.set(`result.${k.slice(dotPrefix.length)}`, v);
@@ -3071,6 +4021,8 @@ function emitModularRecordCalleeConstraints(
             calleeVars.set(`__str_len_result.${k.slice(strPrefix.length)}`, v);
         } else if (k.startsWith(arrPrefix)) {
             calleeVars.set(`__arr_len_result.${k.slice(arrPrefix.length)}`, v);
+        } else if (k.startsWith(bytesPrefix)) {
+            calleeVars.set(`__bytes_len_result.${k.slice(bytesPrefix.length)}`, v);
         }
     }
     if (callerTctx.enumVarTypes) {
@@ -3093,6 +4045,12 @@ function emitModularRecordCalleeConstraints(
             calleeStringParams.add(param.name);
             const lenExpr = resolveKnownLengthExpr(callerTctx, arg, "string");
             if (lenExpr !== null) calleeVars.set(`__str_len_${param.name}`, lenExpr);
+            continue;
+        }
+        if (resolvedParamType?.kind === "basic" && resolvedParamType.name === "Bytes") {
+            calleeBytesParams.add(param.name);
+            const lenExpr = translateBytesLengthExpr(callerTctx, arg, contractId, enclosingFnName, out);
+            if (lenExpr !== null) calleeVars.set(`__bytes_len_${param.name}`, lenExpr);
             continue;
         }
         if (resolvedParamType?.kind === "array") {
@@ -3127,6 +4085,7 @@ function emitModularRecordCalleeConstraints(
                         const srcDot = `${arg.name}.`;
                         const srcStr = `__str_len_${arg.name}.`;
                         const srcArr = `__arr_len_${arg.name}.`;
+                        const srcBytes = `__bytes_len_${arg.name}.`;
                         for (const [k, v] of callerTctx.variables) {
                             if (k.startsWith(srcDot)) {
                                 calleeVars.set(`${param.name}.${k.slice(srcDot.length)}`, v);
@@ -3134,6 +4093,8 @@ function emitModularRecordCalleeConstraints(
                                 calleeVars.set(`__str_len_${param.name}.${k.slice(srcStr.length)}`, v);
                             } else if (k.startsWith(srcArr)) {
                                 calleeVars.set(`__arr_len_${param.name}.${k.slice(srcArr.length)}`, v);
+                            } else if (k.startsWith(srcBytes)) {
+                                calleeVars.set(`__bytes_len_${param.name}.${k.slice(srcBytes.length)}`, v);
                             }
                         }
                         if (callerTctx.enumVarTypes) {
@@ -3151,6 +4112,11 @@ function emitModularRecordCalleeConstraints(
                             if (ft?.kind === "basic" && ft.name === "String") {
                                 const lenExpr = resolveKnownLengthExpr(callerTctx, init, "string");
                                 if (lenExpr !== null) calleeVars.set(`__str_len_${param.name}.${f.name}`, lenExpr);
+                                continue;
+                            }
+                            if (ft?.kind === "basic" && ft.name === "Bytes") {
+                                const lenExpr = translateBytesLengthExpr(callerTctx, init, contractId, enclosingFnName, out);
+                                if (lenExpr !== null) calleeVars.set(`__bytes_len_${param.name}.${f.name}`, lenExpr);
                                 continue;
                             }
                             if (ft?.kind === "array") {
@@ -3182,6 +4148,7 @@ function emitModularRecordCalleeConstraints(
                             const srcDot = `${arrRec.rootName}.`;
                             const srcStr = `__str_len_${arrRec.rootName}.`;
                             const srcArr = `__arr_len_${arrRec.rootName}.`;
+                            const srcBytes = `__bytes_len_${arrRec.rootName}.`;
                             for (const [k, v] of callerTctx.variables) {
                                 if (k.startsWith(srcDot)) {
                                     calleeVars.set(`${param.name}.${k.slice(srcDot.length)}`, v);
@@ -3189,6 +4156,8 @@ function emitModularRecordCalleeConstraints(
                                     calleeVars.set(`__str_len_${param.name}.${k.slice(srcStr.length)}`, v);
                                 } else if (k.startsWith(srcArr)) {
                                     calleeVars.set(`__arr_len_${param.name}.${k.slice(srcArr.length)}`, v);
+                                } else if (k.startsWith(srcBytes)) {
+                                    calleeVars.set(`__bytes_len_${param.name}.${k.slice(srcBytes.length)}`, v);
                                 }
                             }
                             if (callerTctx.enumVarTypes) {
@@ -3221,6 +4190,7 @@ function emitModularRecordCalleeConstraints(
         paramConstraints: out,
         stringParams: calleeStringParams,
         arrayParams: calleeArrayParams,
+        bytesParams: calleeBytesParams,
         unsupportedParams: calleeUnsupportedParams,
         enumVarTypes: calleeEnumTypes,
         recordVarTypes: calleeRecordTypes,
@@ -3353,6 +4323,7 @@ function emitRecordCallConstraints(
     const savedArrayElemTypes = tctx.arrayElementTypes ? new Map(tctx.arrayElementTypes) : undefined;
     const savedStringParams = tctx.stringParams ? new Set(tctx.stringParams) : undefined;
     const savedArrayParams = tctx.arrayParams ? new Set(tctx.arrayParams) : undefined;
+    const savedBytesParams = tctx.bytesParams ? new Set(tctx.bytesParams) : undefined;
     const savedUnsupportedParams = tctx.unsupportedParams ? new Set(tctx.unsupportedParams) : undefined;
     const savedInContractPredicate = tctx.inContractPredicate;
     const savedDepth = tctx.callDepth;
@@ -3365,6 +4336,7 @@ function emitRecordCallConstraints(
     const nextArrayElemTypes = new Map<string, TypeExpr>();
     const nextStringParams = new Set<string>();
     const nextArrayParams = new Set<string>();
+    const nextBytesParams = new Set<string>();
     const nextUnsupportedParams = new Set<string>();
     const callAux: any[] = [];
     const freshRecordParamsToAssume: { paramName: string; recDef: RecordDef }[] = [];
@@ -3373,8 +4345,14 @@ function emitRecordCallConstraints(
     const dotPrefix = `${targetPrefix}.`;
     const strPrefix = `__str_len_${targetPrefix}.`;
     const arrPrefix = `__arr_len_${targetPrefix}.`;
+    const bytesPrefix = `__bytes_len_${targetPrefix}.`;
     for (const [k, v] of savedVars) {
-        if (k.startsWith(dotPrefix) || k.startsWith(strPrefix) || k.startsWith(arrPrefix)) {
+        if (
+            k.startsWith(dotPrefix) ||
+            k.startsWith(strPrefix) ||
+            k.startsWith(arrPrefix) ||
+            k.startsWith(bytesPrefix)
+        ) {
             nextVars.set(k, v);
         }
     }
@@ -3394,6 +4372,12 @@ function emitRecordCallConstraints(
             nextStringParams.add(param.name);
             const lenExpr = resolveKnownLengthExpr(tctx, arg, "string");
             if (lenExpr !== null) nextVars.set(`__str_len_${param.name}`, lenExpr);
+            continue;
+        }
+        if (resolvedType?.kind === "basic" && resolvedType.name === "Bytes") {
+            nextBytesParams.add(param.name);
+            const lenExpr = translateBytesLengthExpr(tctx, arg, contractId, functionName, callAux);
+            if (lenExpr !== null) nextVars.set(`__bytes_len_${param.name}`, lenExpr);
             continue;
         }
         if (resolvedType?.kind === "array") {
@@ -3442,6 +4426,7 @@ function emitRecordCallConstraints(
                         const srcDot = `${arg.name}.`;
                         const srcStr = `__str_len_${arg.name}.`;
                         const srcArr = `__arr_len_${arg.name}.`;
+                        const srcBytes = `__bytes_len_${arg.name}.`;
                         for (const [k, v] of savedVars) {
                             if (k.startsWith(srcDot)) {
                                 nextVars.set(`${param.name}.${k.slice(srcDot.length)}`, v);
@@ -3449,6 +4434,8 @@ function emitRecordCallConstraints(
                                 nextVars.set(`__str_len_${param.name}.${k.slice(srcStr.length)}`, v);
                             } else if (k.startsWith(srcArr)) {
                                 nextVars.set(`__arr_len_${param.name}.${k.slice(srcArr.length)}`, v);
+                            } else if (k.startsWith(srcBytes)) {
+                                nextVars.set(`__bytes_len_${param.name}.${k.slice(srcBytes.length)}`, v);
                             }
                         }
                         if (savedEnumTypes) {
@@ -3462,6 +4449,12 @@ function emitRecordCallConstraints(
                         for (const f of recDef.fields) {
                             const init = arg.fields.find(fi => fi.name === f.name)?.value ?? f.defaultValue;
                             if (!init) continue;
+                            const ft = resolveParamType(f.type, tctx.module);
+                            if (ft?.kind === "basic" && ft.name === "Bytes") {
+                                const lenExpr = translateBytesLengthExpr(tctx, init, contractId, functionName, callAux);
+                                if (lenExpr !== null) nextVars.set(`__bytes_len_${param.name}.${f.name}`, lenExpr);
+                                continue;
+                            }
                             const fErr = tctx.errors.length;
                             const fParam = tctx.paramConstraints?.length ?? 0;
                             const z3Field = translateExpr(tctx, init, contractId, functionName);
@@ -3496,6 +4489,7 @@ function emitRecordCallConstraints(
     tctx.arrayElementTypes = nextArrayElemTypes;
     tctx.stringParams = nextStringParams;
     tctx.arrayParams = nextArrayParams;
+    tctx.bytesParams = nextBytesParams;
     tctx.unsupportedParams = nextUnsupportedParams;
     tctx.inContractPredicate = false;
     tctx.callDepth = depth + 1;
@@ -3523,6 +4517,7 @@ function emitRecordCallConstraints(
     tctx.arrayElementTypes = savedArrayElemTypes;
     tctx.stringParams = savedStringParams;
     tctx.arrayParams = savedArrayParams;
+    tctx.bytesParams = savedBytesParams;
     tctx.unsupportedParams = savedUnsupportedParams;
     tctx.inContractPredicate = savedInContractPredicate;
     tctx.callDepth = savedDepth;
@@ -3572,6 +4567,21 @@ function emitRecordValueConstraints(
                             out.push(...tctx.paramConstraints.splice(paramBefore));
                         }
                         const targetLenVar = getOrCreateFieldLengthVar(tctx, "__str_len_", fieldVarName, fieldVarName);
+                        out.push(targetLenVar.eq(lenExpr));
+                    } else if (tctx.paramConstraints) {
+                        tctx.paramConstraints.length = paramBefore;
+                    }
+                    continue;
+                }
+
+                if (ft.kind === "basic" && ft.name === "Bytes") {
+                    const paramBefore = tctx.paramConstraints?.length ?? 0;
+                    const lenExpr = translateBytesLengthExpr(tctx, init, contractId, functionName, out);
+                    if (lenExpr !== null) {
+                        if (tctx.paramConstraints && tctx.paramConstraints.length > paramBefore) {
+                            out.push(...tctx.paramConstraints.splice(paramBefore));
+                        }
+                        const targetLenVar = getOrCreateFieldLengthVar(tctx, "__bytes_len_", fieldVarName, fieldVarName);
                         out.push(targetLenVar.eq(lenExpr));
                     } else if (tctx.paramConstraints) {
                         tctx.paramConstraints.length = paramBefore;
@@ -4164,6 +5174,7 @@ function deletePatternBindings(tctx: TranslationContext, pattern: Pattern): void
             tctx.variables.delete(pattern.name);
             tctx.variables.delete(`__str_len_${pattern.name}`);
             tctx.variables.delete(`__arr_len_${pattern.name}`);
+            tctx.variables.delete(`__bytes_len_${pattern.name}`);
             tctx.enumVarTypes?.delete(pattern.name);
             tctx.recordVarTypes?.delete(pattern.name);
             tctx.arrayElementTypes?.delete(pattern.name);
@@ -4475,6 +5486,127 @@ function translateCall(
         return null;
     }
 
+    // Built-in bytes_length(b): return __bytes_len_<b>, field length var, or modeled Bytes expression length
+    if (calleeName === "bytes_length") {
+        if (expr.args.length !== 1) {
+            tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "call:arity:bytes_length" });
+            return null;
+        }
+        const arg = expr.args[0]!;
+        if (arg.kind === "ident") {
+            const lenVar = tctx.variables.get(`__bytes_len_${arg.name}`);
+            if (lenVar !== undefined) {
+                return lenVar;
+            }
+            if (tctx.unsupportedParams?.has(arg.name)) {
+                tctx.errors.push({
+                    contractId,
+                    functionName,
+                    unsupportedNodeKind: `ident:${arg.name}`,
+                    unsupportedParam: arg.name,
+                });
+                return null;
+            }
+        }
+        if (arg.kind === "access") {
+            const resolved = resolveAccessChain(tctx, arg);
+            if (resolved) {
+                const existing = tctx.variables.get(`__bytes_len_${resolved.varName}`);
+                if (existing !== undefined) return existing;
+                if (resolved.fieldType?.kind === "basic" && resolved.fieldType.name === "Bytes") {
+                    return getOrCreateFieldLengthVar(tctx, "__bytes_len_", resolved.varName, resolved.smtName);
+                }
+            }
+        }
+        const computedLen = translateBytesLengthExpr(tctx, arg, contractId, functionName);
+        if (computedLen !== null) {
+            return computedLen;
+        }
+        tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "call:bytes_length:unsupported_arg" });
+        return null;
+    }
+
+    // Built-in bytes_byte_at(b, idx): sound unsigned byte reader (-1 on OOB, 0..255 in bounds)
+    if (calleeName === "bytes_byte_at") {
+        if (expr.args.length !== 2) {
+            tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "call:arity:bytes_byte_at" });
+            return null;
+        }
+        const bLen = translateBytesLengthExpr(tctx, expr.args[0]!, contractId, functionName);
+        const idxVal = translateExpr(tctx, expr.args[1]!, contractId, functionName);
+        if (idxVal === null) return null;
+        if (isBoolSort(idxVal)) {
+            tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "call:bytes_byte_at:non_numeric" });
+            return null;
+        }
+        const { ctx } = tctx;
+        const seq = tctx.builtinCounter ?? 0;
+        tctx.builtinCounter = seq + 1;
+        const v = ctx.Int.const(`__bytes_byte_at_${seq}`);
+        const zero = ctx.Int.val(0);
+        const negOne = ctx.Int.val(-1);
+        if (!tctx.paramConstraints) tctx.paramConstraints = [];
+        tctx.paramConstraints.push(
+            v.ge(negOne),
+            v.le(ctx.Int.val(255)),
+        );
+        if (bLen !== null) {
+            const inBounds = ctx.And(idxVal.ge(zero), idxVal.lt(bLen));
+            const outOfBounds = ctx.Or(idxVal.lt(zero), idxVal.ge(bLen));
+            tctx.paramConstraints.push(
+                ctx.Implies(inBounds, v.ge(zero)),
+                ctx.Implies(outOfBounds, v.eq(negOne)),
+            );
+        }
+        return v;
+    }
+
+    // Built-in zero-alloc integer readers: bytes_u16_{le,be}_at (0..65535 or -1)
+    // and bytes_u32_{le,be}_at (0..4294967295 or -1)
+    if (
+        calleeName === "bytes_u16_le_at" ||
+        calleeName === "bytes_u16_be_at" ||
+        calleeName === "bytes_u32_le_at" ||
+        calleeName === "bytes_u32_be_at"
+    ) {
+        if (expr.args.length !== 2) {
+            tctx.errors.push({ contractId, functionName, unsupportedNodeKind: `call:arity:${calleeName}` });
+            return null;
+        }
+        const isU16 = calleeName === "bytes_u16_le_at" || calleeName === "bytes_u16_be_at";
+        const width = isU16 ? 2 : 4;
+        const maxVal = isU16 ? 65535 : 4294967295;
+        const bLen = translateBytesLengthExpr(tctx, expr.args[0]!, contractId, functionName);
+        const offVal = translateExpr(tctx, expr.args[1]!, contractId, functionName);
+        if (offVal === null) return null;
+        if (isBoolSort(offVal)) {
+            tctx.errors.push({ contractId, functionName, unsupportedNodeKind: `call:${calleeName}:non_numeric` });
+            return null;
+        }
+        const { ctx } = tctx;
+        const seq = tctx.builtinCounter ?? 0;
+        tctx.builtinCounter = seq + 1;
+        const v = ctx.Int.const(`__${calleeName}_${seq}`);
+        const zero = ctx.Int.val(0);
+        const negOne = ctx.Int.val(-1);
+        const widthVal = ctx.Int.val(width);
+        if (!tctx.paramConstraints) tctx.paramConstraints = [];
+        tctx.paramConstraints.push(
+            v.ge(negOne),
+            v.le(ctx.Int.val(maxVal)),
+        );
+        if (bLen !== null) {
+            const endOff = offVal.add(widthVal);
+            const inBounds = ctx.And(offVal.ge(zero), endOff.le(bLen));
+            const outOfBounds = ctx.Or(offVal.lt(zero), endOff.gt(bLen));
+            tctx.paramConstraints.push(
+                ctx.Implies(inBounds, v.ge(zero)),
+                ctx.Implies(outOfBounds, v.eq(negOne)),
+            );
+        }
+        return v;
+    }
+
     // Built-in json_len(h): deterministic non-negative Int per handle expression (`>= 0`)
     if (calleeName === "json_len") {
         if (expr.args.length !== 1) {
@@ -4695,7 +5827,7 @@ function translateCall(
         return null;
     }
 
-    const tryModularFallback = (errLenBefore: number): any | null => {
+    const tryModularFallback = (errLenBefore: number, allowInductiveSelf: boolean = false): any | null => {
         if (tctx.inContractPredicate) return null;
         const resolvedRet = resolveParamType(calleeDef.returnType, tctx.module);
         if (!resolvedRet) return null;
@@ -4738,6 +5870,7 @@ function translateCall(
             contractId,
             functionName,
             postConstraints,
+            allowInductiveSelf,
         );
         // Inside function bodies (`inContractPredicate === false`), soundly
         // over-approximate uncontracted scalar / unit-enum helper calls as fresh
@@ -4752,6 +5885,13 @@ function translateCall(
     };
 
     const callErrStart = tctx.errors.length;
+
+    // Direct self-recursion on a proven-terminating function: apply sound
+    // well-founded inductive hypothesis (`pre(args) => post(args, res)`) directly.
+    if (tctx.inductiveTargetFn !== undefined && calleeName === tctx.inductiveTargetFn) {
+        const inductive = tryModularFallback(callErrStart, true);
+        if (inductive !== null) return inductive;
+    }
 
     // Must be pure
     if (!calleeDef.effects.includes("pure")) {
@@ -4794,6 +5934,7 @@ function translateCall(
     const savedArrayElemTypes = tctx.arrayElementTypes ? new Map(tctx.arrayElementTypes) : undefined;
     const savedStringParams = tctx.stringParams ? new Set(tctx.stringParams) : undefined;
     const savedArrayParams = tctx.arrayParams ? new Set(tctx.arrayParams) : undefined;
+    const savedBytesParams = tctx.bytesParams ? new Set(tctx.bytesParams) : undefined;
     const savedUnsupportedParams = tctx.unsupportedParams ? new Set(tctx.unsupportedParams) : undefined;
     const savedInContractPredicate = tctx.inContractPredicate;
 
@@ -4804,10 +5945,11 @@ function translateCall(
     const nextArrayElemTypes = new Map<string, TypeExpr>();
     const nextStringParams = new Set<string>();
     const nextArrayParams = new Set<string>();
+    const nextBytesParams = new Set<string>();
     const nextUnsupportedParams = new Set<string>();
     const freshRecordParamsToAssume: { paramName: string; recDef: RecordDef }[] = [];
 
-    // Translate and bind callee params (supporting String/Array length, Enum, Record, and partial params)
+    // Translate and bind callee params (supporting String/Array/Bytes length, Enum, Record, and partial params)
     for (let i = 0; i < calleeDef.params.length; i++) {
         const param = calleeDef.params[i]!;
         const arg = expr.args[i]!;
@@ -4817,6 +5959,13 @@ function translateCall(
             nextStringParams.add(param.name);
             const lenExpr = resolveKnownLengthExpr(tctx, arg, "string");
             if (lenExpr !== null) nextVars.set(`__str_len_${param.name}`, lenExpr);
+            continue;
+        }
+
+        if (resolvedType?.kind === "basic" && resolvedType.name === "Bytes") {
+            nextBytesParams.add(param.name);
+            const lenExpr = translateBytesLengthExpr(tctx, arg, contractId, functionName);
+            if (lenExpr !== null) nextVars.set(`__bytes_len_${param.name}`, lenExpr);
             continue;
         }
 
@@ -4865,6 +6014,7 @@ function translateCall(
                         const srcDot = `${arg.name}.`;
                         const srcStr = `__str_len_${arg.name}.`;
                         const srcArr = `__arr_len_${arg.name}.`;
+                        const srcBytes = `__bytes_len_${arg.name}.`;
                         for (const [k, v] of savedVars) {
                             if (k.startsWith(srcDot)) {
                                 nextVars.set(`${param.name}.${k.slice(srcDot.length)}`, v);
@@ -4872,6 +6022,8 @@ function translateCall(
                                 nextVars.set(`__str_len_${param.name}.${k.slice(srcStr.length)}`, v);
                             } else if (k.startsWith(srcArr)) {
                                 nextVars.set(`__arr_len_${param.name}.${k.slice(srcArr.length)}`, v);
+                            } else if (k.startsWith(srcBytes)) {
+                                nextVars.set(`__bytes_len_${param.name}.${k.slice(srcBytes.length)}`, v);
                             }
                         }
                         if (savedEnumTypes) {
@@ -4885,6 +6037,13 @@ function translateCall(
                         for (const f of recDef.fields) {
                             const init = arg.fields.find(fi => fi.name === f.name)?.value ?? f.defaultValue;
                             if (!init) continue;
+                            const ft = resolveParamType(f.type, tctx.module);
+                            if (ft?.kind === "basic" && ft.name === "Bytes") {
+                                const lenExpr = translateBytesLengthExpr(tctx, init, contractId, functionName);
+                                tctx.errors.length = prevErrLen;
+                                if (lenExpr !== null) nextVars.set(`__bytes_len_${param.name}.${f.name}`, lenExpr);
+                                continue;
+                            }
                             const z3Field = translateExpr(tctx, init, contractId, functionName);
                             tctx.errors.length = prevErrLen;
                             if (z3Field !== null) {
@@ -4898,6 +6057,7 @@ function translateCall(
                             const srcDot = `${arrRec.rootName}.`;
                             const srcStr = `__str_len_${arrRec.rootName}.`;
                             const srcArr = `__arr_len_${arrRec.rootName}.`;
+                            const srcBytes = `__bytes_len_${arrRec.rootName}.`;
                             for (const [k, v] of tctx.variables) {
                                 if (k.startsWith(srcDot)) {
                                     nextVars.set(`${param.name}.${k.slice(srcDot.length)}`, v);
@@ -4905,6 +6065,8 @@ function translateCall(
                                     nextVars.set(`__str_len_${param.name}.${k.slice(srcStr.length)}`, v);
                                 } else if (k.startsWith(srcArr)) {
                                     nextVars.set(`__arr_len_${param.name}.${k.slice(srcArr.length)}`, v);
+                                } else if (k.startsWith(srcBytes)) {
+                                    nextVars.set(`__bytes_len_${param.name}.${k.slice(srcBytes.length)}`, v);
                                 }
                             }
                         } else {
@@ -4927,6 +6089,7 @@ function translateCall(
     tctx.arrayElementTypes = nextArrayElemTypes;
     tctx.stringParams = nextStringParams;
     tctx.arrayParams = nextArrayParams;
+    tctx.bytesParams = nextBytesParams;
     tctx.unsupportedParams = nextUnsupportedParams;
     tctx.inContractPredicate = false;
 
@@ -4959,6 +6122,7 @@ function translateCall(
     tctx.arrayElementTypes = savedArrayElemTypes;
     tctx.stringParams = savedStringParams;
     tctx.arrayParams = savedArrayParams;
+    tctx.bytesParams = savedBytesParams;
     tctx.unsupportedParams = savedUnsupportedParams;
     tctx.inContractPredicate = savedInContractPredicate;
     tctx.callDepth = savedDepth;
