@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.43.0](https://github.com/Sowiedu/Edict/compare/v1.42.0...v1.43.0) (2026-12-26)
+
+
+### Features
+
+* **ir,bootstrap:** algebraic float_exp(a) * float_exp(b) -&gt; float_exp(a + b) product fusion (p17-3) ([7b011a2](https://github.com/Sowiedu/Edict/commit/7b011a2955e06c0f607aa3603271e1e9e5a9ef43))
+
+
+### Bug Fixes
+
+* **codegen,bootstrap:** wrap 10-byte SLEB128 i64.const in wasm-interpreter & rebuild Stage 2 compiler (369,806 B) ([f7c76f6](https://github.com/Sowiedu/Edict/commit/f7c76f6e273a92be05b999cfa206ff447a7c6028))
+
+
+### Performance Improvements
+
+* **codegen:** add 8-byte i64 SWAR ASCII string scanner to pure-WASM JSON builtins ([c4af06f](https://github.com/Sowiedu/Edict/commit/c4af06f6343237db5c171bbf776d0ec3997b0462))
+* **ts-bridge:** zero-alloc Node Buffer utf8Write fast path in __writeString ([ca39322](https://github.com/Sowiedu/Edict/commit/ca39322a0cda58bf56f74db427e59a619114121b))
+
 ## [1.42.0](https://github.com/Sowiedu/Edict/compare/v1.41.0...v1.42.0) (2026-12-26)
 
 
