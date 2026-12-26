@@ -561,6 +561,7 @@ export function createParamVariables(
                         lenVar.ge(ctx.Int.val(0)),
                         byteLenVar.ge(ctx.Int.val(0)),
                         lenVar.le(byteLenVar),
+                        byteLenVar.le(lenVar.mul(ctx.Int.val(4))),
                     );
                     tctx.stringParams.add(p.name);
                     allSupported = false;
@@ -1169,17 +1170,34 @@ function getOrCreateFieldLengthVar(
     const key = `${prefix}${varName}`;
     let lenVar = tctx.variables.get(key);
     if (!lenVar) {
-        lenVar = tctx.ctx.Int.const(`${prefix}${smtName}`);
-        tctx.variables.set(key, lenVar);
+        const { ctx } = tctx;
         if (!tctx.paramConstraints) tctx.paramConstraints = [];
-        tctx.paramConstraints.push(lenVar.ge(tctx.ctx.Int.val(0)));
-        if (prefix === "__str_len_") {
-            const byteLen = tctx.variables.get(`__str_byte_len_${varName}`);
-            if (byteLen !== undefined) tctx.paramConstraints.push(lenVar.le(byteLen));
-        } else if (prefix === "__str_byte_len_") {
-            const charLen = tctx.variables.get(`__str_len_${varName}`);
-            if (charLen !== undefined) tctx.paramConstraints.push(charLen.le(lenVar));
+        if (prefix === "__str_len_" || prefix === "__str_byte_len_") {
+            let charLen = tctx.variables.get(`__str_len_${varName}`);
+            let byteLen = tctx.variables.get(`__str_byte_len_${varName}`);
+            const hadChar = charLen !== undefined;
+            const hadByte = byteLen !== undefined;
+            if (!charLen) {
+                charLen = ctx.Int.const(`__str_len_${smtName}`);
+                tctx.variables.set(`__str_len_${varName}`, charLen);
+                tctx.paramConstraints.push(charLen.ge(ctx.Int.val(0)));
+            }
+            if (!byteLen) {
+                byteLen = ctx.Int.const(`__str_byte_len_${smtName}`);
+                tctx.variables.set(`__str_byte_len_${varName}`, byteLen);
+                tctx.paramConstraints.push(byteLen.ge(ctx.Int.val(0)));
+            }
+            if (!hadChar || !hadByte) {
+                tctx.paramConstraints.push(
+                    charLen.le(byteLen),
+                    byteLen.le(charLen.mul(ctx.Int.val(4))),
+                );
+            }
+            return prefix === "__str_len_" ? charLen : byteLen;
         }
+        lenVar = ctx.Int.const(`${prefix}${smtName}`);
+        tctx.variables.set(key, lenVar);
+        tctx.paramConstraints.push(lenVar.ge(ctx.Int.val(0)));
     }
     return lenVar;
 }
@@ -2029,8 +2047,13 @@ export function applyLetBinding(
                     if (init.kind === "literal" && typeof init.value === "string") {
                         tctx.variables.set(`__str_len_${name}.${f.name}`, ctx.Int.val(init.value.length));
                         tctx.variables.set(`__str_byte_len_${name}.${f.name}`, ctx.Int.val(utf8ByteLength(init.value)));
-                    } else if (init.kind === "ident" && tctx.variables.has(`__str_len_${init.name}`)) {
-                        tctx.variables.set(`__str_len_${name}.${f.name}`, tctx.variables.get(`__str_len_${init.name}`));
+                    } else if (
+                        init.kind === "ident" &&
+                        (tctx.variables.has(`__str_len_${init.name}`) || tctx.variables.has(`__str_byte_len_${init.name}`))
+                    ) {
+                        if (tctx.variables.has(`__str_len_${init.name}`)) {
+                            tctx.variables.set(`__str_len_${name}.${f.name}`, tctx.variables.get(`__str_len_${init.name}`));
+                        }
                         if (tctx.variables.has(`__str_byte_len_${init.name}`)) {
                             tctx.variables.set(`__str_byte_len_${name}.${f.name}`, tctx.variables.get(`__str_byte_len_${init.name}`));
                         }
@@ -2056,6 +2079,11 @@ export function applyLetBinding(
                                 );
                             }
                         }
+                    } else {
+                        const lenExpr = resolveKnownLengthExpr(tctx, init, "string");
+                        if (lenExpr !== null) tctx.variables.set(`__str_len_${name}.${f.name}`, lenExpr);
+                        const byteLenExpr = resolveKnownLengthExpr(tctx, init, "string_byte");
+                        if (byteLenExpr !== null) tctx.variables.set(`__str_byte_len_${name}.${f.name}`, byteLenExpr);
                     }
                     continue;
                 }
@@ -2206,7 +2234,10 @@ export function applyLetBinding(
                     if (computedByteLen === null) {
                         constraintsTarget.push(byteLenVar.ge(ctx.Int.val(0)));
                     }
-                    constraintsTarget.push(lenVar.le(byteLenVar));
+                    constraintsTarget.push(
+                        lenVar.le(byteLenVar),
+                        byteLenVar.le(lenVar.mul(ctx.Int.val(4))),
+                    );
                 }
                 tctx.errors.length = prevErrLen;
                 return;
@@ -2341,6 +2372,7 @@ export function applyLetBinding(
                     tctx.recordVarSmtPrefix.set(name, arrRec.smtPrefix);
                     const srcDot = `${arrRec.rootName}.`;
                     const srcStr = `__str_len_${arrRec.rootName}.`;
+                    const srcStrByte = `__str_byte_len_${arrRec.rootName}.`;
                     const srcArr = `__arr_len_${arrRec.rootName}.`;
                     const srcBytes = `__bytes_len_${arrRec.rootName}.`;
                     for (const [k, v] of [...tctx.variables.entries()]) {
@@ -2348,6 +2380,8 @@ export function applyLetBinding(
                             tctx.variables.set(`${name}.${k.slice(srcDot.length)}`, v);
                         } else if (k.startsWith(srcStr)) {
                             tctx.variables.set(`__str_len_${name}.${k.slice(srcStr.length)}`, v);
+                        } else if (k.startsWith(srcStrByte)) {
+                            tctx.variables.set(`__str_byte_len_${name}.${k.slice(srcStrByte.length)}`, v);
                         } else if (k.startsWith(srcArr)) {
                             tctx.variables.set(`__arr_len_${name}.${k.slice(srcArr.length)}`, v);
                         } else if (k.startsWith(srcBytes)) {
@@ -2380,6 +2414,7 @@ export function applyLetBinding(
 
                         const tmpDot = `${tempTarget}.`;
                         const tmpStr = `__str_len_${tempTarget}.`;
+                        const tmpStrByte = `__str_byte_len_${tempTarget}.`;
                         const tmpArr = `__arr_len_${tempTarget}.`;
                         const tmpBytes = `__bytes_len_${tempTarget}.`;
                         const movedVars: [string, any][] = [];
@@ -2390,6 +2425,9 @@ export function applyLetBinding(
                                 tctx.variables.delete(k);
                             } else if (k.startsWith(tmpStr)) {
                                 movedVars.push([`__str_len_${name}.${k.slice(tmpStr.length)}`, v]);
+                                tctx.variables.delete(k);
+                            } else if (k.startsWith(tmpStrByte)) {
+                                movedVars.push([`__str_byte_len_${name}.${k.slice(tmpStrByte.length)}`, v]);
                                 tctx.variables.delete(k);
                             } else if (k.startsWith(tmpArr)) {
                                 movedVars.push([`__arr_len_${name}.${k.slice(tmpArr.length)}`, v]);
@@ -2676,21 +2714,19 @@ export function resolveKnownLengthExpr(
                 return tctx.ctx.Int.val(32);
             }
         }
-    }
-    if (kind === "string_byte") {
         if (
             expr.kind === "call"
             && expr.fn.kind === "ident"
             && expr.fn.name === "string_concat"
             && expr.args.length === 2
         ) {
-            const left = resolveKnownLengthExpr(tctx, expr.args[0]!, "string_byte");
-            const right = resolveKnownLengthExpr(tctx, expr.args[1]!, "string_byte");
+            const left = resolveKnownLengthExpr(tctx, expr.args[0]!, kind);
+            const right = resolveKnownLengthExpr(tctx, expr.args[1]!, kind);
             if (left !== null && right !== null) return left.add(right);
         }
         if (expr.kind === "binop" && expr.op === "+") {
-            const left = resolveKnownLengthExpr(tctx, expr.left, "string_byte");
-            const right = resolveKnownLengthExpr(tctx, expr.right, "string_byte");
+            const left = resolveKnownLengthExpr(tctx, expr.left, kind);
+            const right = resolveKnownLengthExpr(tctx, expr.right, kind);
             if (left !== null && right !== null) return left.add(right);
         }
     }
@@ -3280,6 +3316,8 @@ function translateArrayLengthExpr(
                     nextStringParams.add(param.name);
                     const lenExpr = resolveKnownLengthExpr(tctx, arg, "string");
                     if (lenExpr !== null) nextVars.set(`__str_len_${param.name}`, lenExpr);
+                    const byteLenExpr = resolveKnownLengthExpr(tctx, arg, "string_byte");
+                    if (byteLenExpr !== null) nextVars.set(`__str_byte_len_${param.name}`, byteLenExpr);
                     continue;
                 }
                 if (resolvedType?.kind === "basic" && resolvedType.name === "Bytes") {
@@ -4087,6 +4125,8 @@ export function translateBytesLengthExpr(
                     nextStringParams.add(param.name);
                     const lenExpr = resolveKnownLengthExpr(tctx, arg, "string");
                     if (lenExpr !== null) nextVars.set(`__str_len_${param.name}`, lenExpr);
+                    const byteLenExpr = resolveKnownLengthExpr(tctx, arg, "string_byte");
+                    if (byteLenExpr !== null) nextVars.set(`__str_byte_len_${param.name}`, byteLenExpr);
                     continue;
                 }
                 if (resolvedType?.kind === "basic" && resolvedType.name === "Bytes") {
@@ -4417,6 +4457,7 @@ function emitRecordListConstraints(
                     // Move tempTarget.* bindings onto e.name.* if constraints succeeded
                     const tmpDot = `${tempTarget}.`;
                     const tmpStr = `__str_len_${tempTarget}.`;
+                    const tmpStrByte = `__str_byte_len_${tempTarget}.`;
                     const tmpArr = `__arr_len_${tempTarget}.`;
                     const tmpBytes = `__bytes_len_${tempTarget}.`;
                     const movedVars: [string, any][] = [];
@@ -4427,6 +4468,9 @@ function emitRecordListConstraints(
                             tctx.variables.delete(k);
                         } else if (k.startsWith(tmpStr)) {
                             movedVars.push([`__str_len_${e.name}.${k.slice(tmpStr.length)}`, v]);
+                            tctx.variables.delete(k);
+                        } else if (k.startsWith(tmpStrByte)) {
+                            movedVars.push([`__str_byte_len_${e.name}.${k.slice(tmpStrByte.length)}`, v]);
                             tctx.variables.delete(k);
                         } else if (k.startsWith(tmpArr)) {
                             movedVars.push([`__arr_len_${e.name}.${k.slice(tmpArr.length)}`, v]);
@@ -4451,6 +4495,8 @@ function emitRecordListConstraints(
                         clearRecordFieldVars(tctx, e.name);
                         tctx.variables.delete(e.name);
                         tctx.variables.delete(`__str_len_${e.name}`);
+                        tctx.variables.delete(`__str_byte_len_${e.name}`);
+                        tctx.variables.delete(`__str_byte_len_ident_${e.name}`);
                         tctx.variables.delete(`__arr_len_${e.name}`);
                         tctx.variables.delete(`__bytes_len_${e.name}`);
                         tctx.variables.delete(`__json_len_ident_${e.name}`);
@@ -4564,6 +4610,7 @@ function emitModularRecordCalleeConstraints(
 
     const dotPrefix = `${targetPrefix}.`;
     const strPrefix = `__str_len_${targetPrefix}.`;
+    const strBytePrefix = `__str_byte_len_${targetPrefix}.`;
     const arrPrefix = `__arr_len_${targetPrefix}.`;
     const bytesPrefix = `__bytes_len_${targetPrefix}.`;
     for (const [k, v] of callerTctx.variables) {
@@ -4571,6 +4618,8 @@ function emitModularRecordCalleeConstraints(
             calleeVars.set(`result.${k.slice(dotPrefix.length)}`, v);
         } else if (k.startsWith(strPrefix)) {
             calleeVars.set(`__str_len_result.${k.slice(strPrefix.length)}`, v);
+        } else if (k.startsWith(strBytePrefix)) {
+            calleeVars.set(`__str_byte_len_result.${k.slice(strBytePrefix.length)}`, v);
         } else if (k.startsWith(arrPrefix)) {
             calleeVars.set(`__arr_len_result.${k.slice(arrPrefix.length)}`, v);
         } else if (k.startsWith(bytesPrefix)) {
@@ -4638,6 +4687,7 @@ function emitModularRecordCalleeConstraints(
                         calleeRecordPrefixes.set(param.name, srcPrefix);
                         const srcDot = `${arg.name}.`;
                         const srcStr = `__str_len_${arg.name}.`;
+                        const srcStrByte = `__str_byte_len_${arg.name}.`;
                         const srcArr = `__arr_len_${arg.name}.`;
                         const srcBytes = `__bytes_len_${arg.name}.`;
                         for (const [k, v] of callerTctx.variables) {
@@ -4645,6 +4695,8 @@ function emitModularRecordCalleeConstraints(
                                 calleeVars.set(`${param.name}.${k.slice(srcDot.length)}`, v);
                             } else if (k.startsWith(srcStr)) {
                                 calleeVars.set(`__str_len_${param.name}.${k.slice(srcStr.length)}`, v);
+                            } else if (k.startsWith(srcStrByte)) {
+                                calleeVars.set(`__str_byte_len_${param.name}.${k.slice(srcStrByte.length)}`, v);
                             } else if (k.startsWith(srcArr)) {
                                 calleeVars.set(`__arr_len_${param.name}.${k.slice(srcArr.length)}`, v);
                             } else if (k.startsWith(srcBytes)) {
@@ -4666,6 +4718,8 @@ function emitModularRecordCalleeConstraints(
                             if (ft?.kind === "basic" && ft.name === "String") {
                                 const lenExpr = resolveKnownLengthExpr(callerTctx, init, "string");
                                 if (lenExpr !== null) calleeVars.set(`__str_len_${param.name}.${f.name}`, lenExpr);
+                                const byteLenExpr = resolveKnownLengthExpr(callerTctx, init, "string_byte");
+                                if (byteLenExpr !== null) calleeVars.set(`__str_byte_len_${param.name}.${f.name}`, byteLenExpr);
                                 continue;
                             }
                             if (ft?.kind === "basic" && ft.name === "Bytes") {
@@ -4701,6 +4755,7 @@ function emitModularRecordCalleeConstraints(
                             calleeRecordPrefixes.set(param.name, arrRec.smtPrefix);
                             const srcDot = `${arrRec.rootName}.`;
                             const srcStr = `__str_len_${arrRec.rootName}.`;
+                            const srcStrByte = `__str_byte_len_${arrRec.rootName}.`;
                             const srcArr = `__arr_len_${arrRec.rootName}.`;
                             const srcBytes = `__bytes_len_${arrRec.rootName}.`;
                             for (const [k, v] of callerTctx.variables) {
@@ -4708,6 +4763,8 @@ function emitModularRecordCalleeConstraints(
                                     calleeVars.set(`${param.name}.${k.slice(srcDot.length)}`, v);
                                 } else if (k.startsWith(srcStr)) {
                                     calleeVars.set(`__str_len_${param.name}.${k.slice(srcStr.length)}`, v);
+                                } else if (k.startsWith(srcStrByte)) {
+                                    calleeVars.set(`__str_byte_len_${param.name}.${k.slice(srcStrByte.length)}`, v);
                                 } else if (k.startsWith(srcArr)) {
                                     calleeVars.set(`__arr_len_${param.name}.${k.slice(srcArr.length)}`, v);
                                 } else if (k.startsWith(srcBytes)) {
@@ -4902,12 +4959,14 @@ function emitRecordCallConstraints(
     // Preserve target result.* variables in callee scope so emitted constraints bind them
     const dotPrefix = `${targetPrefix}.`;
     const strPrefix = `__str_len_${targetPrefix}.`;
+    const strBytePrefix = `__str_byte_len_${targetPrefix}.`;
     const arrPrefix = `__arr_len_${targetPrefix}.`;
     const bytesPrefix = `__bytes_len_${targetPrefix}.`;
     for (const [k, v] of savedVars) {
         if (
             k.startsWith(dotPrefix) ||
             k.startsWith(strPrefix) ||
+            k.startsWith(strBytePrefix) ||
             k.startsWith(arrPrefix) ||
             k.startsWith(bytesPrefix)
         ) {
@@ -4930,6 +4989,8 @@ function emitRecordCallConstraints(
             nextStringParams.add(param.name);
             const lenExpr = resolveKnownLengthExpr(tctx, arg, "string");
             if (lenExpr !== null) nextVars.set(`__str_len_${param.name}`, lenExpr);
+            const byteLenExpr = resolveKnownLengthExpr(tctx, arg, "string_byte");
+            if (byteLenExpr !== null) nextVars.set(`__str_byte_len_${param.name}`, byteLenExpr);
             continue;
         }
         if (resolvedType?.kind === "basic" && resolvedType.name === "Bytes") {
@@ -4983,6 +5044,7 @@ function emitRecordCallConstraints(
                         nextRecordPrefixes.set(param.name, srcPrefix);
                         const srcDot = `${arg.name}.`;
                         const srcStr = `__str_len_${arg.name}.`;
+                        const srcStrByte = `__str_byte_len_${arg.name}.`;
                         const srcArr = `__arr_len_${arg.name}.`;
                         const srcBytes = `__bytes_len_${arg.name}.`;
                         for (const [k, v] of savedVars) {
@@ -4990,6 +5052,8 @@ function emitRecordCallConstraints(
                                 nextVars.set(`${param.name}.${k.slice(srcDot.length)}`, v);
                             } else if (k.startsWith(srcStr)) {
                                 nextVars.set(`__str_len_${param.name}.${k.slice(srcStr.length)}`, v);
+                            } else if (k.startsWith(srcStrByte)) {
+                                nextVars.set(`__str_byte_len_${param.name}.${k.slice(srcStrByte.length)}`, v);
                             } else if (k.startsWith(srcArr)) {
                                 nextVars.set(`__arr_len_${param.name}.${k.slice(srcArr.length)}`, v);
                             } else if (k.startsWith(srcBytes)) {
@@ -5008,6 +5072,13 @@ function emitRecordCallConstraints(
                             const init = arg.fields.find(fi => fi.name === f.name)?.value ?? f.defaultValue;
                             if (!init) continue;
                             const ft = resolveParamType(f.type, tctx.module);
+                            if (ft?.kind === "basic" && ft.name === "String") {
+                                const lenExpr = resolveKnownLengthExpr(tctx, init, "string");
+                                if (lenExpr !== null) nextVars.set(`__str_len_${param.name}.${f.name}`, lenExpr);
+                                const byteLenExpr = resolveKnownLengthExpr(tctx, init, "string_byte");
+                                if (byteLenExpr !== null) nextVars.set(`__str_byte_len_${param.name}.${f.name}`, byteLenExpr);
+                                continue;
+                            }
                             if (ft?.kind === "basic" && ft.name === "Bytes") {
                                 const lenExpr = translateBytesLengthExpr(tctx, init, contractId, functionName, callAux);
                                 if (lenExpr !== null) nextVars.set(`__bytes_len_${param.name}.${f.name}`, lenExpr);
@@ -6777,6 +6848,7 @@ function translateCall(
                         nextRecordPrefixes.set(param.name, srcPrefix);
                         const srcDot = `${arg.name}.`;
                         const srcStr = `__str_len_${arg.name}.`;
+                        const srcStrByte = `__str_byte_len_${arg.name}.`;
                         const srcArr = `__arr_len_${arg.name}.`;
                         const srcBytes = `__bytes_len_${arg.name}.`;
                         for (const [k, v] of savedVars) {
@@ -6784,6 +6856,8 @@ function translateCall(
                                 nextVars.set(`${param.name}.${k.slice(srcDot.length)}`, v);
                             } else if (k.startsWith(srcStr)) {
                                 nextVars.set(`__str_len_${param.name}.${k.slice(srcStr.length)}`, v);
+                            } else if (k.startsWith(srcStrByte)) {
+                                nextVars.set(`__str_byte_len_${param.name}.${k.slice(srcStrByte.length)}`, v);
                             } else if (k.startsWith(srcArr)) {
                                 nextVars.set(`__arr_len_${param.name}.${k.slice(srcArr.length)}`, v);
                             } else if (k.startsWith(srcBytes)) {
@@ -6802,6 +6876,13 @@ function translateCall(
                             const init = arg.fields.find(fi => fi.name === f.name)?.value ?? f.defaultValue;
                             if (!init) continue;
                             const ft = resolveParamType(f.type, tctx.module);
+                            if (ft?.kind === "basic" && ft.name === "String") {
+                                const lenExpr = resolveKnownLengthExpr(tctx, init, "string");
+                                if (lenExpr !== null) nextVars.set(`__str_len_${param.name}.${f.name}`, lenExpr);
+                                const byteLenExpr = resolveKnownLengthExpr(tctx, init, "string_byte");
+                                if (byteLenExpr !== null) nextVars.set(`__str_byte_len_${param.name}.${f.name}`, byteLenExpr);
+                                continue;
+                            }
                             if (ft?.kind === "basic" && ft.name === "Bytes") {
                                 const lenExpr = translateBytesLengthExpr(tctx, init, contractId, functionName);
                                 tctx.errors.length = prevErrLen;
@@ -6820,6 +6901,7 @@ function translateCall(
                             nextRecordPrefixes.set(param.name, arrRec.smtPrefix);
                             const srcDot = `${arrRec.rootName}.`;
                             const srcStr = `__str_len_${arrRec.rootName}.`;
+                            const srcStrByte = `__str_byte_len_${arrRec.rootName}.`;
                             const srcArr = `__arr_len_${arrRec.rootName}.`;
                             const srcBytes = `__bytes_len_${arrRec.rootName}.`;
                             for (const [k, v] of tctx.variables) {
@@ -6827,6 +6909,8 @@ function translateCall(
                                     nextVars.set(`${param.name}.${k.slice(srcDot.length)}`, v);
                                 } else if (k.startsWith(srcStr)) {
                                     nextVars.set(`__str_len_${param.name}.${k.slice(srcStr.length)}`, v);
+                                } else if (k.startsWith(srcStrByte)) {
+                                    nextVars.set(`__str_byte_len_${param.name}.${k.slice(srcStrByte.length)}`, v);
                                 } else if (k.startsWith(srcArr)) {
                                     nextVars.set(`__arr_len_${param.name}.${k.slice(srcArr.length)}`, v);
                                 } else if (k.startsWith(srcBytes)) {

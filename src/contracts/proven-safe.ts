@@ -697,8 +697,14 @@ function assertCalleePostconditions(
             const resolvedParamType = param.type ? resolveTypeAliasLocal(param.type, state.typeAliases) : undefined;
             if (resolvedParamType?.kind === "basic" && resolvedParamType.name === "String") {
                 const argStrByteLen = translateKnownStringByteLength(arg, priorState);
-                if (argStrByteLen !== null) {
-                    calleeEnv.set(param.name, { ssaName, sort: "Unknown", strByteLenVar: argStrByteLen.expr });
+                const argStrLen = translateKnownStringLength(arg, priorState);
+                if (argStrByteLen !== null || argStrLen !== null) {
+                    calleeEnv.set(param.name, {
+                        ssaName,
+                        sort: "Unknown",
+                        ...(argStrByteLen !== null ? { strByteLenVar: argStrByteLen.expr } : {}),
+                        ...(argStrLen !== null ? { strLenVar: argStrLen.expr } : {}),
+                    });
                 } else {
                     calleeEnv.delete(param.name);
                 }
@@ -1889,6 +1895,19 @@ function resolveTypeAliasLocal(
     return type;
 }
 
+function resolveAccessKey(expr: Expression & { kind: "access" }, state: AnalysisState): string | null {
+    const parts: string[] = [expr.field];
+    let cur: Expression = expr.target;
+    while (cur.kind === "access") {
+        parts.unshift(cur.field);
+        cur = cur.target;
+    }
+    if (cur.kind !== "ident") return null;
+    const rootBinding = state.env.get(cur.name);
+    if (!rootBinding) return null;
+    return `acc:${rootBinding.ssaName}.${parts.join(".")}`;
+}
+
 function ensureStringByteLenVar(binding: VarBinding, state: AnalysisState): any {
     if (binding.strByteLenVar !== undefined) {
         return binding.strByteLenVar;
@@ -1902,14 +1921,46 @@ function ensureStringByteLenVar(binding: VarBinding, state: AnalysisState): any 
     }
     binding.strByteLenVar = lenVar;
     if (binding.strLenVar !== undefined) {
-        state.lenInvariants.push(binding.strLenVar.le(lenVar));
+        state.lenInvariants.push(
+            binding.strLenVar.le(lenVar),
+            lenVar.le(binding.strLenVar.mul(state.ctx.Int.val(4))),
+        );
     }
     return lenVar;
 }
 
+function ensureKeyedStringLengthPair(
+    key: string,
+    smtSuffix: string,
+    state: AnalysisState,
+): { charLen: any; byteLen: any } {
+    const { ctx } = state;
+    let charLen = state.stringLenVars.get(key);
+    let byteLen = state.stringByteLenVars.get(key);
+    const hadChar = charLen !== undefined;
+    const hadByte = byteLen !== undefined;
+    if (!charLen) {
+        charLen = ctx.Int.const(`__str_len_${smtSuffix}`);
+        state.stringLenVars.set(key, charLen);
+        state.lenInvariants.push(charLen.ge(ctx.Int.val(0)));
+    }
+    if (!byteLen) {
+        byteLen = ctx.Int.const(`__str_byte_len_${smtSuffix}`);
+        state.stringByteLenVars.set(key, byteLen);
+        state.lenInvariants.push(byteLen.ge(ctx.Int.val(0)));
+    }
+    if (!hadChar || !hadByte) {
+        state.lenInvariants.push(
+            charLen.le(byteLen),
+            byteLen.le(charLen.mul(ctx.Int.val(4))),
+        );
+    }
+    return { charLen, byteLen };
+}
+
 /**
  * Translate the UTF-8 byte length of a string expression whose length is
- * trackable (literal, SSA binding, `string_concat`, or String `+`).
+ * trackable (literal, SSA binding, record field access, `string_concat`, or String `+`).
  * Returns `null` when the expression is not a trackable string value.
  */
 function translateKnownStringByteLength(arg: Expression, state: AnalysisState): SmtExpr | null {
@@ -1923,6 +1974,14 @@ function translateKnownStringByteLength(arg: Expression, state: AnalysisState): 
         const binding = state.env.get(arg.name);
         if (!binding || binding.sort !== "Unknown") return null;
         return { expr: ensureStringByteLenVar(binding, state), sort: "Int" };
+    }
+
+    if (arg.kind === "access") {
+        const key = resolveAccessKey(arg, state);
+        if (key !== null) {
+            const { byteLen } = ensureKeyedStringLengthPair(key, key.slice(4), state);
+            return { expr: byteLen, sort: "Int" };
+        }
     }
 
     if (
@@ -1983,11 +2042,10 @@ function translateStringByteLength(arg: Expression, state: AnalysisState): SmtEx
 }
 
 /**
- * Translate `string_length(arg)` to an exact UTF-16 length for string literals
- * or a deterministic non-negative Int SMT variable bounded above by
- * `string_byte_length(arg)` (`0 <= string_length(s) <= string_byte_length(s)`).
+ * Translate the UTF-16 length of a trackable string expression (literal, SSA binding,
+ * record field access, `sha256`/`md5`, `string_concat`, or String `+`).
  */
-function translateStringLength(arg: Expression, state: AnalysisState): SmtExpr | null {
+function translateKnownStringLength(arg: Expression, state: AnalysisState): SmtExpr | null {
     const { ctx } = state;
 
     if (arg.kind === "literal" && typeof arg.value === "string") {
@@ -2006,10 +2064,22 @@ function translateStringLength(arg: Expression, state: AnalysisState): SmtExpr |
             if (!lenVar) {
                 lenVar = ctx.Int.const(`__str_len_${binding.ssaName}`);
                 state.stringLenVars.set(key, lenVar);
-                state.lenInvariants.push(lenVar.ge(ctx.Int.val(0)), lenVar.le(byteLenVar));
+                state.lenInvariants.push(
+                    lenVar.ge(ctx.Int.val(0)),
+                    lenVar.le(byteLenVar),
+                    byteLenVar.le(lenVar.mul(ctx.Int.val(4))),
+                );
             }
             binding.strLenVar = lenVar;
             return { expr: lenVar, sort: "Int" };
+        }
+    }
+
+    if (arg.kind === "access") {
+        const key = resolveAccessKey(arg, state);
+        if (key !== null) {
+            const { charLen } = ensureKeyedStringLengthPair(key, key.slice(4), state);
+            return { expr: charLen, sort: "Int" };
         }
     }
 
@@ -2028,8 +2098,45 @@ function translateStringLength(arg: Expression, state: AnalysisState): SmtExpr |
         }
     }
 
-    const lenVar = ctx.Int.const(`__str_len_expr_${state.nextId.value++}`);
-    state.lenInvariants.push(lenVar.ge(ctx.Int.val(0)));
+    if (
+        arg.kind === "call"
+        && arg.fn.kind === "ident"
+        && arg.fn.name === "string_concat"
+        && arg.args.length === 2
+        && !state.env.has("string_concat")
+        && !state.fnDefs.has("string_concat")
+    ) {
+        const left = translateKnownStringLength(arg.args[0]!, state);
+        const right = translateKnownStringLength(arg.args[1]!, state);
+        if (left && right) {
+            return { expr: left.expr.add(right.expr), sort: "Int" };
+        }
+        return null;
+    }
+
+    if (arg.kind === "binop" && arg.op === "+") {
+        const left = translateKnownStringLength(arg.left, state);
+        const right = translateKnownStringLength(arg.right, state);
+        if (left && right) {
+            return { expr: left.expr.add(right.expr), sort: "Int" };
+        }
+        return null;
+    }
+
+    return null;
+}
+
+/**
+ * Translate `string_length(arg)` to an exact UTF-16 length for string literals
+ * or a deterministic non-negative Int SMT variable bounded by
+ * `string_byte_length(arg)` (`0 <= string_length(s) <= string_byte_length(s) <= 4 * string_length(s)`).
+ */
+function translateStringLength(arg: Expression, state: AnalysisState): SmtExpr | null {
+    const known = translateKnownStringLength(arg, state);
+    if (known !== null) return known;
+
+    const lenVar = state.ctx.Int.const(`__str_len_expr_${state.nextId.value++}`);
+    state.lenInvariants.push(lenVar.ge(state.ctx.Int.val(0)));
     return { expr: lenVar, sort: "Int" };
 }
 

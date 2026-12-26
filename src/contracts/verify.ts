@@ -622,9 +622,10 @@ function isModeledScalarOrUnitEnumType(
 
 /**
  * Find unsupported/string/array/bytes parameter names referenced in an expression.
- * `string_length(s)` on a known String param/field, `array_length(a)` on a known
- * Array param/field, `bytes_length`/`bytes_byte_at`/`bytes_u{16,32}_{le,be}_at`
- * on modeled Bytes expressions, and modeled scalar/enum field reads on
+ * `string_length(s)`, `string_byte_length(s)`, and `string_byte_at(s, i)` on a
+ * known String param/field, `array_length(a)` on a known Array param/field,
+ * `bytes_length`/`bytes_byte_at`/`bytes_u{16,32}_{le,be}_at` on modeled Bytes
+ * expressions, and modeled scalar/enum field reads on
  * `array_get(Array<Record>, i)` are supported and excluded.
  */
 function findReferencedUnsupportedParams(
@@ -690,6 +691,36 @@ function findReferencedUnsupportedParams(
         walk(arg);
     }
 
+    function walkModeledStringArg(arg: Expression): void {
+        if (arg.kind === "ident" && strParams?.has(arg.name)) {
+            return;
+        }
+        if (arg.kind === "access") {
+            const info = resolveAccessFieldTypeReadOnly(arg, tctx);
+            if (info?.fieldType?.kind === "basic" && info.fieldType.name === "String") {
+                if (info.arrayGetIdx) walk(info.arrayGetIdx);
+                return;
+            }
+        }
+        if (arg.kind === "call" && arg.fn.kind === "ident") {
+            const name = arg.fn.name;
+            if (name === "string_concat" && arg.args.length === 2) {
+                walkModeledStringArg(arg.args[0]!);
+                walkModeledStringArg(arg.args[1]!);
+                return;
+            }
+            if ((name === "sha256" || name === "sha256_bytes" || name === "md5") && arg.args.length === 1) {
+                return;
+            }
+        }
+        if (arg.kind === "binop" && arg.op === "+") {
+            walkModeledStringArg(arg.left);
+            walkModeledStringArg(arg.right);
+            return;
+        }
+        walk(arg);
+    }
+
     function walk(node: Expression): void {
         switch (node.kind) {
             case "ident":
@@ -703,18 +734,18 @@ function findReferencedUnsupportedParams(
                 }
                 break;
             case "call":
-                if (node.fn.kind === "ident" && node.fn.name === "string_length" && node.args.length === 1) {
-                    const arg = node.args[0]!;
-                    if (arg.kind === "ident" && strParams?.has(arg.name)) {
-                        return;
-                    }
-                    if (arg.kind === "access") {
-                        const info = resolveAccessFieldTypeReadOnly(arg, tctx);
-                        if (info?.fieldType?.kind === "basic" && info.fieldType.name === "String") {
-                            if (info.arrayGetIdx) walk(info.arrayGetIdx);
-                            return;
-                        }
-                    }
+                if (
+                    node.fn.kind === "ident" &&
+                    (node.fn.name === "string_length" || node.fn.name === "string_byte_length") &&
+                    node.args.length === 1
+                ) {
+                    walkModeledStringArg(node.args[0]!);
+                    return;
+                }
+                if (node.fn.kind === "ident" && node.fn.name === "string_byte_at" && node.args.length === 2) {
+                    walkModeledStringArg(node.args[0]!);
+                    walk(node.args[1]!);
+                    return;
                 }
                 if (node.fn.kind === "ident" && node.fn.name === "array_length" && node.args.length === 1) {
                     const arg = node.args[0]!;
@@ -939,6 +970,15 @@ function extractCounterexample(
                     counterexample[`string_length(${p.name})`] = val.toString();
                 } catch {
                     counterexample[`string_length(${p.name})`] = "?";
+                }
+            }
+            const byteLenVar = tctx.variables.get(`__str_byte_len_${p.name}`);
+            if (byteLenVar) {
+                try {
+                    const val = model.eval(byteLenVar, true);
+                    counterexample[`string_byte_length(${p.name})`] = val.toString();
+                } catch {
+                    counterexample[`string_byte_length(${p.name})`] = "?";
                 }
             }
         } else if (tctx.arrayParams?.has(p.name)) {
@@ -1610,12 +1650,17 @@ function prepareCallSiteChecks(
                 calleeStringParams.add(calleeParam.name);
                 const lenBefore = tctx.paramConstraints?.length ?? 0;
                 const lenExpr = resolveKnownLengthExpr(tctx, arg, "string");
+                const byteLenExpr = resolveKnownLengthExpr(tctx, arg, "string_byte");
                 if (tctx.paramConstraints && tctx.paramConstraints.length > lenBefore) {
                     z3PathConds.push(...tctx.paramConstraints.splice(lenBefore));
                 }
                 if (lenExpr !== null) {
                     calleeVars.set(`__str_len_${calleeParam.name}`, lenExpr);
-                } else {
+                }
+                if (byteLenExpr !== null) {
+                    calleeVars.set(`__str_byte_len_${calleeParam.name}`, byteLenExpr);
+                }
+                if (lenExpr === null || byteLenExpr === null) {
                     const refs = findReferencedUnsupportedParams(arg, tctx);
                     if (refs.length > 0) argUnsupportedSources.set(calleeParam.name, refs);
                 }
@@ -1690,6 +1735,9 @@ function prepareCallSiteChecks(
                                 if (tctx.variables.has(`__str_len_${srcKey}`)) {
                                     calleeVars.set(`__str_len_${dstKey}`, tctx.variables.get(`__str_len_${srcKey}`));
                                 }
+                                if (tctx.variables.has(`__str_byte_len_${srcKey}`)) {
+                                    calleeVars.set(`__str_byte_len_${dstKey}`, tctx.variables.get(`__str_byte_len_${srcKey}`));
+                                }
                                 if (tctx.variables.has(`__arr_len_${srcKey}`)) {
                                     calleeVars.set(`__arr_len_${dstKey}`, tctx.variables.get(`__arr_len_${srcKey}`));
                                 }
@@ -1702,6 +1750,22 @@ function prepareCallSiteChecks(
                                 const init = arg.fields.find(fi => fi.name === f.name)?.value ?? f.defaultValue;
                                 if (!init) continue;
                                 const ft = resolveParamType(f.type, module);
+                                if (ft?.kind === "basic" && ft.name === "String") {
+                                    const fBeforeLen = tctx.paramConstraints?.length ?? 0;
+                                    const lenExpr = resolveKnownLengthExpr(tctx, init, "string");
+                                    const byteLenExpr = resolveKnownLengthExpr(tctx, init, "string_byte");
+                                    tctx.errors = [];
+                                    if (tctx.paramConstraints && tctx.paramConstraints.length > fBeforeLen) {
+                                        z3PathConds.push(...tctx.paramConstraints.splice(fBeforeLen));
+                                    }
+                                    if (lenExpr !== null) {
+                                        calleeVars.set(`__str_len_${calleeParam.name}.${f.name}`, lenExpr);
+                                    }
+                                    if (byteLenExpr !== null) {
+                                        calleeVars.set(`__str_byte_len_${calleeParam.name}.${f.name}`, byteLenExpr);
+                                    }
+                                    continue;
+                                }
                                 if (ft?.kind === "basic" && ft.name === "Bytes") {
                                     const fBeforeLen = tctx.paramConstraints?.length ?? 0;
                                     const lenExpr = resolveKnownLengthExpr(tctx, init, "bytes");
@@ -1743,6 +1807,9 @@ function prepareCallSiteChecks(
                                     }
                                     if (tctx.variables.has(`__str_len_${srcKey}`)) {
                                         calleeVars.set(`__str_len_${dstKey}`, tctx.variables.get(`__str_len_${srcKey}`));
+                                    }
+                                    if (tctx.variables.has(`__str_byte_len_${srcKey}`)) {
+                                        calleeVars.set(`__str_byte_len_${dstKey}`, tctx.variables.get(`__str_byte_len_${srcKey}`));
                                     }
                                     if (tctx.variables.has(`__arr_len_${srcKey}`)) {
                                         calleeVars.set(`__arr_len_${dstKey}`, tctx.variables.get(`__arr_len_${srcKey}`));
