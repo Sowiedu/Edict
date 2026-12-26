@@ -560,6 +560,7 @@ export function createParamVariables(
                     tctx.paramConstraints.push(
                         lenVar.ge(ctx.Int.val(0)),
                         byteLenVar.ge(ctx.Int.val(0)),
+                        lenVar.le(byteLenVar),
                     );
                     tctx.stringParams.add(p.name);
                     allSupported = false;
@@ -1172,6 +1173,13 @@ function getOrCreateFieldLengthVar(
         tctx.variables.set(key, lenVar);
         if (!tctx.paramConstraints) tctx.paramConstraints = [];
         tctx.paramConstraints.push(lenVar.ge(tctx.ctx.Int.val(0)));
+        if (prefix === "__str_len_") {
+            const byteLen = tctx.variables.get(`__str_byte_len_${varName}`);
+            if (byteLen !== undefined) tctx.paramConstraints.push(lenVar.le(byteLen));
+        } else if (prefix === "__str_byte_len_") {
+            const charLen = tctx.variables.get(`__str_len_${varName}`);
+            if (charLen !== undefined) tctx.paramConstraints.push(charLen.le(lenVar));
+        }
     }
     return lenVar;
 }
@@ -2181,7 +2189,11 @@ export function applyLetBinding(
                 tctx.enumVarTypes?.delete(name);
                 tctx.recordVarTypes?.delete(name);
                 tctx.arrayElementTypes?.delete(name);
-                constraintsTarget.push(lenVar.ge(ctx.Int.val(0)), byteLenVar.ge(ctx.Int.val(0)));
+                constraintsTarget.push(
+                    lenVar.ge(ctx.Int.val(0)),
+                    byteLenVar.ge(ctx.Int.val(0)),
+                    lenVar.le(byteLenVar),
+                );
                 tctx.errors.length = prevErrLen;
                 return;
             }
@@ -2634,7 +2646,29 @@ export function resolveKnownLengthExpr(
         return tctx.ctx.Int.val(expr.elements.length);
     }
     if (expr.kind === "ident") {
-        return tctx.variables.get(`${prefix}${expr.name}`) ?? null;
+        const direct = tctx.variables.get(`${prefix}${expr.name}`);
+        if (direct !== undefined) return direct;
+        if (kind === "string_byte") {
+            return tctx.variables.get(`__str_byte_len_ident_${expr.name}`) ?? null;
+        }
+        return null;
+    }
+    if (kind === "string_byte") {
+        if (
+            expr.kind === "call"
+            && expr.fn.kind === "ident"
+            && expr.fn.name === "string_concat"
+            && expr.args.length === 2
+        ) {
+            const left = resolveKnownLengthExpr(tctx, expr.args[0]!, "string_byte");
+            const right = resolveKnownLengthExpr(tctx, expr.args[1]!, "string_byte");
+            if (left !== null && right !== null) return left.add(right);
+        }
+        if (expr.kind === "binop" && expr.op === "+") {
+            const left = resolveKnownLengthExpr(tctx, expr.left, "string_byte");
+            const right = resolveKnownLengthExpr(tctx, expr.right, "string_byte");
+            if (left !== null && right !== null) return left.add(right);
+        }
     }
     if (expr.kind === "access") {
         const resAcc = resolveAccessChain(tctx, expr);
@@ -6089,6 +6123,42 @@ function translateCall(
         if (bLen !== null) {
             const inBounds = ctx.And(idxVal.ge(zero), idxVal.lt(bLen));
             const outOfBounds = ctx.Or(idxVal.lt(zero), idxVal.ge(bLen));
+            tctx.paramConstraints.push(
+                ctx.Implies(inBounds, v.ge(zero)),
+                ctx.Implies(outOfBounds, v.eq(negOne)),
+            );
+        }
+        return v;
+    }
+
+    // Built-in string_byte_at(s, idx): sound unsigned UTF-8 byte reader (-1 on OOB, 0..255 in bounds)
+    if (calleeName === "string_byte_at") {
+        if (expr.args.length !== 2) {
+            tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "call:arity:string_byte_at" });
+            return null;
+        }
+        const sLen = resolveKnownLengthExpr(tctx, expr.args[0]!, "string_byte");
+        const idxVal = translateExpr(tctx, expr.args[1]!, contractId, functionName);
+        if (idxVal === null) return null;
+        if (isBoolSort(idxVal)) {
+            tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "call:string_byte_at:non_numeric" });
+            return null;
+        }
+        const { ctx } = tctx;
+        const seq = tctx.builtinCounter ?? 0;
+        tctx.builtinCounter = seq + 1;
+        markOverApprox(tctx);
+        const v = ctx.Int.const(`__string_byte_at_${seq}`);
+        const zero = ctx.Int.val(0);
+        const negOne = ctx.Int.val(-1);
+        if (!tctx.paramConstraints) tctx.paramConstraints = [];
+        tctx.paramConstraints.push(
+            v.ge(negOne),
+            v.le(ctx.Int.val(255)),
+        );
+        if (sLen !== null) {
+            const inBounds = ctx.And(idxVal.ge(zero), idxVal.lt(sLen));
+            const outOfBounds = ctx.Or(idxVal.lt(zero), idxVal.ge(sLen));
             tctx.paramConstraints.push(
                 ctx.Implies(inBounds, v.ge(zero)),
                 ctx.Implies(outOfBounds, v.eq(negOne)),

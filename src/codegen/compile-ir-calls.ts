@@ -249,6 +249,10 @@ export function compileIRCall(
                 return mod.call(staticRegexSpec.nfaFn, staticArgs, binaryen.i32);
             }
 
+            if (!isUserFn && fnName === "__string_concat_multi") {
+                return compileStringConcatMulti(expr, cc, ctx);
+            }
+
             const args = expr.args.map(compileArg);
 
             // Inline 32-bit bitwise builtins as single WASM instructions (zero host call)
@@ -304,9 +308,9 @@ export function compileIRCall(
                     );
                 }
                 // Proof-guided bounds-check elimination: inline proven-safe Bytes
-                // indexed readers as direct unchecked loads (zero function call, zero bounds branch)
+                // and String indexed readers as direct unchecked loads (zero function call, zero bounds branch)
                 if (args.length === 2 && cc.provenSafeNodes?.has(expr.sourceId)) {
-                    if (fnName === "bytes_byte_at") {
+                    if (fnName === "bytes_byte_at" || fnName === "string_byte_at") {
                         return mod.i32.load8_u(
                             4,
                             0,
@@ -401,6 +405,130 @@ export function compileIRCall(
             ], resultType);
         }
     }
+}
+
+
+// =============================================================================
+// Fused N-ary String Concatenation (__string_concat_multi)
+// =============================================================================
+
+/**
+ * Compile a fused N-ary string concatenation (`__string_concat_multi(p0, ..., pk-1)`)
+ * inline with a single `__alloc(4 + totalLen)` call and linear `memory.copy` passes.
+ *
+ * Preserves exact left-to-right argument evaluation order: all dynamic parts are
+ * evaluated into fresh locals before allocating or copying. Constant string literals
+ * contribute compile-time lengths and offsets with zero runtime loads; empty string
+ * literals skip copying altogether.
+ */
+function compileStringConcatMulti(
+    expr: IRCall,
+    cc: CompilationContext,
+    ctx: FunctionContext,
+): binaryen.ExpressionRef {
+    const { mod, strings } = cc;
+    const i32 = binaryen.i32;
+
+    type CompiledPart =
+        | { readonly kind: "const"; readonly offset: number; readonly length: number }
+        | { readonly kind: "dyn"; readonly ptrLocal: number; readonly lenLocal: number };
+
+    const parts: CompiledPart[] = [];
+    const evalStmts: binaryen.ExpressionRef[] = [];
+    let constLenSum = 0;
+
+    for (let i = 0; i < expr.args.length; i++) {
+        const arg = expr.args[i]!;
+        if (arg.kind === "ir_literal" && typeof arg.value === "string") {
+            const interned = strings.intern(arg.value);
+            if (interned.length > 0) {
+                parts.push({ kind: "const", offset: interned.offset, length: interned.length });
+                constLenSum += interned.length;
+            }
+            continue;
+        }
+        const ptrLocal = ctx.addLocal(`__sc_p${i}_${expr.sourceId}`, i32);
+        const lenLocal = ctx.addLocal(`__sc_l${i}_${expr.sourceId}`, i32);
+        evalStmts.push(
+            mod.local.set(ptrLocal, compileIRExpr(arg, cc, ctx)),
+            mod.local.set(lenLocal, mod.i32.load(0, 0, mod.local.get(ptrLocal, i32))),
+        );
+        parts.push({ kind: "dyn", ptrLocal, lenLocal });
+    }
+
+    if (parts.length === 0) {
+        const empty = strings.intern("");
+        return mod.i32.const(empty.offset);
+    }
+
+    // Build totalLen = sum(dyn lengths) + constLenSum
+    const dynParts = parts.filter((p): p is Extract<CompiledPart, { kind: "dyn" }> => p.kind === "dyn");
+    let totalLenExpr: binaryen.ExpressionRef | undefined;
+    for (const dp of dynParts) {
+        const lenRef = mod.local.get(dp.lenLocal, i32);
+        totalLenExpr = totalLenExpr ? mod.i32.add(totalLenExpr, lenRef) : lenRef;
+    }
+    if (constLenSum > 0) {
+        totalLenExpr = totalLenExpr
+            ? mod.i32.add(totalLenExpr, mod.i32.const(constLenSum))
+            : mod.i32.const(constLenSum);
+    }
+    if (!totalLenExpr) {
+        totalLenExpr = mod.i32.const(0);
+    }
+
+    const totalLenLocal = ctx.addLocal(`__sc_tot_${expr.sourceId}`, i32);
+    const outLocal = ctx.addLocal(`__sc_out_${expr.sourceId}`, i32);
+    const dstLocal = ctx.addLocal(`__sc_dst_${expr.sourceId}`, i32);
+
+    const stmts: binaryen.ExpressionRef[] = [
+        ...evalStmts,
+        mod.local.set(totalLenLocal, totalLenExpr),
+        mod.local.set(
+            outLocal,
+            mod.call("__alloc", [mod.i32.add(mod.i32.const(4), mod.local.get(totalLenLocal, i32))], i32),
+        ),
+        mod.i32.store(0, 0, mod.local.get(outLocal, i32), mod.local.get(totalLenLocal, i32)),
+        mod.local.set(dstLocal, mod.i32.add(mod.local.get(outLocal, i32), mod.i32.const(4))),
+    ];
+
+    for (let i = 0; i < parts.length; i++) {
+        const part = parts[i]!;
+        const isLast = i === parts.length - 1;
+        if (part.kind === "const") {
+            stmts.push(
+                mod.mem.copy(
+                    mod.local.get(dstLocal, i32),
+                    mod.i32.const(part.offset + 4),
+                    mod.i32.const(part.length),
+                ),
+            );
+            if (!isLast) {
+                stmts.push(
+                    mod.local.set(dstLocal, mod.i32.add(mod.local.get(dstLocal, i32), mod.i32.const(part.length))),
+                );
+            }
+        } else {
+            stmts.push(
+                mod.mem.copy(
+                    mod.local.get(dstLocal, i32),
+                    mod.i32.add(mod.local.get(part.ptrLocal, i32), mod.i32.const(4)),
+                    mod.local.get(part.lenLocal, i32),
+                ),
+            );
+            if (!isLast) {
+                stmts.push(
+                    mod.local.set(
+                        dstLocal,
+                        mod.i32.add(mod.local.get(dstLocal, i32), mod.local.get(part.lenLocal, i32)),
+                    ),
+                );
+            }
+        }
+    }
+
+    stmts.push(mod.local.get(outLocal, i32));
+    return mod.block(null, stmts, i32);
 }
 
 

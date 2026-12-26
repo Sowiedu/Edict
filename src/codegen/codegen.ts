@@ -133,7 +133,9 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
                 };
             }
         }
-        const irModule = optimize(lowerModule(module, typeInfo));
+        const irModule = optimize(lowerModule(module, typeInfo), {
+            disableInlining: Boolean(options?.debugMode),
+        });
 
         // Pre-scan: intern all string literals (still walks AST — IR doesn't
         // change string locations and the AST is readily available)
@@ -967,11 +969,17 @@ function collectUsedWasmBuiltins(
                 break;
             case "ir_call":
                 if (expr.callKind === "builtin" && expr.fn.kind === "ir_ident") {
+                    if (expr.fn.name === "__string_concat_multi") {
+                        // Compiled inline with __alloc + memory.copy (zero string_concat helper needed)
+                        for (const a of expr.args) visit(a);
+                        break;
+                    }
                     const isInlinedArrayGet = expr.fn.name === "array_get"
                         && expr.args.length === 2
                         && Boolean(provenSafeNodes?.has(expr.sourceId));
                     const isInlinedBytesAt = (
                         expr.fn.name === "bytes_byte_at"
+                        || expr.fn.name === "string_byte_at"
                         || expr.fn.name === "bytes_u16_le_at"
                         || expr.fn.name === "bytes_u16_be_at"
                         || expr.fn.name === "bytes_u32_le_at"
