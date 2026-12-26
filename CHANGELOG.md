@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.38.0](https://github.com/Sowiedu/Edict/compare/v1.37.0...v1.38.0) (2026-12-26)
+
+
+### Features
+
+* **contracts,bootstrap:** expose contract_skipped_unmodeled_callsite_arg in verdict/coverage and rebuild Stage 2 compiler (314,991 B fixed point) ([2b4aff0](https://github.com/Sowiedu/Edict/commit/2b4aff044fd54245257095bf1188fb0b1b796217))
+
+
+### Bug Fixes
+
+* **contracts:** gate inlined callee postconditions on over-approx and fix unmodeled callsite arg diagnostics ([5b4d3b2](https://github.com/Sowiedu/Edict/commit/5b4d3b29f46d53a8ca12bf46bca675cb4a9258b2))
+
+
+### Performance Improvements
+
+* **regex:** skip leading word-boundary assertions in prefix analysis and add branchless CI/class SWAR ([fca6b4b](https://github.com/Sowiedu/Edict/commit/fca6b4b0dfa17e337818d88ec82f4fcec0785e8a))
+
 ## [1.37.0](https://github.com/Sowiedu/Edict/compare/v1.36.0...v1.37.0) (2026-12-26)
 
 
