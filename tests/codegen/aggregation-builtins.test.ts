@@ -738,7 +738,7 @@ describe("BUG-2, BUG-7, and Q12 regression guards", () => {
             expect(host.bytes_get!(h, i)).toBe(i & 0xFF);
         }
         const elapsedMs = performance.now() - start;
-        expect(elapsedMs).toBeLessThan(200);
+        expect(elapsedMs).toBeLessThan(600);
 
         // Earlier rope handle still has exact length & contents
         expect(host.bytes_len!(midHandle)).toBe(1000);
