@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.34.0](https://github.com/Sowiedu/Edict/compare/v1.33.0...v1.34.0) (2026-12-25)
+
+
+### Features
+
+* **bridge,ast,compact,multi-module:** JSPI AsyncBridge __inFlight guard and AST/compact/multi-module polish ([d1c8ff0](https://github.com/Sowiedu/Edict/commit/d1c8ff0bd9a0a8639cce9ac92383d489de148997))
+* **stage2:** full Void & Bytes self-hosted parity and remove Stage 0 fallback ([208fe0b](https://github.com/Sowiedu/Edict/commit/208fe0b6e84bdd8ad899f1325bd3a53fa578fe2b))
+* **stage2:** wire Round 8 Bytes stdlib, binary crypto, Void/Bytes parity, and inline UTF-8 regex into Stage 2 ([7dfc8c3](https://github.com/Sowiedu/Edict/commit/7dfc8c3e5a2573e8673edca5c546f2ffea62abea))
+* **stdlib:** add zero-import pure-WASM Bytes stdlib and binary crypto builtins (p8-4) ([064f09b](https://github.com/Sowiedu/Edict/commit/064f09b0a536d61b24239102567bfc1ba1ed297e))
+
+
+### Performance Improvements
+
+* **regex:** zero-alloc inline UTF-8 PikeVM and position-independent NFA ([4ae1627](https://github.com/Sowiedu/Edict/commit/4ae1627e424e3af77822900588cb6117628c8efd))
+
 ## [1.33.0](https://github.com/Sowiedu/Edict/compare/v1.32.0...v1.33.0) (2026-12-25)
 
 
