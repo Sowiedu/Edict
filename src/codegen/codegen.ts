@@ -51,6 +51,7 @@ import {
 } from "./wasm-regex-builtins.js";
 import { compileWithSelfHosted, normalizeMaxMemoryPages } from "./self-hosted-compiler.js";
 import { buildAbiManifest } from "./ts-bridge.js";
+import { typeCheck } from "../checker/check.js";
 import { lowerModule } from "../ir/lower.js";
 import { optimize } from "../ir/optimize.js";
 import type { IRFunction, IRModule as IRModuleType, IRExpr } from "../ir/types.js";
@@ -79,22 +80,24 @@ export type { CompileResult, CompileSuccess, CompileFailure, CompileOptions };
  */
 export function compile(module: EdictModule, options?: CompileOptions): CompileResult {
     // Default to the self-hosted Stage 2 WASM compiler unless TypeScript-specific
-    // options (emitWat, debugMode) or backend: "typescript" are requested.
+    // debug instrumentation (`debugMode`) or `backend: "typescript"` are requested.
+    // `emitWat: true` stays on Stage 2 and disassembles the emitted WASM bytes
+    // without changing the backend or altering a single output byte.
     const envBackend = typeof process !== "undefined" ? process.env?.EDICT_COMPILER : undefined;
     const useSelfHosted =
         options?.backend !== "typescript"
         && envBackend !== "typescript"
-        && !options?.emitWat
         && !options?.debugMode;
 
     const abiManifest = buildAbiManifest(module);
 
     if (useSelfHosted) {
         const shOpts =
-            options?.provenSafeNodes?.size || options?.maxMemoryPages !== undefined
+            options?.provenSafeNodes?.size || options?.maxMemoryPages !== undefined || options?.emitWat
                 ? {
                     ...(options?.provenSafeNodes?.size ? { provenSafeNodes: options.provenSafeNodes } : {}),
                     ...(options?.maxMemoryPages !== undefined ? { maxMemoryPages: options.maxMemoryPages } : {}),
+                    ...(options?.emitWat ? { emitWat: true } : {}),
                 }
                 : undefined;
         const sh = compileWithSelfHosted(module, shOpts);
@@ -110,17 +113,25 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
 
     try {
         // ─── IR Pipeline: lower AST → optimize → codegen ──────────────
-        // The typeInfo is required for lowering. If not provided, create
-        // a minimal stub (allows compilation of programs without type info,
-        // though type-resolved info will be empty).
-        const typeInfo = options?.typeInfo ?? {
-            inferredReturnTypes: new Map(),
-            inferredLetTypes: new Map(),
-            inferredLambdaParamTypes: new Map(),
-            callArgCoercions: new Map(),
-            stringInterpCoercions: new Map(),
-            resolvedCallSiteEffects: new Map(),
-        };
+        // If the caller did not supply typeInfo from check(), run the lightweight
+        // synchronous type checker (Phase 2b only, <1 ms, zero Z3) so inferred
+        // let types and coerced Float literals lower with valid WASM types.
+        let typeInfo = options?.typeInfo;
+        if (!typeInfo) {
+            try {
+                typeInfo = typeCheck(module).typeInfo;
+            } catch {
+                typeInfo = {
+                    inferredReturnTypes: new Map(),
+                    inferredLetTypes: new Map(),
+                    inferredLambdaParamTypes: new Map(),
+                    callArgCoercions: new Map(),
+                    stringInterpCoercions: new Map(),
+                    resolvedCallSiteEffects: new Map(),
+                    inferredLiteralTypes: new Map(),
+                };
+            }
+        }
         const irModule = optimize(lowerModule(module, typeInfo));
 
         // Pre-scan: intern all string literals (still walks AST — IR doesn't

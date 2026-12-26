@@ -27,6 +27,7 @@ import { createSoundBuiltinSolver } from "../contracts/solver/sound-solver.js";
 import { verifyTermination } from "../contracts/termination.js";
 import { analyzeProvenSafeChecks, collectProvenSafeNodes } from "../contracts/proven-safe.js";
 import { REGEX_STATIC_NFA_MAP, precompileRegexNfaBytes } from "./wasm-regex-builtins.js";
+import { disassembleWasmToWat } from "./wasm-disassembler.js";
 
 /** Options for compiling with the self-hosted Stage 2 WASM compiler. */
 export interface SelfHostedCompileOptions {
@@ -37,6 +38,8 @@ export interface SelfHostedCompileOptions {
     provenSafeNodes?: ReadonlySet<string>;
     /** Maximum WASM memory pages (64KB each, valid range 1..65536). Default: 256 (= 16MB). */
     maxMemoryPages?: number;
+    /** Emit disassembled WAT text alongside the unmodified WASM binary. Default: false. */
+    emitWat?: boolean;
 }
 
 /**
@@ -258,6 +261,14 @@ function runSelfHostedExportNormalized(
     }
 }
 
+function attachWatIfRequested(res: CompileResult, emitWat?: boolean): CompileResult {
+    if (!emitWat || !res.ok) return res;
+    return {
+        ...res,
+        wat: disassembleWasmToWat(res.wasm),
+    };
+}
+
 /**
  * Compile a checked Edict module (or multi-module array) using the self-hosted
  * Stage 2 WASM compiler synchronously in-process with zero disk I/O (Phase 5 codegen).
@@ -268,7 +279,7 @@ function runSelfHostedExportNormalized(
  * back cleanly to the TypeScript encoder.
  *
  * @param ast - Validated Edict module AST or multi-module array
- * @param options - Optional compilation settings (e.g., `provenSafeNodes`)
+ * @param options - Optional compilation settings (e.g., `provenSafeNodes`, `maxMemoryPages`, `emitWat`)
  * @returns Compilation result or `null` if Stage 2 is unavailable
  */
 export function compileWithSelfHosted(
@@ -292,7 +303,7 @@ export function compileWithSelfHosted(
     ) {
         return null;
     }
-    return res;
+    return attachWatIfRequested(res, options?.emitWat);
 }
 
 /**
@@ -380,7 +391,7 @@ export function checkAndCompileWithSelfHosted(
                 }
             }
         }
-        return stage2Res;
+        return attachWatIfRequested(stage2Res, options?.emitWat);
     }
 
     if (
@@ -393,12 +404,15 @@ export function checkAndCompileWithSelfHosted(
         const allErrors: StructuredError[] = [...contractRes.errors, ...termRes.errors];
 
         if (allErrors.length === 0) {
-            return runSelfHostedExportNormalized(
-                mod,
-                singleMod,
-                "compile_checked",
-                provenSafeNodes,
-                options?.maxMemoryPages,
+            return attachWatIfRequested(
+                runSelfHostedExportNormalized(
+                    mod,
+                    singleMod,
+                    "compile_checked",
+                    provenSafeNodes,
+                    options?.maxMemoryPages,
+                ),
+                options?.emitWat,
             );
         }
 
