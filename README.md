@@ -73,7 +73,7 @@ npx edict-lang          # start MCP server
 
 ```bash
 npm install
-npm test          # 2999 tests across 209 files
+npm test          # 3012 tests across 210 files
 npm run mcp       # start MCP server (stdio transport)
 ```
 
@@ -276,7 +276,7 @@ src/
 ├── mcp/           # MCP server (tools + resources + prompts)
 └── errors/        # Structured error types
 
-tests/             # 2999 tests across 209 files
+tests/             # 3012 tests across 210 files
 examples/          # 41 example programs (⭐→⭐⭐⭐ difficulty in README)
 schema/            # Auto-generated JSON Schema
 ```

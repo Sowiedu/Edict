@@ -2604,13 +2604,142 @@ function isConstNonZeroRealDivisor(e: Expr): boolean {
     return l !== null && l.coeffs.size === 0 && l.constant.n !== 0n;
 }
 
+function flattenTopAnd(list: Expr[]): Expr[] {
+    const out: Expr[] = [];
+    const stack = [...list].reverse();
+    while (stack.length > 0) {
+        const item = stack.pop()!;
+        if (item.tag === "bool_binop" && item.op === "and") {
+            for (let i = item.args.length - 1; i >= 0; i--) {
+                stack.push(item.args[i]!);
+            }
+        } else if (item.tag === "bool_const" && item.value) {
+            continue;
+        } else {
+            out.push(item);
+        }
+    }
+    return out;
+}
+
+/**
+ * Returns true if `e` contains any nonlinear arithmetic sub-term (post-Step-1b:
+ * variable-variable `mul`, `mod`, `Int` `div`, non-constant-divisor `Real` `div`,
+ * or non-finite numeric constants).
+ */
+function exprHasNonLinear(e: Expr): boolean {
+    switch (e.tag) {
+        case "int_const":
+        case "real_const":
+            return numToRat(e.value) === null;
+        case "unop":
+            return exprHasNonLinear(e.operand);
+        case "binop":
+            if (exprHasNonLinear(e.left) || exprHasNonLinear(e.right)) return true;
+            if (e.op === "mod") return true;
+            if (e.op === "div") {
+                if (e.sort === "Real") return !isConstNonZeroRealDivisor(e.right);
+                return true;
+            }
+            if (e.op === "mul") {
+                return !isConstNumericExpr(e.left) && !isConstNumericExpr(e.right);
+            }
+            return false;
+        case "cmp":
+        case "eq":
+        case "neq":
+            return exprHasNonLinear(e.left) || exprHasNonLinear(e.right);
+        case "bool_not":
+            return exprHasNonLinear(e.operand);
+        case "bool_binop":
+            return e.args.some(exprHasNonLinear);
+        case "ite":
+            return exprHasNonLinear(e.cond) || exprHasNonLinear(e.thenExpr) || exprHasNonLinear(e.elseExpr);
+        default:
+            return false;
+    }
+}
+
+/**
+ * Partition conjunction clauses into variable-disjoint connected components via
+ * Union-Find over free variables. Components are returned purely-linear first,
+ * ordered smallest-first so independent linear contradictions prove UNSAT fast.
+ */
+function partitionConnectedComponents(clauses: Expr[]): { clauses: Expr[]; hasNonLinear: boolean }[] {
+    const n = clauses.length;
+    if (n === 0) return [];
+
+    const parent = new Int32Array(n);
+    for (let i = 0; i < n; i++) parent[i] = i;
+
+    const find = (x: number): number => {
+        let cur = x;
+        while (parent[cur]! !== cur) {
+            parent[cur] = parent[parent[cur]!]!;
+            cur = parent[cur]!;
+        }
+        return cur;
+    };
+    const union = (a: number, b: number) => {
+        const ra = find(a);
+        const rb = find(b);
+        if (ra !== rb) parent[ra] = rb;
+    };
+
+    const firstByVar = new Map<string, number>();
+    for (let i = 0; i < n; i++) {
+        for (const v of collectVariables(clauses[i]!).keys()) {
+            const first = firstByVar.get(v);
+            if (first === undefined) firstByVar.set(v, i);
+            else union(first, i);
+        }
+    }
+
+    const groups = new Map<number, { clauses: Expr[]; hasNonLinear: boolean }>();
+    for (let i = 0; i < n; i++) {
+        const root = find(i);
+        let g = groups.get(root);
+        if (!g) {
+            g = { clauses: [], hasNonLinear: false };
+            groups.set(root, g);
+        }
+        const c = clauses[i]!;
+        g.clauses.push(c);
+        if (!g.hasNonLinear && exprHasNonLinear(c)) g.hasNonLinear = true;
+    }
+
+    return [...groups.values()].sort((a, b) => {
+        if (a.hasNonLinear !== b.hasNonLinear) return a.hasNonLinear ? 1 : -1;
+        return a.clauses.length - b.clauses.length;
+    });
+}
+
+/**
+ * 100%-sound UNSAT check for a single clause subset / connected component.
+ * Returns `true` ONLY when proven mathematically UNSAT; never returns false UNSAT.
+ */
+function proveComponentUnsat(
+    compClauses: Expr[],
+    sorts: Map<string, Sort>,
+): boolean {
+    if (compClauses.some(c => c.tag === "bool_const" && !c.value)) return true;
+    if (proveAllBranchesUnsat(compClauses, sorts, MAX_NL_ABS_LEAVES, MAX_NL_ABS_STEPS)) {
+        return true;
+    }
+    if (tryBoundedIteRangeUnsat(compClauses, sorts)) {
+        return true;
+    }
+    return trySeparableIteSumUnsat(compClauses, sorts);
+}
+
 /**
  * 100% SOUND over-approximation fast path for nonlinear arithmetic (`/` with
  * variable divisor, `%`, or nonlinear `*`):
  *
  * Replaces each nonlinear arithmetic sub-term with a fresh unconstrained Int/Real
  * variable while preserving structural sharing (identical sub-terms map to the
- * SAME fresh variable via `exprKey`).
+ * SAME fresh variable via `exprKey`), then solves each resulting connected
+ * component independently.
  *
  * Proves contracts like `clamp((a * 100 + half) / denom, 0, 100) => 0 <= result <= 100`
  * in < 1ms without Z3. Returns `true` ONLY when the abstracted system is UNSAT
@@ -2625,8 +2754,7 @@ function tryNonlinearOverApproxUnsat(
     const nlVarMap = new Map<string, Expr>();
     let nlCounter = 0;
 
-    const getOrCreateNlVar = (rebuilt: Extract<Expr, { tag: "binop" }>): Expr => {
-        const sort: Sort = rebuilt.sort === "Real" ? "Real" : "Int";
+    const getOrCreateNlVar = (rebuilt: Expr, sort: Sort): Expr => {
         const key = `${sort}:${exprKey(rebuilt)}`;
         const existing = nlVarMap.get(key);
         if (existing) return existing;
@@ -2641,19 +2769,26 @@ function tryNonlinearOverApproxUnsat(
 
     const abstractPass = (e: Expr, abstractAllIntDiv: boolean): Expr => {
         switch (e.tag) {
+            case "real_const": {
+                if (numToRat(e.value) === null) {
+                    return getOrCreateNlVar(e, "Real");
+                }
+                return e;
+            }
             case "binop": {
                 const left = abstractPass(e.left, abstractAllIntDiv);
                 const right = abstractPass(e.right, abstractAllIntDiv);
                 const rebuilt: Extract<Expr, { tag: "binop" }> =
                     left === e.left && right === e.right ? e : { ...e, left, right };
+                const sort: Sort = rebuilt.sort === "Real" ? "Real" : "Int";
 
                 if (rebuilt.op === "mod") {
-                    return getOrCreateNlVar(rebuilt);
+                    return getOrCreateNlVar(rebuilt, sort);
                 }
                 if (rebuilt.op === "div") {
                     if (rebuilt.sort === "Real") {
                         if (!isConstNonZeroRealDivisor(rebuilt.right)) {
-                            return getOrCreateNlVar(rebuilt);
+                            return getOrCreateNlVar(rebuilt, sort);
                         }
                         return rebuilt;
                     }
@@ -2661,11 +2796,11 @@ function tryNonlinearOverApproxUnsat(
                     if (!abstractAllIntDiv && isConstNonZeroIntDivisor(rebuilt.right) && isTotalIntExpr(rebuilt.left)) {
                         return rebuilt;
                     }
-                    return getOrCreateNlVar(rebuilt);
+                    return getOrCreateNlVar(rebuilt, sort);
                 }
                 if (rebuilt.op === "mul") {
                     if (!isConstNumericExpr(rebuilt.left) && !isConstNumericExpr(rebuilt.right)) {
-                        return getOrCreateNlVar(rebuilt);
+                        return getOrCreateNlVar(rebuilt, sort);
                     }
                     return rebuilt;
                 }
@@ -2716,15 +2851,135 @@ function tryNonlinearOverApproxUnsat(
     absWorking = rewriteConstIntDiv(absWorking, absSorts);
 
     // Pass 2: abstract any remaining unrewritten Int div (e.g. divisor 0 or overflow)
-    absWorking = absWorking.map(c => toNNF(abstractPass(c, true), false));
+    absWorking = flattenTopAnd(absWorking.map(c => toNNF(abstractPass(c, true), false)));
 
-    if (proveAllBranchesUnsat(absWorking, absSorts, MAX_NL_ABS_LEAVES, MAX_NL_ABS_STEPS)) {
-        return true;
+    // Partition abstracted clauses into connected components so unrelated
+    // nonlinear bindings (which often disconnect once `mul`/`div` is abstracted)
+    // cannot exhaust branch budgets on the linear goal component.
+    const components = partitionConnectedComponents(absWorking);
+    for (const comp of components) {
+        if (proveComponentUnsat(comp.clauses, absSorts)) {
+            return true;
+        }
     }
-    if (tryBoundedIteRangeUnsat(absWorking, absSorts)) {
-        return true;
+    return false;
+}
+
+/**
+ * 100%-sound UNSAT slicing for mixed linear/nonlinear constraint sets:
+ *   1. Connected-component decomposition: if any purely-linear variable-disjoint
+ *      component is UNSAT, the whole conjunction is mathematically UNSAT.
+ *   2. Linear-clause-subset UNSAT check: dropping all clauses that contain
+ *      nonlinear ops (even when they share parameters like `age >= 0` with the
+ *      integer goal) is a strictly weaker conjunction; if any connected component
+ *      of the remaining linear clauses is UNSAT, the full conjunction is UNSAT.
+ *   3. Per-component nonlinear over-approximation when >= 2 components exist.
+ */
+function trySlicedUnsat(
+    working: Expr[],
+    sorts: Map<string, Sort>,
+): boolean {
+    const components = partitionConnectedComponents(working);
+
+    // 1. Disjoint purely-linear connected components (smallest first)
+    if (components.length >= 2) {
+        for (const comp of components) {
+            if (!comp.hasNonLinear && proveComponentUnsat(comp.clauses, sorts)) {
+                return true;
+            }
+        }
     }
-    return trySeparableIteSumUnsat(absWorking, absSorts);
+
+    // 2. Linear-clause-subset UNSAT check (breaks links through shared params like `age >= 0`)
+    const linearOnly = working.filter(c => !exprHasNonLinear(c));
+    if (linearOnly.length > 0 && linearOnly.length < working.length) {
+        const linearComponents = partitionConnectedComponents(linearOnly);
+        for (const comp of linearComponents) {
+            if (proveComponentUnsat(comp.clauses, sorts)) {
+                return true;
+            }
+        }
+    }
+
+    // 3. Per-component nonlinear over-approximation for multi-component systems
+    if (components.length >= 2) {
+        for (const comp of components) {
+            if (comp.hasNonLinear && tryNonlinearOverApproxUnsat(comp.clauses, sorts)) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+function ratToExpr(r: Rat, targetSort: Sort): Expr | null {
+    if (r.n < MIN_SAFE_BIG || r.n > MAX_SAFE_BIG || r.d > MAX_SAFE_BIG) return null;
+    if (r.d === 1n) {
+        return targetSort === "Int"
+            ? { tag: "int_const", value: Number(r.n) }
+            : { tag: "real_const", value: Number(r.n) };
+    }
+    if (targetSort === "Int") return null;
+    return {
+        tag: "binop",
+        op: "div",
+        left: { tag: "real_const", value: Number(r.n) },
+        right: { tag: "real_const", value: Number(r.d) },
+        sort: "Real",
+    };
+}
+
+function substituteKnownModel(
+    expr: Expr,
+    numModel: Map<string, Rat>,
+    boolAssign: Map<string, boolean>,
+): Expr {
+    switch (expr.tag) {
+        case "int_var": {
+            const v = numModel.get(expr.name);
+            if (!v) return expr;
+            return ratToExpr(v, "Int") ?? expr;
+        }
+        case "real_var": {
+            const v = numModel.get(expr.name);
+            if (!v) return expr;
+            return ratToExpr(v, "Real") ?? expr;
+        }
+        case "bool_var": {
+            const b = boolAssign.get(expr.name);
+            return b !== undefined ? { tag: "bool_const", value: b } : expr;
+        }
+        case "binop":
+            return {
+                ...expr,
+                left: substituteKnownModel(expr.left, numModel, boolAssign),
+                right: substituteKnownModel(expr.right, numModel, boolAssign),
+            };
+        case "unop":
+            return { ...expr, operand: substituteKnownModel(expr.operand, numModel, boolAssign) };
+        case "cmp":
+        case "eq":
+        case "neq":
+            return {
+                ...expr,
+                left: substituteKnownModel(expr.left, numModel, boolAssign),
+                right: substituteKnownModel(expr.right, numModel, boolAssign),
+            };
+        case "bool_not":
+            return { ...expr, operand: substituteKnownModel(expr.operand, numModel, boolAssign) };
+        case "bool_binop":
+            return { ...expr, args: expr.args.map(a => substituteKnownModel(a, numModel, boolAssign)) };
+        case "ite":
+            return {
+                ...expr,
+                cond: substituteKnownModel(expr.cond, numModel, boolAssign),
+                thenExpr: substituteKnownModel(expr.thenExpr, numModel, boolAssign),
+                elseExpr: substituteKnownModel(expr.elseExpr, numModel, boolAssign),
+            };
+        default:
+            return expr;
+    }
 }
 
 // =============================================================================
@@ -2820,22 +3075,6 @@ export class SoundBuiltinSolver implements SmtSolver {
 
         // Step 1: Flatten top-level `and`s and eliminate top-level defining equalities
         // (e.g. `result == body` for Int, Real, AND Bool) BEFORE `toNNF` expands Bool `eq`.
-        const flattenTopAnd = (list: Expr[]): Expr[] => {
-            const out: Expr[] = [];
-            const stack = [...list].reverse();
-            while (stack.length > 0) {
-                const item = stack.pop()!;
-                if (item.tag === "bool_binop" && item.op === "and") {
-                    for (let i = item.args.length - 1; i >= 0; i--) {
-                        stack.push(item.args[i]!);
-                    }
-                } else {
-                    out.push(item);
-                }
-            }
-            return out;
-        };
-
         const substitutions: [string, Expr][] = [];
         let rawWorking = flattenTopAnd(this.constraints);
 
@@ -2876,21 +3115,32 @@ export class SoundBuiltinSolver implements SmtSolver {
         rawWorking = rewriteConstIntDiv(rawWorking, sorts);
 
         // Convert remaining constraints to NNF (desugaring implies, Bool eq/neq, Bool ITEs)
-        const working = rawWorking.map(c => toNNF(c, false));
+        // and re-flatten any newly-exposed top-level conjunctions (e.g. `!(a => b)` -> `a && !b`).
+        const working = flattenTopAnd(rawWorking.map(c => toNNF(c, false)));
+        if (working.some(c => c.tag === "bool_const" && !c.value)) {
+            return { status: "unsat" };
+        }
 
-        // Step 1c: Fast 100%-sound bounded-ITE range-abstraction UNSAT check (avoids DNF explosion
+        // Step 1c: 100%-sound UNSAT slicing (connected components + linear-clause subset)
+        // Proves pure linear goals UNSAT immediately even when unrelated nonlinear Float/Int
+        // bindings exist in the same function (both disjoint and sharing params like `age >= 0`).
+        if (trySlicedUnsat(working, sorts)) {
+            return { status: "unsat" };
+        }
+
+        // Step 1d: Fast 100%-sound bounded-ITE range-abstraction UNSAT check (avoids DNF explosion
         // on sums of independent multi-branch constant-leaf helper ITEs)
         if (tryBoundedIteRangeUnsat(working, sorts)) {
             return { status: "unsat" };
         }
 
-        // Step 1d: Fast 100%-sound variable-partitioned additive separability UNSAT check
+        // Step 1e: Fast 100%-sound variable-partitioned additive separability UNSAT check
         // (groups coupled ITEs per independent variable component and bounds each component)
         if (trySeparableIteSumUnsat(working, sorts)) {
             return { status: "unsat" };
         }
 
-        // Step 1e: Fast 100%-sound nonlinear arithmetic over-approximation UNSAT check
+        // Step 1f: Fast 100%-sound nonlinear arithmetic over-approximation UNSAT check
         // (abstracts variable-divisor div/mod/nonlinear mul to shared fresh variables)
         if (tryNonlinearOverApproxUnsat(working, sorts)) {
             return { status: "unsat" };
@@ -3109,18 +3359,47 @@ export class SoundBuiltinSolver implements SmtSolver {
             return { status: "unsat" };
         }
 
-        // If ALL atoms were linear and FM succeeded, back-substitute an exact witness!
-        if (!state.hasNonLinear && fm.status === "feasible" && fm.trace) {
+        // If FM succeeded, back-substitute an exact witness and verify against ALL original constraints.
+        // Even when `state.hasNonLinear` is true, verifying a candidate model via `verifyModelAgainstAll`
+        // is 100% sound and recovers fast SAT counterexamples for broken linear goals alongside unrelated
+        // nonlinear Float/Int bindings.
+        if (fm.status === "feasible" && fm.trace) {
             const numModel = backSubstituteFM(fm.trace, sorts);
             if (numModel) {
                 const combined = new Map<string, ExactVal>(boolAssign);
                 for (const [k, v] of numModel) combined.set(k, v);
-                // Set any unconstrained variables to default values
                 for (const [k, s] of sorts) {
                     if (!combined.has(k)) combined.set(k, s === "Bool" ? false : RAT_ZERO);
                 }
                 const verified = verifyModelAgainstAll(this.constraints, combined, substitutions);
                 if (verified) return { status: "sat", model: verified };
+
+                // 1-pass residual refinement: substitute FM-determined vars into nonlinear atoms
+                // (e.g. `roundFloat(rate * age)` once `rate` and `age` are concrete) and solve the
+                // resulting linear residual for remaining unconstrained vars like `__roundFloat_0`.
+                if (state.hasNonLinear) {
+                    const residualIneqs: LinIneq[] = [];
+                    for (const atom of substAtoms) {
+                        const sub = substituteKnownModel(atom, numModel, boolAssign);
+                        residualIneqs.push(...atomToLinIneqs(sub));
+                    }
+                    if (residualIneqs.length > 0) {
+                        const resFm = runFourierMotzkin(residualIneqs, sorts);
+                        if (resFm.status === "feasible" && resFm.trace) {
+                            const resModel = backSubstituteFM(resFm.trace, sorts);
+                            if (resModel) {
+                                const refined = new Map<string, ExactVal>(combined);
+                                for (const [k, v] of resModel) refined.set(k, v);
+                                const verifiedRefined = verifyModelAgainstAll(
+                                    this.constraints,
+                                    refined,
+                                    substitutions,
+                                );
+                                if (verifiedRefined) return { status: "sat", model: verifiedRefined };
+                            }
+                        }
+                    }
+                }
             }
         }
 

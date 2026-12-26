@@ -1374,7 +1374,6 @@ function assertCalleePostconditions(
     if (!allowInductiveSelf) {
         if (
             calleeName === enclosingFnName ||
-            callerTctx.visitedFunctions?.has(calleeName) ||
             calleeCanReach(module, calleeName, enclosingFnName)
         ) {
             return;
@@ -2003,8 +2002,79 @@ export function applyLetBinding(
                         }
                     }
                 } else {
-                    tctx.recordVarTypes.set(name, recDef);
-                    tctx.recordVarSmtPrefix.set(name, freshName);
+                    if (valueExpr.kind === "call") {
+                        const callErrBefore = tctx.errors.length;
+                        const callParamBefore = tctx.paramConstraints?.length ?? 0;
+                        const tempTarget = `__let_tmp_${seq}`;
+                        registerRecordResultVariables(tctx, recDef, tempTarget, freshName, new Set());
+                        const callRecConstraints = emitRecordCallConstraints(
+                            tctx,
+                            valueExpr,
+                            recDef,
+                            tempTarget,
+                            contractId,
+                            functionName,
+                            new Set([recDef.name]),
+                        );
+                        tctx.errors.length = callErrBefore;
+
+                        const tmpDot = `${tempTarget}.`;
+                        const tmpStr = `__str_len_${tempTarget}.`;
+                        const tmpArr = `__arr_len_${tempTarget}.`;
+                        const tmpBytes = `__bytes_len_${tempTarget}.`;
+                        const movedVars: [string, any][] = [];
+                        const movedEnums: [string, EnumDef][] = [];
+                        for (const [k, v] of [...tctx.variables.entries()]) {
+                            if (k.startsWith(tmpDot)) {
+                                movedVars.push([`${name}.${k.slice(tmpDot.length)}`, v]);
+                                tctx.variables.delete(k);
+                            } else if (k.startsWith(tmpStr)) {
+                                movedVars.push([`__str_len_${name}.${k.slice(tmpStr.length)}`, v]);
+                                tctx.variables.delete(k);
+                            } else if (k.startsWith(tmpArr)) {
+                                movedVars.push([`__arr_len_${name}.${k.slice(tmpArr.length)}`, v]);
+                                tctx.variables.delete(k);
+                            } else if (k.startsWith(tmpBytes)) {
+                                movedVars.push([`__bytes_len_${name}.${k.slice(tmpBytes.length)}`, v]);
+                                tctx.variables.delete(k);
+                            }
+                        }
+                        if (tctx.enumVarTypes) {
+                            for (const [k, v] of [...tctx.enumVarTypes.entries()]) {
+                                if (k.startsWith(tmpDot)) {
+                                    movedEnums.push([`${name}.${k.slice(tmpDot.length)}`, v]);
+                                    tctx.enumVarTypes.delete(k);
+                                }
+                            }
+                        }
+                        tctx.recordVarTypes?.delete(tempTarget);
+                        tctx.recordVarSmtPrefix?.delete(tempTarget);
+
+                        clearRecordFieldVars(tctx, name);
+                        tctx.recordVarTypes.set(name, recDef);
+                        tctx.recordVarSmtPrefix.set(name, freshName);
+                        if (callRecConstraints.length > 0) {
+                            for (const [k, v] of movedVars) tctx.variables.set(k, v);
+                            if (movedEnums.length > 0) {
+                                if (!tctx.enumVarTypes) tctx.enumVarTypes = new Map();
+                                for (const [k, v] of movedEnums) tctx.enumVarTypes.set(k, v);
+                            }
+                            if (
+                                tctx.paramConstraints &&
+                                tctx.paramConstraints !== constraintsTarget &&
+                                tctx.paramConstraints.length > callParamBefore
+                            ) {
+                                constraintsTarget.push(...tctx.paramConstraints.splice(callParamBefore));
+                            }
+                            constraintsTarget.push(...callRecConstraints);
+                        } else if (tctx.paramConstraints && tctx.paramConstraints !== constraintsTarget) {
+                            tctx.paramConstraints.length = callParamBefore;
+                        }
+                    } else {
+                        clearRecordFieldVars(tctx, name);
+                        tctx.recordVarTypes.set(name, recDef);
+                        tctx.recordVarSmtPrefix.set(name, freshName);
+                    }
                     assertRecordInvariants(
                         tctx,
                         name,
@@ -2303,7 +2373,6 @@ function translateModularArrayCalleeLength(
     const calleeName = calleeDef.name;
     if (
         calleeName === enclosingFnName ||
-        callerTctx.visitedFunctions?.has(calleeName) ||
         calleeCanReach(module, calleeName, enclosingFnName)
     ) {
         return null;
@@ -2869,7 +2938,7 @@ function translateArrayLengthExpr(
                 tctx,
                 calleeDef.body,
                 contractId,
-                calleeName,
+                functionName,
                 constraintsTarget,
             );
 
@@ -3042,7 +3111,6 @@ function translateModularBytesCalleeLength(
     if (!allowInductiveSelf) {
         if (
             calleeName === enclosingFnName ||
-            callerTctx.visitedFunctions?.has(calleeName) ||
             calleeCanReach(module, calleeName, enclosingFnName)
         ) {
             return null;
@@ -3619,7 +3687,7 @@ export function translateBytesLengthExpr(
                 tctx,
                 calleeDef.body,
                 contractId,
-                calleeName,
+                functionName,
                 constraintsTarget,
             );
 
@@ -3979,7 +4047,6 @@ function emitModularRecordCalleeConstraints(
     if (!allowInductiveSelf) {
         if (
             calleeName === enclosingFnName ||
-            callerTctx.visitedFunctions?.has(calleeName) ||
             calleeCanReach(module, calleeName, enclosingFnName)
         ) {
             return [];
@@ -4506,7 +4573,7 @@ function emitRecordCallConstraints(
         recordDef,
         targetPrefix,
         contractId,
-        calleeName,
+        functionName,
         seenRecords,
     );
 
