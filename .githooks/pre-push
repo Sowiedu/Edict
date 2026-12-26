@@ -19,9 +19,9 @@ printf '%s' "$refs_input" | node scripts/hooks/pre-push-perf-gate.mjs --git-hook
   exit 1
 }
 
-echo "🔍 Running full local CI before push..."
-npm run ci:local || {
-  echo "❌ Local CI failed. Push aborted."
+echo "🔍 Running fast pre-push CI..."
+npm run ci:prepush || {
+  echo "❌ Pre-push CI failed. Push aborted."
   exit 1
 }
-echo "✅ Local CI passed. Pushing..."
+echo "✅ Pre-push CI passed. Pushing..."

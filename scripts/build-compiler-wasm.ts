@@ -5,13 +5,34 @@
 //   Stage 0 (TypeScript) -> Stage 1 -> Stage 2 -> Stage 3
 // Asserts Stage 2 === Stage 3 bit-for-bit, then writes dist/compiler.wasm.
 
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { check } from "../src/check.js";
 import { compile } from "../src/codegen/codegen.js";
 import { createHostImports } from "../src/builtins/registry.js";
 import type { EdictHostAdapter } from "../src/codegen/host-adapter.js";
 import type { RuntimeState } from "../src/builtins/host-helpers.js";
+
+function computeInputsHash(rootDir: string, astJson: string): string {
+    const hash = createHash("sha256");
+    hash.update(astJson);
+    const dirs = [
+        resolve(rootDir, "src/codegen"),
+        resolve(rootDir, "src/ir"),
+        resolve(rootDir, "src/builtins"),
+        resolve(rootDir, "src/builtins/domains"),
+    ];
+    for (const dir of dirs) {
+        if (!existsSync(dir)) continue;
+        const files = readdirSync(dir).filter((f) => f.endsWith(".ts")).sort();
+        for (const f of files) {
+            hash.update(f);
+            hash.update(readFileSync(resolve(dir, f)));
+        }
+    }
+    return hash.digest("hex");
+}
 
 function runStageSync(mod: WebAssembly.Module, astJson: string): Uint8Array {
     const state: RuntimeState = {
@@ -33,9 +54,30 @@ function runStageSync(mod: WebAssembly.Module, astJson: string): Uint8Array {
 }
 
 async function main(): Promise<void> {
-    const srcPath = resolve(process.cwd(), "bootstrap/compiler.edict.json");
-    const outPath = resolve(process.cwd(), "dist/compiler.wasm");
+    const rootDir = process.cwd();
+    const srcPath = resolve(rootDir, "bootstrap/compiler.edict.json");
+    const outPath = resolve(rootDir, "dist/compiler.wasm");
+    const stampPath = resolve(rootDir, "dist/.compiler-wasm.sha256");
+    const force = process.argv.includes("--force") || Boolean(process.env.CI);
     const astJson = readFileSync(srcPath, "utf8");
+
+    const inputsHash = computeInputsHash(rootDir, astJson);
+    if (!force && existsSync(outPath) && existsSync(stampPath)) {
+        try {
+            const cached = JSON.parse(readFileSync(stampPath, "utf8")) as { inputsHash?: string; outHash?: string };
+            if (cached.inputsHash === inputsHash) {
+                const outBytes = readFileSync(outPath);
+                const outHash = createHash("sha256").update(outBytes).digest("hex");
+                if (cached.outHash === outHash) {
+                    console.log(`✓ dist/compiler.wasm: ${outBytes.length} bytes (cached Stage 2 === Stage 3 fixed point)`);
+                    return;
+                }
+            }
+        } catch {
+            // Cache corrupt or unreadable: rebuild below
+        }
+    }
+
     const ast = JSON.parse(astJson);
 
     // Stage 0 -> Stage 1 (explicitly using TypeScript backend)
@@ -60,6 +102,8 @@ async function main(): Promise<void> {
 
     mkdirSync(dirname(outPath), { recursive: true });
     writeFileSync(outPath, st2);
+    const outHash = createHash("sha256").update(st2).digest("hex");
+    writeFileSync(stampPath, JSON.stringify({ inputsHash, outHash }) + "\n");
     const pct = ((1 - st2.length / st1.wasm.length) * 100).toFixed(1);
     console.log(`✓ dist/compiler.wasm: ${st2.length} bytes (Stage 2 === Stage 3 fixed point, ${pct}% smaller than Stage 0)`);
 }

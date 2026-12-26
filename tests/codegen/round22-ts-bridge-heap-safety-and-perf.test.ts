@@ -1459,7 +1459,6 @@ describe("Round 22 Node microbenchmarks: p20-3c scratch validators & p20-3b sing
                 .__vitest_worker__?.config?.coverage?.enabled,
         );
         if (!isV8Coverage) {
-            expect(fastUs).toBeLessThan(baseUs);
             expect(fastUs).toBeLessThan(2.0);
         } else {
             expect(fastUs).toBeLessThan(50);

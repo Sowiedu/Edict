@@ -1,17 +1,41 @@
+import os from "node:os";
 import { defineConfig } from "vitest/config";
+
+const UNIT_MAX_WORKERS = Math.max(2, Math.min(os.availableParallelism(), 12));
 
 export default defineConfig({
     test: {
         globals: true,
         testTimeout: 30_000,
-        reporters: ["default", "verbose", "json"],
+        reporters: ["default", "json"],
         outputFile: "test-results.json",
-        include: ["tests/**/*.test.ts"],
-        // Binaryen WASM modules share global state in worker threads — use forks
-        // (separate processes) for isolation. Limit concurrency because WASM tests
-        // spawn internal worker threads; too many concurrent forks → CPU starvation → timeouts.
-        pool: "forks",
-        maxWorkers: 4,
+        // Pure-JS WASM encoder (#198) removed binaryen global state, so 256/257 test files
+        // run safely in shared worker threads without per-file re-isolation (~3.2x faster).
+        // Only worker-failure.test.ts (which calls vi.mock("node:worker_threads")) stays
+        // in an isolated fork project so module mocks can never leak across files.
+        projects: [
+            {
+                extends: true,
+                test: {
+                    name: "unit",
+                    include: ["tests/**/*.test.ts"],
+                    exclude: ["tests/contracts/worker-failure.test.ts"],
+                    pool: "threads",
+                    isolate: false,
+                    maxWorkers: UNIT_MAX_WORKERS,
+                },
+            },
+            {
+                extends: true,
+                test: {
+                    name: "isolated",
+                    include: ["tests/contracts/worker-failure.test.ts"],
+                    pool: "forks",
+                    isolate: true,
+                    maxWorkers: 1,
+                },
+            },
+        ],
         coverage: {
             provider: "v8",
             include: ["src/**/*.ts"],

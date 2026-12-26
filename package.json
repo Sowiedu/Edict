@@ -82,6 +82,7 @@
     "test:slow": "vitest run tests/mcp/integration.test.ts tests/mcp/agent-simulation.test.ts tests/e2e-agent-loop.test.ts tests/compact/expand.test.ts",
     "typecheck": "tsc --noEmit",
     "validate-examples": "tsx scripts/validate-examples.ts",
+    "ci:prepush": "node scripts/pre-push-ci.mjs",
     "ci:local": "npm run typecheck && npm run check:jsdoc && npm run build && npm run test:coverage && npm run validate-examples",
     "check:jsdoc": "bash scripts/check-jsdoc.sh",
     "generate:jsdoc": "tsx scripts/generate-jsdoc.ts",

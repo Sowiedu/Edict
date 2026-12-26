@@ -30,6 +30,13 @@ jobs:
           node-version: ${{ matrix.node-version }}
           cache: npm
 
+      - name: Install Wasmtime & wasm-tools (for WASI & Cranelift AOT tests)
+        run: |
+          mkdir -p "$HOME/.wasi-tools"
+          curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v52.0.1/wasmtime-v52.0.1-x86_64-linux.tar.xz | tar -xJ --strip-components=1 -C "$HOME/.wasi-tools" wasmtime-v52.0.1-x86_64-linux/wasmtime
+          curl -fsSL https://github.com/bytecodealliance/wasm-tools/releases/download/v1.264.0/wasm-tools-1.264.0-x86_64-linux.tar.gz | tar -xz --strip-components=1 -C "$HOME/.wasi-tools" wasm-tools-1.264.0-x86_64-linux/wasm-tools
+          echo "$HOME/.wasi-tools" >> "$GITHUB_PATH"
+
       - name: Install dependencies
         run: npm ci
 
