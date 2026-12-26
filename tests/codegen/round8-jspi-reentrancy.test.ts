@@ -239,7 +239,7 @@ describe("p8-3: Concurrent JSPI re-entrancy safety (__inFlight tracking)", () =>
         expect(tsCode).toContain("let __inFlight = 0;");
         expect(tsCode).toContain("__inFlight++;");
         expect(tsCode).toContain("__inFlight--;");
-        expect(tsCode).toContain("if (__inFlight === 0 && __autoResetHeap && __heapReset)");
+        expect(tsCode).toContain("if (__inFlight === 0 && __doAutoReset)");
 
         // All 4 exported methods (loadSummary, loadRecord, pingScalar, main) must guard __inFlight
         const incMatches = tsCode.match(/__inFlight\+\+;/g) ?? [];
