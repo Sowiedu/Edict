@@ -15,18 +15,21 @@
 //   compile-time static NFA baking with zero runtime compilation:
 //     1. `__regex_compile(patPtr: i32) -> i32`
 //        Decodes pattern UTF-8, compiles iterative Thompson NFA bytecode
-//        (16 bytes/insn) with 128-bit ASCII bitsets + non-ASCII ranges for
-//        character classes, extracts anchor / ASCII literal prefix metadata,
-//        and packs the entire NFA (header + instructions + classes + PikeVM
-//        scratch + result buffer) into ONE contiguous, position-independent
-//        `__alloc` block using only relative offsets (or returns 0 on invalid
-//        syntax).
+//        (compact 4 bytes/insn) with deduplicated 128-bit ASCII bitsets +
+//        non-ASCII ranges for character classes, threads OP_JMP chains and
+//        prunes no-op fallthrough jumps, extracts anchor / multi-byte ASCII
+//        literal / char-class prefix metadata, and packs the entire NFA
+//        (header + instructions + classes + PikeVM scratch + result buffer)
+//        into ONE contiguous, position-independent `__alloc` block using only
+//        relative offsets (or returns 0 on invalid syntax).
 //     2. `__regex_exec_compiled(nfaPtr: i32, inputPtr: i32, startByte: i32) -> i32`
 //        Direct UTF-8 PikeVM: runs directly over raw UTF-8 bytes with
 //        per-position inline UTF-8 decoding (2-instruction ASCII fast-path for
 //        `b0 < 0x80`, inline 2/3/4-byte decode for `b0 >= 0x80`), O(1) 128-bit
-//        ASCII bitset class matching, and raw-byte BOS/BOL/literal prefix
-//        skipping active for ALL inputs including emojis. Supports BOTH:
+//        ASCII bitset class matching, 4-byte SWAR BOL/literal prefix skipping
+//        with up to 4-byte ASCII literal verification, and O(1) ASCII bitset
+//        start-class skipping active for ALL inputs including emojis. Supports
+//        BOTH:
 //          - mutable heap/shadow-header NFAs (`scratchOff !== 0`, 0 allocs), and
 //          - immutable read-only static NFAs (`scratchOff === 0`, allocates
 //            private scratch of `scratchBytes` via `__alloc` and never writes to
@@ -42,7 +45,7 @@
 //        this exact function for bit-for-bit Stage 0 / Stage 2 identity.
 //     4. Seven `__regex_*_nfa` internal helpers execute any compiled or static
 //        NFA calling ONLY `__alloc` and `__regex_exec_compiled` (never
-//        `__regex_compile`). Multi-match loops allocate a 48-byte shadow header
+//        `__regex_compile`). Multi-match loops allocate a 40-byte shadow header
 //        plus scratch ONCE before the loop for immutable static NFAs.
 //     5. All 7 public builtins are ultra-thin wrappers delegating to
 //        `__regex_*_nfa(..., __regex_compile(pat), ...)`.
@@ -83,31 +86,46 @@ const PREFIX_NONE = 0;
 const PREFIX_BOS = 1;
 const PREFIX_BOL = 2;
 const PREFIX_LIT = 3;
+const PREFIX_CLASS = 4;
 
 const MAX_CAPS = 32; // group 0 (full match) + groups 1..31
-const MAX_PROG_INSNS = 16384;
+const MAX_PROG_INSNS = 16380; // fits in 14-bit unsigned OP_SPLIT targets (0..16383)
 const MAX_GROUP_DEPTH = 256;
 const MAX_QUANT_REPEAT = 4096;
 
-const ASCII_MASK = -2139062144; // 0x80808080 as signed i32
+// Compact 4-byte (single i32) NFA instruction bit-packing masks:
+//   bits 0..2: op (0..7)
+//   - OP_CHAR (0):   op | (ci << 3) | (cp << 4)
+//   - OP_ANY (1):    op | (dotAll << 3)
+//   - OP_CLASS (2):  op | (negated << 3) | (clsEntryOff << 4)
+//   - OP_SPLIT (3):  op | (target1 << 3) | (target2 << 17)   (14-bit targets)
+//   - OP_JMP (4):    op | (target << 3)                      (signed via shr_s)
+//   - OP_SAVE (5):   op | (slot << 3)
+//   - OP_ASSERT (6): op | (assertKind << 3)
+//   - OP_MATCH (7):  op
+const INSN_OP_MASK = 7;
+const SPLIT_TARGET_MASK = 0x3FFF; // 16383 (14 bits)
 
-// Contiguous position-independent compiled NFA header offsets (48 bytes total).
+const ASCII_MASK = -2139062144; // 0x80808080 as signed i32
+const SWAR_ONES = 0x01010101;
+const SWAR_NL = 0x0A0A0A0A;
+const SWAR_LOWER = 0x20202020;
+
+// Contiguous position-independent compiled NFA header offsets (40 bytes total).
 // Every section offset is relative to `nfaPtr` (zero absolute pointers anywhere):
-//   Heap NFA:   [header (48B)][prog (progLen*16B)][clsPool (clsBytes)][scratch (scratchBytes)]
-//   Static NFA: [header (48B)][prog (progLen*16B)][clsPool (clsBytes)]  (scratchOff === 0, read-only)
+//   Heap NFA:   [header (40B)][prog (progLen*4B)][clsPool (clsBytes)][scratch (scratchBytes)]
+//   Static NFA: [header (40B)][prog (progLen*4B)][clsPool (clsBytes)]  (scratchOff === 0, read-only)
 const NFA_OFF_TOTAL_BYTES = 0;
 const NFA_OFF_PROG_OFF = 4;
 const NFA_OFF_PROG_LEN = 8;
 const NFA_OFF_NUM_CAPS = 12;
-const NFA_OFF_NUM_SLOTS = 16;
-const NFA_OFF_PREFIX_KIND = 20;
-const NFA_OFF_PREFIX_BYTE = 24;
-const NFA_OFF_PREFIX_CI = 28;
-const NFA_OFF_CLS_OFF = 32;
-const NFA_OFF_SCRATCH_OFF = 36;
-const NFA_OFF_CUR_GEN = 40;
-const NFA_OFF_SCRATCH_BYTES = 44;
-const NFA_HEADER_BYTES = 48;
+const NFA_OFF_CLS_OFF = 16;
+const NFA_OFF_SCRATCH_OFF = 20;
+const NFA_OFF_CUR_GEN = 24;
+const NFA_OFF_SCRATCH_BYTES = 28;
+const NFA_OFF_PREFIX_DATA = 32; // packed 1..4 ASCII literal bytes OR clsEntryOff
+const NFA_OFF_PREFIX_META = 36; // kind:4 | litLen:4 | ciMask:4 | clsNeg:1 | hasCls:1
+const NFA_HEADER_BYTES = 40;
 
 // Character-class entry header size inside `clsPool`:
 //   +0..+15: 128-bit ASCII bitset (`[4 x i32]`, FLAG_I pre-folded)
@@ -407,10 +425,10 @@ function emitGrowableArrayPush(
 /**
  * Prepare `workNfaLocal` for a multi-match loop over `nfaPtrLocal` (non-zero).
  * - Mutable heap NFA (`scratchOff !== 0`): uses `nfaPtrLocal` directly (0 allocs).
- * - Immutable static NFA (`scratchOff === 0`): allocates ONE `[48B shadow header]
+ * - Immutable static NFA (`scratchOff === 0`): allocates ONE `[40B shadow header]
  *   [scratchBytes]` block before the loop, rebases relative `progOff`/`clsOff`
  *   to point back into the read-only data segment via wrapping i32 arithmetic,
- *   sets `scratchOff = 48` and `curGen = 0`, and zeroes `visitedGen` so every
+ *   sets `scratchOff = 40` and `curGen = 0`, and zeroes `visitedGen` so every
  *   subsequent `__regex_exec_compiled` iteration performs 0 allocations while
  *   keeping the static NFA 100% read-only and JSPI-concurrent safe.
  */
@@ -814,14 +832,69 @@ export function generateRegexCompile(mod: binaryen.Module): void {
     const totalBytes = L.i32();
     const visitedGen = L.i32();
     const prefixKind = L.i32();
-    const prefixByte = L.i32();
-    const prefixCi = L.i32();
+    const prefixData = L.i32();
+    const prefixLitLen = L.i32();
+    const prefixCiMask = L.i32();
+    const prefixClsNeg = L.i32();
+    const prefixHasCls = L.i32();
+    const prefixMeta = L.i32();
+
+    // Class-pool deduplication & jump-threading / compaction locals
+    const dedupOff = L.i32();
+    const dedupCnt = L.i32();
+    const dedupWords = L.i32();
+    const dedupEq = L.i32();
+    const dedupW = L.i32();
+    const pcMap = L.i32();
+    const newProgLen = L.i32();
+    const hops = L.i32();
+    const jtTarget = L.i32();
 
     const loadPat = (idxExpr: binaryen.ExpressionRef): binaryen.ExpressionRef =>
         mod.i32.load(0, 0, mod.i32.add(get(mod, patCpBuf), mod.i32.shl(idxExpr, c(mod, 2))));
 
     const insnAddr = (pcExpr: binaryen.ExpressionRef): binaryen.ExpressionRef =>
-        mod.i32.add(get(mod, progPtr), mod.i32.shl(pcExpr, c(mod, 4)));
+        mod.i32.add(get(mod, progPtr), mod.i32.shl(pcExpr, c(mod, 2)));
+
+    const encodeInsn = (
+        op: number,
+        a1Expr: binaryen.ExpressionRef,
+        a2Expr: binaryen.ExpressionRef,
+    ): binaryen.ExpressionRef => {
+        switch (op) {
+            case OP_CHAR:
+                return mod.i32.or(
+                    mod.i32.shl(a1Expr, c(mod, 4)),
+                    mod.i32.shl(a2Expr, c(mod, 3)),
+                );
+            case OP_ANY:
+                return mod.i32.or(c(mod, OP_ANY), mod.i32.shl(a1Expr, c(mod, 3)));
+            case OP_CLASS:
+                return mod.i32.or(
+                    c(mod, OP_CLASS),
+                    mod.i32.or(
+                        mod.i32.shl(a1Expr, c(mod, 4)),
+                        mod.i32.shl(a2Expr, c(mod, 3)),
+                    ),
+                );
+            case OP_SPLIT:
+                return mod.i32.or(
+                    c(mod, OP_SPLIT),
+                    mod.i32.or(
+                        mod.i32.shl(a1Expr, c(mod, 3)),
+                        mod.i32.shl(a2Expr, c(mod, 17)),
+                    ),
+                );
+            case OP_JMP:
+                return mod.i32.or(c(mod, OP_JMP), mod.i32.shl(a1Expr, c(mod, 3)));
+            case OP_SAVE:
+                return mod.i32.or(c(mod, OP_SAVE), mod.i32.shl(a1Expr, c(mod, 3)));
+            case OP_ASSERT:
+                return mod.i32.or(c(mod, OP_ASSERT), mod.i32.shl(a1Expr, c(mod, 3)));
+            default:
+                return c(mod, OP_MATCH);
+        }
+    };
 
     const emitEnsureProg = (needExpr: binaryen.ExpressionRef): binaryen.ExpressionRef => {
         const gDone = lbl.next("pg_done");
@@ -842,10 +915,10 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                                 mod.br(gLp),
                             ], binaryen.none)),
                         ], binaryen.none),
-                        set(mod, tmpPtr, mod.call("__alloc", [mod.i32.shl(get(mod, tmpCap), c(mod, 4))], binaryen.i32)),
+                        set(mod, tmpPtr, mod.call("__alloc", [mod.i32.shl(get(mod, tmpCap), c(mod, 2))], binaryen.i32)),
                         mod.if(
                             mod.i32.gt_s(get(mod, progLen), c(mod, 0)),
-                            mod.mem.copy(get(mod, tmpPtr), get(mod, progPtr), mod.i32.shl(get(mod, progLen), c(mod, 4))),
+                            mod.mem.copy(get(mod, tmpPtr), get(mod, progPtr), mod.i32.shl(get(mod, progLen), c(mod, 2))),
                         ),
                         set(mod, progPtr, get(mod, tmpPtr)),
                         set(mod, progCap, get(mod, tmpCap)),
@@ -857,31 +930,23 @@ export function generateRegexCompile(mod: binaryen.Module): void {
 
     const emitWriteInsn = (
         pcExpr: binaryen.ExpressionRef,
-        opExpr: binaryen.ExpressionRef,
+        op: number,
         a1Expr: binaryen.ExpressionRef,
         a2Expr: binaryen.ExpressionRef,
-        a3Expr: binaryen.ExpressionRef,
     ): binaryen.ExpressionRef =>
-        mod.block(null, [
-            set(mod, tmpPtr, insnAddr(pcExpr)),
-            mod.i32.store(0, 0, get(mod, tmpPtr), opExpr),
-            mod.i32.store(4, 0, get(mod, tmpPtr), a1Expr),
-            mod.i32.store(8, 0, get(mod, tmpPtr), a2Expr),
-            mod.i32.store(12, 0, get(mod, tmpPtr), a3Expr),
-        ], binaryen.none);
+        mod.i32.store(0, 0, insnAddr(pcExpr), encodeInsn(op, a1Expr, a2Expr));
 
     const emitPushInsn = (
-        opExpr: binaryen.ExpressionRef,
+        op: number,
         a1Expr: binaryen.ExpressionRef,
         a2Expr: binaryen.ExpressionRef,
-        a3Expr: binaryen.ExpressionRef,
     ): binaryen.ExpressionRef =>
         mod.block(null, [
             emitEnsureProg(mod.i32.add(get(mod, progLen), c(mod, 1))),
             mod.if(
                 get(mod, valid),
                 mod.block(null, [
-                    emitWriteInsn(get(mod, progLen), opExpr, a1Expr, a2Expr, a3Expr),
+                    emitWriteInsn(get(mod, progLen), op, a1Expr, a2Expr),
                     set(mod, progLen, mod.i32.add(get(mod, progLen), c(mod, 1))),
                 ], binaryen.none),
             ),
@@ -899,38 +964,27 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                     mod.block(sDone, [
                         mod.loop(sLp, mod.block(null, [
                             mod.br(sDone, mod.i32.lt_s(get(mod, k), get(mod, fromPcLocal))),
-                            set(mod, tmpPtr, insnAddr(get(mod, k))),
-                            set(mod, opTmp, mod.i32.load(0, 0, get(mod, tmpPtr))),
-                            set(mod, tmpB, mod.i32.load(4, 0, get(mod, tmpPtr))),
-                            set(mod, tmpC, mod.i32.load(8, 0, get(mod, tmpPtr))),
-                            set(mod, tmpD, mod.i32.load(12, 0, get(mod, tmpPtr))),
+                            set(mod, tmpD, mod.i32.load(0, 0, insnAddr(get(mod, k)))),
+                            set(mod, opTmp, mod.i32.and(get(mod, tmpD), c(mod, INSN_OP_MASK))),
                             mod.if(
                                 mod.i32.eq(get(mod, opTmp), c(mod, OP_JMP)),
-                                mod.if(
-                                    mod.i32.ge_s(get(mod, tmpB), c(mod, 0)),
-                                    set(mod, tmpB, mod.i32.add(get(mod, tmpB), c(mod, 1))),
-                                ),
+                                mod.block(null, [
+                                    set(mod, tmpB, mod.i32.shr_s(get(mod, tmpD), c(mod, 3))),
+                                    mod.if(
+                                        mod.i32.ge_s(get(mod, tmpB), c(mod, 0)),
+                                        set(mod, tmpD, encodeInsn(OP_JMP, mod.i32.add(get(mod, tmpB), c(mod, 1)), c(mod, 0))),
+                                    ),
+                                ], binaryen.none),
                                 mod.if(
                                     mod.i32.eq(get(mod, opTmp), c(mod, OP_SPLIT)),
                                     mod.block(null, [
-                                        mod.if(
-                                            mod.i32.ge_s(get(mod, tmpB), c(mod, 0)),
-                                            set(mod, tmpB, mod.i32.add(get(mod, tmpB), c(mod, 1))),
-                                        ),
-                                        mod.if(
-                                            mod.i32.ge_s(get(mod, tmpC), c(mod, 0)),
-                                            set(mod, tmpC, mod.i32.add(get(mod, tmpC), c(mod, 1))),
-                                        ),
+                                        set(mod, tmpB, mod.i32.add(mod.i32.and(mod.i32.shr_u(get(mod, tmpD), c(mod, 3)), c(mod, SPLIT_TARGET_MASK)), c(mod, 1))),
+                                        set(mod, tmpC, mod.i32.add(mod.i32.and(mod.i32.shr_u(get(mod, tmpD), c(mod, 17)), c(mod, SPLIT_TARGET_MASK)), c(mod, 1))),
+                                        set(mod, tmpD, encodeInsn(OP_SPLIT, get(mod, tmpB), get(mod, tmpC))),
                                     ], binaryen.none),
                                 ),
                             ),
-                            emitWriteInsn(
-                                mod.i32.add(get(mod, k), c(mod, 1)),
-                                get(mod, opTmp),
-                                get(mod, tmpB),
-                                get(mod, tmpC),
-                                get(mod, tmpD),
-                            ),
+                            mod.i32.store(0, 0, insnAddr(mod.i32.add(get(mod, k), c(mod, 1))), get(mod, tmpD)),
                             set(mod, k, mod.i32.sub(get(mod, k), c(mod, 1))),
                             mod.br(sLp),
                         ], binaryen.none)),
@@ -954,38 +1008,27 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                     mod.block(cDone, [
                         mod.loop(cLp, mod.block(null, [
                             mod.br(cDone, mod.i32.ge_s(get(mod, k), get(mod, countLocal))),
-                            set(mod, tmpPtr, insnAddr(mod.i32.add(get(mod, srcStartLocal), get(mod, k)))),
-                            set(mod, opTmp, mod.i32.load(0, 0, get(mod, tmpPtr))),
-                            set(mod, tmpB, mod.i32.load(4, 0, get(mod, tmpPtr))),
-                            set(mod, tmpC, mod.i32.load(8, 0, get(mod, tmpPtr))),
-                            set(mod, tmpD, mod.i32.load(12, 0, get(mod, tmpPtr))),
+                            set(mod, tmpD, mod.i32.load(0, 0, insnAddr(mod.i32.add(get(mod, srcStartLocal), get(mod, k))))),
+                            set(mod, opTmp, mod.i32.and(get(mod, tmpD), c(mod, INSN_OP_MASK))),
                             mod.if(
                                 mod.i32.eq(get(mod, opTmp), c(mod, OP_JMP)),
-                                mod.if(
-                                    mod.i32.ge_s(get(mod, tmpB), c(mod, 0)),
-                                    set(mod, tmpB, mod.i32.add(get(mod, tmpB), get(mod, tmpE))),
-                                ),
+                                mod.block(null, [
+                                    set(mod, tmpB, mod.i32.shr_s(get(mod, tmpD), c(mod, 3))),
+                                    mod.if(
+                                        mod.i32.ge_s(get(mod, tmpB), c(mod, 0)),
+                                        set(mod, tmpD, encodeInsn(OP_JMP, mod.i32.add(get(mod, tmpB), get(mod, tmpE)), c(mod, 0))),
+                                    ),
+                                ], binaryen.none),
                                 mod.if(
                                     mod.i32.eq(get(mod, opTmp), c(mod, OP_SPLIT)),
                                     mod.block(null, [
-                                        mod.if(
-                                            mod.i32.ge_s(get(mod, tmpB), c(mod, 0)),
-                                            set(mod, tmpB, mod.i32.add(get(mod, tmpB), get(mod, tmpE))),
-                                        ),
-                                        mod.if(
-                                            mod.i32.ge_s(get(mod, tmpC), c(mod, 0)),
-                                            set(mod, tmpC, mod.i32.add(get(mod, tmpC), get(mod, tmpE))),
-                                        ),
+                                        set(mod, tmpB, mod.i32.add(mod.i32.and(mod.i32.shr_u(get(mod, tmpD), c(mod, 3)), c(mod, SPLIT_TARGET_MASK)), get(mod, tmpE))),
+                                        set(mod, tmpC, mod.i32.add(mod.i32.and(mod.i32.shr_u(get(mod, tmpD), c(mod, 17)), c(mod, SPLIT_TARGET_MASK)), get(mod, tmpE))),
+                                        set(mod, tmpD, encodeInsn(OP_SPLIT, get(mod, tmpB), get(mod, tmpC))),
                                     ], binaryen.none),
                                 ),
                             ),
-                            emitWriteInsn(
-                                get(mod, progLen),
-                                get(mod, opTmp),
-                                get(mod, tmpB),
-                                get(mod, tmpC),
-                                get(mod, tmpD),
-                            ),
+                            mod.i32.store(0, 0, insnAddr(get(mod, progLen)), get(mod, tmpD)),
                             set(mod, progLen, mod.i32.add(get(mod, progLen), c(mod, 1))),
                             set(mod, k, mod.i32.add(get(mod, k), c(mod, 1))),
                             mod.br(cLp),
@@ -1098,6 +1141,66 @@ export function generateRegexCompile(mod: binaryen.Module): void {
         ], binaryen.none);
     };
 
+    // Deduplicate the just-appended class entry at `clsEntryOff` (with `clsRangeCount`)
+    // against all prior entries in `clsPoolPtr[0..clsEntryOff)`. On an exact word-for-word
+    // match, rewinds `clsPoolLen` and redirects `clsEntryOff` to the existing entry.
+    const emitDedupCurrentClass = (): binaryen.ExpressionRef => {
+        const ddDone = lbl.next("dd_done");
+        const ddLp = lbl.next("dd_lp");
+        const cwDone = lbl.next("cw_done");
+        const cwLp = lbl.next("cw_lp");
+        return mod.block(null, [
+            set(mod, dedupOff, c(mod, 0)),
+            mod.block(ddDone, [
+                mod.loop(ddLp, mod.block(null, [
+                    mod.br(ddDone, mod.i32.ge_s(get(mod, dedupOff), get(mod, clsEntryOff))),
+                    set(mod, dedupCnt, mod.i32.load(16, 0, mod.i32.add(get(mod, clsPoolPtr), get(mod, dedupOff)))),
+                    mod.if(
+                        mod.i32.eq(get(mod, dedupCnt), get(mod, clsRangeCount)),
+                        mod.block(null, [
+                            set(mod, dedupWords, mod.i32.add(c(mod, 5), mod.i32.shl(get(mod, dedupCnt), c(mod, 1)))),
+                            set(mod, dedupEq, c(mod, 1)),
+                            set(mod, dedupW, c(mod, 0)),
+                            mod.block(cwDone, [
+                                mod.loop(cwLp, mod.block(null, [
+                                    mod.br(cwDone, mod.i32.ge_s(get(mod, dedupW), get(mod, dedupWords))),
+                                    mod.if(
+                                        mod.i32.ne(
+                                            mod.i32.load(
+                                                0, 0,
+                                                mod.i32.add(mod.i32.add(get(mod, clsPoolPtr), get(mod, dedupOff)), mod.i32.shl(get(mod, dedupW), c(mod, 2))),
+                                            ),
+                                            mod.i32.load(
+                                                0, 0,
+                                                mod.i32.add(mod.i32.add(get(mod, clsPoolPtr), get(mod, clsEntryOff)), mod.i32.shl(get(mod, dedupW), c(mod, 2))),
+                                            ),
+                                        ),
+                                        mod.block(null, [
+                                            set(mod, dedupEq, c(mod, 0)),
+                                            mod.br(cwDone),
+                                        ], binaryen.none),
+                                    ),
+                                    set(mod, dedupW, mod.i32.add(get(mod, dedupW), c(mod, 1))),
+                                    mod.br(cwLp),
+                                ], binaryen.none)),
+                            ], binaryen.none),
+                            mod.if(
+                                get(mod, dedupEq),
+                                mod.block(null, [
+                                    set(mod, clsPoolLen, get(mod, clsEntryOff)),
+                                    set(mod, clsEntryOff, get(mod, dedupOff)),
+                                    mod.br(ddDone),
+                                ], binaryen.none),
+                            ),
+                        ], binaryen.none),
+                    ),
+                    set(mod, dedupOff, mod.i32.add(get(mod, dedupOff), mod.i32.add(c(mod, CLS_HEADER_BYTES), mod.i32.shl(get(mod, dedupCnt), c(mod, 3))))),
+                    mod.br(ddLp),
+                ], binaryen.none)),
+            ], binaryen.none),
+        ], binaryen.none);
+    };
+
     const emitStaticClass = (
         ranges: ReadonlyArray<readonly [number, number]>,
         negated: number,
@@ -1105,6 +1208,7 @@ export function generateRegexCompile(mod: binaryen.Module): void {
         const [w0, w1, w2, w3] = computeAsciiBitset(ranges);
         return mod.block(null, [
             set(mod, clsEntryOff, get(mod, clsPoolLen)),
+            set(mod, clsRangeCount, c(mod, 0)),
             emitEnsureClsPool(mod.i32.add(get(mod, clsPoolLen), c(mod, CLS_HEADER_BYTES))),
             set(mod, tmpPtr, mod.i32.add(get(mod, clsPoolPtr), get(mod, clsEntryOff))),
             mod.i32.store(0, 0, get(mod, tmpPtr), c(mod, w0)),
@@ -1113,8 +1217,9 @@ export function generateRegexCompile(mod: binaryen.Module): void {
             mod.i32.store(12, 0, get(mod, tmpPtr), c(mod, w3)),
             mod.i32.store(16, 0, get(mod, tmpPtr), c(mod, 0)),
             set(mod, clsPoolLen, mod.i32.add(get(mod, clsPoolLen), c(mod, CLS_HEADER_BYTES))),
+            emitDedupCurrentClass(),
             set(mod, lastAtomStart, get(mod, progLen)),
-            emitPushInsn(c(mod, OP_CLASS), get(mod, clsEntryOff), c(mod, negated), c(mod, 0)),
+            emitPushInsn(OP_CLASS, get(mod, clsEntryOff), c(mod, negated)),
             set(mod, hasLastAtom, c(mod, 1)),
         ], binaryen.none);
     };
@@ -1325,8 +1430,9 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                     get(mod, valid),
                     mod.block(null, [
                         mod.i32.store(16, 0, mod.i32.add(get(mod, clsPoolPtr), get(mod, clsEntryOff)), get(mod, clsRangeCount)),
+                        emitDedupCurrentClass(),
                         set(mod, lastAtomStart, get(mod, progLen)),
-                        emitPushInsn(c(mod, OP_CLASS), get(mod, clsEntryOff), get(mod, clsNeg), c(mod, 0)),
+                        emitPushInsn(OP_CLASS, get(mod, clsEntryOff), get(mod, clsNeg)),
                         set(mod, hasLastAtom, c(mod, 1)),
                     ], binaryen.none),
                 ),
@@ -1352,12 +1458,11 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                         set(mod, tmpF, mod.i32.add(get(mod, progLen), c(mod, 1))),
                         emitWriteInsn(
                             get(mod, lastAtomStart),
-                            c(mod, OP_SPLIT),
+                            OP_SPLIT,
                             mod.if(get(mod, qLazy), get(mod, tmpF), mod.i32.add(get(mod, lastAtomStart), c(mod, 1))),
                             mod.if(get(mod, qLazy), mod.i32.add(get(mod, lastAtomStart), c(mod, 1)), get(mod, tmpF)),
-                            c(mod, 0),
                         ),
-                        emitPushInsn(c(mod, OP_JMP), get(mod, lastAtomStart), c(mod, 0), c(mod, 0)),
+                        emitPushInsn(OP_JMP, get(mod, lastAtomStart), c(mod, 0)),
                     ], binaryen.none),
                 ),
             ], binaryen.none);
@@ -1389,10 +1494,9 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                                             mod.block(null, [
                                                 emitWriteInsn(
                                                     get(mod, lastAtomStart),
-                                                    c(mod, OP_SPLIT),
+                                                    OP_SPLIT,
                                                     mod.if(get(mod, qLazy), get(mod, finalEnd), mod.i32.add(get(mod, lastAtomStart), c(mod, 1))),
                                                     mod.if(get(mod, qLazy), mod.i32.add(get(mod, lastAtomStart), c(mod, 1)), get(mod, finalEnd)),
-                                                    c(mod, 0),
                                                 ),
                                                 set(mod, savedPos, mod.i32.add(get(mod, lastAtomStart), c(mod, 1))),
                                                 set(mod, reqIdx, c(mod, 1)),
@@ -1401,10 +1505,9 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                                                         mod.br(zOptDone, mod.i32.eqz(get(mod, valid))),
                                                         mod.br(zOptDone, mod.i32.ge_s(get(mod, reqIdx), get(mod, qMax))),
                                                         emitPushInsn(
-                                                            c(mod, OP_SPLIT),
+                                                            OP_SPLIT,
                                                             mod.if(get(mod, qLazy), get(mod, finalEnd), mod.i32.add(get(mod, progLen), c(mod, 1))),
                                                             mod.if(get(mod, qLazy), mod.i32.add(get(mod, progLen), c(mod, 1)), get(mod, finalEnd)),
-                                                            c(mod, 0),
                                                         ),
                                                         emitCloneRange(savedPos, atomLen),
                                                         set(mod, reqIdx, mod.i32.add(get(mod, reqIdx), c(mod, 1))),
@@ -1449,10 +1552,9 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                                                 mod.block(null, [
                                                     set(mod, savedPos, mod.i32.sub(get(mod, progLen), get(mod, atomLen))),
                                                     emitPushInsn(
-                                                        c(mod, OP_SPLIT),
+                                                        OP_SPLIT,
                                                         mod.if(get(mod, qLazy), mod.i32.add(get(mod, progLen), c(mod, 1)), get(mod, savedPos)),
                                                         mod.if(get(mod, qLazy), get(mod, savedPos), mod.i32.add(get(mod, progLen), c(mod, 1))),
-                                                        c(mod, 0),
                                                     ),
                                                 ], binaryen.none),
                                                 mod.block(null, [
@@ -1462,10 +1564,9 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                                                             mod.br(optDone, mod.i32.eqz(get(mod, valid))),
                                                             mod.br(optDone, mod.i32.ge_s(get(mod, reqIdx), get(mod, qMax))),
                                                             emitPushInsn(
-                                                                c(mod, OP_SPLIT),
+                                                                OP_SPLIT,
                                                                 mod.if(get(mod, qLazy), get(mod, finalEnd), mod.i32.add(get(mod, progLen), c(mod, 1))),
                                                                 mod.if(get(mod, qLazy), mod.i32.add(get(mod, progLen), c(mod, 1)), get(mod, finalEnd)),
-                                                                c(mod, 0),
                                                             ),
                                                             emitCloneRange(lastAtomStart, atomLen),
                                                             set(mod, reqIdx, mod.i32.add(get(mod, reqIdx), c(mod, 1))),
@@ -1495,8 +1596,8 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                 mod.loop(pLp, mod.block(null, [
                     mod.br(pDone, mod.i32.lt_s(get(mod, tmpA), c(mod, 0))),
                     set(mod, tmpPtr, insnAddr(get(mod, tmpA))),
-                    set(mod, tmpC, mod.i32.load(4, 0, get(mod, tmpPtr))),
-                    mod.i32.store(4, 0, get(mod, tmpPtr), get(mod, tmpB)),
+                    set(mod, tmpC, mod.i32.shr_s(mod.i32.load(0, 0, get(mod, tmpPtr)), c(mod, 3))),
+                    mod.i32.store(0, 0, get(mod, tmpPtr), encodeInsn(OP_JMP, get(mod, tmpB), c(mod, 0))),
                     set(mod, tmpA, get(mod, tmpC)),
                     mod.br(pLp),
                 ], binaryen.none)),
@@ -1644,7 +1745,7 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                         mod.block(null, [
                             set(mod, tmpE, get(mod, numCaps)),
                             set(mod, numCaps, mod.i32.add(get(mod, numCaps), c(mod, 1))),
-                            emitPushInsn(c(mod, OP_SAVE), mod.i32.shl(get(mod, tmpE), c(mod, 1)), c(mod, 0), c(mod, 0)),
+                            emitPushInsn(OP_SAVE, mod.i32.shl(get(mod, tmpE), c(mod, 1)), c(mod, 0)),
                         ], binaryen.none),
                         set(mod, tmpE, c(mod, -1)),
                     ),
@@ -1781,7 +1882,7 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                 mod.block(null, [
                     set(mod, patPos, get(mod, savedPos)),
                     set(mod, lastAtomStart, get(mod, progLen)),
-                    emitPushInsn(c(mod, OP_CHAR), c(mod, 123), c(mod, 0), c(mod, 0)),
+                    emitPushInsn(OP_CHAR, c(mod, 123), c(mod, 0)),
                     set(mod, hasLastAtom, c(mod, 1)),
                 ], binaryen.none),
             ),
@@ -1802,10 +1903,9 @@ export function generateRegexCompile(mod: binaryen.Module): void {
             mod.block(null, [
                 set(mod, lastAtomStart, get(mod, progLen)),
                 emitPushInsn(
-                    c(mod, OP_CHAR),
+                    OP_CHAR,
                     cpExpr,
                     respectCi ? mod.i32.and(get(mod, flags), c(mod, FLAG_I)) : c(mod, 0),
-                    c(mod, 0),
                 ),
                 set(mod, hasLastAtom, c(mod, 1)),
             ], binaryen.none);
@@ -1823,11 +1923,11 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                 mod.if(mod.i32.eq(get(mod, esc), c(mod, 115)), emitStaticClass([[9, 13], [32, 32]], 0), // \s
                 mod.if(mod.i32.eq(get(mod, esc), c(mod, 83)), emitStaticClass([[9, 13], [32, 32]], 1), // \S
                 mod.if(mod.i32.eq(get(mod, esc), c(mod, 98)), mod.block(null, [ // \b
-                    emitPushInsn(c(mod, OP_ASSERT), c(mod, ASSERT_WORD_BOUND), c(mod, 0), c(mod, 0)),
+                    emitPushInsn(OP_ASSERT, c(mod, ASSERT_WORD_BOUND), c(mod, 0)),
                     set(mod, hasLastAtom, c(mod, 0)),
                 ], binaryen.none),
                 mod.if(mod.i32.eq(get(mod, esc), c(mod, 66)), mod.block(null, [ // \B
-                    emitPushInsn(c(mod, OP_ASSERT), c(mod, ASSERT_NON_WORD_BOUND), c(mod, 0), c(mod, 0)),
+                    emitPushInsn(OP_ASSERT, c(mod, ASSERT_NON_WORD_BOUND), c(mod, 0)),
                     set(mod, hasLastAtom, c(mod, 0)),
                 ], binaryen.none),
                 mod.if(mod.i32.eq(get(mod, esc), c(mod, 110)), emitLitEsc(c(mod, 10), false), // \n
@@ -1877,32 +1977,59 @@ export function generateRegexCompile(mod: binaryen.Module): void {
             ], binaryen.none),
         );
 
-    // Helper: set (prefixByte, prefixCi) if `pcLocal` points to an ASCII OP_CHAR
-    const emitCheckAsciiPrefixChar = (pcLocal: number): binaryen.ExpressionRef => {
-        const skipDone = lbl.next("ps_done");
-        const skipLp = lbl.next("ps_lp");
+    // Helper: follow OP_JMP chains in `targetLocal` (bounded by 64 hops for cycle safety)
+    const emitFollowJmpChain = (targetLocal: number): binaryen.ExpressionRef => {
+        const fjDone = lbl.next("fj_done");
+        const fjLp = lbl.next("fj_lp");
         return mod.block(null, [
-            mod.block(skipDone, [
-                mod.loop(skipLp, mod.block(null, [
-                    mod.br(skipDone, mod.i32.ge_s(get(mod, pcLocal), get(mod, progLen))),
-                    set(mod, tmpPtr, insnAddr(get(mod, pcLocal))),
-                    mod.br(skipDone, mod.i32.ne(mod.i32.load(0, 0, get(mod, tmpPtr)), c(mod, OP_SAVE))),
-                    set(mod, pcLocal, mod.i32.add(get(mod, pcLocal), c(mod, 1))),
-                    mod.br(skipLp),
+            set(mod, hops, c(mod, 0)),
+            mod.block(fjDone, [
+                mod.loop(fjLp, mod.block(null, [
+                    mod.br(fjDone, mod.i32.ge_s(get(mod, hops), c(mod, 64))),
+                    mod.br(fjDone, mod.i32.or(mod.i32.lt_s(get(mod, targetLocal), c(mod, 0)), mod.i32.ge_s(get(mod, targetLocal), get(mod, progLen)))),
+                    set(mod, tmpD, mod.i32.load(0, 0, insnAddr(get(mod, targetLocal)))),
+                    mod.br(fjDone, mod.i32.ne(mod.i32.and(get(mod, tmpD), c(mod, INSN_OP_MASK)), c(mod, OP_JMP))),
+                    set(mod, tmpE, mod.i32.shr_s(get(mod, tmpD), c(mod, 3))),
+                    mod.br(fjDone, mod.i32.or(
+                        mod.i32.eq(get(mod, tmpE), get(mod, targetLocal)),
+                        mod.i32.or(mod.i32.lt_s(get(mod, tmpE), c(mod, 0)), mod.i32.ge_s(get(mod, tmpE), get(mod, progLen))),
+                    )),
+                    set(mod, targetLocal, get(mod, tmpE)),
+                    set(mod, hops, mod.i32.add(get(mod, hops), c(mod, 1))),
+                    mod.br(fjLp),
                 ], binaryen.none)),
             ], binaryen.none),
-            mod.if(
-                mod.i32.lt_s(get(mod, pcLocal), get(mod, progLen)),
-                mod.block(null, [
-                    set(mod, tmpPtr, insnAddr(get(mod, pcLocal))),
-                    set(mod, opTmp, mod.i32.load(0, 0, get(mod, tmpPtr))),
-                    set(mod, tmpA, mod.i32.load(4, 0, get(mod, tmpPtr))),
-                    set(mod, tmpB, mod.i32.load(8, 0, get(mod, tmpPtr))),
-                    mod.if(
-                        mod.i32.and(
-                            mod.i32.eq(get(mod, opTmp), c(mod, OP_CHAR)),
-                            mod.i32.and(mod.i32.ge_s(get(mod, tmpA), c(mod, 0)), mod.i32.lt_s(get(mod, tmpA), c(mod, 128))),
-                        ),
+        ], binaryen.none);
+    };
+
+    // Helper: extract up to 4 mandatory ASCII literal bytes (with per-byte CI mask)
+    // OR a mandatory leading OP_CLASS starting at `pcLocal` (skipping OP_SAVE).
+    const emitExtractPrefixAtom = (pcLocal: number): binaryen.ExpressionRef => {
+        const exDone = lbl.next("px_done");
+        const exLp = lbl.next("px_lp");
+        const skipDone = lbl.next("ps_done");
+        const skipLp = lbl.next("ps_lp");
+        return mod.block(exDone, [
+            mod.loop(exLp, mod.block(null, [
+                mod.br(exDone, mod.i32.ge_s(get(mod, prefixLitLen), c(mod, 4))),
+                mod.block(skipDone, [
+                    mod.loop(skipLp, mod.block(null, [
+                        mod.br(skipDone, mod.i32.ge_s(get(mod, pcLocal), get(mod, progLen))),
+                        set(mod, tmpD, mod.i32.load(0, 0, insnAddr(get(mod, pcLocal)))),
+                        mod.br(skipDone, mod.i32.ne(mod.i32.and(get(mod, tmpD), c(mod, INSN_OP_MASK)), c(mod, OP_SAVE))),
+                        set(mod, pcLocal, mod.i32.add(get(mod, pcLocal), c(mod, 1))),
+                        mod.br(skipLp),
+                    ], binaryen.none)),
+                ], binaryen.none),
+                mod.br(exDone, mod.i32.ge_s(get(mod, pcLocal), get(mod, progLen))),
+                set(mod, tmpD, mod.i32.load(0, 0, insnAddr(get(mod, pcLocal)))),
+                set(mod, opTmp, mod.i32.and(get(mod, tmpD), c(mod, INSN_OP_MASK))),
+                mod.if(
+                    mod.i32.eq(get(mod, opTmp), c(mod, OP_CHAR)),
+                    mod.block(null, [
+                        set(mod, tmpA, mod.i32.shr_u(get(mod, tmpD), c(mod, 4))), // cp
+                        set(mod, tmpB, mod.i32.and(mod.i32.shr_u(get(mod, tmpD), c(mod, 3)), c(mod, 1))), // ci
+                        mod.br(exDone, mod.i32.or(mod.i32.lt_s(get(mod, tmpA), c(mod, 0)), mod.i32.ge_s(get(mod, tmpA), c(mod, 128)))),
                         mod.if(
                             mod.i32.and(
                                 mod.i32.ne(get(mod, tmpB), c(mod, 0)),
@@ -1912,22 +2039,43 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                                 ),
                             ),
                             mod.block(null, [
-                                set(mod, prefixByte, mod.i32.or(get(mod, tmpA), c(mod, 32))),
-                                set(mod, prefixCi, c(mod, 1)),
-                            ], binaryen.none),
-                            mod.block(null, [
-                                set(mod, prefixByte, get(mod, tmpA)),
-                                set(mod, prefixCi, c(mod, 0)),
+                                set(mod, tmpA, mod.i32.or(get(mod, tmpA), c(mod, 32))),
+                                set(mod, prefixCiMask, mod.i32.or(get(mod, prefixCiMask), mod.i32.shl(c(mod, 1), get(mod, prefixLitLen)))),
                             ], binaryen.none),
                         ),
-                    ),
-                ], binaryen.none),
-            ),
+                        set(
+                            mod,
+                            prefixData,
+                            mod.i32.or(get(mod, prefixData), mod.i32.shl(get(mod, tmpA), mod.i32.shl(get(mod, prefixLitLen), c(mod, 3)))),
+                        ),
+                        set(mod, prefixLitLen, mod.i32.add(get(mod, prefixLitLen), c(mod, 1))),
+                        set(mod, pcLocal, mod.i32.add(get(mod, pcLocal), c(mod, 1))),
+                        mod.br(exLp),
+                    ], binaryen.none),
+                    mod.block(null, [
+                        mod.if(
+                            mod.i32.and(mod.i32.eq(get(mod, opTmp), c(mod, OP_CLASS)), mod.i32.eqz(get(mod, prefixLitLen))),
+                            mod.block(null, [
+                                set(mod, prefixData, mod.i32.shr_u(get(mod, tmpD), c(mod, 4))), // clsEntryOff
+                                set(mod, prefixClsNeg, mod.i32.and(mod.i32.shr_u(get(mod, tmpD), c(mod, 3)), c(mod, 1))),
+                                set(mod, prefixHasCls, c(mod, 1)),
+                            ], binaryen.none),
+                        ),
+                        mod.br(exDone),
+                    ], binaryen.none),
+                ),
+            ], binaryen.none)),
         ], binaryen.none);
     };
 
     const mainDone = lbl.next("cmp_done");
     const mainLp = lbl.next("cmp_lp");
+    const jtDone = lbl.next("jt_done");
+    const jtLp = lbl.next("jt_lp");
+    const cpDone = lbl.next("dc_done");
+    const cpLp = lbl.next("dc_lp");
+    const rmDone = lbl.next("rm_done");
+    const rmLp = lbl.next("rm_lp");
     const pSkipDone = lbl.next("psk_done");
     const pSkipLp = lbl.next("psk_lp");
     const zDone = lbl.next("vz_done");
@@ -1938,7 +2086,7 @@ export function generateRegexCompile(mod: binaryen.Module): void {
         patDec.expr,
         set(mod, valid, c(mod, 1)),
         set(mod, progCap, c(mod, 32)),
-        set(mod, progPtr, mod.call("__alloc", [c(mod, 32 * 16)], binaryen.i32)),
+        set(mod, progPtr, mod.call("__alloc", [c(mod, 32 * 4)], binaryen.i32)),
         set(mod, progLen, c(mod, 0)),
         set(mod, numCaps, c(mod, 1)),
         set(mod, flags, c(mod, 0)),
@@ -1954,7 +2102,7 @@ export function generateRegexCompile(mod: binaryen.Module): void {
         set(mod, hasLastAtom, c(mod, 0)),
         set(mod, patPos, c(mod, 0)),
 
-        emitPushInsn(c(mod, OP_SAVE), c(mod, 0), c(mod, 0), c(mod, 0)),
+        emitPushInsn(OP_SAVE, c(mod, 0), c(mod, 0)),
         emitPushGroupFrame(c(mod, 0), c(mod, 1), c(mod, 0), c(mod, 0)),
 
         mod.block(mainDone, [
@@ -1976,7 +2124,7 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                         set(mod, tmpE, mod.i32.load(12, 0, get(mod, framePtr))),
                         mod.if(
                             mod.i32.ge_s(get(mod, tmpE), c(mod, 0)),
-                            emitPushInsn(c(mod, OP_SAVE), mod.i32.add(mod.i32.shl(get(mod, tmpE), c(mod, 1)), c(mod, 1)), c(mod, 0), c(mod, 0)),
+                            emitPushInsn(OP_SAVE, mod.i32.add(mod.i32.shl(get(mod, tmpE), c(mod, 1)), c(mod, 1)), c(mod, 0)),
                         ),
                         set(mod, flags, mod.i32.load(16, 0, get(mod, framePtr))),
                         set(mod, lastAtomStart, mod.i32.load(0, 0, get(mod, framePtr))),
@@ -1991,17 +2139,16 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                         get(mod, valid),
                         mod.block(null, [
                             set(mod, tmpE, get(mod, progLen)),
-                            emitPushInsn(c(mod, OP_JMP), mod.i32.load(8, 0, get(mod, framePtr)), c(mod, 0), c(mod, 0)),
+                            emitPushInsn(OP_JMP, mod.i32.load(8, 0, get(mod, framePtr)), c(mod, 0)),
                             mod.if(
                                 get(mod, valid),
                                 mod.block(null, [
                                     mod.i32.store(8, 0, get(mod, framePtr), get(mod, tmpE)),
                                     emitWriteInsn(
                                         get(mod, tmpF),
-                                        c(mod, OP_SPLIT),
+                                        OP_SPLIT,
                                         mod.i32.add(get(mod, tmpF), c(mod, 1)),
                                         get(mod, progLen),
-                                        c(mod, 0),
                                     ),
                                     mod.i32.store(4, 0, get(mod, framePtr), get(mod, progLen)),
                                     set(mod, hasLastAtom, c(mod, 0)),
@@ -2016,23 +2163,21 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                 mod.if(mod.i32.eq(get(mod, ch), c(mod, 123)), emitHandleOpenBrace(), // '{'
                 mod.if(mod.i32.eq(get(mod, ch), c(mod, 46)), mod.block(null, [ // '.'
                     set(mod, lastAtomStart, get(mod, progLen)),
-                    emitPushInsn(c(mod, OP_ANY), mod.i32.shr_u(mod.i32.and(get(mod, flags), c(mod, FLAG_S)), c(mod, 2)), c(mod, 0), c(mod, 0)),
+                    emitPushInsn(OP_ANY, mod.i32.shr_u(mod.i32.and(get(mod, flags), c(mod, FLAG_S)), c(mod, 2)), c(mod, 0)),
                     set(mod, hasLastAtom, c(mod, 1)),
                 ], binaryen.none),
                 mod.if(mod.i32.eq(get(mod, ch), c(mod, 94)), mod.block(null, [ // '^'
                     emitPushInsn(
-                        c(mod, OP_ASSERT),
+                        OP_ASSERT,
                         mod.if(mod.i32.and(get(mod, flags), c(mod, FLAG_M)), c(mod, ASSERT_BOL), c(mod, ASSERT_BOS)),
-                        c(mod, 0),
                         c(mod, 0),
                     ),
                     set(mod, hasLastAtom, c(mod, 0)),
                 ], binaryen.none),
                 mod.if(mod.i32.eq(get(mod, ch), c(mod, 36)), mod.block(null, [ // '$'
                     emitPushInsn(
-                        c(mod, OP_ASSERT),
+                        OP_ASSERT,
                         mod.if(mod.i32.and(get(mod, flags), c(mod, FLAG_M)), c(mod, ASSERT_EOL), c(mod, ASSERT_EOS)),
-                        c(mod, 0),
                         c(mod, 0),
                     ),
                     set(mod, hasLastAtom, c(mod, 0)),
@@ -2041,7 +2186,7 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                 mod.if(mod.i32.eq(get(mod, ch), c(mod, 92)), emitHandleBackslash(), // '\\'
                 mod.block(null, [
                     set(mod, lastAtomStart, get(mod, progLen)),
-                    emitPushInsn(c(mod, OP_CHAR), get(mod, ch), mod.i32.and(get(mod, flags), c(mod, FLAG_I)), c(mod, 0)),
+                    emitPushInsn(OP_CHAR, get(mod, ch), mod.i32.and(get(mod, flags), c(mod, FLAG_I))),
                     set(mod, hasLastAtom, c(mod, 1)),
                 ], binaryen.none))))))))))))),
 
@@ -2057,26 +2202,119 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                 mod.block(null, [
                     set(mod, tmpF, mod.i32.load(8, 0, get(mod, grpStack))),
                     emitPatchJmpList(tmpF, get(mod, progLen)),
-                    emitPushInsn(c(mod, OP_SAVE), c(mod, 1), c(mod, 0), c(mod, 0)),
-                    emitPushInsn(c(mod, OP_MATCH), c(mod, 0), c(mod, 0), c(mod, 0)),
+                    emitPushInsn(OP_SAVE, c(mod, 1), c(mod, 0)),
+                    emitPushInsn(OP_MATCH, c(mod, 0), c(mod, 0)),
                 ], binaryen.none),
             ),
         ),
 
-        // On valid compilation, extract prefix metadata and allocate NFA + reusable VM buffers
+        // On valid compilation: thread OP_JMP chains, prune fallthrough no-op JMPs,
+        // extract prefix metadata, and pack [header][prog][clsPool][scratch].
         mod.if(
             get(mod, valid),
             mod.block(null, [
-                // Prefix analysis from pc = 1 (skipping OP_SAVE)
+                // Pass 1: Jump threading — collapse OP_JMP -> OP_JMP and OP_SPLIT -> OP_JMP chains
+                set(mod, k, c(mod, 0)),
+                mod.block(jtDone, [
+                    mod.loop(jtLp, mod.block(null, [
+                        mod.br(jtDone, mod.i32.ge_s(get(mod, k), get(mod, progLen))),
+                        set(mod, tmpD, mod.i32.load(0, 0, insnAddr(get(mod, k)))),
+                        set(mod, opTmp, mod.i32.and(get(mod, tmpD), c(mod, INSN_OP_MASK))),
+                        mod.if(
+                            mod.i32.eq(get(mod, opTmp), c(mod, OP_JMP)),
+                            mod.block(null, [
+                                set(mod, jtTarget, mod.i32.shr_s(get(mod, tmpD), c(mod, 3))),
+                                emitFollowJmpChain(jtTarget),
+                                mod.i32.store(0, 0, insnAddr(get(mod, k)), encodeInsn(OP_JMP, get(mod, jtTarget), c(mod, 0))),
+                            ], binaryen.none),
+                            mod.if(
+                                mod.i32.eq(get(mod, opTmp), c(mod, OP_SPLIT)),
+                                mod.block(null, [
+                                    set(mod, tmpB, mod.i32.and(mod.i32.shr_u(get(mod, tmpD), c(mod, 3)), c(mod, SPLIT_TARGET_MASK))),
+                                    set(mod, tmpC, mod.i32.and(mod.i32.shr_u(get(mod, tmpD), c(mod, 17)), c(mod, SPLIT_TARGET_MASK))),
+                                    emitFollowJmpChain(tmpB),
+                                    emitFollowJmpChain(tmpC),
+                                    mod.i32.store(0, 0, insnAddr(get(mod, k)), encodeInsn(OP_SPLIT, get(mod, tmpB), get(mod, tmpC))),
+                                ], binaryen.none),
+                            ),
+                        ),
+                        set(mod, k, mod.i32.add(get(mod, k), c(mod, 1))),
+                        mod.br(jtLp),
+                    ], binaryen.none)),
+                ], binaryen.none),
+
+                // Pass 2: Prune trivial fallthrough OP_JMP (target === pc + 1) and remap targets
+                set(mod, pcMap, mod.call("__alloc", [mod.i32.shl(mod.i32.add(get(mod, progLen), c(mod, 1)), c(mod, 2))], binaryen.i32)),
+                set(mod, newProgLen, c(mod, 0)),
+                set(mod, k, c(mod, 0)),
+                mod.block(cpDone, [
+                    mod.loop(cpLp, mod.block(null, [
+                        mod.br(cpDone, mod.i32.ge_s(get(mod, k), get(mod, progLen))),
+                        mod.i32.store(0, 0, mod.i32.add(get(mod, pcMap), mod.i32.shl(get(mod, k), c(mod, 2))), get(mod, newProgLen)),
+                        set(mod, tmpD, mod.i32.load(0, 0, insnAddr(get(mod, k)))),
+                        mod.if(
+                            mod.i32.and(
+                                mod.i32.eq(mod.i32.and(get(mod, tmpD), c(mod, INSN_OP_MASK)), c(mod, OP_JMP)),
+                                mod.i32.eq(mod.i32.shr_s(get(mod, tmpD), c(mod, 3)), mod.i32.add(get(mod, k), c(mod, 1))),
+                            ),
+                            mod.nop(),
+                            mod.block(null, [
+                                mod.i32.store(0, 0, insnAddr(get(mod, newProgLen)), get(mod, tmpD)),
+                                set(mod, newProgLen, mod.i32.add(get(mod, newProgLen), c(mod, 1))),
+                            ], binaryen.none),
+                        ),
+                        set(mod, k, mod.i32.add(get(mod, k), c(mod, 1))),
+                        mod.br(cpLp),
+                    ], binaryen.none)),
+                ], binaryen.none),
+                mod.i32.store(0, 0, mod.i32.add(get(mod, pcMap), mod.i32.shl(get(mod, progLen), c(mod, 2))), get(mod, newProgLen)),
+                mod.if(
+                    mod.i32.lt_s(get(mod, newProgLen), get(mod, progLen)),
+                    mod.block(null, [
+                        set(mod, progLen, get(mod, newProgLen)),
+                        set(mod, k, c(mod, 0)),
+                        mod.block(rmDone, [
+                            mod.loop(rmLp, mod.block(null, [
+                                mod.br(rmDone, mod.i32.ge_s(get(mod, k), get(mod, progLen))),
+                                set(mod, tmpD, mod.i32.load(0, 0, insnAddr(get(mod, k)))),
+                                set(mod, opTmp, mod.i32.and(get(mod, tmpD), c(mod, INSN_OP_MASK))),
+                                mod.if(
+                                    mod.i32.eq(get(mod, opTmp), c(mod, OP_JMP)),
+                                    mod.block(null, [
+                                        set(mod, tmpB, mod.i32.load(0, 0, mod.i32.add(get(mod, pcMap), mod.i32.shl(mod.i32.shr_s(get(mod, tmpD), c(mod, 3)), c(mod, 2))))),
+                                        mod.i32.store(0, 0, insnAddr(get(mod, k)), encodeInsn(OP_JMP, get(mod, tmpB), c(mod, 0))),
+                                    ], binaryen.none),
+                                    mod.if(
+                                        mod.i32.eq(get(mod, opTmp), c(mod, OP_SPLIT)),
+                                        mod.block(null, [
+                                            set(mod, tmpB, mod.i32.load(0, 0, mod.i32.add(get(mod, pcMap), mod.i32.shl(mod.i32.and(mod.i32.shr_u(get(mod, tmpD), c(mod, 3)), c(mod, SPLIT_TARGET_MASK)), c(mod, 2))))),
+                                            set(mod, tmpC, mod.i32.load(0, 0, mod.i32.add(get(mod, pcMap), mod.i32.shl(mod.i32.and(mod.i32.shr_u(get(mod, tmpD), c(mod, 17)), c(mod, SPLIT_TARGET_MASK)), c(mod, 2))))),
+                                            mod.i32.store(0, 0, insnAddr(get(mod, k)), encodeInsn(OP_SPLIT, get(mod, tmpB), get(mod, tmpC))),
+                                        ], binaryen.none),
+                                    ),
+                                ),
+                                set(mod, k, mod.i32.add(get(mod, k), c(mod, 1))),
+                                mod.br(rmLp),
+                            ], binaryen.none)),
+                        ], binaryen.none),
+                    ], binaryen.none),
+                ),
+
+                // Prefix analysis from pc = 1 (skipping OP_SAVE):
+                // extracts anchor (BOS/BOL) + up to 4 mandatory ASCII literal bytes
+                // (with per-byte CI mask) OR mandatory leading OP_CLASS.
                 set(mod, prefixKind, c(mod, PREFIX_NONE)),
-                set(mod, prefixByte, c(mod, -1)),
-                set(mod, prefixCi, c(mod, 0)),
+                set(mod, prefixData, c(mod, 0)),
+                set(mod, prefixLitLen, c(mod, 0)),
+                set(mod, prefixCiMask, c(mod, 0)),
+                set(mod, prefixClsNeg, c(mod, 0)),
+                set(mod, prefixHasCls, c(mod, 0)),
                 set(mod, k, c(mod, 1)),
                 mod.block(pSkipDone, [
                     mod.loop(pSkipLp, mod.block(null, [
                         mod.br(pSkipDone, mod.i32.ge_s(get(mod, k), get(mod, progLen))),
-                        set(mod, tmpPtr, insnAddr(get(mod, k))),
-                        mod.br(pSkipDone, mod.i32.ne(mod.i32.load(0, 0, get(mod, tmpPtr)), c(mod, OP_SAVE))),
+                        set(mod, tmpD, mod.i32.load(0, 0, insnAddr(get(mod, k)))),
+                        mod.br(pSkipDone, mod.i32.ne(mod.i32.and(get(mod, tmpD), c(mod, INSN_OP_MASK)), c(mod, OP_SAVE))),
                         set(mod, k, mod.i32.add(get(mod, k), c(mod, 1))),
                         mod.br(pSkipLp),
                     ], binaryen.none)),
@@ -2084,9 +2322,9 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                 mod.if(
                     mod.i32.lt_s(get(mod, k), get(mod, progLen)),
                     mod.block(null, [
-                        set(mod, tmpPtr, insnAddr(get(mod, k))),
-                        set(mod, opTmp, mod.i32.load(0, 0, get(mod, tmpPtr))),
-                        set(mod, tmpA, mod.i32.load(4, 0, get(mod, tmpPtr))),
+                        set(mod, tmpD, mod.i32.load(0, 0, insnAddr(get(mod, k)))),
+                        set(mod, opTmp, mod.i32.and(get(mod, tmpD), c(mod, INSN_OP_MASK))),
+                        set(mod, tmpA, mod.i32.shr_u(get(mod, tmpD), c(mod, 3))),
                         mod.if(
                             mod.i32.and(
                                 mod.i32.eq(get(mod, opTmp), c(mod, OP_ASSERT)),
@@ -2095,7 +2333,7 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                             mod.block(null, [
                                 set(mod, prefixKind, c(mod, PREFIX_BOS)),
                                 set(mod, k, mod.i32.add(get(mod, k), c(mod, 1))),
-                                emitCheckAsciiPrefixChar(k),
+                                emitExtractPrefixAtom(k),
                             ], binaryen.none),
                         mod.if(
                             mod.i32.and(
@@ -2105,23 +2343,44 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                             mod.block(null, [
                                 set(mod, prefixKind, c(mod, PREFIX_BOL)),
                                 set(mod, k, mod.i32.add(get(mod, k), c(mod, 1))),
-                                emitCheckAsciiPrefixChar(k),
+                                emitExtractPrefixAtom(k),
                             ], binaryen.none),
                             mod.block(null, [
-                                emitCheckAsciiPrefixChar(k),
+                                emitExtractPrefixAtom(k),
                                 mod.if(
-                                    mod.i32.ge_s(get(mod, prefixByte), c(mod, 0)),
+                                    mod.i32.gt_s(get(mod, prefixLitLen), c(mod, 0)),
                                     set(mod, prefixKind, c(mod, PREFIX_LIT)),
+                                    mod.if(
+                                        get(mod, prefixHasCls),
+                                        set(mod, prefixKind, c(mod, PREFIX_CLASS)),
+                                    ),
                                 ),
                             ], binaryen.none),
                         )),
                     ], binaryen.none),
                 ),
+                set(
+                    mod,
+                    prefixMeta,
+                    mod.i32.or(
+                        mod.i32.or(
+                            get(mod, prefixKind),
+                            mod.i32.shl(get(mod, prefixLitLen), c(mod, 4)),
+                        ),
+                        mod.i32.or(
+                            mod.i32.shl(get(mod, prefixCiMask), c(mod, 8)),
+                            mod.i32.or(
+                                mod.i32.shl(get(mod, prefixClsNeg), c(mod, 12)),
+                                mod.i32.shl(get(mod, prefixHasCls), c(mod, 13)),
+                            ),
+                        ),
+                    ),
+                ),
 
-                // Pack [header][prog][clsPool][scratch] into ONE contiguous position-independent block
+                // Pack [header (40B)][prog (progLen*4B)][clsPool][scratch] into ONE contiguous block
                 set(mod, numSlots, mod.i32.shl(get(mod, numCaps), c(mod, 1))),
                 set(mod, savesBytes, mod.i32.shl(get(mod, numSlots), c(mod, 2))),
-                set(mod, progBytes, mod.i32.shl(get(mod, progLen), c(mod, 4))),
+                set(mod, progBytes, mod.i32.shl(get(mod, progLen), c(mod, 2))),
                 set(mod, clsOff, mod.i32.add(c(mod, NFA_HEADER_BYTES), get(mod, progBytes))),
                 set(mod, scratchOff, mod.i32.add(get(mod, clsOff), get(mod, clsPoolLen))),
                 // Scratch layout size:
@@ -2141,14 +2400,12 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                 mod.i32.store(NFA_OFF_PROG_OFF, 0, get(mod, nfaPtr), c(mod, NFA_HEADER_BYTES)),
                 mod.i32.store(NFA_OFF_PROG_LEN, 0, get(mod, nfaPtr), get(mod, progLen)),
                 mod.i32.store(NFA_OFF_NUM_CAPS, 0, get(mod, nfaPtr), get(mod, numCaps)),
-                mod.i32.store(NFA_OFF_NUM_SLOTS, 0, get(mod, nfaPtr), get(mod, numSlots)),
-                mod.i32.store(NFA_OFF_PREFIX_KIND, 0, get(mod, nfaPtr), get(mod, prefixKind)),
-                mod.i32.store(NFA_OFF_PREFIX_BYTE, 0, get(mod, nfaPtr), get(mod, prefixByte)),
-                mod.i32.store(NFA_OFF_PREFIX_CI, 0, get(mod, nfaPtr), get(mod, prefixCi)),
                 mod.i32.store(NFA_OFF_CLS_OFF, 0, get(mod, nfaPtr), get(mod, clsOff)),
                 mod.i32.store(NFA_OFF_SCRATCH_OFF, 0, get(mod, nfaPtr), get(mod, scratchOff)),
                 mod.i32.store(NFA_OFF_CUR_GEN, 0, get(mod, nfaPtr), c(mod, 0)),
                 mod.i32.store(NFA_OFF_SCRATCH_BYTES, 0, get(mod, nfaPtr), get(mod, tmpE)),
+                mod.i32.store(NFA_OFF_PREFIX_DATA, 0, get(mod, nfaPtr), get(mod, prefixData)),
+                mod.i32.store(NFA_OFF_PREFIX_META, 0, get(mod, nfaPtr), get(mod, prefixMeta)),
 
                 // Copy NFA bytecode & character-class pool into the contiguous block
                 mod.mem.copy(
@@ -2231,8 +2488,17 @@ export function generateRegexExecCompiled(mod: binaryen.Module): void {
     const workSaves = L.i32();
     const bestSaves = L.i32();
     const prefixKind = L.i32();
-    const prefixByte = L.i32();
-    const prefixCi = L.i32();
+    const prefixData = L.i32();
+    const prefixMeta = L.i32();
+    const prefixLen = L.i32();
+    const prefixCiMask = L.i32();
+    const prefixClsNeg = L.i32();
+    const prefixHasCls = L.i32();
+    const pfxB0 = L.i32();
+    const pfxB0Ci = L.i32();
+    const pfxB0Mask = L.i32();
+    const pfxClsPtr = L.i32();
+    const pfxClsAsciiOnly = L.i32();
     const resBuf = L.i32();
 
     // Direct UTF-8 input state
@@ -2255,7 +2521,7 @@ export function generateRegexExecCompiled(mod: binaryen.Module): void {
     const ti = L.i32();
     const pc = L.i32();
     const op = L.i32();
-    const insnPtr = L.i32();
+    const insnWord = L.i32();
     const a1 = L.i32();
     const a2 = L.i32();
     const didMatch = L.i32();
@@ -2270,30 +2536,118 @@ export function generateRegexExecCompiled(mod: binaryen.Module): void {
     const tmpW2 = L.i32();
     const candP = L.i32();
     const canSpawn = L.i32();
+    const swarW = L.i32();
+    const swarX = L.i32();
+    const swarHz = L.i32();
+    const pfxOk = L.i32();
+    const scanLimit = L.i32();
 
     const loadByte = (offExpr: binaryen.ExpressionRef): binaryen.ExpressionRef =>
         mod.i32.load8_u(0, 0, mod.i32.add(get(mod, inputBase), offExpr));
 
-    // prefixByte is always ASCII (< 0x80). For non-ASCII bytes >= 0x80, (b | 32) is
-    // still >= 0x80, so this comparison can never false-match a UTF-8 lead/continuation byte.
-    const emitMatchesPrefix = (byteExpr: binaryen.ExpressionRef): binaryen.ExpressionRef =>
+    // Check mandatory ASCII literal prefix bytes [startIdx .. prefixLen-1] at `posLocal`.
+    // Caller must guarantee `posLocal + prefixLen <= byteLen`.
+    // Safe on arbitrary UTF-8 because all prefix bytes are < 0x80 and (b | 32) >= 0x80 for b >= 0x80.
+    const emitMatchesPrefixLitAt = (
+        posLocal: number,
+        startIdx: number,
+        outLocal: number,
+    ): binaryen.ExpressionRef => {
+        const mlDone = lbl.next("ml_done");
+        const mlLp = lbl.next("ml_lp");
+        return mod.block(null, [
+            set(mod, outLocal, c(mod, 1)),
+            set(mod, tmpI, c(mod, startIdx)),
+            mod.block(mlDone, [
+                mod.loop(mlLp, mod.block(null, [
+                    mod.br(mlDone, mod.i32.ge_s(get(mod, tmpI), get(mod, prefixLen))),
+                    set(mod, tmpW1, loadByte(mod.i32.add(get(mod, posLocal), get(mod, tmpI)))),
+                    mod.if(
+                        mod.i32.and(mod.i32.shr_u(get(mod, prefixCiMask), get(mod, tmpI)), c(mod, 1)),
+                        set(mod, tmpW1, mod.i32.or(get(mod, tmpW1), c(mod, 32))),
+                    ),
+                    set(mod, tmpW2, mod.i32.and(mod.i32.shr_u(get(mod, prefixData), mod.i32.shl(get(mod, tmpI), c(mod, 3))), c(mod, 255))),
+                    mod.if(
+                        mod.i32.ne(get(mod, tmpW1), get(mod, tmpW2)),
+                        mod.block(null, [
+                            set(mod, outLocal, c(mod, 0)),
+                            mod.br(mlDone),
+                        ], binaryen.none),
+                    ),
+                    set(mod, tmpI, mod.i32.add(get(mod, tmpI), c(mod, 1))),
+                    mod.br(mlLp),
+                ], binaryen.none)),
+            ], binaryen.none),
+        ], binaryen.none);
+    };
+
+    // Check mandatory leading character class at `posLocal` (`posLocal < byteLen`).
+    // ASCII bytes (< 0x80) are tested in O(1) via the 128-bit bitset in `clsPool`;
+    // non-ASCII lead bytes (>= 0x80) are rejected immediately iff `pfxClsAsciiOnly === 1`.
+    const emitMatchesPrefixClassAt = (
+        posLocal: number,
+        outLocal: number,
+    ): binaryen.ExpressionRef =>
+        mod.block(null, [
+            set(mod, tmpW1, loadByte(get(mod, posLocal))),
+            mod.if(
+                mod.i32.lt_u(get(mod, tmpW1), c(mod, 128)),
+                set(
+                    mod,
+                    outLocal,
+                    mod.i32.xor(
+                        mod.i32.and(
+                            mod.i32.shr_u(
+                                mod.i32.load(
+                                    0, 0,
+                                    mod.i32.add(get(mod, pfxClsPtr), mod.i32.shl(mod.i32.shr_u(get(mod, tmpW1), c(mod, 5)), c(mod, 2))),
+                                ),
+                                mod.i32.and(get(mod, tmpW1), c(mod, 31)),
+                            ),
+                            c(mod, 1),
+                        ),
+                        get(mod, prefixClsNeg),
+                    ),
+                ),
+                set(mod, outLocal, mod.i32.eqz(get(mod, pfxClsAsciiOnly))),
+            ),
+        ], binaryen.none);
+
+    // Return index (0..3) of lowest matching lane in non-zero SWAR mask `swarHz`.
+    const emitSwarFirstLane = (): binaryen.ExpressionRef =>
         mod.if(
-            get(mod, prefixCi),
-            mod.i32.eq(mod.i32.or(byteExpr, c(mod, 32)), get(mod, prefixByte)),
-            mod.i32.eq(byteExpr, get(mod, prefixByte)),
+            mod.i32.and(get(mod, swarHz), c(mod, 0x80)),
+            c(mod, 0),
+            mod.if(
+                mod.i32.and(get(mod, swarHz), c(mod, 0x8000)),
+                c(mod, 1),
+                mod.if(
+                    mod.i32.and(get(mod, swarHz), c(mod, 0x800000)),
+                    c(mod, 2),
+                    c(mod, 3),
+                ),
+            ),
         );
 
     // Find smallest UTF-8 codepoint boundary `>= fromExpr` satisfying prefix/anchor
     // constraint, or `byteLen + 1` if no candidate remains. Safe on arbitrary UTF-8
-    // because '\n' (0x0A) and ASCII literal prefix bytes (< 0x80) never appear inside
-    // multi-byte UTF-8 sequences.
+    // because '\n' (0x0A) and ASCII bytes (< 0x80) never appear inside multi-byte
+    // UTF-8 sequences, and non-ASCII bytes are never skipped when a class can match them.
     const emitFindNextCand = (fromExpr: binaryen.ExpressionRef, outLocal: number): binaryen.ExpressionRef => {
         const bolDone = lbl.next("bol_done");
         const bolLp = lbl.next("bol_lp");
-        const nlDone = lbl.next("nl_done");
-        const nlLp = lbl.next("nl_lp");
+        const nlFound = lbl.next("nl_fnd");
+        const nlTail = lbl.next("nl_tail");
+        const nlSwarLp = lbl.next("nl_slp");
+        const nlTailLp = lbl.next("nl_tlp");
         const litDone = lbl.next("lit_done");
         const litLp = lbl.next("lit_lp");
+        const b0Found = lbl.next("b0_fnd");
+        const litTail = lbl.next("lt_tail");
+        const litSwarLp = lbl.next("lt_slp");
+        const litTailLp = lbl.next("lt_tlp");
+        const clsDone = lbl.next("pc_done");
+        const clsLp = lbl.next("pc_lp");
 
         return mod.block(null, [
             set(mod, candP, fromExpr),
@@ -2306,39 +2660,48 @@ export function generateRegexExecCompiled(mod: binaryen.Module): void {
                     mod.i32.gt_s(get(mod, candP), c(mod, 0)),
                     set(mod, outLocal, mod.i32.add(get(mod, byteLen), c(mod, 1))),
                     mod.if(
-                        mod.i32.ge_s(get(mod, prefixByte), c(mod, 0)),
+                        mod.i32.gt_s(get(mod, prefixLen), c(mod, 0)),
                         mod.if(
-                            mod.i32.and(
-                                mod.i32.gt_s(get(mod, byteLen), c(mod, 0)),
-                                emitMatchesPrefix(loadByte(c(mod, 0))),
-                            ),
-                            set(mod, outLocal, c(mod, 0)),
+                            mod.i32.le_s(get(mod, prefixLen), get(mod, byteLen)),
+                            mod.block(null, [
+                                emitMatchesPrefixLitAt(candP, 0, pfxOk),
+                                set(mod, outLocal, mod.if(get(mod, pfxOk), c(mod, 0), mod.i32.add(get(mod, byteLen), c(mod, 1)))),
+                            ], binaryen.none),
                             set(mod, outLocal, mod.i32.add(get(mod, byteLen), c(mod, 1))),
                         ),
-                        set(mod, outLocal, c(mod, 0)),
+                        mod.if(
+                            get(mod, prefixHasCls),
+                            mod.if(
+                                mod.i32.gt_s(get(mod, byteLen), c(mod, 0)),
+                                mod.block(null, [
+                                    emitMatchesPrefixClassAt(candP, pfxOk),
+                                    set(mod, outLocal, mod.if(get(mod, pfxOk), c(mod, 0), mod.i32.add(get(mod, byteLen), c(mod, 1)))),
+                                ], binaryen.none),
+                                set(mod, outLocal, mod.i32.add(get(mod, byteLen), c(mod, 1))),
+                            ),
+                            set(mod, outLocal, c(mod, 0)),
+                        ),
                     ),
                 ),
             mod.if(
                 mod.i32.eq(get(mod, prefixKind), c(mod, PREFIX_BOL)),
                 mod.block(null, [
+                    set(
+                        mod,
+                        scanLimit,
+                        mod.i32.sub(
+                            get(mod, byteLen),
+                            mod.if(mod.i32.gt_s(get(mod, prefixLen), c(mod, 0)), get(mod, prefixLen), get(mod, prefixHasCls)),
+                        ),
+                    ),
                     mod.block(bolDone, [
                         mod.loop(bolLp, mod.block(null, [
                             mod.if(
-                                mod.i32.ge_s(get(mod, prefixByte), c(mod, 0)),
-                                mod.if(
-                                    mod.i32.ge_s(get(mod, candP), get(mod, byteLen)),
-                                    mod.block(null, [
-                                        set(mod, candP, mod.i32.add(get(mod, byteLen), c(mod, 1))),
-                                        mod.br(bolDone),
-                                    ], binaryen.none),
-                                ),
-                                mod.if(
-                                    mod.i32.gt_s(get(mod, candP), get(mod, byteLen)),
-                                    mod.block(null, [
-                                        set(mod, candP, mod.i32.add(get(mod, byteLen), c(mod, 1))),
-                                        mod.br(bolDone),
-                                    ], binaryen.none),
-                                ),
+                                mod.i32.gt_s(get(mod, candP), get(mod, scanLimit)),
+                                mod.block(null, [
+                                    set(mod, candP, mod.i32.add(get(mod, byteLen), c(mod, 1))),
+                                    mod.br(bolDone),
+                                ], binaryen.none),
                             ),
                             // Check if candP is at BOL (0 or preceded by '\n' = 0x0A)
                             mod.if(
@@ -2348,17 +2711,51 @@ export function generateRegexExecCompiled(mod: binaryen.Module): void {
                                     mod.i32.eq(loadByte(mod.i32.sub(get(mod, candP), c(mod, 1))), c(mod, 10)),
                                 ),
                                 mod.if(
-                                    mod.i32.lt_s(get(mod, prefixByte), c(mod, 0)),
-                                    mod.br(bolDone),
+                                    mod.i32.gt_s(get(mod, prefixLen), c(mod, 0)),
+                                    mod.block(null, [
+                                        emitMatchesPrefixLitAt(candP, 0, pfxOk),
+                                        mod.br(bolDone, get(mod, pfxOk)),
+                                    ], binaryen.none),
                                     mod.if(
-                                        emitMatchesPrefix(loadByte(get(mod, candP))),
+                                        get(mod, prefixHasCls),
+                                        mod.block(null, [
+                                            emitMatchesPrefixClassAt(candP, pfxOk),
+                                            mod.br(bolDone, get(mod, pfxOk)),
+                                        ], binaryen.none),
                                         mod.br(bolDone),
                                     ),
                                 ),
                             ),
-                            // Scan raw UTF-8 bytes forward for next '\n' (0x0A)
-                            mod.block(nlDone, [
-                                mod.loop(nlLp, mod.block(null, [
+                            // 4-byte SWAR scan forward for next '\n' (0x0A) + byte tail
+                            mod.block(nlFound, [
+                                mod.block(nlTail, [
+                                    mod.loop(nlSwarLp, mod.block(null, [
+                                        mod.br(nlTail, mod.i32.gt_s(mod.i32.add(get(mod, candP), c(mod, 4)), get(mod, byteLen))),
+                                        set(mod, swarW, mod.i32.load(0, 0, mod.i32.add(get(mod, inputBase), get(mod, candP)))),
+                                        set(mod, swarX, mod.i32.xor(get(mod, swarW), c(mod, SWAR_NL))),
+                                        set(
+                                            mod,
+                                            swarHz,
+                                            mod.i32.and(
+                                                mod.i32.and(
+                                                    mod.i32.sub(get(mod, swarX), c(mod, SWAR_ONES)),
+                                                    mod.i32.xor(get(mod, swarX), c(mod, -1)),
+                                                ),
+                                                c(mod, ASCII_MASK),
+                                            ),
+                                        ),
+                                        mod.if(
+                                            mod.i32.ne(get(mod, swarHz), c(mod, 0)),
+                                            mod.block(null, [
+                                                set(mod, candP, mod.i32.add(mod.i32.add(get(mod, candP), emitSwarFirstLane()), c(mod, 1))),
+                                                mod.br(nlFound),
+                                            ], binaryen.none),
+                                        ),
+                                        set(mod, candP, mod.i32.add(get(mod, candP), c(mod, 4))),
+                                        mod.br(nlSwarLp),
+                                    ], binaryen.none)),
+                                ], binaryen.none),
+                                mod.loop(nlTailLp, mod.block(null, [
                                     mod.if(
                                         mod.i32.ge_s(get(mod, candP), get(mod, byteLen)),
                                         mod.block(null, [
@@ -2370,11 +2767,11 @@ export function generateRegexExecCompiled(mod: binaryen.Module): void {
                                         mod.i32.eq(loadByte(get(mod, candP)), c(mod, 10)),
                                         mod.block(null, [
                                             set(mod, candP, mod.i32.add(get(mod, candP), c(mod, 1))),
-                                            mod.br(nlDone),
+                                            mod.br(nlFound),
                                         ], binaryen.none),
                                     ),
                                     set(mod, candP, mod.i32.add(get(mod, candP), c(mod, 1))),
-                                    mod.br(nlLp),
+                                    mod.br(nlTailLp),
                                 ], binaryen.none)),
                             ], binaryen.none),
                             mod.br(bolLp),
@@ -2382,25 +2779,107 @@ export function generateRegexExecCompiled(mod: binaryen.Module): void {
                     ], binaryen.none),
                     set(mod, outLocal, get(mod, candP)),
                 ], binaryen.none),
-                // PREFIX_LIT: scan raw UTF-8 bytes forward for literal ASCII byte
+            mod.if(
+                mod.i32.eq(get(mod, prefixKind), c(mod, PREFIX_LIT)),
+                // PREFIX_LIT: 4-byte SWAR scan for first literal byte + 2..4-byte prefix verification
                 mod.block(null, [
+                    set(mod, scanLimit, mod.i32.sub(get(mod, byteLen), get(mod, prefixLen))),
                     mod.block(litDone, [
                         mod.loop(litLp, mod.block(null, [
                             mod.if(
-                                mod.i32.ge_s(get(mod, candP), get(mod, byteLen)),
+                                mod.i32.gt_s(get(mod, candP), get(mod, scanLimit)),
                                 mod.block(null, [
                                     set(mod, candP, mod.i32.add(get(mod, byteLen), c(mod, 1))),
                                     mod.br(litDone),
                                 ], binaryen.none),
                             ),
-                            mod.br(litDone, emitMatchesPrefix(loadByte(get(mod, candP)))),
+                            mod.block(b0Found, [
+                                mod.block(litTail, [
+                                    mod.loop(litSwarLp, mod.block(null, [
+                                        mod.br(litTail, mod.i32.gt_s(mod.i32.add(get(mod, candP), c(mod, 4)), get(mod, byteLen))),
+                                        set(mod, swarW, mod.i32.load(0, 0, mod.i32.add(get(mod, inputBase), get(mod, candP)))),
+                                        mod.if(get(mod, pfxB0Ci), set(mod, swarW, mod.i32.or(get(mod, swarW), c(mod, SWAR_LOWER)))),
+                                        set(mod, swarX, mod.i32.xor(get(mod, swarW), get(mod, pfxB0Mask))),
+                                        set(
+                                            mod,
+                                            swarHz,
+                                            mod.i32.and(
+                                                mod.i32.and(
+                                                    mod.i32.sub(get(mod, swarX), c(mod, SWAR_ONES)),
+                                                    mod.i32.xor(get(mod, swarX), c(mod, -1)),
+                                                ),
+                                                c(mod, ASCII_MASK),
+                                            ),
+                                        ),
+                                        mod.if(
+                                            mod.i32.ne(get(mod, swarHz), c(mod, 0)),
+                                            mod.block(null, [
+                                                set(mod, candP, mod.i32.add(get(mod, candP), emitSwarFirstLane())),
+                                                mod.br(b0Found),
+                                            ], binaryen.none),
+                                        ),
+                                        set(mod, candP, mod.i32.add(get(mod, candP), c(mod, 4))),
+                                        mod.if(
+                                            mod.i32.gt_s(get(mod, candP), get(mod, scanLimit)),
+                                            mod.block(null, [
+                                                set(mod, candP, mod.i32.add(get(mod, byteLen), c(mod, 1))),
+                                                mod.br(litDone),
+                                            ], binaryen.none),
+                                        ),
+                                        mod.br(litSwarLp),
+                                    ], binaryen.none)),
+                                ], binaryen.none),
+                                mod.loop(litTailLp, mod.block(null, [
+                                    mod.if(
+                                        mod.i32.gt_s(get(mod, candP), get(mod, scanLimit)),
+                                        mod.block(null, [
+                                            set(mod, candP, mod.i32.add(get(mod, byteLen), c(mod, 1))),
+                                            mod.br(litDone),
+                                        ], binaryen.none),
+                                    ),
+                                    set(mod, tmpW1, loadByte(get(mod, candP))),
+                                    mod.if(get(mod, pfxB0Ci), set(mod, tmpW1, mod.i32.or(get(mod, tmpW1), c(mod, 32)))),
+                                    mod.br(b0Found, mod.i32.eq(get(mod, tmpW1), get(mod, pfxB0))),
+                                    set(mod, candP, mod.i32.add(get(mod, candP), c(mod, 1))),
+                                    mod.br(litTailLp),
+                                ], binaryen.none)),
+                            ], binaryen.none),
+                            mod.if(
+                                mod.i32.gt_s(get(mod, candP), get(mod, scanLimit)),
+                                mod.block(null, [
+                                    set(mod, candP, mod.i32.add(get(mod, byteLen), c(mod, 1))),
+                                    mod.br(litDone),
+                                ], binaryen.none),
+                            ),
+                            mod.br(litDone, mod.i32.le_s(get(mod, prefixLen), c(mod, 1))),
+                            emitMatchesPrefixLitAt(candP, 1, pfxOk),
+                            mod.br(litDone, get(mod, pfxOk)),
                             set(mod, candP, mod.i32.add(get(mod, candP), c(mod, 1))),
                             mod.br(litLp),
                         ], binaryen.none)),
                     ], binaryen.none),
                     set(mod, outLocal, get(mod, candP)),
                 ], binaryen.none),
-            ))),
+                // PREFIX_CLASS: O(1) 128-bit ASCII bitset start-byte filter
+                mod.block(null, [
+                    mod.block(clsDone, [
+                        mod.loop(clsLp, mod.block(null, [
+                            mod.if(
+                                mod.i32.ge_s(get(mod, candP), get(mod, byteLen)),
+                                mod.block(null, [
+                                    set(mod, candP, mod.i32.add(get(mod, byteLen), c(mod, 1))),
+                                    mod.br(clsDone),
+                                ], binaryen.none),
+                            ),
+                            emitMatchesPrefixClassAt(candP, pfxOk),
+                            mod.br(clsDone, get(mod, pfxOk)),
+                            set(mod, candP, mod.i32.add(get(mod, candP), c(mod, 1))),
+                            mod.br(clsLp),
+                        ], binaryen.none)),
+                    ], binaryen.none),
+                    set(mod, outLocal, get(mod, candP)),
+                ], binaryen.none),
+            )))),
         ], binaryen.none);
     };
 
@@ -2523,22 +3002,21 @@ export function generateRegexExecCompiled(mod: binaryen.Module): void {
                                 mod.i32.ne(mod.i32.load(0, 0, get(mod, tmpP)), get(mod, curGen)),
                                 mod.block(null, [
                                     mod.i32.store(0, 0, get(mod, tmpP), get(mod, curGen)),
-                                    set(mod, insnPtr, mod.i32.add(get(mod, progPtr), mod.i32.shl(get(mod, dfsA), c(mod, 4)))),
-                                    set(mod, op, mod.i32.load(0, 0, get(mod, insnPtr))),
-                                    set(mod, a1, mod.i32.load(4, 0, get(mod, insnPtr))),
-                                    set(mod, a2, mod.i32.load(8, 0, get(mod, insnPtr))),
+                                    set(mod, insnWord, mod.i32.load(0, 0, mod.i32.add(get(mod, progPtr), mod.i32.shl(get(mod, dfsA), c(mod, 2))))),
+                                    set(mod, op, mod.i32.and(get(mod, insnWord), c(mod, INSN_OP_MASK))),
                                     mod.if(
                                         mod.i32.eq(get(mod, op), c(mod, OP_JMP)),
-                                        emitPushDfs(0, get(mod, a1), c(mod, 0)),
+                                        emitPushDfs(0, mod.i32.shr_s(get(mod, insnWord), c(mod, 3)), c(mod, 0)),
                                     mod.if(
                                         mod.i32.eq(get(mod, op), c(mod, OP_SPLIT)),
                                         mod.block(null, [
-                                            emitPushDfs(0, get(mod, a2), c(mod, 0)),
-                                            emitPushDfs(0, get(mod, a1), c(mod, 0)),
+                                            emitPushDfs(0, mod.i32.and(mod.i32.shr_u(get(mod, insnWord), c(mod, 17)), c(mod, SPLIT_TARGET_MASK)), c(mod, 0)),
+                                            emitPushDfs(0, mod.i32.and(mod.i32.shr_u(get(mod, insnWord), c(mod, 3)), c(mod, SPLIT_TARGET_MASK)), c(mod, 0)),
                                         ], binaryen.none),
                                     mod.if(
                                         mod.i32.eq(get(mod, op), c(mod, OP_SAVE)),
                                         mod.block(null, [
+                                            set(mod, a1, mod.i32.shr_u(get(mod, insnWord), c(mod, 3))),
                                             mod.if(
                                                 mod.i32.lt_s(get(mod, a1), get(mod, numSlots)),
                                                 mod.block(null, [
@@ -2551,7 +3029,10 @@ export function generateRegexExecCompiled(mod: binaryen.Module): void {
                                         ], binaryen.none),
                                     mod.if(
                                         mod.i32.eq(get(mod, op), c(mod, OP_ASSERT)),
-                                        evalAssert,
+                                        mod.block(null, [
+                                            set(mod, a1, mod.i32.shr_u(get(mod, insnWord), c(mod, 3))),
+                                            evalAssert,
+                                        ], binaryen.none),
                                         mod.block(null, [
                                             mod.i32.store(
                                                 0, 0,
@@ -2605,7 +3086,7 @@ export function generateRegexExecCompiled(mod: binaryen.Module): void {
         mod.if(
             mod.i32.eq(get(mod, op), c(mod, OP_ANY)),
             set(mod, didMatch, mod.if(
-                get(mod, a1),
+                get(mod, a2),
                 c(mod, 1),
                 mod.i32.ne(get(mod, curCp), c(mod, 10)),
             )),
@@ -2676,17 +3157,40 @@ export function generateRegexExecCompiled(mod: binaryen.Module): void {
                 mod.if(
                     mod.i32.le_s(get(mod, startByte), get(mod, byteLen)),
                     mod.block(null, [
-                        // Unpack contiguous position-independent NFA header via relative offsets
+                        // Unpack contiguous position-independent 40B NFA header via relative offsets
                         set(mod, progPtr, mod.i32.add(get(mod, nfaPtr), mod.i32.load(NFA_OFF_PROG_OFF, 0, get(mod, nfaPtr)))),
                         set(mod, progLen, mod.i32.load(NFA_OFF_PROG_LEN, 0, get(mod, nfaPtr))),
                         set(mod, numCaps, mod.i32.load(NFA_OFF_NUM_CAPS, 0, get(mod, nfaPtr))),
-                        set(mod, numSlots, mod.i32.load(NFA_OFF_NUM_SLOTS, 0, get(mod, nfaPtr))),
+                        set(mod, numSlots, mod.i32.shl(get(mod, numCaps), c(mod, 1))),
                         set(mod, savesBytes, mod.i32.shl(get(mod, numSlots), c(mod, 2))),
-                        set(mod, prefixKind, mod.i32.load(NFA_OFF_PREFIX_KIND, 0, get(mod, nfaPtr))),
-                        set(mod, prefixByte, mod.i32.load(NFA_OFF_PREFIX_BYTE, 0, get(mod, nfaPtr))),
-                        set(mod, prefixCi, mod.i32.load(NFA_OFF_PREFIX_CI, 0, get(mod, nfaPtr))),
                         set(mod, clsBase, mod.i32.add(get(mod, nfaPtr), mod.i32.load(NFA_OFF_CLS_OFF, 0, get(mod, nfaPtr)))),
                         set(mod, scratchOff, mod.i32.load(NFA_OFF_SCRATCH_OFF, 0, get(mod, nfaPtr))),
+                        set(mod, prefixData, mod.i32.load(NFA_OFF_PREFIX_DATA, 0, get(mod, nfaPtr))),
+                        set(mod, prefixMeta, mod.i32.load(NFA_OFF_PREFIX_META, 0, get(mod, nfaPtr))),
+                        set(mod, prefixKind, mod.i32.and(get(mod, prefixMeta), c(mod, 15))),
+                        set(mod, prefixLen, mod.i32.and(mod.i32.shr_u(get(mod, prefixMeta), c(mod, 4)), c(mod, 15))),
+                        set(mod, prefixCiMask, mod.i32.and(mod.i32.shr_u(get(mod, prefixMeta), c(mod, 8)), c(mod, 15))),
+                        set(mod, prefixClsNeg, mod.i32.and(mod.i32.shr_u(get(mod, prefixMeta), c(mod, 12)), c(mod, 1))),
+                        set(mod, prefixHasCls, mod.i32.and(mod.i32.shr_u(get(mod, prefixMeta), c(mod, 13)), c(mod, 1))),
+                        set(mod, pfxB0, mod.i32.and(get(mod, prefixData), c(mod, 255))),
+                        set(mod, pfxB0Ci, mod.i32.and(get(mod, prefixCiMask), c(mod, 1))),
+                        set(mod, pfxB0Mask, mod.i32.mul(get(mod, pfxB0), c(mod, SWAR_ONES))),
+                        set(mod, pfxClsPtr, c(mod, 0)),
+                        set(mod, pfxClsAsciiOnly, c(mod, 0)),
+                        mod.if(
+                            get(mod, prefixHasCls),
+                            mod.block(null, [
+                                set(mod, pfxClsPtr, mod.i32.add(get(mod, clsBase), get(mod, prefixData))),
+                                set(
+                                    mod,
+                                    pfxClsAsciiOnly,
+                                    mod.i32.and(
+                                        mod.i32.eqz(get(mod, prefixClsNeg)),
+                                        mod.i32.eqz(mod.i32.load(16, 0, get(mod, pfxClsPtr))),
+                                    ),
+                                ),
+                            ], binaryen.none),
+                        ),
 
                         // Resolve PikeVM scratch base:
                         //   scratchOff !== 0 -> nfaPtr + scratchOff (0 allocs)
@@ -2775,8 +3279,8 @@ export function generateRegexExecCompiled(mod: binaryen.Module): void {
                                             mod.loop(tiLp, mod.block(null, [
                                                 mod.br(tiDone, mod.i32.ge_s(get(mod, ti), get(mod, currLen))),
                                                 set(mod, pc, mod.i32.load(0, 0, mod.i32.add(get(mod, currPcs), mod.i32.shl(get(mod, ti), c(mod, 2))))),
-                                                set(mod, insnPtr, mod.i32.add(get(mod, progPtr), mod.i32.shl(get(mod, pc), c(mod, 4)))),
-                                                set(mod, op, mod.i32.load(0, 0, get(mod, insnPtr))),
+                                                set(mod, insnWord, mod.i32.load(0, 0, mod.i32.add(get(mod, progPtr), mod.i32.shl(get(mod, pc), c(mod, 2))))),
+                                                set(mod, op, mod.i32.and(get(mod, insnWord), c(mod, INSN_OP_MASK))),
                                                 mod.if(
                                                     mod.i32.eq(get(mod, op), c(mod, OP_MATCH)),
                                                     mod.block(null, [
@@ -2791,8 +3295,8 @@ export function generateRegexExecCompiled(mod: binaryen.Module): void {
                                                     mod.if(
                                                         mod.i32.lt_s(get(mod, sp), get(mod, byteLen)),
                                                         mod.block(null, [
-                                                            set(mod, a1, mod.i32.load(4, 0, get(mod, insnPtr))),
-                                                            set(mod, a2, mod.i32.load(8, 0, get(mod, insnPtr))),
+                                                            set(mod, a1, mod.i32.shr_u(get(mod, insnWord), c(mod, 4))),
+                                                            set(mod, a2, mod.i32.and(mod.i32.shr_u(get(mod, insnWord), c(mod, 3)), c(mod, 1))),
                                                             evalConsume,
                                                             mod.if(
                                                                 get(mod, didMatch),
@@ -2847,12 +3351,16 @@ export function generateRegexExecCompiled(mod: binaryen.Module): void {
                                                             mod.if(
                                                                 mod.i32.eq(get(mod, curCp), c(mod, 10)),
                                                                 mod.if(
-                                                                    mod.i32.lt_s(get(mod, prefixByte), c(mod, 0)),
-                                                                    set(mod, canSpawn, c(mod, 1)),
+                                                                    mod.i32.gt_s(get(mod, prefixLen), c(mod, 0)),
                                                                     mod.if(
-                                                                        mod.i32.and(
+                                                                        mod.i32.le_s(mod.i32.add(get(mod, candP), get(mod, prefixLen)), get(mod, byteLen)),
+                                                                        emitMatchesPrefixLitAt(candP, 0, canSpawn),
+                                                                    ),
+                                                                    mod.if(
+                                                                        get(mod, prefixHasCls),
+                                                                        mod.if(
                                                                             mod.i32.lt_s(get(mod, candP), get(mod, byteLen)),
-                                                                            emitMatchesPrefix(loadByte(get(mod, candP))),
+                                                                            emitMatchesPrefixClassAt(candP, canSpawn),
                                                                         ),
                                                                         set(mod, canSpawn, c(mod, 1)),
                                                                     ),
@@ -2861,13 +3369,16 @@ export function generateRegexExecCompiled(mod: binaryen.Module): void {
                                                         mod.if(
                                                             mod.i32.eq(get(mod, prefixKind), c(mod, PREFIX_LIT)),
                                                             mod.if(
-                                                                mod.i32.and(
-                                                                    mod.i32.lt_s(get(mod, candP), get(mod, byteLen)),
-                                                                    emitMatchesPrefix(loadByte(get(mod, candP))),
-                                                                ),
-                                                                set(mod, canSpawn, c(mod, 1)),
+                                                                mod.i32.le_s(mod.i32.add(get(mod, candP), get(mod, prefixLen)), get(mod, byteLen)),
+                                                                emitMatchesPrefixLitAt(candP, 0, canSpawn),
                                                             ),
-                                                        ))),
+                                                        mod.if(
+                                                            mod.i32.eq(get(mod, prefixKind), c(mod, PREFIX_CLASS)),
+                                                            mod.if(
+                                                                mod.i32.lt_s(get(mod, candP), get(mod, byteLen)),
+                                                                emitMatchesPrefixClassAt(candP, canSpawn),
+                                                            ),
+                                                        )))),
                                                         mod.if(
                                                             get(mod, canSpawn),
                                                             mod.block(null, [
@@ -3002,7 +3513,7 @@ export function generateRegexPrecompileStatic(mod: binaryen.Module, skipHelpers?
                     ),
                 ),
                 mod.mem.copy(get(mod, blobPtr), get(mod, nfaPtr), get(mod, rawBytes)),
-                // Mark header as immutable read-only static NFA (scratchBytes at +44 preserved!)
+                // Mark header as immutable read-only static NFA (scratchBytes at +28 preserved!)
                 mod.i32.store(NFA_OFF_TOTAL_BYTES, 0, get(mod, blobPtr), get(mod, paddedBytes)),
                 mod.i32.store(NFA_OFF_SCRATCH_OFF, 0, get(mod, blobPtr), c(mod, 0)),
                 mod.i32.store(NFA_OFF_CUR_GEN, 0, get(mod, blobPtr), c(mod, 0)),
@@ -3285,7 +3796,7 @@ export function generateRegexCapturesAtNfa(mod: binaryen.Module, skipHelpers?: b
  * Generate the internal WASM helper `__regex_match_all_nfa(nfaPtr: i32, inputPtr: i32) -> i32`.
  * Executes a compiled or immutable static NFA globally without referencing
  * `__regex_compile`. For immutable static NFAs (`scratchOff === 0`), allocates
- * a single 48-byte shadow header + scratch once before the loop so every match
+ * a single 40-byte shadow header + scratch once before the loop so every match
  * iteration performs zero scratch allocations. Returns `[]` on invalid NFA
  * (`nfaPtr === 0`) or no match.
  */
@@ -3361,7 +3872,7 @@ export function generateRegexMatchAllNfa(mod: binaryen.Module, skipHelpers?: boo
  * `__regex_find_all_captures_nfa(nfaPtr: i32, inputPtr: i32) -> i32`.
  * Executes a compiled or immutable static NFA globally without referencing
  * `__regex_compile`. For immutable static NFAs (`scratchOff === 0`), allocates
- * a single 48-byte shadow header + scratch once before the loop so every match
+ * a single 40-byte shadow header + scratch once before the loop so every match
  * iteration performs zero scratch allocations. Returns `[]` on invalid NFA
  * (`nfaPtr === 0`) or no match.
  */
@@ -3438,7 +3949,7 @@ export function generateRegexFindAllCapturesNfa(mod: binaryen.Module, skipHelper
  * `__regex_replace_nfa(inputPtr: i32, nfaPtr: i32, replPtr: i32) -> i32`.
  * Note parameter order matches `regexReplace(input, pattern, replacement)`.
  * Executes global replacement without referencing `__regex_compile`. For
- * immutable static NFAs (`scratchOff === 0`), allocates a single 48-byte shadow
+ * immutable static NFAs (`scratchOff === 0`), allocates a single 40-byte shadow
  * header + scratch once before the loop so every match iteration performs zero
  * scratch allocations. Returns a copy of `inputPtr` unchanged when
  * `nfaPtr === 0`.
@@ -4007,7 +4518,7 @@ function getStaticRegexCompiler(): StaticRegexCompilerInstance {
  * `__regex_precompile_static` WASM helper (single source of truth, guaranteed
  * bit-for-bit identical to Stage 2 compile-time precompilation).
  *
- * The returned block contains ONLY `[header (48B)][prog][clsPool]` (4-byte
+ * The returned block contains ONLY `[header (40B)][prog][clsPool]` (4-byte
  * aligned) with `scratchOff === 0`, `scratchBytes` preserved in the header, and
  * `totalBytes === block.byteLength`. Because it contains zero mutable state and
  * zero absolute pointers, it can be embedded directly into any WASM data

@@ -260,20 +260,20 @@ describe("precompileRegexNfaBytes and __regex_precompile_static bit-for-bit pari
             expect(tsBlob, `precompileRegexNfaBytes(${pat})`).not.toBeNull();
             const blob = tsBlob!;
 
-            // Verify stripped immutable header fields
+            // Verify stripped immutable header fields (40B header, 4B/insn compact bytecode)
             const view = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
             const totalBytes = view.getInt32(0, true);
             const progOff = view.getInt32(4, true);
             const progLen = view.getInt32(8, true);
-            const clsOff = view.getInt32(32, true);
-            const scratchOff = view.getInt32(36, true);
-            const curGen = view.getInt32(40, true);
-            const scratchBytes = view.getInt32(44, true);
+            const clsOff = view.getInt32(16, true);
+            const scratchOff = view.getInt32(20, true);
+            const curGen = view.getInt32(24, true);
+            const scratchBytes = view.getInt32(28, true);
 
             expect(blob.byteLength % 4, `4-byte aligned (${pat})`).toBe(0);
             expect(totalBytes, `totalBytes (${pat})`).toBe(blob.byteLength);
-            expect(progOff, `progOff (${pat})`).toBe(48);
-            expect(clsOff, `clsOff (${pat})`).toBe(48 + progLen * 16);
+            expect(progOff, `progOff (${pat})`).toBe(40);
+            expect(clsOff, `clsOff (${pat})`).toBe(40 + progLen * 4);
             expect(scratchOff, `scratchOff === 0 (${pat})`).toBe(0);
             expect(curGen, `curGen === 0 (${pat})`).toBe(0);
             expect(scratchBytes, `scratchBytes > 0 (${pat})`).toBeGreaterThan(0);
@@ -517,9 +517,9 @@ describe("Static-NFA-only WASM module (< 16 KB), all 7 *_nfa wrappers, and read-
         const findAllN = nativeEx.__regex_find_all_captures_nfa as (n: number, s: number) => number;
         const replN = nativeEx.__regex_replace_nfa as (s: number, n: number, r: number) => number;
 
-        // Read scratchBytes from the baked heading NFA header (offset 44)
+        // Read scratchBytes from the baked heading NFA header (offset 28)
         const headingBlob = bakedBlobs.heading;
-        const scratchBytes = new DataView(headingBlob.buffer, headingBlob.byteOffset, headingBlob.byteLength).getInt32(44, true);
+        const scratchBytes = new DataView(headingBlob.buffer, headingBlob.byteOffset, headingBlob.byteLength).getInt32(28, true);
         expect(scratchBytes).toBeGreaterThan(200);
 
         // 40 matches: if scratch were allocated per match, heap delta would exceed 40 * scratchBytes.

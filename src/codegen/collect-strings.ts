@@ -6,6 +6,7 @@
 
 import type { Expression } from "../ast/nodes.js";
 import type { StringTable } from "./string-table.js";
+import { REGEX_STATIC_NFA_MAP } from "./wasm-regex-builtins.js";
 
 export function collectStrings(exprs: Expression[], strings: StringTable): void {
     for (const expr of exprs) {
@@ -27,10 +28,25 @@ function collectStringExpr(expr: Expression, strings: StringTable): void {
         case "unop":
             collectStringExpr(expr.operand, strings);
             break;
-        case "call":
+        case "call": {
             collectStringExpr(expr.fn, strings);
-            for (const arg of expr.args) collectStringExpr(arg, strings);
+            const staticSpec = expr.fn.kind === "ident"
+                ? REGEX_STATIC_NFA_MAP[expr.fn.name]
+                : undefined;
+            for (let i = 0; i < expr.args.length; i++) {
+                const arg = expr.args[i]!;
+                if (
+                    staticSpec !== undefined
+                    && i === staticSpec.patternArgIndex
+                    && arg.kind === "literal"
+                    && typeof arg.value === "string"
+                ) {
+                    continue;
+                }
+                collectStringExpr(arg, strings);
+            }
             break;
+        }
         case "if":
             collectStringExpr(expr.condition, strings);
             collectStrings(expr.then, strings);

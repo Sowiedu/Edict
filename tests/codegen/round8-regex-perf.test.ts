@@ -563,7 +563,7 @@ describe("Position-independent contiguous NFA and precompileRegexNfaBytes", () =
         // Singleton compiler recovers cleanly after invalid patterns
         const validBytes = precompileRegexNfaBytes("(?m)^##\\s+(.+)$");
         expect(validBytes).not.toBeNull();
-        expect(validBytes!.byteLength).toBeGreaterThan(48);
+        expect(validBytes!.byteLength).toBeGreaterThan(40);
         // Header offset +0 stores exact totalBytes
         const headerTotalBytes = new DataView(validBytes!.buffer, validBytes!.byteOffset, validBytes!.byteLength).getInt32(0, true);
         expect(headerTotalBytes).toBe(validBytes!.byteLength);
@@ -695,12 +695,12 @@ describe("Position-independent contiguous NFA and precompileRegexNfaBytes", () =
         const totalBytes = view.getInt32(nfaPtr, true);
         const progOff = view.getInt32(nfaPtr + 4, true);
         const progLen = view.getInt32(nfaPtr + 8, true);
-        const clsOff = view.getInt32(nfaPtr + 32, true);
-        const scratchOff = view.getInt32(nfaPtr + 36, true);
-        const scratchBytes = view.getInt32(nfaPtr + 44, true);
+        const clsOff = view.getInt32(nfaPtr + 16, true);
+        const scratchOff = view.getInt32(nfaPtr + 20, true);
+        const scratchBytes = view.getInt32(nfaPtr + 28, true);
 
-        expect(progOff).toBe(48);
-        expect(clsOff).toBe(progOff + progLen * 16);
+        expect(progOff).toBe(40);
+        expect(clsOff).toBe(progOff + progLen * 4);
         expect(scratchOff).toBeGreaterThan(clsOff); // `\s` class occupies 20 bytes in clsPool
         expect(totalBytes).toBe(scratchOff + scratchBytes);
 
@@ -709,9 +709,9 @@ describe("Position-independent contiguous NFA and precompileRegexNfaBytes", () =
         const staticView = new DataView(staticSlice.buffer, staticSlice.byteOffset, staticSlice.byteLength);
         expect(staticSlice.byteLength).toBe(scratchOff);
         expect(staticView.getInt32(0, true)).toBe(staticSlice.byteLength);
-        expect(staticView.getInt32(36, true)).toBe(0); // scratchOff === 0 (immutable)
-        expect(staticView.getInt32(44, true)).toBe(scratchBytes);
+        expect(staticView.getInt32(20, true)).toBe(0); // scratchOff === 0 (immutable)
+        expect(staticView.getInt32(28, true)).toBe(scratchBytes);
         // Program + class pool payload bytes match __regex_compile verbatim
-        expect(staticSlice.slice(48)).toEqual(new Uint8Array(mem.buffer, nfaPtr + 48, scratchOff - 48).slice());
+        expect(staticSlice.slice(40)).toEqual(new Uint8Array(mem.buffer, nfaPtr + 40, scratchOff - 40).slice());
     });
 });
