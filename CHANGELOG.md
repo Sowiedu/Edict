@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.46.0](https://github.com/Sowiedu/Edict/compare/v1.45.0...v1.46.0) (2026-12-26)
+
+
+### Features
+
+* **bootstrap:** wire string_byte_at and proven-safe erasure into Stage 2 compiler ([549ff57](https://github.com/Sowiedu/Edict/commit/549ff57c541121952a55e5fa86008898b39ecc34))
+
+
+### Performance Improvements
+
+* **bootstrap:** mirror Stage 0 TCO loop inlining, select, and hoisted COW in Stage 2 ([d567828](https://github.com/Sowiedu/Edict/commit/d567828e142f4cbd0113717769d82af7d0fbdd26))
+* **ir,codegen,contracts:** fuse N-ary string_concat, inline leaf pure helpers, and erase proven string_byte_at checks ([46fb2a6](https://github.com/Sowiedu/Edict/commit/46fb2a6796e22e296ae5aa8962a4befd33e90467))
+* **ts-bridge:** batch multi-string parameters into single WASM allocation ([f1b9009](https://github.com/Sowiedu/Edict/commit/f1b90095fa5d31f73dfc8223668d0067a7afb616))
+* **wasm:** SWAR/bulk-copy string search & replace, add string_byte_at (p19-2a, p19-3a) ([28cf21b](https://github.com/Sowiedu/Edict/commit/28cf21bd5e1a0b97fc63c2df21f25ea5328dc0d1))
+
 ## [1.45.0](https://github.com/Sowiedu/Edict/compare/v1.44.0...v1.45.0) (2026-12-26)
 
 
