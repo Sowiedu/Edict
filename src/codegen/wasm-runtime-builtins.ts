@@ -8807,6 +8807,325 @@ export function generateBytesReadU32Le(mod: binaryen.Module): void {
 }
 
 /**
+ * Emit an overflow-safe bounds check for reading `width` bytes at `offset` from
+ * a `Bytes` buffer of length `len`: `len >= width && (offset >>> 0) <= (len - width)`.
+ * Rejects negative offsets, `offset + width > len`, and `offset = INT32_MAX` without overflow.
+ */
+function emitBytesBoundsCheck(
+    mod: binaryen.Module,
+    lenLocal: number,
+    offsetLocal: number,
+    width: number,
+): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    return mod.i32.and(
+        mod.i32.ge_s(mod.local.get(lenLocal, i32), mod.i32.const(width)),
+        mod.i32.le_u(
+            mod.local.get(offsetLocal, i32),
+            mod.i32.sub(mod.local.get(lenLocal, i32), mod.i32.const(width)),
+        ),
+    );
+}
+
+/** Emit a 4-byte big-endian i32 load at `addrLocal + memOffset` (4 bytes starting at `memOffset`). */
+function emitLoadU32Be(
+    mod: binaryen.Module,
+    addrLocal: number,
+    memOffset: number,
+): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    return mod.i32.or(
+        mod.i32.or(
+            mod.i32.shl(mod.i32.load8_u(memOffset, 0, mod.local.get(addrLocal, i32)), mod.i32.const(24)),
+            mod.i32.shl(mod.i32.load8_u(memOffset + 1, 0, mod.local.get(addrLocal, i32)), mod.i32.const(16)),
+        ),
+        mod.i32.or(
+            mod.i32.shl(mod.i32.load8_u(memOffset + 2, 0, mod.local.get(addrLocal, i32)), mod.i32.const(8)),
+            mod.i32.load8_u(memOffset + 3, 0, mod.local.get(addrLocal, i32)),
+        ),
+    );
+}
+
+/**
+ * bytes_read_u32_le_i64(bPtr: i32, offset: i32) -> i32 (Option<Int64>)
+ * Reads an unsigned 32-bit little-endian integer widened via `i64.extend_i32_u`
+ * (`0..4294967295`, never negative) at `offset`, returning `Some(v)` (`[tag=1, i64 at +8]`, 16B)
+ * or `None` (`[tag=0]`, 8B) on out-of-bounds.
+ */
+export function generateBytesReadU32LeI64(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const bPtr = 0, offset = 1, len = 2, resPtr = 3;
+
+    const body = mod.block(null, [
+        mod.local.set(len, mod.i32.load(0, 0, mod.local.get(bPtr, i32))),
+        mod.if(
+            emitBytesBoundsCheck(mod, len, offset, 4),
+            mod.block(null, [
+                mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(16)], i32)),
+                mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(1)),
+                mod.i64.store(
+                    8, 0,
+                    mod.local.get(resPtr, i32),
+                    mod.i64.extend_u.i32(
+                        mod.i32.load(4, 0, mod.i32.add(mod.local.get(bPtr, i32), mod.local.get(offset, i32))),
+                    ),
+                ),
+            ], binaryen.none),
+            mod.block(null, [
+                mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(8)], i32)),
+                mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(0)),
+            ], binaryen.none),
+        ),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction("bytes_read_u32_le_i64", binaryen.createType([i32, i32]), i32, [i32, i32], body);
+}
+
+/**
+ * bytes_read_u16_be(bPtr: i32, offset: i32) -> i32 (Option<Int>)
+ * Reads an unsigned 16-bit big-endian integer (`0..65535`) at `offset`,
+ * returning `Some(v)` (`[tag=1, i32 at +8]`, 16B) or `None` (`[tag=0]`, 8B) on out-of-bounds.
+ */
+export function generateBytesReadU16Be(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const bPtr = 0, offset = 1, len = 2, resPtr = 3, addr = 4;
+
+    const body = mod.block(null, [
+        mod.local.set(len, mod.i32.load(0, 0, mod.local.get(bPtr, i32))),
+        mod.if(
+            emitBytesBoundsCheck(mod, len, offset, 2),
+            mod.block(null, [
+                mod.local.set(addr, mod.i32.add(mod.local.get(bPtr, i32), mod.local.get(offset, i32))),
+                mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(16)], i32)),
+                mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(1)),
+                mod.i32.store(
+                    8, 0,
+                    mod.local.get(resPtr, i32),
+                    mod.i32.or(
+                        mod.i32.shl(mod.i32.load8_u(4, 0, mod.local.get(addr, i32)), mod.i32.const(8)),
+                        mod.i32.load8_u(5, 0, mod.local.get(addr, i32)),
+                    ),
+                ),
+            ], binaryen.none),
+            mod.block(null, [
+                mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(8)], i32)),
+                mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(0)),
+            ], binaryen.none),
+        ),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction("bytes_read_u16_be", binaryen.createType([i32, i32]), i32, [i32, i32, i32], body);
+}
+
+/**
+ * bytes_read_u32_be_i64(bPtr: i32, offset: i32) -> i32 (Option<Int64>)
+ * Reads an unsigned 32-bit big-endian integer widened via `i64.extend_i32_u`
+ * (`0..4294967295`, never negative) at `offset`, returning `Some(v)` (`[tag=1, i64 at +8]`, 16B)
+ * or `None` (`[tag=0]`, 8B) on out-of-bounds.
+ */
+export function generateBytesReadU32BeI64(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const bPtr = 0, offset = 1, len = 2, resPtr = 3, addr = 4;
+
+    const body = mod.block(null, [
+        mod.local.set(len, mod.i32.load(0, 0, mod.local.get(bPtr, i32))),
+        mod.if(
+            emitBytesBoundsCheck(mod, len, offset, 4),
+            mod.block(null, [
+                mod.local.set(addr, mod.i32.add(mod.local.get(bPtr, i32), mod.local.get(offset, i32))),
+                mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(16)], i32)),
+                mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(1)),
+                mod.i64.store(
+                    8, 0,
+                    mod.local.get(resPtr, i32),
+                    mod.i64.extend_u.i32(emitLoadU32Be(mod, addr, 4)),
+                ),
+            ], binaryen.none),
+            mod.block(null, [
+                mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(8)], i32)),
+                mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(0)),
+            ], binaryen.none),
+        ),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction("bytes_read_u32_be_i64", binaryen.createType([i32, i32]), i32, [i32, i32, i32], body);
+}
+
+/**
+ * bytes_read_u64_le(bPtr: i32, offset: i32) -> i32 (Option<Int64>)
+ * Reads 8 little-endian bytes into a 64-bit integer (`i64`) at `offset`,
+ * returning `Some(v)` (`[tag=1, i64 at +8]`, 16B) or `None` (`[tag=0]`, 8B) on out-of-bounds.
+ */
+export function generateBytesReadU64Le(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const bPtr = 0, offset = 1, len = 2, resPtr = 3;
+
+    const body = mod.block(null, [
+        mod.local.set(len, mod.i32.load(0, 0, mod.local.get(bPtr, i32))),
+        mod.if(
+            emitBytesBoundsCheck(mod, len, offset, 8),
+            mod.block(null, [
+                mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(16)], i32)),
+                mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(1)),
+                mod.i64.store(
+                    8, 0,
+                    mod.local.get(resPtr, i32),
+                    mod.i64.load(4, 0, mod.i32.add(mod.local.get(bPtr, i32), mod.local.get(offset, i32))),
+                ),
+            ], binaryen.none),
+            mod.block(null, [
+                mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(8)], i32)),
+                mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(0)),
+            ], binaryen.none),
+        ),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction("bytes_read_u64_le", binaryen.createType([i32, i32]), i32, [i32, i32], body);
+}
+
+/**
+ * bytes_read_u64_be(bPtr: i32, offset: i32) -> i32 (Option<Int64>)
+ * Reads 8 big-endian bytes into a 64-bit integer (`i64`) at `offset`,
+ * returning `Some(v)` (`[tag=1, i64 at +8]`, 16B) or `None` (`[tag=0]`, 8B) on out-of-bounds.
+ */
+export function generateBytesReadU64Be(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const bPtr = 0, offset = 1, len = 2, resPtr = 3, addr = 4;
+
+    const body = mod.block(null, [
+        mod.local.set(len, mod.i32.load(0, 0, mod.local.get(bPtr, i32))),
+        mod.if(
+            emitBytesBoundsCheck(mod, len, offset, 8),
+            mod.block(null, [
+                mod.local.set(addr, mod.i32.add(mod.local.get(bPtr, i32), mod.local.get(offset, i32))),
+                mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(16)], i32)),
+                mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(1)),
+                mod.i64.store(
+                    8, 0,
+                    mod.local.get(resPtr, i32),
+                    mod.i64.or(
+                        mod.i64.shl(mod.i64.extend_u.i32(emitLoadU32Be(mod, addr, 4)), i64Const(mod, 32n)),
+                        mod.i64.extend_u.i32(emitLoadU32Be(mod, addr, 8)),
+                    ),
+                ),
+            ], binaryen.none),
+            mod.block(null, [
+                mod.local.set(resPtr, mod.call("__alloc", [mod.i32.const(8)], i32)),
+                mod.i32.store(0, 0, mod.local.get(resPtr, i32), mod.i32.const(0)),
+            ], binaryen.none),
+        ),
+        mod.local.get(resPtr, i32),
+    ], i32);
+
+    mod.addFunction("bytes_read_u64_be", binaryen.createType([i32, i32]), i32, [i32, i32, i32], body);
+}
+
+/**
+ * bytes_u16_le_at(bPtr: i32, offset: i32) -> i32
+ * Zero-allocation unsigned 16-bit little-endian read (`0..65535`), returning `-1` on out-of-bounds.
+ */
+export function generateBytesU16LeAt(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const bPtr = 0, offset = 1, len = 2, addr = 3;
+
+    const body = mod.block(null, [
+        mod.local.set(len, mod.i32.load(0, 0, mod.local.get(bPtr, i32))),
+        mod.if(
+            emitBytesBoundsCheck(mod, len, offset, 2),
+            mod.block(null, [
+                mod.local.set(addr, mod.i32.add(mod.local.get(bPtr, i32), mod.local.get(offset, i32))),
+                mod.i32.or(
+                    mod.i32.load8_u(4, 0, mod.local.get(addr, i32)),
+                    mod.i32.shl(mod.i32.load8_u(5, 0, mod.local.get(addr, i32)), mod.i32.const(8)),
+                ),
+            ], i32),
+            mod.i32.const(-1),
+        ),
+    ], i32);
+
+    mod.addFunction("bytes_u16_le_at", binaryen.createType([i32, i32]), i32, [i32, i32], body);
+}
+
+/**
+ * bytes_u32_le_at(bPtr: i32, offset: i32) -> i64
+ * Zero-allocation unsigned 32-bit little-endian read widened via `i64.extend_i32_u`
+ * (`0..4294967295`, never negative), returning `-1n` on out-of-bounds.
+ */
+export function generateBytesU32LeAt(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const i64 = binaryen.i64;
+    const bPtr = 0, offset = 1, len = 2;
+
+    const body = mod.block(null, [
+        mod.local.set(len, mod.i32.load(0, 0, mod.local.get(bPtr, i32))),
+        mod.if(
+            emitBytesBoundsCheck(mod, len, offset, 4),
+            mod.i64.extend_u.i32(
+                mod.i32.load(4, 0, mod.i32.add(mod.local.get(bPtr, i32), mod.local.get(offset, i32))),
+            ),
+            i64Const(mod, -1n),
+        ),
+    ], i64);
+
+    mod.addFunction("bytes_u32_le_at", binaryen.createType([i32, i32]), i64, [i32], body);
+}
+
+/**
+ * bytes_u16_be_at(bPtr: i32, offset: i32) -> i32
+ * Zero-allocation unsigned 16-bit big-endian read (`0..65535`), returning `-1` on out-of-bounds.
+ */
+export function generateBytesU16BeAt(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const bPtr = 0, offset = 1, len = 2, addr = 3;
+
+    const body = mod.block(null, [
+        mod.local.set(len, mod.i32.load(0, 0, mod.local.get(bPtr, i32))),
+        mod.if(
+            emitBytesBoundsCheck(mod, len, offset, 2),
+            mod.block(null, [
+                mod.local.set(addr, mod.i32.add(mod.local.get(bPtr, i32), mod.local.get(offset, i32))),
+                mod.i32.or(
+                    mod.i32.shl(mod.i32.load8_u(4, 0, mod.local.get(addr, i32)), mod.i32.const(8)),
+                    mod.i32.load8_u(5, 0, mod.local.get(addr, i32)),
+                ),
+            ], i32),
+            mod.i32.const(-1),
+        ),
+    ], i32);
+
+    mod.addFunction("bytes_u16_be_at", binaryen.createType([i32, i32]), i32, [i32, i32], body);
+}
+
+/**
+ * bytes_u32_be_at(bPtr: i32, offset: i32) -> i64
+ * Zero-allocation unsigned 32-bit big-endian read widened via `i64.extend_i32_u`
+ * (`0..4294967295`, never negative), returning `-1n` on out-of-bounds.
+ */
+export function generateBytesU32BeAt(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const i64 = binaryen.i64;
+    const bPtr = 0, offset = 1, len = 2, addr = 3;
+
+    const body = mod.block(null, [
+        mod.local.set(len, mod.i32.load(0, 0, mod.local.get(bPtr, i32))),
+        mod.if(
+            emitBytesBoundsCheck(mod, len, offset, 4),
+            mod.block(null, [
+                mod.local.set(addr, mod.i32.add(mod.local.get(bPtr, i32), mod.local.get(offset, i32))),
+                mod.i64.extend_u.i32(emitLoadU32Be(mod, addr, 4)),
+            ], i64),
+            i64Const(mod, -1n),
+        ),
+    ], i64);
+
+    mod.addFunction("bytes_u32_be_at", binaryen.createType([i32, i32]), i64, [i32, i32], body);
+}
+
+/**
  * Registry of all WASM-native string runtime builtin generators exported by this module.
  * Useful for wiring into src/builtins/domains/* and Stage 2 extraction.
  */
@@ -9037,4 +9356,21 @@ export const WASM_NATIVE_ROUND8_CRYPTO_GENERATORS: ReadonlyMap<string, (mod: bin
     ["sha256_bytes", generateSha256Bytes],
     ["hmac_bytes", generateHmacBytes],
     ["hmac_bytes_raw", generateHmacBytesRaw],
+]);
+
+/**
+ * Registry of Round 9 zero-import pure-WASM `Bytes` binary integer reader generators
+ * (5 `Option`-returning `__alloc`-only readers + 4 zero-allocation `*_at` fast-scan readers,
+ * Stage 2 auto-extractable).
+ */
+export const WASM_NATIVE_ROUND9_BYTES_GENERATORS: ReadonlyMap<string, (mod: binaryen.Module) => void> = new Map([
+    ["bytes_read_u32_le_i64", generateBytesReadU32LeI64],
+    ["bytes_read_u16_be", generateBytesReadU16Be],
+    ["bytes_read_u32_be_i64", generateBytesReadU32BeI64],
+    ["bytes_read_u64_le", generateBytesReadU64Le],
+    ["bytes_read_u64_be", generateBytesReadU64Be],
+    ["bytes_u16_le_at", generateBytesU16LeAt],
+    ["bytes_u32_le_at", generateBytesU32LeAt],
+    ["bytes_u16_be_at", generateBytesU16BeAt],
+    ["bytes_u32_be_at", generateBytesU32BeAt],
 ]);

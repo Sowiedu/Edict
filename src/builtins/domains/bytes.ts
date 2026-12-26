@@ -5,7 +5,7 @@
 // with zero mutation. Pure JS (Node-free) so it runs in Node, browser, and QuickJS.
 
 import type { BuiltinDef } from "../builtin-types.js";
-import { INT_TYPE, FLOAT_TYPE, STRING_TYPE, BYTES_TYPE } from "../../ast/type-constants.js";
+import { INT_TYPE, INT64_TYPE, FLOAT_TYPE, STRING_TYPE, BYTES_TYPE } from "../../ast/type-constants.js";
 import {
     generateBytesLength,
     generateStringToBytes,
@@ -22,12 +22,22 @@ import {
     generateBytesDecodeBase64,
     generateBytesReadU16Le,
     generateBytesReadU32Le,
+    generateBytesReadU32LeI64,
+    generateBytesReadU16Be,
+    generateBytesReadU32BeI64,
+    generateBytesReadU64Le,
+    generateBytesReadU64Be,
+    generateBytesU16LeAt,
+    generateBytesU32LeAt,
+    generateBytesU16BeAt,
+    generateBytesU32BeAt,
 } from "../../codegen/wasm-runtime-builtins.js";
 import type { TypeExpr } from "../../ast/types.js";
 
 const ARRAY_INT_TYPE: TypeExpr = { kind: "array", element: INT_TYPE };
 const OPTION_BYTES_TYPE: TypeExpr = { kind: "option", inner: BYTES_TYPE };
 const OPTION_INT_TYPE: TypeExpr = { kind: "option", inner: INT_TYPE };
+const OPTION_INT64_TYPE: TypeExpr = { kind: "option", inner: INT64_TYPE };
 import {
     readString,
     writeStringResult,
@@ -396,5 +406,50 @@ export const BYTES_BUILTINS: BuiltinDef[] = [
         name: "bytes_read_u32_le",
         type: { kind: "fn_type", params: [BYTES_TYPE, INT_TYPE], effects: ["pure"], returnType: OPTION_INT_TYPE },
         impl: { kind: "wasm", generator: generateBytesReadU32Le },
+    },
+    {
+        name: "bytes_read_u32_le_i64",
+        type: { kind: "fn_type", params: [BYTES_TYPE, INT_TYPE], effects: ["pure"], returnType: OPTION_INT64_TYPE },
+        impl: { kind: "wasm", generator: generateBytesReadU32LeI64 },
+    },
+    {
+        name: "bytes_read_u16_be",
+        type: { kind: "fn_type", params: [BYTES_TYPE, INT_TYPE], effects: ["pure"], returnType: OPTION_INT_TYPE },
+        impl: { kind: "wasm", generator: generateBytesReadU16Be },
+    },
+    {
+        name: "bytes_read_u32_be_i64",
+        type: { kind: "fn_type", params: [BYTES_TYPE, INT_TYPE], effects: ["pure"], returnType: OPTION_INT64_TYPE },
+        impl: { kind: "wasm", generator: generateBytesReadU32BeI64 },
+    },
+    {
+        name: "bytes_read_u64_le",
+        type: { kind: "fn_type", params: [BYTES_TYPE, INT_TYPE], effects: ["pure"], returnType: OPTION_INT64_TYPE },
+        impl: { kind: "wasm", generator: generateBytesReadU64Le },
+    },
+    {
+        name: "bytes_read_u64_be",
+        type: { kind: "fn_type", params: [BYTES_TYPE, INT_TYPE], effects: ["pure"], returnType: OPTION_INT64_TYPE },
+        impl: { kind: "wasm", generator: generateBytesReadU64Be },
+    },
+    {
+        name: "bytes_u16_le_at",
+        type: { kind: "fn_type", params: [BYTES_TYPE, INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: { kind: "wasm", generator: generateBytesU16LeAt },
+    },
+    {
+        name: "bytes_u32_le_at",
+        type: { kind: "fn_type", params: [BYTES_TYPE, INT_TYPE], effects: ["pure"], returnType: INT64_TYPE },
+        impl: { kind: "wasm", generator: generateBytesU32LeAt },
+    },
+    {
+        name: "bytes_u16_be_at",
+        type: { kind: "fn_type", params: [BYTES_TYPE, INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: { kind: "wasm", generator: generateBytesU16BeAt },
+    },
+    {
+        name: "bytes_u32_be_at",
+        type: { kind: "fn_type", params: [BYTES_TYPE, INT_TYPE], effects: ["pure"], returnType: INT64_TYPE },
+        impl: { kind: "wasm", generator: generateBytesU32BeAt },
     },
 ];

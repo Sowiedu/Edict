@@ -109,6 +109,7 @@ export const KEY_MAP: Record<string, string> = {
     fs: "fields",
     vs: "variants",
     es: "elements",
+    et: "element",
     cd: "condition",
     tg: "target",
     od: "operand",
@@ -322,7 +323,7 @@ function nodeNeedsAutoId(
     if (kind === "array") {
         // ArrayType (`{ kind: "array", element: TypeExpr }`) has no `id`;
         // ArrayExpr (`{ kind: "array", elements: Expression[] }`) requires an `id`.
-        if ("element" in obj && !("elements" in obj)) {
+        if (("element" in obj || "et" in obj) && !("elements" in obj) && !("es" in obj)) {
             return false;
         }
         if (skipRootArrayId && depth === 0) {
@@ -656,7 +657,7 @@ export function compactAst(ast: unknown, options?: CompactAstOptions): unknown {
             const omittable = Object.hasOwn(OMITTABLE_EMPTY_ARRAYS, fullKind)
                 ? OMITTABLE_EMPTY_ARRAYS[fullKind]
                 : undefined;
-            const isArrayType = fullKind === "array" && "element" in obj && !("elements" in obj);
+            const isArrayType = fullKind === "array" && ("element" in obj || "et" in obj) && !("elements" in obj) && !("es" in obj);
             const canStripId = stripIds
                 && NEEDS_ID_KINDS.has(fullKind)
                 && !isArrayType
@@ -685,7 +686,7 @@ export function compactAst(ast: unknown, options?: CompactAstOptions): unknown {
             const omittable = Object.hasOwn(OMITTABLE_EMPTY_ARRAYS, fullKind)
                 ? OMITTABLE_EMPTY_ARRAYS[fullKind]
                 : undefined;
-            const isArrayType = fullKind === "array" && "element" in obj && !("es" in obj) && !("elements" in obj);
+            const isArrayType = fullKind === "array" && ("element" in obj || "et" in obj) && !("es" in obj) && !("elements" in obj);
             const canStripId = stripIds
                 && NEEDS_ID_KINDS.has(fullKind)
                 && !isArrayType
