@@ -3963,9 +3963,16 @@ const FN_V3_SMT_CS_EXPR = fnDef("v3_smt_cs_expr", [
                 call("v3_smt_cs_list", id("bd"), lit(0), call("json_len", id("bd")), id("dom"), id("callerFn"), id("callerPs"), id("fnNodes"), id("env")),
             )),
             arm(litPat("binop"), blk(
-                let_("r1", TV3SmtRes, call("v3_smt_cs_expr", call("json_field", id("e"), lit("left")), id("dom"), id("callerFn"), id("callerPs"), id("fnNodes"), id("env"))),
+                let_("lhs", TInt, call("json_field", id("e"), lit("left"))),
+                let_("r1", TV3SmtRes, call("v3_smt_cs_expr", id("lhs"), id("dom"), id("callerFn"), id("callerPs"), id("fnNodes"), id("env"))),
                 if_(bin("==", acc(id("r1"), "status"), lit(-1)), [id("r1")], [
-                    call("v3_smt_combine_res", id("r1"), call("v3_smt_cs_expr", call("json_field", id("e"), lit("right")), id("dom"), id("callerFn"), id("callerPs"), id("fnNodes"), id("env"))),
+                    let_("bop", TStr, call("json_field_str", id("e"), lit("op"))),
+                    let_("dR", TV3SmtDom, if_(bin("or", bin("==", id("bop"), lit("and")), bin("==", id("bop"), lit("implies"))), [
+                        call("v3_smt_assume", id("dom"), id("lhs"), lit(false), lit(0)),
+                    ], [if_(bin("==", id("bop"), lit("or")), [
+                        call("v3_smt_assume", id("dom"), id("lhs"), lit(true), lit(0)),
+                    ], [id("dom")])])),
+                    call("v3_smt_combine_res", id("r1"), call("v3_smt_cs_expr", call("json_field", id("e"), lit("right")), id("dR"), id("callerFn"), id("callerPs"), id("fnNodes"), id("env"))),
                 ]),
             )),
             arm(litPat("unop"), call("v3_smt_cs_expr", call("json_field", id("e"), lit("operand")), id("dom"), id("callerFn"), id("callerPs"), id("fnNodes"), id("env"))),
