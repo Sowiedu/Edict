@@ -83,6 +83,41 @@ function i64Const(mod: binaryen.Module, value: bigint): binaryen.ExpressionRef {
     return mod.i64.const(lo, hi);
 }
 
+const SWAR_HI_BIT = 0x8080808080808080n;
+const SWAR_LO_ONE = 0x0101010101010101n;
+const SWAR_ADD_60 = 0x6060606060606060n;
+const SWAR_QUOTE = 0x2222222222222222n;
+const SWAR_BSLASH = 0x5C5C5C5C5C5C5C5Cn;
+
+/**
+ * Emit a carry-free 8-byte `i64` SWAR predicate returning `1` (`i32`) iff any
+ * byte in `wLocal` is NOT an unescaped RFC 8259 ASCII byte (`0x20..0x7F` minus
+ * `"` `0x22` and `\` `0x5C`):
+ *   1. All 8 bytes `< 0x80` (ASCII): `(w & 0x8080...) === 0`
+ *   2. All 8 bytes `>= 0x20` (no control chars, carry-free given 1):
+ *      `(((w + 0x6060...) ^ -1) & 0x8080...) === 0`
+ *   3. No byte `0x22` (`"`): `(((w ^ 0x2222...) - 0x0101...) & 0x8080...) === 0` (given 1)
+ *   4. No byte `0x5C` (`\`): `(((w ^ 0x5C5C...) - 0x0101...) & 0x8080...) === 0` (given 1)
+ */
+function emitSwarHasBadAscii(
+    mod: binaryen.Module,
+    wLocal: number,
+): binaryen.ExpressionRef {
+    const i64 = binaryen.i64;
+    const w = () => mod.local.get(wLocal, i64);
+    const nonAsciiOrCtrl = mod.i64.or(
+        w(),
+        mod.i64.xor(mod.i64.add(w(), i64Const(mod, SWAR_ADD_60)), mod.i64.const(-1, -1)),
+    );
+    const hasQuote = mod.i64.sub(mod.i64.xor(w(), i64Const(mod, SWAR_QUOTE)), i64Const(mod, SWAR_LO_ONE));
+    const hasBslash = mod.i64.sub(mod.i64.xor(w(), i64Const(mod, SWAR_BSLASH)), i64Const(mod, SWAR_LO_ONE));
+    const bad = mod.i64.and(
+        mod.i64.or(nonAsciiOrCtrl, mod.i64.or(hasQuote, hasBslash)),
+        i64Const(mod, SWAR_HI_BIT),
+    );
+    return mod.i64.ne(bad, i64Const(mod, 0n));
+}
+
 /** Allocate an Edict `[len:i32][ascii bytes...]` string on the heap into `dstLocal`. */
 function emitAllocAsciiString(
     mod: binaryen.Module,
@@ -253,6 +288,9 @@ function emitJsonParserCore(
     const strStart = L.i32();
     const rawEnd = L.i32();
     const hasEsc = L.i32();
+    const firstEscPos = L.i32();
+    const swarLimit = L.i32();
+    const swarW = L.i64();
     const decPos = L.i32();
     const esc = L.i32();
     const cp = L.i32();
@@ -480,6 +518,9 @@ function emitJsonParserCore(
     // Shared String Parser (used for BOTH string values and object keys)
     const emitParseStringAndDispatch = (): binaryen.ExpressionRef => {
         const scanDone = `${pfx}_str_scan_done`;
+        const scanOuter = `${pfx}_str_scan_outer`;
+        const swarDone = `${pfx}_str_swar_done`;
+        const swarLp = `${pfx}_str_swar_lp`;
         const scanLp = `${pfx}_str_scan_lp`;
         const decDone = `${pfx}_str_dec_done`;
         const decLp = `${pfx}_str_dec_lp`;
@@ -493,10 +534,19 @@ function emitJsonParserCore(
                             mod.i32.add(mod.i32.const(4), mod.i32.sub(mod.local.get(rawEnd, i32), mod.local.get(strStart, i32))),
                         ], i32),
                     ),
-                    mod.local.set(strOutPos, mod.i32.const(0)),
+                    // Bulk-copy already-validated clean prefix [strStart .. firstEscPos) in one memory.copy
+                    mod.local.set(strOutPos, mod.i32.sub(mod.local.get(firstEscPos, i32), mod.local.get(strStart, i32))),
+                    mod.if(
+                        mod.i32.gt_s(mod.local.get(strOutPos, i32), mod.i32.const(0)),
+                        mod.mem.copy(
+                            mod.i32.add(mod.local.get(strOutPtr, i32), mod.i32.const(4)),
+                            mod.i32.add(mod.local.get(base, i32), mod.local.get(strStart, i32)),
+                            mod.local.get(strOutPos, i32),
+                        ),
+                    ),
                 ]
                 : []),
-            mod.local.set(decPos, mod.local.get(strStart, i32)),
+            mod.local.set(decPos, mod.local.get(firstEscPos, i32)),
             mod.block(decDone, [
                 mod.loop(decLp, mod.block(null, [
                     mod.br(decDone, mod.i32.ge_s(mod.local.get(decPos, i32), mod.local.get(rawEnd, i32))),
@@ -659,25 +709,55 @@ function emitJsonParserCore(
             mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
             mod.local.set(strStart, mod.local.get(pos, i32)),
             mod.local.set(hasEsc, mod.i32.const(0)),
-            // Fast-scan to closing '"'
+            // Fast-scan to closing '"' using 8-byte i64 SWAR + scalar tail/UTF-8/escape
             mod.block(scanDone, [
-                mod.loop(scanLp, mod.block(null, [
-                    mod.br(failLbl, mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(len, i32))),
-                    mod.local.set(ch, loadByteAt(mod.local.get(pos, i32))),
-                    mod.br(scanDone, mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(0x22))),
-                    mod.br(failLbl, mod.i32.lt_u(mod.local.get(ch, i32), mod.i32.const(0x20))),
-                    mod.if(
-                        mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(0x5C)),
-                        mod.block(null, [
-                            mod.local.set(hasEsc, mod.i32.const(1)),
-                            mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
-                            mod.br(failLbl, mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(len, i32))),
-                            mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
-                            mod.br(scanLp),
-                        ], binaryen.none),
-                    ),
-                    mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
-                    mod.br(scanLp),
+                mod.loop(scanOuter, mod.block(null, [
+                    // 8-byte i64 SWAR fast path: zero byte copies during scan
+                    mod.block(swarDone, [
+                        mod.loop(swarLp, mod.block(null, [
+                            mod.br(swarDone, mod.i32.gt_s(mod.local.get(pos, i32), mod.local.get(swarLimit, i32))),
+                            mod.local.set(
+                                swarW,
+                                mod.i64.load(0, 0, mod.i32.add(mod.local.get(base, i32), mod.local.get(pos, i32))),
+                            ),
+                            mod.br(swarDone, emitSwarHasBadAscii(mod, swarW)),
+                            mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(8))),
+                            mod.br(swarLp),
+                        ], binaryen.none)),
+                    ], binaryen.none),
+                    // Scalar continuation for <=7-byte tail, '"', '\\', control chars, and UTF-8 >= 0x80
+                    mod.loop(scanLp, mod.block(null, [
+                        mod.br(failLbl, mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(len, i32))),
+                        mod.local.set(ch, loadByteAt(mod.local.get(pos, i32))),
+                        mod.br(scanDone, mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(0x22))),
+                        mod.br(failLbl, mod.i32.lt_u(mod.local.get(ch, i32), mod.i32.const(0x20))),
+                        mod.if(
+                            mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(0x5C)),
+                            mod.block(null, [
+                                mod.if(
+                                    mod.i32.eqz(mod.local.get(hasEsc, i32)),
+                                    mod.block(null, [
+                                        mod.local.set(firstEscPos, mod.local.get(pos, i32)),
+                                        mod.local.set(hasEsc, mod.i32.const(1)),
+                                    ], binaryen.none),
+                                ),
+                                mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                                mod.br(failLbl, mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(len, i32))),
+                                mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                                mod.br(scanOuter),
+                            ], binaryen.none),
+                        ),
+                        mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                        // After a multi-byte UTF-8 byte (>= 0x80), resume SWAR once the next byte is ASCII
+                        mod.if(
+                            mod.i32.ge_u(mod.local.get(ch, i32), mod.i32.const(0x80)),
+                            mod.block(null, [
+                                mod.br(failLbl, mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(len, i32))),
+                                mod.br(scanOuter, mod.i32.lt_u(loadByteAt(mod.local.get(pos, i32)), mod.i32.const(0x80))),
+                            ], binaryen.none),
+                        ),
+                        mod.br(scanLp),
+                    ], binaryen.none)),
                 ], binaryen.none)),
             ], binaryen.none),
             mod.local.set(rawEnd, mod.local.get(pos, i32)),
@@ -1326,6 +1406,7 @@ function emitJsonParserCore(
     const expr = mod.block(failLbl, [
         mod.local.set(ok, mod.i32.const(0)),
         mod.local.set(len, mod.i32.load(0, 0, mod.local.get(strPtrParam, i32))),
+        mod.local.set(swarLimit, mod.i32.sub(mod.local.get(len, i32), mod.i32.const(8))),
         mod.local.set(base, mod.i32.add(mod.local.get(strPtrParam, i32), mod.i32.const(4))),
         mod.local.set(pos, mod.i32.const(0)),
         mod.local.set(depth, mod.i32.const(0)),
@@ -1489,6 +1570,10 @@ function emitJsonSerializerCore(
     const escStrPtr = L.i32();
     const escLen = L.i32();
     const escIdx = L.i32();
+    const escRunStart = L.i32();
+    const escRunLen = L.i32();
+    const escSwarLimit = L.i32();
+    const escSwarW = L.i64();
     const escByte = L.i32();
     const hexNibble = L.i32();
 
@@ -1926,12 +2011,78 @@ function emitJsonSerializerCore(
             mod.local.set(escLen, mod.i32.const(0)),
             mod.local.set(escLen, mod.i32.load(0, 0, mod.local.get(escStrPtr, i32))),
         ),
-        emitAppendByte(mod.i32.const(0x22)), // '"'
+        emitEnsureCap(mod.i32.add(mod.local.get(escLen, i32), mod.i32.const(2))),
+        emitAppendByteUnchecked(mod.i32.const(0x22)), // '"'
         mod.local.set(escIdx, mod.i32.const(0)),
+        mod.local.set(escSwarLimit, mod.i32.sub(mod.local.get(escLen, i32), mod.i32.const(8))),
         mod.block("__js_esc_done", [
             mod.loop("__js_esc_lp", mod.block(null, [
                 mod.br("__js_esc_done", mod.i32.ge_s(mod.local.get(escIdx, i32), mod.local.get(escLen, i32))),
-                mod.local.set(escByte, mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(escStrPtr, i32), mod.local.get(escIdx, i32)))),
+                mod.local.set(escRunStart, mod.local.get(escIdx, i32)),
+                // Scan a maximal clean verbatim run via 8-byte i64 SWAR + scalar continuation
+                mod.block("__js_esc_run_done", [
+                    mod.loop("__js_esc_run_outer", mod.block(null, [
+                        mod.block("__js_esc_swar_done", [
+                            mod.loop("__js_esc_swar_lp", mod.block(null, [
+                                mod.br("__js_esc_swar_done", mod.i32.gt_s(mod.local.get(escIdx, i32), mod.local.get(escSwarLimit, i32))),
+                                mod.local.set(
+                                    escSwarW,
+                                    mod.i64.load(4, 0, mod.i32.add(mod.local.get(escStrPtr, i32), mod.local.get(escIdx, i32))),
+                                ),
+                                mod.br("__js_esc_swar_done", emitSwarHasBadAscii(mod, escSwarW)),
+                                mod.local.set(escIdx, mod.i32.add(mod.local.get(escIdx, i32), mod.i32.const(8))),
+                                mod.br("__js_esc_swar_lp"),
+                            ], binaryen.none)),
+                        ], binaryen.none),
+                        mod.loop("__js_esc_scalar_lp", mod.block(null, [
+                            mod.br("__js_esc_run_done", mod.i32.ge_s(mod.local.get(escIdx, i32), mod.local.get(escLen, i32))),
+                            mod.local.set(
+                                escByte,
+                                mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(escStrPtr, i32), mod.local.get(escIdx, i32))),
+                            ),
+                            mod.br(
+                                "__js_esc_run_done",
+                                mod.i32.or(
+                                    mod.i32.lt_u(mod.local.get(escByte, i32), mod.i32.const(0x20)),
+                                    mod.i32.or(
+                                        mod.i32.eq(mod.local.get(escByte, i32), mod.i32.const(0x22)),
+                                        mod.i32.eq(mod.local.get(escByte, i32), mod.i32.const(0x5C)),
+                                    ),
+                                ),
+                            ),
+                            mod.local.set(escIdx, mod.i32.add(mod.local.get(escIdx, i32), mod.i32.const(1))),
+                            mod.if(
+                                mod.i32.ge_u(mod.local.get(escByte, i32), mod.i32.const(0x80)),
+                                mod.block(null, [
+                                    mod.br("__js_esc_run_done", mod.i32.ge_s(mod.local.get(escIdx, i32), mod.local.get(escLen, i32))),
+                                    mod.br(
+                                        "__js_esc_run_outer",
+                                        mod.i32.lt_u(
+                                            mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(escStrPtr, i32), mod.local.get(escIdx, i32))),
+                                            mod.i32.const(0x80),
+                                        ),
+                                    ),
+                                ], binaryen.none),
+                            ),
+                            mod.br("__js_esc_scalar_lp"),
+                        ], binaryen.none)),
+                    ], binaryen.none)),
+                ], binaryen.none),
+                // Flush clean verbatim run [escRunStart .. escIdx) with one bulk memory.copy
+                mod.local.set(escRunLen, mod.i32.sub(mod.local.get(escIdx, i32), mod.local.get(escRunStart, i32))),
+                mod.if(
+                    mod.i32.gt_s(mod.local.get(escRunLen, i32), mod.i32.const(0)),
+                    mod.block(null, [
+                        emitEnsureCap(mod.local.get(escRunLen, i32)),
+                        mod.mem.copy(
+                            mod.i32.add(mod.i32.add(mod.local.get(outPtr, i32), mod.i32.const(4)), mod.local.get(outLen, i32)),
+                            mod.i32.add(mod.i32.add(mod.local.get(escStrPtr, i32), mod.i32.const(4)), mod.local.get(escRunStart, i32)),
+                            mod.local.get(escRunLen, i32),
+                        ),
+                        mod.local.set(outLen, mod.i32.add(mod.local.get(outLen, i32), mod.local.get(escRunLen, i32))),
+                    ], binaryen.none),
+                ),
+                mod.br("__js_esc_done", mod.i32.ge_s(mod.local.get(escIdx, i32), mod.local.get(escLen, i32))),
                 mod.if(
                     mod.i32.eq(mod.local.get(escByte, i32), mod.i32.const(0x22)),
                     emitAppendAscii('\\"'),
@@ -1953,33 +2104,29 @@ function emitJsonSerializerCore(
                                         mod.if(
                                             mod.i32.eq(mod.local.get(escByte, i32), mod.i32.const(0x09)),
                                             emitAppendAscii("\\t"),
-                                            mod.if(
-                                                mod.i32.lt_u(mod.local.get(escByte, i32), mod.i32.const(0x20)),
-                                                mod.block(null, [
-                                                    emitEnsureCap(mod.i32.const(6)),
-                                                    emitAppendByteUnchecked(mod.i32.const(0x5C)), // '\\'
-                                                    emitAppendByteUnchecked(mod.i32.const(0x75)), // 'u'
-                                                    emitAppendByteUnchecked(mod.i32.const(48)),   // '0'
-                                                    emitAppendByteUnchecked(mod.i32.const(48)),   // '0'
-                                                    mod.local.set(hexNibble, mod.i32.shr_u(mod.local.get(escByte, i32), mod.i32.const(4))),
-                                                    emitAppendByteUnchecked(
-                                                        mod.if(
-                                                            mod.i32.lt_s(mod.local.get(hexNibble, i32), mod.i32.const(10)),
-                                                            mod.i32.add(mod.local.get(hexNibble, i32), mod.i32.const(48)),
-                                                            mod.i32.add(mod.local.get(hexNibble, i32), mod.i32.const(87)),
-                                                        ),
+                                            mod.block(null, [
+                                                emitEnsureCap(mod.i32.const(6)),
+                                                emitAppendByteUnchecked(mod.i32.const(0x5C)), // '\\'
+                                                emitAppendByteUnchecked(mod.i32.const(0x75)), // 'u'
+                                                emitAppendByteUnchecked(mod.i32.const(48)),   // '0'
+                                                emitAppendByteUnchecked(mod.i32.const(48)),   // '0'
+                                                mod.local.set(hexNibble, mod.i32.shr_u(mod.local.get(escByte, i32), mod.i32.const(4))),
+                                                emitAppendByteUnchecked(
+                                                    mod.if(
+                                                        mod.i32.lt_s(mod.local.get(hexNibble, i32), mod.i32.const(10)),
+                                                        mod.i32.add(mod.local.get(hexNibble, i32), mod.i32.const(48)),
+                                                        mod.i32.add(mod.local.get(hexNibble, i32), mod.i32.const(87)),
                                                     ),
-                                                    mod.local.set(hexNibble, mod.i32.and(mod.local.get(escByte, i32), mod.i32.const(0x0F))),
-                                                    emitAppendByteUnchecked(
-                                                        mod.if(
-                                                            mod.i32.lt_s(mod.local.get(hexNibble, i32), mod.i32.const(10)),
-                                                            mod.i32.add(mod.local.get(hexNibble, i32), mod.i32.const(48)),
-                                                            mod.i32.add(mod.local.get(hexNibble, i32), mod.i32.const(87)),
-                                                        ),
+                                                ),
+                                                mod.local.set(hexNibble, mod.i32.and(mod.local.get(escByte, i32), mod.i32.const(0x0F))),
+                                                emitAppendByteUnchecked(
+                                                    mod.if(
+                                                        mod.i32.lt_s(mod.local.get(hexNibble, i32), mod.i32.const(10)),
+                                                        mod.i32.add(mod.local.get(hexNibble, i32), mod.i32.const(48)),
+                                                        mod.i32.add(mod.local.get(hexNibble, i32), mod.i32.const(87)),
                                                     ),
-                                                ], binaryen.none),
-                                                emitAppendByte(mod.local.get(escByte, i32)),
-                                            ),
+                                                ),
+                                            ], binaryen.none),
                                         ),
                                     ),
                                 ),
