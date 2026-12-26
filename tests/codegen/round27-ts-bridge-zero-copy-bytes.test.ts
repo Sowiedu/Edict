@@ -1833,4 +1833,77 @@ describe("round27 benchmark: zero-copy negative handles vs 3-way copy baseline v
             expect(bestZeroNs).toBeLessThan(bestCopyNs);
         }
     });
+
+    it("p26-1: skips __markExt/__releaseExt on non-ext exports and skips __enterAllocCall/__exitAllocCall on zero-alloc pass-through Bytes exports", async () => {
+        const mod = buildMixedCompressModule();
+        // Add a zero-alloc pass-through Bytes export (like should_compress_payload)
+        mod.definitions.push({
+            kind: "fn",
+            id: nid("fn"),
+            name: "should_compress_payload",
+            export: true,
+            params: [param("body", TBytes), param("minBytes", TInt)],
+            effects: ["pure"],
+            returnType: TBool,
+            contracts: [],
+            body: [
+                {
+                    kind: "binop",
+                    id: nid("bin"),
+                    op: ">=",
+                    left: call("bytes_length", id("body")),
+                    right: id("minBytes"),
+                },
+            ],
+        });
+
+        const pt = analyzePassThroughBytes(mod);
+        expect(pt.mayCallPassThroughHostReturn.has("compress_http_payload")).toBe(true);
+        expect(pt.mayCallPassThroughHostReturn.has("frame_event")).toBe(false);
+        expect(pt.mayCallPassThroughHostReturn.has("should_compress_payload")).toBe(false);
+        expect(pt.passThroughExportParams.get("should_compress_payload")).toEqual(new Set([0]));
+
+        const code = generateTsBridge(mod, { borrowHostImportBytes: true });
+
+        // Extract method bodies from __createBridgeWithRuntime
+        const bridgeBody = code.slice(code.indexOf("function __createBridgeWithRuntime"));
+        const frameIdx = bridgeBody.indexOf("        frame_event(");
+        const frameNext = bridgeBody.indexOf("        },", frameIdx);
+        const frameBody = bridgeBody.slice(frameIdx, frameNext);
+        expect(frameBody).not.toContain("__markExt()");
+        expect(frameBody).not.toContain("__releaseExt(");
+
+        const shouldIdx = bridgeBody.indexOf("        should_compress_payload(");
+        const shouldNext = bridgeBody.indexOf("        },", shouldIdx);
+        const shouldBody = bridgeBody.slice(shouldIdx, shouldNext);
+        expect(shouldBody).toContain("__pushExtBytes(");
+        expect(shouldBody).toContain("let __wroteHeap = false;");
+        expect(shouldBody).not.toContain("            __enterAllocCall();");
+        expect(shouldBody).toContain("if (__wroteHeap");
+        expect(shouldBody).not.toContain("                if (__doAutoReset) __heapReset();");
+
+        // Compile via Stage 2 and verify both zero-copy (<0) and legacy (>=0) behavior
+        const ck = await check(mod);
+        expect(ck.ok).toBe(true);
+        const compiled = compileWithSelfHosted(ck.module!);
+        expect(compiled?.ok).toBe(true);
+        if (!compiled?.ok) return;
+
+        const loaded = loadTranspiledModule(code) as {
+            loadBridgeSync(mod: WebAssembly.Module, imports: unknown): {
+                should_compress_payload(body: Uint8Array, minBytes: number): boolean;
+                frame_event(ev: string, data: string): Uint8Array;
+                compress_http_payload(body: Uint8Array): { body: Uint8Array; encoding: string };
+            };
+        };
+        const stubZlib = { zlib: { brotli_compress: (b: Uint8Array) => b } };
+        const bridge = loaded.loadBridgeSync(new WebAssembly.Module(compiled.wasm), stubZlib);
+
+        const small = makePatternBytes(64, 1);
+        const big = makePatternBytes(3441, 2);
+        expect(bridge.should_compress_payload(small, 1024)).toBe(false);
+        expect(bridge.should_compress_payload(big, 1024)).toBe(true);
+        expect(new TextDecoder().decode(bridge.frame_event("state", "ok"))).toBe("stateok");
+        expect(bridge.compress_http_payload(big).body).toBe(big);
+    });
 });

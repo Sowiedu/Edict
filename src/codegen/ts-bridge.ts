@@ -1100,6 +1100,11 @@ export interface PassThroughBytesAnalysis {
      * whose return values are statically proven never to be byte-inspected inside WASM.
      */
     passThroughHostReturns: Set<string>;
+    /**
+     * Set of user function names that may (directly or transitively, or via
+     * indirect/tool calls) invoke a host import in `passThroughHostReturns`.
+     */
+    mayCallPassThroughHostReturn: Set<string>;
 }
 
 const EMPTY_SOURCE_SET: ReadonlySet<string> = new Set();
@@ -1564,6 +1569,15 @@ export function analyzePassThroughBytes(
         return false;
     };
 
+    const userCallEdges = new Map<string, Set<string>>();
+    const userHostCalls = new Map<string, Set<string>>();
+    const userMayCallAnyHost = new Set<string>();
+    for (const fnName of userFns.keys()) {
+        userCallEdges.set(fnName, new Set());
+        userHostCalls.set(fnName, new Set());
+    }
+    let currentFnName: string | null = null;
+
     let changed = true;
     while (changed) {
         changed = false;
@@ -1726,6 +1740,7 @@ export function analyzePassThroughBytes(
                     return EMPTY_SOURCE_SET;
                 }
                 case "tool_call": {
+                    if (currentFnName !== null) userMayCallAnyHost.add(currentFnName);
                     for (const a of expr.args) {
                         taintAll(evalExpr(a.value, srcEnv, typeEnv));
                     }
@@ -1749,6 +1764,7 @@ export function analyzePassThroughBytes(
                     const argSrcs = expr.args.map((a) => evalExpr(a, srcEnv, typeEnv));
                     if (expr.fn.kind !== "ident" || srcEnv.has(expr.fn.name)) {
                         // Indirect call: taint callee and every argument
+                        if (currentFnName !== null) userMayCallAnyHost.add(currentFnName);
                         taintAll(evalExpr(expr.fn, srcEnv, typeEnv));
                         for (const s of argSrcs) taintAll(s);
                         return EMPTY_SOURCE_SET;
@@ -1756,6 +1772,7 @@ export function analyzePassThroughBytes(
                     const callee = expr.fn.name;
                     const ufn = userFns.get(callee);
                     if (ufn) {
+                        if (currentFnName !== null) userCallEdges.get(currentFnName)!.add(callee);
                         for (let k = 0; k < argSrcs.length; k++) {
                             if (tainted.has(`P:${callee}:${k}`)) {
                                 taintAll(argSrcs[k]!);
@@ -1779,6 +1796,7 @@ export function analyzePassThroughBytes(
                     }
                     const himp = hostImportsByCall.get(callee);
                     if (himp) {
+                        if (currentFnName !== null) userHostCalls.get(currentFnName)!.add(himp.key);
                         calledHostKeys.add(himp.key);
                         for (let k = 0; k < argSrcs.length; k++) {
                             const pType = himp.fnType.params[k];
@@ -1805,6 +1823,7 @@ export function analyzePassThroughBytes(
         };
 
         for (const fn of userFns.values()) {
+            currentFnName = fn.name;
             const initSrcEnv = new Map<string, ReadonlySet<string>>();
             const initTypeEnv = new Map<string, TypeExpr | null>();
             for (let i = 0; i < fn.params.length; i++) {
@@ -1813,6 +1832,7 @@ export function analyzePassThroughBytes(
                 initTypeEnv.set(p.name, p.type ?? DEFAULT_INT_TYPE);
             }
             const retSrcs = evalBlock(fn.body, initSrcEnv, initTypeEnv);
+            currentFnName = null;
             const paramSet = retParamIndices.get(fn.name)!;
             const hostSet = retHostKeys.get(fn.name)!;
             const prefix = `P:${fn.name}:`;
@@ -1863,9 +1883,43 @@ export function analyzePassThroughBytes(
         }
     }
 
+    const mayCallPassThroughHostReturn = new Set<string>();
+    if (passThroughHostReturns.size > 0) {
+        for (const fnName of userFns.keys()) {
+            if (userMayCallAnyHost.has(fnName)) {
+                mayCallPassThroughHostReturn.add(fnName);
+                continue;
+            }
+            const hCalls = userHostCalls.get(fnName);
+            if (hCalls) {
+                for (const hk of hCalls) {
+                    if (passThroughHostReturns.has(hk)) {
+                        mayCallPassThroughHostReturn.add(fnName);
+                        break;
+                    }
+                }
+            }
+        }
+        let reachChanged = true;
+        while (reachChanged) {
+            reachChanged = false;
+            for (const [caller, callees] of userCallEdges) {
+                if (mayCallPassThroughHostReturn.has(caller)) continue;
+                for (const callee of callees) {
+                    if (mayCallPassThroughHostReturn.has(callee)) {
+                        mayCallPassThroughHostReturn.add(caller);
+                        reachChanged = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     return {
         passThroughExportParams,
         passThroughHostReturns,
+        mayCallPassThroughHostReturn,
     };
 }
 
@@ -4999,13 +5053,14 @@ export function generateTsBridge(
         || passThrough.passThroughHostReturns.size > 0;
     const scratchEligibleFns = new Set<string>();
     const extScopeFns = new Set<string>();
+    const ptOnlyZeroAllocFns = new Set<string>();
 
     // Mark marshalling helpers needed by exported function signatures
     for (const fn of exportedFns) {
         const fnPtParams = passThrough.passThroughExportParams.get(fn.name);
         const hasPtParams = fnPtParams !== undefined && fnPtParams.size > 0;
         const fnNeedsExtScope = hasPtParams
-            || (passThrough.passThroughHostReturns.size > 0 && mayAllocFns.has(fn.name));
+            || passThrough.mayCallPassThroughHostReturn.has(fn.name);
         if (fnNeedsExtScope) {
             extScopeFns.add(fn.name);
             if (hasHostImports) {
@@ -5014,6 +5069,17 @@ export function generateTsBridge(
                 bridgeDirect.needsExtMark = true;
                 bridgeDirect.needsExtRelease = true;
             }
+        }
+        const fnIsVoid = isVoidReturn(fn, index);
+        const fnRetType = fn.returnType ?? DEFAULT_INT_TYPE;
+        if (
+            hasPtParams
+            && !mayAllocFns.has(fn.name)
+            && !passThrough.mayCallPassThroughHostReturn.has(fn.name)
+            && (fnIsVoid || !isHeapType(fnRetType, index))
+            && fn.params.every((p, i) => !isHeapType(p.type ?? DEFAULT_INT_TYPE, index) || fnPtParams!.has(i))
+        ) {
+            ptOnlyZeroAllocFns.add(fn.name);
         }
         const scratchEligible = !hasPtParams && isScratchFastPathEligible(fn, index, mayAllocFns);
         const singleStrScratch = scratchEligible && isSingleStringScratchFn(fn, index);
@@ -5677,6 +5743,50 @@ export function generateTsBridge(
             } else {
                 lines.push(`            return ${emitDecodeWasmValue(callExpr, retType, index)};`);
             }
+        } else if (ptOnlyZeroAllocFns.has(fn.name)) {
+            const fnPtParams = passThrough.passThroughExportParams.get(fn.name)!;
+            if (hasHostImports) {
+                lines.push(`            const __extMark = __markExt();`);
+            } else {
+                lines.push(`            const __extMark = __extTop;`);
+            }
+            lines.push(`            let __wroteHeap = false;`);
+            lines.push(`            try {`);
+            const callArgs: string[] = [];
+            for (let i = 0; i < fn.params.length; i++) {
+                const pType = fn.params[i]!.type ?? DEFAULT_INT_TYPE;
+                const pName = paramNames[i]!;
+                if (fnPtParams.has(i)) {
+                    const hVar = `__h${i}`;
+                    lines.push(`                const ${hVar} = __pushExtBytes(${pName});`);
+                    if (hasHostScratch) {
+                        lines.push(`                if (${hVar} >= 0 && !__wroteHeap) { __wroteHeap = true; __enterAllocCall(); }`);
+                    } else {
+                        lines.push(`                if (${hVar} >= 0) __wroteHeap = true;`);
+                    }
+                    callArgs.push(hVar);
+                } else {
+                    callArgs.push(emitEncodeWasmValue(pName, pType, index));
+                }
+            }
+            const callExpr = `${fnVar}(${callArgs.join(", ")})`;
+            if (isVoid) {
+                lines.push(`                ${callExpr};`);
+            } else {
+                lines.push(`                return ${emitDecodeWasmValue(callExpr, retType, index)};`);
+            }
+            lines.push(`            } finally {`);
+            if (hasHostImports) {
+                lines.push(`                __releaseExt(__extMark);`);
+            } else {
+                lines.push(`                while (__extTop > __extMark) __extRefs[--__extTop] = null;`);
+            }
+            if (hasHostScratch) {
+                lines.push(`                if (__wroteHeap) __exitAllocCall();`);
+            } else {
+                lines.push(`                if (__wroteHeap && __doAutoReset) __heapReset();`);
+            }
+            lines.push(`            }`);
         } else {
             if (scratchEligibleFns.has(fn.name)) {
                 if (hasHostImports) {
