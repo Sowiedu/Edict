@@ -322,10 +322,11 @@ describe("Proof-Guided Bounds-Check & Div-Zero Elimination", () => {
                 // Soundness: -1 % 3 == -1 in WASM i32.rem_s, so idx % 3 is NOT proven >= 0!
                 h.call("array_get", [h.id("a"), h.bin("%", h.id("idx"), h.lit(3))], negModId),
             ]),
-            h.fn("eagerAnd", [["arr", A], ["idx", I]], B, [
-                // Soundness: Edict evaluates both operands of `and` eagerly
+            h.fn("wrongOr", [["arr", A], ["idx", I]], B, [
+                // Soundness: `or` evaluates RHS when LHS is FALSE (i.e. when idx is OUT of bounds!),
+                // so `idx >= 0 && idx < len || array_get(arr, idx) == 10` MUST NOT erase the bounds check!
                 h.bin(
-                    "and",
+                    "or",
                     h.bin(
                         "and",
                         h.bin(">=", h.id("idx"), h.lit(0)),
