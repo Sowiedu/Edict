@@ -257,13 +257,6 @@ function wrapInstanceCounters(rawInstance: WebAssembly.Instance): {
     };
 }
 
-function measureUs(fn: () => void, warmup: number, iters: number): number {
-    for (let i = 0; i < warmup; i++) fn();
-    const t0 = performance.now();
-    for (let i = 0; i < iters; i++) fn();
-    return ((performance.now() - t0) * 1000) / iters;
-}
-
 // =============================================================================
 // 1. p20-1: Scalar-Signature Allocating Function Heap Reset & OOM Stress Test
 // =============================================================================
@@ -1423,21 +1416,37 @@ describe("Round 22 Node microbenchmarks: p20-3c scratch validators & p20-3b sing
 
         const inputs = ["v1-alpha", "v2-beta", "v3-gamma", "bad-tag", "v5-delta", "v6-eps"];
 
-        const fastUs = measureUs(() => {
+        // Warm up both paths, then interleave 5 rounds taking best-of-5 to eliminate CI VM jitter
+        for (let i = 0; i < 5_000; i++) {
             let ok = 0;
-            for (let i = 0; i < 6; i++) {
-                if (fastBridge.validateTag(inputs[i]!)) ok++;
-            }
+            for (let k = 0; k < 6; k++) if (fastBridge.validateTag(inputs[k]!)) ok++;
             if (ok !== 5) throw new Error("unexpected result");
-        }, 5_000, 100_000);
+            ok = 0;
+            for (let k = 0; k < 6; k++) if (baseBridge.validateTag(inputs[k]!)) ok++;
+            if (ok !== 5) throw new Error("unexpected result");
+        }
+        const BATCH = 20_000;
+        let fastUs = Infinity;
+        let baseUs = Infinity;
+        for (let r = 0; r < 5; r++) {
+            const t0 = performance.now();
+            for (let i = 0; i < BATCH; i++) {
+                let ok = 0;
+                for (let k = 0; k < 6; k++) if (fastBridge.validateTag(inputs[k]!)) ok++;
+                if (ok !== 5) throw new Error("unexpected result");
+            }
+            const curFast = ((performance.now() - t0) * 1000) / BATCH;
+            if (curFast < fastUs) fastUs = curFast;
 
-        const baseUs = measureUs(() => {
-            let ok = 0;
-            for (let i = 0; i < 6; i++) {
-                if (baseBridge.validateTag(inputs[i]!)) ok++;
+            const t1 = performance.now();
+            for (let i = 0; i < BATCH; i++) {
+                let ok = 0;
+                for (let k = 0; k < 6; k++) if (baseBridge.validateTag(inputs[k]!)) ok++;
+                if (ok !== 5) throw new Error("unexpected result");
             }
-            if (ok !== 5) throw new Error("unexpected result");
-        }, 5_000, 100_000);
+            const curBase = ((performance.now() - t1) * 1000) / BATCH;
+            if (curBase < baseUs) baseUs = curBase;
+        }
 
         const speedup = baseUs / fastUs;
         console.log(
