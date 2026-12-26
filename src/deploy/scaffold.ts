@@ -665,6 +665,38 @@ export default {
             },
             exit: (code) => { throw new Error("edict_exit:" + code); },
             panic: (ptr) => { throw new Error("edict_panic: " + readString(wasmExports.memory, ptr)); },
+
+            // WASI I/O builtins (edge-safe implementations in Workers)
+            stdout_write: (ptr) => {
+                const s = readString(wasmExports.memory, ptr);
+                outputParts.push(s);
+                return encoder.encode(s).length;
+            },
+            stderr_write: (ptr) => {
+                const s = readString(wasmExports.memory, ptr);
+                return encoder.encode(s).length;
+            },
+            stdin_read_all: () => writeString(wasmExports, ""),
+            cli_args: () => writeArray(wasmExports, []),
+            env_get: (namePtr) => {
+                const name = readString(wasmExports.memory, namePtr);
+                const value = env[name];
+                if (typeof value === "string") {
+                    const valPtr = writeString(wasmExports, value);
+                    const ptr = allocateHeap(wasmExports, 16);
+                    const dv = new DataView(wasmExports.memory.buffer);
+                    dv.setInt32(ptr, 1, true);
+                    dv.setInt32(ptr + 8, valPtr, true);
+                    return ptr;
+                }
+                const ptr = allocateHeap(wasmExports, 8);
+                new DataView(wasmExports.memory.buffer).setInt32(ptr, 0, true);
+                return ptr;
+            },
+            clock_now_ms: () => BigInt(Date.now()),
+            fs_read_file: (_pathPtr) => writeResult(wasmExports, 1, writeString(wasmExports, "fs_not_available_in_workers")),
+            fs_write_file: (_pathPtr, _contentPtr) => writeResult(wasmExports, 1, writeString(wasmExports, "fs_not_available_in_workers")),
+            proc_exit: (code) => { throw new Error("edict_exit:" + code); },
         };
 
         // ── WASM instantiation and execution ──────────────────────────
