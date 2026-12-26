@@ -9,6 +9,7 @@
 
 import * as binaryen from "./wasm-encoder.js";
 import type { EdictModule } from "../ast/nodes.js";
+import type { TypeExpr } from "../ast/types.js";
 
 import { StringTable } from "./string-table.js";
 import { BUILTIN_FUNCTIONS } from "../builtins/builtins.js";
@@ -39,7 +40,7 @@ import {
     generateWasmArray64Builtins,
     resolveArrayBuiltinCall,
 } from "./wasm-array64-builtins.js";
-import { generateStringCmp } from "./wasm-runtime-builtins.js";
+import { generateBytesLength, generateStringCmp } from "./wasm-runtime-builtins.js";
 import {
     REGEX_STATIC_NFA_MAP,
     WASM_NATIVE_REGEX_NFA_GENERATORS,
@@ -170,9 +171,22 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
             }
         }
 
+        // Collect all referenced builtins (both host imports and WASM-native helpers)
+        // early so we know whether the module uses `Bytes` before laying out linear memory.
+        const usedBuiltins = collectUsedWasmBuiltins(irModule, options?.provenSafeNodes);
+        const usesBytes = moduleUsesBytes(module, irModule, usedBuiltins);
+
+        // Reserve 256-byte (64 * i32) static length sidecar table before __heap_start
+        // for zero-copy negative-handle Bytes whenever the module uses Bytes anywhere.
+        // Non-Bytes modules reserve 0 bytes and omit __get_ext_lens_ptr.
+        const baseHeapStart = Math.max(8, Math.ceil(strings.totalBytes / 8) * 8);
+        const extLensPtr = usesBytes ? baseHeapStart : -1;
+        const heapStart = usesBytes ? baseHeapStart + 256 : baseHeapStart;
+
         // Setup memory with string data segments
         const segments = strings.toMemorySegments(mod);
-        const pages = Math.max(1, Math.ceil(strings.totalBytes / 65536));
+        const minMemBytes = usesBytes ? heapStart : strings.totalBytes;
+        const pages = Math.max(1, Math.ceil(minMemBytes / 65536));
         const maxPages = Math.max(pages, requestedMaxPages);
         mod.setMemory(pages, maxPages, "memory", segments);
 
@@ -224,8 +238,7 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
             });
         }
 
-        // Initialize bump allocator heap pointer
-        const heapStart = Math.max(8, Math.ceil(strings.totalBytes / 8) * 8);
+        // Initialize bump allocator heap pointer (strictly after extLensPtr + 256 if Bytes used)
         mod.addGlobal("__heap_start", binaryen.i32, false, mod.i32.const(heapStart));
         mod.addGlobal("__heap_ptr", binaryen.i32, true, mod.i32.const(heapStart));
 
@@ -277,11 +290,7 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
             tableFunctions.push(wasmName);
         }
 
-        // Collect all referenced builtins (both host imports and WASM-native helpers)
-        // so unused host imports are tree-shaken (pure modules emit imports: []).
-        const usedBuiltins = collectUsedWasmBuiltins(irModule, options?.provenSafeNodes);
-
-        // Import referenced host builtins only
+        // Import referenced host builtins only (usedBuiltins computed before memory setup)
         for (const [name, builtin] of BUILTIN_FUNCTIONS) {
             const [importModule, importBase] = builtin.wasmImport;
             if (importModule === "__wasm") continue;
@@ -389,8 +398,17 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
             generateStringCmp(mod);
         }
 
-        // Generate referenced WASM-native builtins (arrays, strings, HOFs, COW helpers)
-        generateWasmBuiltins(mod, usedBuiltins);
+        // Generate referenced WASM-native builtins (arrays, strings, HOFs, COW helpers).
+        // When `bytes_length` is emitted for a Bytes-using module, bind `extLensPtr` so
+        // negative zero-copy Bytes handles resolve their byte length from the sidecar table.
+        if (usedBuiltins.has("bytes_length") && extLensPtr >= 0) {
+            const builtinsWithoutBytesLen = new Set(usedBuiltins);
+            builtinsWithoutBytesLen.delete("bytes_length");
+            generateWasmBuiltins(mod, builtinsWithoutBytesLen);
+            generateBytesLength(mod, extLensPtr);
+        } else {
+            generateWasmBuiltins(mod, usedBuiltins);
+        }
         // Generate referenced 64-bit scalar array WASM-native builtins (Float / Int64)
         generateWasmArray64Builtins(mod, usedBuiltins);
         // For static-NFA-only regex modules (zero dynamic __regex_compile), emit the
@@ -485,6 +503,15 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
             mod.i32.const(abiManifest.abiHash),
         );
         mod.addFunctionExport("__abi_hash", "__abi_hash");
+
+        // Export zero-copy Bytes length sidecar pointer (ONLY for modules that use Bytes)
+        if (extLensPtr >= 0) {
+            mod.addFunction(
+                "__get_ext_lens_ptr", binaryen.none, binaryen.i32, [],
+                mod.i32.const(extLensPtr),
+            );
+            mod.addFunctionExport("__get_ext_lens_ptr", "__get_ext_lens_ptr");
+        }
 
         if (errors.length > 0) {
             return { ok: false, errors };
@@ -1185,4 +1212,119 @@ export function collectUsedWasmBuiltins(
     }
     for (const c of irModule.constants) visit(c.value);
     return used;
+}
+
+/**
+ * Return true if a TypeExpr recursively references the built-in `Bytes` type.
+ */
+function typeContainsBytes(type: TypeExpr | undefined): boolean {
+    if (!type) return false;
+    switch (type.kind) {
+        case "basic":
+            return type.name === "Bytes";
+        case "array":
+            return typeContainsBytes(type.element);
+        case "option":
+            return typeContainsBytes(type.inner);
+        case "result":
+            return typeContainsBytes(type.ok) || typeContainsBytes(type.err);
+        case "tuple":
+            return type.elements.some(typeContainsBytes);
+        case "fn_type":
+            return type.params.some(typeContainsBytes) || typeContainsBytes(type.returnType);
+        case "refined":
+        case "confidence":
+        case "provenance":
+        case "fresh":
+            return typeContainsBytes(type.base);
+        default:
+            return false;
+    }
+}
+
+/**
+ * Return true if a module uses `Bytes` anywhere (param, returnType, record field,
+ * enum variant field, type alias, const, import signature, IR expression, or `bytes_length` call).
+ */
+function moduleUsesBytes(
+    module: EdictModule,
+    irModule: IRModuleType,
+    usedBuiltins: ReadonlySet<string>,
+): boolean {
+    if (usedBuiltins.has("bytes_length")) return true;
+
+    for (const imp of module.imports) {
+        if (imp.types) {
+            for (const t of Object.values(imp.types)) {
+                if (typeContainsBytes(t)) return true;
+            }
+        }
+    }
+
+    for (const def of module.definitions) {
+        if (def.kind === "fn") {
+            if (def.params.some(p => typeContainsBytes(p.type))) return true;
+            if (typeContainsBytes(def.returnType)) return true;
+        } else if (def.kind === "record") {
+            if (def.fields.some(f => typeContainsBytes(f.type))) return true;
+        } else if (def.kind === "enum") {
+            if (def.variants.some(v => v.fields.some(f => typeContainsBytes(f.type)))) return true;
+        } else if (def.kind === "type") {
+            if (typeContainsBytes(def.definition)) return true;
+        } else if (def.kind === "const") {
+            if (typeContainsBytes(def.type)) return true;
+        }
+    }
+
+    for (const rec of irModule.records) {
+        if (rec.fields.some(f => typeContainsBytes(f.resolvedType))) return true;
+    }
+    for (const en of irModule.enums) {
+        if (en.variants.some(v => v.fields.some(f => typeContainsBytes(f.resolvedType)))) return true;
+    }
+
+    const exprUsesBytes = (expr: IRExpr): boolean => {
+        if (typeContainsBytes(expr.resolvedType)) return true;
+        switch (expr.kind) {
+            case "ir_binop":
+                return exprUsesBytes(expr.left) || exprUsesBytes(expr.right);
+            case "ir_unop":
+                return exprUsesBytes(expr.operand);
+            case "ir_call":
+                return exprUsesBytes(expr.fn) || expr.args.some(exprUsesBytes);
+            case "ir_if":
+                return exprUsesBytes(expr.condition)
+                    || expr.then.some(exprUsesBytes)
+                    || expr.else.some(exprUsesBytes);
+            case "ir_let":
+                return typeContainsBytes(expr.boundType) || exprUsesBytes(expr.value);
+            case "ir_block":
+                return expr.body.some(exprUsesBytes);
+            case "ir_match":
+                return exprUsesBytes(expr.target) || expr.arms.some(arm => arm.body.some(exprUsesBytes));
+            case "ir_record":
+            case "ir_enum_constructor":
+                return expr.fields.some(f => exprUsesBytes(f.value));
+            case "ir_array":
+            case "ir_tuple":
+                return expr.elements.some(exprUsesBytes);
+            case "ir_access":
+                return exprUsesBytes(expr.target);
+            case "ir_string_interp":
+                return expr.parts.some(p => exprUsesBytes(p.expr));
+            default:
+                return false;
+        }
+    };
+
+    for (const fn of irModule.functions) {
+        if (fn.params.some(p => typeContainsBytes(p.resolvedType))) return true;
+        if (typeContainsBytes(fn.resolvedReturnType)) return true;
+        if (fn.body.some(exprUsesBytes)) return true;
+    }
+    for (const c of irModule.constants) {
+        if (typeContainsBytes(c.resolvedType) || exprUsesBytes(c.value)) return true;
+    }
+
+    return false;
 }

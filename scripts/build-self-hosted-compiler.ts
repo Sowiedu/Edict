@@ -406,6 +406,7 @@ const RECORDS: RecordDef[] = [
         ["strConcatShadowed", TBool], // true if string_concat is shadowed by a user definition
         ["hasFloatArr", TBool],  // true if module uses Array<Float>
         ["hasInt64Arr", TBool],  // true if module uses Array<Int64>
+        ["hasBytes", TBool],     // true if module uses Bytes anywhere (for zero-copy extLens sidecar)
         ["regexFeatMask", TInt], // 3-bit OR mask across static NFAs: (byte 39 & 0x70) / 16 (bit0=classSwar, bit1=greedyPlus, bit2=lazySwar)
         ["staticNfas", TInt],    // optional JSON object handle: pattern -> base64 static NFA blob (or -1)
         ["provenSafe", TInt],    // optional JSON object handle: nodeId -> 1 for proven-safe bounds erasure (or -1)
@@ -554,7 +555,7 @@ const SCAN_FIELDS = [
     "extImps", "extImpMod", "extImpParams", "extImpRetW", "extImpRetE", "extImpList", "extImpCount",
     "lamIdMap", "lamNodes", "lamNames", "lamCapCount", "lamCapName", "lamCapWasm", "lamCapEdict", "lamCount",
     "indSigs", "indSigList", "indSigRet", "indSigCount",
-    "callEdges", "callEdgeCnt", "firstClassFns", "strConcatShadowed", "hasFloatArr", "hasInt64Arr", "regexFeatMask", "staticNfas", "provenSafe", "cowRoMap", "defNames", "checkIds", "err",
+    "callEdges", "callEdgeCnt", "firstClassFns", "strConcatShadowed", "hasFloatArr", "hasInt64Arr", "hasBytes", "regexFeatMask", "staticNfas", "provenSafe", "cowRoMap", "defNames", "checkIds", "err",
 ] as const;
 
 function updateScan(baseVar: string, overrides: Partial<Record<typeof SCAN_FIELDS[number], Expression>>): Expression {
@@ -1566,7 +1567,20 @@ const FN_SCAN_ADD_BUILTIN = fnDef("scan_add_builtin", [["res", TScanRes], ["name
                                 ]),
                             ]),
                         ])),
-                        updateScan("res", { hofs: id("h2") }),
+                        let_("isBytesBi", TBool, bin("or",
+                            bin("==", id("name"), lit("bytes_length")),
+                            bin("or",
+                                bin("==", acc(id("sig"), "retEdict"), lit("Bytes")),
+                                bin("or",
+                                    bin("==", id("name"), lit("bytes_from_hex")),
+                                    bin("==", id("name"), lit("bytes_decode_base64")),
+                                ),
+                            ),
+                        )),
+                        updateScan("res", {
+                            hofs: id("h2"),
+                            hasBytes: bin("or", acc(id("res"), "hasBytes"), id("isBytesBi")),
+                        }),
                     ],
                     [
                         let_("idx", TInt, acc(id("res"), "builtinCount")),
@@ -2082,6 +2096,9 @@ const FN_SCAN_TYPE_ARR64 = fnDef("scan_type_arr64", [["res", TScanRes], ["tNode"
         let_("k", TStr, call("json_field_str", id("tNode"), lit("kind"))),
         match_(
             id("k"),
+            arm(litPat("basic"), if_(bin("==", call("json_field_str", id("tNode"), lit("name")), lit("Bytes")), [
+                updateScan("res", { hasBytes: lit(true) }),
+            ], [id("res")])),
             arm(litPat("array"), blk(
                 let_("elT", TInt, call("json_field", id("tNode"), lit("element"))),
                 let_("elW", TInt, call("type_to_wasm", id("elT"), acc(id("res"), "fnRetMap"))),
@@ -3124,18 +3141,19 @@ const FN_SCAN_IMP_NAMES = fnDef("scan_imp_names", [
                     id("hasTyped"),
                     [
                         let_("ft", TInt, call("json_field", id("typesObj"), id("nm"))),
+                        let_("rT", TScanRes, call("scan_type_arr64", id("res"), id("ft"))),
                         let_("fps", TInt, call("json_field", id("ft"), lit("params"))),
-                        let_("pstr", TStr, call("build_fntype_params", lit(""), id("fps"), lit(0), call("json_len", id("fps")), acc(id("res"), "fnRetMap"))),
+                        let_("pstr", TStr, call("build_fntype_params", lit(""), id("fps"), lit(0), call("json_len", id("fps")), acc(id("rT"), "fnRetMap"))),
                         let_("rt", TInt, call("json_field", id("ft"), lit("returnType"))),
-                        let_("retEd", TStr, call("type_to_edict", id("rt"), acc(id("res"), "fnRetMap"))),
-                        updateScan("res", {
-                            fnRetMap: call("map_set", acc(id("res"), "fnRetMap"), id("nm"), id("retEd")),
-                            extImps: call("map_set", acc(id("res"), "extImps"), id("nm"), lit(1)),
-                            extImpMod: call("map_set", acc(id("res"), "extImpMod"), id("nm"), id("impMod")),
-                            extImpParams: call("map_set", acc(id("res"), "extImpParams"), id("nm"), id("pstr")),
-                            extImpRetW: call("map_set", acc(id("res"), "extImpRetW"), id("nm"), call("type_to_wasm", id("rt"), acc(id("res"), "fnRetMap"))),
-                            extImpRetE: call("map_set", acc(id("res"), "extImpRetE"), id("nm"), id("retEd")),
-                            extImpList: call("map_set", acc(id("res"), "extImpList"), call("intToString", id("c")), id("nm")),
+                        let_("retEd", TStr, call("type_to_edict", id("rt"), acc(id("rT"), "fnRetMap"))),
+                        updateScan("rT", {
+                            fnRetMap: call("map_set", acc(id("rT"), "fnRetMap"), id("nm"), id("retEd")),
+                            extImps: call("map_set", acc(id("rT"), "extImps"), id("nm"), lit(1)),
+                            extImpMod: call("map_set", acc(id("rT"), "extImpMod"), id("nm"), id("impMod")),
+                            extImpParams: call("map_set", acc(id("rT"), "extImpParams"), id("nm"), id("pstr")),
+                            extImpRetW: call("map_set", acc(id("rT"), "extImpRetW"), id("nm"), call("type_to_wasm", id("rt"), acc(id("rT"), "fnRetMap"))),
+                            extImpRetE: call("map_set", acc(id("rT"), "extImpRetE"), id("nm"), id("retEd")),
+                            extImpList: call("map_set", acc(id("rT"), "extImpList"), call("intToString", id("c")), id("nm")),
                             extImpCount: bin("+", id("c"), lit(1)),
                         }),
                     ],
@@ -4674,6 +4692,60 @@ const ROUND3_STAGE2_SPECS: Round3Stage2Spec[] = [
         const meta = DERIVED_BUILTINS.find(b => b.name === name);
         if (!meta) throw new Error(`Round 3 Stage 2 builtin '${name}' not found in ALL_BUILTINS`);
         const emitFnName = `emit_r3_${name}`;
+        if (name === "bytes_length") {
+            // Parameterized on module-specific `extLensPtr` so negative zero-copy Bytes handles
+            // resolve their byte length from the 64-slot static sidecar table before __heap_start.
+            const fnBytesLengthExt = fnDef(emitFnName, [["extLensPtr", TInt]], TInt, [
+                if_(
+                    bin(">=", id("extLensPtr"), lit(0)),
+                    [
+                        let_("b0", TInt, pushBytes(
+                            call("bytes_new"),
+                            0x00,                   // 0 locals
+                            0x20, 0x00,             // local.get 0 (h)
+                            0x41, 0x00,             // i32.const 0
+                            0x48,                   // i32.lt_s
+                            0x04, 0x7F,             // if (result i32)
+                            0x41, 0x7F,             //   i32.const -1
+                            0x20, 0x00,             //   local.get 0
+                            0x6B,                   //   i32.sub -> slot = (-h) - 1
+                            0x41, 0xC0, 0x00,       //   i32.const 64
+                            0x49,                   //   i32.lt_u
+                            0x04, 0x7F,             //   if (result i32)
+                            0x41, 0x7F,             //     i32.const -1
+                            0x20, 0x00,             //     local.get 0
+                            0x6B,                   //     i32.sub
+                            0x41, 0x02,             //     i32.const 2
+                            0x74,                   //     i32.shl -> slot << 2
+                            0x28, 0x02,             //     i32.load align=2 offset=extLensPtr
+                        )),
+                        let_("b1", TInt, pushBytes(
+                            call("encode_u32", id("b0"), id("extLensPtr")),
+                            0x05,                   //   else
+                            0x41, 0x00,             //     i32.const 0
+                            0x0B,                   //   end
+                            0x05,                   // else
+                            0x20, 0x00,             //   local.get 0
+                            0x28, 0x02, 0x00,       //   i32.load align=2 offset=0
+                            0x0B,                   // end
+                            0x0B,                   // end func
+                        )),
+                        call("wrap_func_body", id("b1")),
+                    ],
+                    [call("wrap_func_body", pushBytes(call("bytes_new"), 0x00, 0x20, 0x00, 0x28, 0x02, 0x00, 0x0B))],
+                ),
+            ]);
+            return {
+                name,
+                emitFnName,
+                wasmParams: meta.params.replace(/s/g, "i"),
+                retWasm: meta.retWasm,
+                retEdict: meta.retEdict,
+                needsAlloc: false,
+                usedDeps: [],
+                fnDef: fnBytesLengthExt,
+            };
+        }
         const depNames = ALL_DEP_MAP.get(name) ?? [];
         const depImports: SentinelDepImport[] = depNames.map(d => ({
             name: d,
@@ -9465,7 +9537,7 @@ const FN_ADD_HOF_FN_TYPES = fnDef("add_hof_fn_types", [["b", TInt], ["hofs", TIn
     id(`bR3_${ROUND3_STAGE2_SPECS.length - 1}`),
 ]);
 
-const FN_EMIT_HOF_BODIES = fnDef("emit_hof_bodies", [["b", TInt], ["hofs", TInt], ["allocIdx", TInt], ["fnIdxMap", TInt], ["cb1Type", TInt], ["cb2Type", TInt], ["cb2F64Type", TInt], ["cb2I64Type", TInt], ["regexExecTier", TInt]], TInt, [
+const FN_EMIT_HOF_BODIES = fnDef("emit_hof_bodies", [["b", TInt], ["hofs", TInt], ["allocIdx", TInt], ["fnIdxMap", TInt], ["cb1Type", TInt], ["cb2Type", TInt], ["cb2F64Type", TInt], ["cb2I64Type", TInt], ["regexExecTier", TInt], ["extLensPtr", TInt]], TInt, [
     let_("b01", TInt, if_(call("map_has", id("hofs"), lit("array_length")), [call("bytes_concat", id("b"), call("emit_arr_len"))], [id("b")])),
     let_("b02", TInt, if_(call("map_has", id("hofs"), lit("array_isEmpty")), [call("bytes_concat", id("b01"), call("emit_arr_empty"))], [id("b01")])),
     let_("b03", TInt, if_(call("map_has", id("hofs"), lit("array_get")), [call("bytes_concat", id("b02"), call("emit_arr_get"))], [id("b02")])),
@@ -9571,6 +9643,17 @@ const FN_EMIT_HOF_BODIES = fnDef("emit_hof_bodies", [["b", TInt], ["hofs", TInt]
                             )],
                         )],
                     )],
+                    [id(prevName)],
+                ),
+            );
+        }
+        if (spec.name === "bytes_length") {
+            return let_(
+                `bR3_${idx}`,
+                TInt,
+                if_(
+                    call("map_has", id("hofs"), lit("bytes_length")),
+                    [call("bytes_concat", id(prevName), call(spec.emitFnName, id("extLensPtr")))],
                     [id(prevName)],
                 ),
             );
@@ -9803,6 +9886,7 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                         strConcatShadowed: call("map_has", id("definedNames"), lit("string_concat")),
                         hasFloatArr: lit(false),
                         hasInt64Arr: lit(false),
+                        hasBytes: lit(false),
                         regexFeatMask: lit(0),
                         staticNfas: id("staticNfasNode"),
                         provenSafe: id("provenSafeNode"),
@@ -10060,11 +10144,13 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                                         [id("w1")],
                                                     )),
 
-                                                    // Section 3: Function (6 helpers + hofs + reachable user fns + reachable lambdas + clean export trampolines + __abi_hash)
+                                                    // Section 3: Function (6 helpers + hofs + reachable user fns + reachable lambdas + clean export trampolines + __abi_hash [+ __get_ext_lens_ptr if hasBytes])
+                                                    let_("hasBytes", TBool, acc(id("scan2"), "hasBytes")),
+                                                    let_("extLensFnCnt", TInt, if_(id("hasBytes"), [lit(1)], [lit(0)])),
                                                     let_("hofCnt", TInt, call("count_hofs", acc(id("scan2"), "hofs"))),
                                                     let_("tblCnt", TInt, acc(id("ctx6"), "nextTableIdx")),
                                                     let_("expFnCnt", TInt, call("count_export_tramps", id("defMap"), id("ctx6"), lit(0), id("dlen"), lit(0))),
-                                                    let_("totLocalFns", TInt, bin("+", bin("+", bin("+", bin("+", lit(6), id("hofCnt")), id("tblCnt")), id("expFnCnt")), lit(1))),
+                                                    let_("totLocalFns", TInt, bin("+", bin("+", bin("+", bin("+", bin("+", lit(6), id("hofCnt")), id("tblCnt")), id("expFnCnt")), lit(1)), id("extLensFnCnt"))),
                                                     let_("sigM", TInt, acc(id("ctx6"), "typeSigMap")),
                                                     let_("fs0", TInt, call("encode_u32", call("bytes_new"), id("totLocalFns"))),
                                                     let_("fs1", TInt, call("encode_u32", id("fs0"), call("type_pool_get", id("sigM"), lit("i"), lit(0x7F)))),
@@ -10078,7 +10164,10 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                                     let_("fs9", TInt, call("build_fn_sec_lams", id("fs8"), id("scan2"), id("ctx6"), lit(0), acc(id("scan2"), "lamCount"))),
                                                     let_("fs10", TInt, call("build_fn_sec_tramps", id("fs9"), id("defMap"), id("ctx6"), lit(0), id("dlen"))),
                                                     let_("fs11", TInt, call("encode_u32", id("fs10"), call("type_pool_get", id("sigM"), lit(""), lit(0x7F)))),
-                                                    let_("w3", TInt, call("encode_section", id("w2"), lit(3), id("fs11"))),
+                                                    let_("fs12", TInt, if_(id("hasBytes"), [
+                                                        call("encode_u32", id("fs11"), call("type_pool_get", id("sigM"), lit(""), lit(0x7F))),
+                                                    ], [id("fs11")])),
+                                                    let_("w3", TInt, call("encode_section", id("w2"), lit(3), id("fs12"))),
 
                                                     // Section 4: Table (when any functions/lambdas exist)
                                                     let_("w4", TInt, if_(
@@ -10090,10 +10179,14 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                                         [id("w3")],
                                                     )),
 
-                                                    // Section 5: Memory
+                                                    // Section 5: Memory (reserve 256-byte extLens sidecar before __heap_start when hasBytes)
                                                     let_("dataBytes", TInt, acc(acc(id("scan2"), "strTable"), "data")),
                                                     let_("dataLen", TInt, call("bytes_len", id("dataBytes"))),
-                                                    let_("initPages", TInt, bin("/", bin("+", id("dataLen"), lit(65535)), lit(65536))),
+                                                    let_("baseHeapStart", TInt, call("bit_and", bin("+", id("dataLen"), lit(7)), lit(-8))),
+                                                    let_("extLensPtr", TInt, if_(id("hasBytes"), [id("baseHeapStart")], [lit(-1)])),
+                                                    let_("heapStart", TInt, if_(id("hasBytes"), [bin("+", id("baseHeapStart"), lit(256))], [id("baseHeapStart")])),
+                                                    let_("memEnd", TInt, if_(id("hasBytes"), [id("heapStart")], [id("dataLen")])),
+                                                    let_("initPages", TInt, bin("/", bin("+", id("memEnd"), lit(65535)), lit(65536))),
                                                     let_("memPages", TInt, if_(bin("<", id("initPages"), lit(1)), [lit(1)], [id("initPages")])),
                                                     let_("defaultMaxPages", TInt, lit(4096)),
                                                     let_("rawMaxPages", TInt, if_(
@@ -10111,7 +10204,6 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                                     let_("w5", TInt, call("encode_section", id("w4"), lit(5), id("memSec"))),
 
                                                     // Section 6: Global (__heap_start, __heap_ptr, + user consts)
-                                                    let_("heapStart", TInt, call("bit_and", bin("+", id("dataLen"), lit(7)), lit(-8))),
                                                     let_("constCnt", TInt, bin("-", acc(id("ctx6"), "nextGlobalIdx"), lit(2))),
                                                     let_("gs0", TInt, call("encode_u32", call("bytes_new"), bin("+", lit(2), id("constCnt")))),
                                                     let_("gs1", TInt, call("bytes_push", call("encode_i32", pushBytes(id("gs0"), 0x7F, 0x00, 0x41), id("heapStart")), lit(0x0B))),
@@ -10119,10 +10211,10 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                                     let_("gs3", TInt, call("build_const_globals", id("gs2"), id("defMap"), id("ctx6"), lit(0), id("dlen"))),
                                                     let_("w6", TInt, call("encode_section", id("w5"), lit(6), id("gs3"))),
 
-                                                    // Section 7: Export (memory + __alloc + 4 heap helpers + __abi_hash + clean __env-free user trampolines)
+                                                    // Section 7: Export (memory + __alloc + 4 heap helpers + __abi_hash [+ __get_ext_lens_ptr] + clean __env-free user trampolines)
                                                     let_("trampBase", TInt, acc(id("ctx6"), "nextFnIdx")),
                                                     let_("abiHashIdx", TInt, bin("+", id("trampBase"), id("expFnCnt"))),
-                                                    let_("expCnt", TInt, bin("+", lit(7), id("expFnCnt"))),
+                                                    let_("expCnt", TInt, bin("+", bin("+", lit(7), id("expFnCnt")), id("extLensFnCnt"))),
                                                     let_("es0", TInt, call("encode_u32", call("bytes_new"), id("expCnt"))),
                                                     let_("es1", TInt, call("add_export", id("es0"), lit("memory"), lit(2), lit(0))),
                                                     let_("es1a", TInt, call("add_export", id("es1"), lit("__alloc"), lit(0), id("totImports"))),
@@ -10131,7 +10223,10 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                                     let_("es4", TInt, call("add_export", id("es3"), lit("__heap_reset"), lit(0), bin("+", id("totImports"), lit(4)))),
                                                     let_("es5", TInt, call("add_export", id("es4"), lit("__get_heap_start"), lit(0), bin("+", id("totImports"), lit(5)))),
                                                     let_("es5a", TInt, call("add_export", id("es5"), lit("__abi_hash"), lit(0), id("abiHashIdx"))),
-                                                    let_("es6", TInt, call("build_export_tramps", id("es5a"), id("defMap"), id("ctx6"), lit(0), id("dlen"), id("trampBase"))),
+                                                    let_("es5b", TInt, if_(id("hasBytes"), [
+                                                        call("add_export", id("es5a"), lit("__get_ext_lens_ptr"), lit(0), bin("+", id("abiHashIdx"), lit(1))),
+                                                    ], [id("es5a")])),
+                                                    let_("es6", TInt, call("build_export_tramps", id("es5b"), id("defMap"), id("ctx6"), lit(0), id("dlen"), id("trampBase"))),
                                                     let_("w7", TInt, call("encode_section", id("w6"), lit(7), id("es6"))),
 
                                                     // Section 9: Element (populates table 0 with user fns + lifted lambdas)
@@ -10169,14 +10264,17 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                                             )],
                                                         )],
                                                     )),
-                                                    let_("cs4", TInt, call("emit_hof_bodies", id("cs3"), acc(id("scan2"), "hofs"), acc(id("ctx6"), "allocFnIdx"), acc(id("ctx6"), "fnIdx"), id("cb1Type"), id("cb2Type"), id("cb2F64Type"), id("cb2I64Type"), id("regexExecTier"))),
+                                                    let_("cs4", TInt, call("emit_hof_bodies", id("cs3"), acc(id("scan2"), "hofs"), acc(id("ctx6"), "allocFnIdx"), acc(id("ctx6"), "fnIdx"), id("cb1Type"), id("cb2Type"), id("cb2F64Type"), id("cb2I64Type"), id("regexExecTier"), id("extLensPtr"))),
                                                     let_("cs5", TInt, call("bytes_concat", id("cs4"), acc(id("lamBodies"), "wasmBytes"))),
                                                     let_("cs6", TInt, call("build_tramp_bodies", id("cs5"), id("defMap"), id("ctx6"), lit(0), id("dlen"))),
                                                     let_("abiCanon", TStr, call("abi_build_canon", id("defMap"), id("ctx6"), id("dlen"), call("map_new"), lit("v2|"))),
                                                     let_("abiBytes", TInt, call("bytes_from_string", id("abiCanon"))),
                                                     let_("abiHash", TInt, call("abi_fnv1a", id("abiBytes"), lit(0), call("bytes_len", id("abiBytes")), lit(-2128831035))),
                                                     let_("cs7", TInt, call("bytes_concat", id("cs6"), call("emit_abi_hash_body", id("abiHash")))),
-                                                    let_("w10", TInt, call("encode_section", id("w9"), lit(10), id("cs7"))),
+                                                    let_("cs8", TInt, if_(id("hasBytes"), [
+                                                        call("bytes_concat", id("cs7"), call("emit_abi_hash_body", id("extLensPtr"))),
+                                                    ], [id("cs7")])),
+                                                    let_("w10", TInt, call("encode_section", id("w9"), lit(10), id("cs8"))),
 
                                                     // Section 11: Data (omit when no strings were interned; WASM memory is zero-initialized)
                                                     let_("w11", TInt, if_(bin(">", id("dataLen"), lit(8)), [

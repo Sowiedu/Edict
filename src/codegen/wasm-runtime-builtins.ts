@@ -9559,14 +9559,34 @@ function generateBytesCloneImpl(mod: binaryen.Module, fnName: string, prefix: st
 /**
  * bytes_length(bPtr: i32) -> i32
  * Loads the byte count stored at `bPtr` (0 allocations, zero host imports).
+ * When `extLensPtr >= 0`, negative handles (`h < 0`) resolve their byte length
+ * from the 64-slot static sidecar table at linear memory offset `extLensPtr`
+ * (`slot = (-h) - 1`, returning `0` if `slot >= 64`).
  */
-export function generateBytesLength(mod: binaryen.Module): void {
+export function generateBytesLength(mod: binaryen.Module, extLensPtr: number = -1): void {
+    const i32 = binaryen.i32;
+    const h = () => mod.local.get(0, i32);
+    const body = extLensPtr >= 0
+        ? mod.if(
+            mod.i32.lt_s(h(), mod.i32.const(0)),
+            mod.if(
+                mod.i32.lt_u(mod.i32.sub(mod.i32.const(-1), h()), mod.i32.const(64)),
+                mod.i32.load(
+                    extLensPtr,
+                    0,
+                    mod.i32.shl(mod.i32.sub(mod.i32.const(-1), h()), mod.i32.const(2)),
+                ),
+                mod.i32.const(0),
+            ),
+            mod.i32.load(0, 0, h()),
+        )
+        : mod.i32.load(0, 0, h());
     mod.addFunction(
         "bytes_length",
-        binaryen.createType([binaryen.i32]),
-        binaryen.i32,
+        binaryen.createType([i32]),
+        i32,
         [],
-        mod.i32.load(0, 0, mod.local.get(0, binaryen.i32)),
+        body,
     );
 }
 
