@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.35.0](https://github.com/Sowiedu/Edict/compare/v1.34.0...v1.35.0) (2026-12-26)
+
+
+### Features
+
+* **bytes,compact:** add 9 pure-WASM binary integer readers and compact ArrayType et key ([f0fbf7f](https://github.com/Sowiedu/Edict/commit/f0fbf7f4c108e649c169155512600cea247801f3))
+* **codegen,self-hosted:** wire compile-time static regex NFAs, Bytes bounds erasure, and Round 9 Stage 2 parity ([0f5b185](https://github.com/Sowiedu/Edict/commit/0f5b18524ee1537d950ad907f5146bcd80e5cfb7))
+* **contracts:** add Bytes SMT modeling, termination measures, and static bytes_byte_at bounds proofs ([d1dba43](https://github.com/Sowiedu/Edict/commit/d1dba433193ba5382a3b9e4bacacc68b90252ae3))
+* **regex:** immutable static NFA blobs, *_nfa wrappers, and __regex_precompile_static ([1687faf](https://github.com/Sowiedu/Edict/commit/1687faf0035fe31cb65dcc92713dbee5a3b6b57c))
+
 ## [1.34.0](https://github.com/Sowiedu/Edict/compare/v1.33.0...v1.34.0) (2026-12-25)
 
 
