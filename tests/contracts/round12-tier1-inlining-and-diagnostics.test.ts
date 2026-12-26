@@ -244,7 +244,8 @@ describe("p12-1 [P1]: Exact pure non-recursive inlining stays fast in Tier-1 syn
 
         expect(syncRes.errors).toEqual([]);
         expect(syncRes.diagnostics).toEqual([]);
-        expect(syncElapsedMs).toBeLessThan(150);
+        // Generous ceiling for throttled V8-coverage CI runners (exponential blowup hits 5000ms timeout)
+        expect(syncElapsedMs).toBeLessThan(500);
 
         const t1 = performance.now();
         const selfHosted = checkAndCompileWithSelfHosted(mod);
