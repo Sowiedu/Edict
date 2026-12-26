@@ -554,8 +554,13 @@ export function createParamVariables(
                     break;
                 case "String": {
                     const lenVar = ctx.Int.const(`__str_len_${p.name}`);
+                    const byteLenVar = ctx.Int.const(`__str_byte_len_${p.name}`);
                     tctx.variables.set(`__str_len_${p.name}`, lenVar);
-                    tctx.paramConstraints.push(lenVar.ge(ctx.Int.val(0)));
+                    tctx.variables.set(`__str_byte_len_${p.name}`, byteLenVar);
+                    tctx.paramConstraints.push(
+                        lenVar.ge(ctx.Int.val(0)),
+                        byteLenVar.ge(ctx.Int.val(0)),
+                    );
                     tctx.stringParams.add(p.name);
                     allSupported = false;
                     break;
@@ -1156,7 +1161,7 @@ function resolveAccessChain(
 
 function getOrCreateFieldLengthVar(
     tctx: TranslationContext,
-    prefix: "__str_len_" | "__arr_len_" | "__bytes_len_",
+    prefix: "__str_len_" | "__str_byte_len_" | "__arr_len_" | "__bytes_len_",
     varName: string,
     smtName: string = varName,
 ): any {
@@ -1214,6 +1219,7 @@ function translateAccess(
                 }
                 case "String": {
                     getOrCreateFieldLengthVar(tctx, "__str_len_", varName, smtName);
+                    getOrCreateFieldLengthVar(tctx, "__str_byte_len_", varName, smtName);
                     tctx.errors.push({
                         contractId,
                         functionName,
@@ -1641,6 +1647,8 @@ function assertCalleePostconditions(
             calleeStringParams.add(param.name);
             const lenExpr = resolveKnownLengthExpr(callerTctx, arg, "string");
             if (lenExpr !== null) calleeVars.set(`__str_len_${param.name}`, lenExpr);
+            const byteLenExpr = resolveKnownLengthExpr(callerTctx, arg, "string_byte");
+            if (byteLenExpr !== null) calleeVars.set(`__str_byte_len_${param.name}`, byteLenExpr);
             continue;
         }
 
@@ -1746,12 +1754,14 @@ function assertCalleePostconditions(
 function clearRecordFieldVars(tctx: TranslationContext, name: string): void {
     const dotPrefix = `${name}.`;
     const strPrefix = `__str_len_${name}.`;
+    const strBytePrefix = `__str_byte_len_${name}.`;
     const arrPrefix = `__arr_len_${name}.`;
     const bytesPrefix = `__bytes_len_${name}.`;
     for (const key of [...tctx.variables.keys()]) {
         if (
             key.startsWith(dotPrefix) ||
             key.startsWith(strPrefix) ||
+            key.startsWith(strBytePrefix) ||
             key.startsWith(arrPrefix) ||
             key.startsWith(bytesPrefix)
         ) {
@@ -1793,6 +1803,8 @@ export function applyLetBinding(
         clearRecordFieldVars(tctx, name);
         tctx.variables.delete(name);
         tctx.variables.delete(`__str_len_${name}`);
+        tctx.variables.delete(`__str_byte_len_${name}`);
+        tctx.variables.delete(`__str_byte_len_ident_${name}`);
         tctx.variables.delete(`__arr_len_${name}`);
         tctx.variables.delete(`__bytes_len_${name}`);
         tctx.variables.delete(`__json_len_ident_${name}`);
@@ -1813,6 +1825,7 @@ export function applyLetBinding(
         const srcPrefix = tctx.recordVarSmtPrefix?.get(srcName) ?? srcName;
         const srcDot = `${srcName}.`;
         const srcStr = `__str_len_${srcName}.`;
+        const srcStrByte = `__str_byte_len_${srcName}.`;
         const srcArr = `__arr_len_${srcName}.`;
         const srcBytes = `__bytes_len_${srcName}.`;
         const copiedVars: [string, any][] = [];
@@ -1821,6 +1834,8 @@ export function applyLetBinding(
                 copiedVars.push([`${name}.${k.slice(srcDot.length)}`, v]);
             } else if (k.startsWith(srcStr)) {
                 copiedVars.push([`__str_len_${name}.${k.slice(srcStr.length)}`, v]);
+            } else if (k.startsWith(srcStrByte)) {
+                copiedVars.push([`__str_byte_len_${name}.${k.slice(srcStrByte.length)}`, v]);
             } else if (k.startsWith(srcArr)) {
                 copiedVars.push([`__arr_len_${name}.${k.slice(srcArr.length)}`, v]);
             } else if (k.startsWith(srcBytes)) {
@@ -1839,6 +1854,8 @@ export function applyLetBinding(
         clearRecordFieldVars(tctx, name);
         tctx.variables.delete(name);
         tctx.variables.delete(`__str_len_${name}`);
+        tctx.variables.delete(`__str_byte_len_${name}`);
+        tctx.variables.delete(`__str_byte_len_ident_${name}`);
         tctx.variables.delete(`__arr_len_${name}`);
         tctx.variables.delete(`__bytes_len_${name}`);
         tctx.variables.delete(`__json_len_ident_${name}`);
@@ -1872,7 +1889,9 @@ export function applyLetBinding(
     // Preserve string length for let-bound string literals or string params
     if (valueExpr.kind === "literal" && typeof valueExpr.value === "string" && !isInt64StringLit) {
         tctx.variables.set(`__str_len_${name}`, ctx.Int.val(valueExpr.value.length));
+        tctx.variables.set(`__str_byte_len_${name}`, ctx.Int.val(utf8ByteLength(valueExpr.value)));
         tctx.variables.delete(name);
+        tctx.variables.delete(`__str_byte_len_ident_${name}`);
         tctx.variables.delete(`__arr_len_${name}`);
         tctx.variables.delete(`__bytes_len_${name}`);
         tctx.variables.delete(`__json_len_ident_${name}`);
@@ -1884,10 +1903,20 @@ export function applyLetBinding(
     if (
         valueExpr.kind === "ident" &&
         !tctx.variables.has(valueExpr.name) &&
-        tctx.variables.has(`__str_len_${valueExpr.name}`)
+        (tctx.variables.has(`__str_len_${valueExpr.name}`) || tctx.variables.has(`__str_byte_len_${valueExpr.name}`))
     ) {
-        tctx.variables.set(`__str_len_${name}`, tctx.variables.get(`__str_len_${valueExpr.name}`));
+        if (tctx.variables.has(`__str_len_${valueExpr.name}`)) {
+            tctx.variables.set(`__str_len_${name}`, tctx.variables.get(`__str_len_${valueExpr.name}`));
+        } else {
+            tctx.variables.delete(`__str_len_${name}`);
+        }
+        if (tctx.variables.has(`__str_byte_len_${valueExpr.name}`)) {
+            tctx.variables.set(`__str_byte_len_${name}`, tctx.variables.get(`__str_byte_len_${valueExpr.name}`));
+        } else {
+            tctx.variables.delete(`__str_byte_len_${name}`);
+        }
         tctx.variables.delete(name);
+        tctx.variables.delete(`__str_byte_len_ident_${name}`);
         tctx.variables.delete(`__arr_len_${name}`);
         tctx.variables.delete(`__bytes_len_${name}`);
         tctx.variables.delete(`__json_len_ident_${name}`);
@@ -1906,6 +1935,8 @@ export function applyLetBinding(
         tctx.variables.set(`__bytes_len_${name}`, tctx.variables.get(`__bytes_len_${valueExpr.name}`));
         tctx.variables.delete(name);
         tctx.variables.delete(`__str_len_${name}`);
+        tctx.variables.delete(`__str_byte_len_${name}`);
+        tctx.variables.delete(`__str_byte_len_ident_${name}`);
         tctx.variables.delete(`__arr_len_${name}`);
         tctx.variables.delete(`__json_len_ident_${name}`);
         tctx.enumVarTypes?.delete(name);
@@ -1919,6 +1950,8 @@ export function applyLetBinding(
         tctx.variables.set(`__arr_len_${name}`, ctx.Int.val(valueExpr.elements.length));
         tctx.variables.delete(name);
         tctx.variables.delete(`__str_len_${name}`);
+        tctx.variables.delete(`__str_byte_len_${name}`);
+        tctx.variables.delete(`__str_byte_len_ident_${name}`);
         tctx.variables.delete(`__bytes_len_${name}`);
         tctx.variables.delete(`__json_len_ident_${name}`);
         tctx.enumVarTypes?.delete(name);
@@ -1940,6 +1973,8 @@ export function applyLetBinding(
         tctx.variables.set(`__arr_len_${name}`, tctx.variables.get(`__arr_len_${valueExpr.name}`));
         tctx.variables.delete(name);
         tctx.variables.delete(`__str_len_${name}`);
+        tctx.variables.delete(`__str_byte_len_${name}`);
+        tctx.variables.delete(`__str_byte_len_ident_${name}`);
         tctx.variables.delete(`__bytes_len_${name}`);
         tctx.variables.delete(`__json_len_ident_${name}`);
         tctx.enumVarTypes?.delete(name);
@@ -1959,6 +1994,8 @@ export function applyLetBinding(
         const recDef = findRecordDef(tctx.module, valueExpr.name);
         tctx.variables.delete(name);
         tctx.variables.delete(`__str_len_${name}`);
+        tctx.variables.delete(`__str_byte_len_${name}`);
+        tctx.variables.delete(`__str_byte_len_ident_${name}`);
         tctx.variables.delete(`__arr_len_${name}`);
         tctx.variables.delete(`__bytes_len_${name}`);
         tctx.variables.delete(`__json_len_ident_${name}`);
@@ -1975,8 +2012,12 @@ export function applyLetBinding(
                 if (ft?.kind === "basic" && ft.name === "String") {
                     if (init.kind === "literal" && typeof init.value === "string") {
                         tctx.variables.set(`__str_len_${name}.${f.name}`, ctx.Int.val(init.value.length));
+                        tctx.variables.set(`__str_byte_len_${name}.${f.name}`, ctx.Int.val(utf8ByteLength(init.value)));
                     } else if (init.kind === "ident" && tctx.variables.has(`__str_len_${init.name}`)) {
                         tctx.variables.set(`__str_len_${name}.${f.name}`, tctx.variables.get(`__str_len_${init.name}`));
+                        if (tctx.variables.has(`__str_byte_len_${init.name}`)) {
+                            tctx.variables.set(`__str_byte_len_${name}.${f.name}`, tctx.variables.get(`__str_byte_len_${init.name}`));
+                        }
                     } else if (init.kind === "access") {
                         const resAcc = resolveAccessChain(tctx, init);
                         if (resAcc) {
@@ -1987,6 +2028,15 @@ export function applyLetBinding(
                                 tctx.variables.set(
                                     `__str_len_${name}.${f.name}`,
                                     getOrCreateFieldLengthVar(tctx, "__str_len_", resAcc.varName, resAcc.smtName),
+                                );
+                            }
+                            const existingByteLen = tctx.variables.get(`__str_byte_len_${resAcc.varName}`);
+                            if (existingByteLen !== undefined) {
+                                tctx.variables.set(`__str_byte_len_${name}.${f.name}`, existingByteLen);
+                            } else if (resAcc.fieldType?.kind === "basic" && resAcc.fieldType.name === "String") {
+                                tctx.variables.set(
+                                    `__str_byte_len_${name}.${f.name}`,
+                                    getOrCreateFieldLengthVar(tctx, "__str_byte_len_", resAcc.varName, resAcc.smtName),
                                 );
                             }
                         }
@@ -2058,6 +2108,8 @@ export function applyLetBinding(
     if (val !== null) {
         tctx.variables.set(name, val);
         tctx.variables.delete(`__str_len_${name}`);
+        tctx.variables.delete(`__str_byte_len_${name}`);
+        tctx.variables.delete(`__str_byte_len_ident_${name}`);
         tctx.variables.delete(`__arr_len_${name}`);
         tctx.variables.delete(`__bytes_len_${name}`);
         tctx.variables.delete(`__json_len_ident_${name}`);
@@ -2117,16 +2169,19 @@ export function applyLetBinding(
                 break;
             case "String": {
                 const lenVar = ctx.Int.const(`__str_len_${freshName}`);
+                const byteLenVar = ctx.Int.const(`__str_byte_len_${freshName}`);
                 markOverApprox(tctx);
                 tctx.variables.set(`__str_len_${name}`, lenVar);
+                tctx.variables.set(`__str_byte_len_${name}`, byteLenVar);
                 tctx.variables.delete(name);
+                tctx.variables.delete(`__str_byte_len_ident_${name}`);
                 tctx.variables.delete(`__arr_len_${name}`);
                 tctx.variables.delete(`__bytes_len_${name}`);
                 tctx.variables.delete(`__json_len_ident_${name}`);
                 tctx.enumVarTypes?.delete(name);
                 tctx.recordVarTypes?.delete(name);
                 tctx.arrayElementTypes?.delete(name);
-                constraintsTarget.push(lenVar.ge(ctx.Int.val(0)));
+                constraintsTarget.push(lenVar.ge(ctx.Int.val(0)), byteLenVar.ge(ctx.Int.val(0)));
                 tctx.errors.length = prevErrLen;
                 return;
             }
@@ -2142,6 +2197,8 @@ export function applyLetBinding(
                 tctx.variables.set(`__bytes_len_${name}`, lenVar);
                 tctx.variables.delete(name);
                 tctx.variables.delete(`__str_len_${name}`);
+                tctx.variables.delete(`__str_byte_len_${name}`);
+                tctx.variables.delete(`__str_byte_len_ident_${name}`);
                 tctx.variables.delete(`__arr_len_${name}`);
                 tctx.variables.delete(`__json_len_ident_${name}`);
                 tctx.enumVarTypes?.delete(name);
@@ -2167,6 +2224,8 @@ export function applyLetBinding(
         tctx.variables.set(`__arr_len_${name}`, lenVar);
         tctx.variables.delete(name);
         tctx.variables.delete(`__str_len_${name}`);
+        tctx.variables.delete(`__str_byte_len_${name}`);
+        tctx.variables.delete(`__str_byte_len_ident_${name}`);
         tctx.variables.delete(`__bytes_len_${name}`);
         tctx.variables.delete(`__json_len_ident_${name}`);
         tctx.enumVarTypes?.delete(name);
@@ -2192,6 +2251,8 @@ export function applyLetBinding(
             tctx.variables.set(`__arr_len_${name}`, computedLen);
             tctx.variables.delete(name);
             tctx.variables.delete(`__str_len_${name}`);
+            tctx.variables.delete(`__str_byte_len_${name}`);
+            tctx.variables.delete(`__str_byte_len_ident_${name}`);
             tctx.variables.delete(`__bytes_len_${name}`);
             tctx.variables.delete(`__json_len_ident_${name}`);
             tctx.enumVarTypes?.delete(name);
@@ -2211,6 +2272,8 @@ export function applyLetBinding(
             tctx.variables.set(`__bytes_len_${name}`, computedBytesLen);
             tctx.variables.delete(name);
             tctx.variables.delete(`__str_len_${name}`);
+            tctx.variables.delete(`__str_byte_len_${name}`);
+            tctx.variables.delete(`__str_byte_len_ident_${name}`);
             tctx.variables.delete(`__arr_len_${name}`);
             tctx.variables.delete(`__json_len_ident_${name}`);
             tctx.enumVarTypes?.delete(name);
@@ -2234,6 +2297,8 @@ export function applyLetBinding(
             if (recDef) {
                 tctx.variables.delete(name);
                 tctx.variables.delete(`__str_len_${name}`);
+                tctx.variables.delete(`__str_byte_len_${name}`);
+                tctx.variables.delete(`__str_byte_len_ident_${name}`);
                 tctx.variables.delete(`__arr_len_${name}`);
                 tctx.variables.delete(`__bytes_len_${name}`);
                 tctx.variables.delete(`__json_len_ident_${name}`);
@@ -2381,6 +2446,8 @@ export function applyLetBinding(
 
         tctx.variables.set(name, freshVar);
         tctx.variables.delete(`__str_len_${name}`);
+        tctx.variables.delete(`__str_byte_len_${name}`);
+        tctx.variables.delete(`__str_byte_len_ident_${name}`);
         tctx.variables.delete(`__arr_len_${name}`);
         tctx.variables.delete(`__bytes_len_${name}`);
         tctx.variables.delete(`__json_len_ident_${name}`);
@@ -2400,6 +2467,8 @@ export function applyLetBinding(
     markOverApprox(tctx);
     tctx.variables.delete(name);
     tctx.variables.delete(`__str_len_${name}`);
+    tctx.variables.delete(`__str_byte_len_${name}`);
+    tctx.variables.delete(`__str_byte_len_ident_${name}`);
     tctx.variables.delete(`__arr_len_${name}`);
     tctx.variables.delete(`__bytes_len_${name}`);
     tctx.variables.delete(`__json_len_ident_${name}`);
@@ -2501,6 +2570,7 @@ function registerRecordResultVariables(
                     break;
                 case "String":
                     getOrCreateFieldLengthVar(tctx, "__str_len_", varName, smtName);
+                    getOrCreateFieldLengthVar(tctx, "__str_byte_len_", varName, smtName);
                     break;
                 case "Bytes":
                     getOrCreateFieldLengthVar(tctx, "__bytes_len_", varName, smtName);
@@ -2544,16 +2614,21 @@ function registerRecordResultVariables(
 export function resolveKnownLengthExpr(
     tctx: TranslationContext,
     expr: Expression,
-    kind: "string" | "array" | "bytes",
+    kind: "string" | "string_byte" | "array" | "bytes",
 ): any | null {
     const prefix =
         kind === "string"
             ? "__str_len_"
-            : kind === "array"
-                ? "__arr_len_"
-                : "__bytes_len_";
+            : kind === "string_byte"
+                ? "__str_byte_len_"
+                : kind === "array"
+                    ? "__arr_len_"
+                    : "__bytes_len_";
     if (kind === "string" && expr.kind === "literal" && typeof expr.value === "string") {
         return tctx.ctx.Int.val(expr.value.length);
+    }
+    if (kind === "string_byte" && expr.kind === "literal" && typeof expr.value === "string") {
+        return tctx.ctx.Int.val(utf8ByteLength(expr.value));
     }
     if (kind === "array" && expr.kind === "array") {
         return tctx.ctx.Int.val(expr.elements.length);
@@ -2567,7 +2642,7 @@ export function resolveKnownLengthExpr(
         const existing = tctx.variables.get(`${prefix}${resAcc.varName}`);
         if (existing !== undefined) return existing;
         const matchesKind =
-            kind === "string"
+            kind === "string" || kind === "string_byte"
                 ? resAcc.fieldType?.kind === "basic" && resAcc.fieldType.name === "String"
                 : kind === "bytes"
                     ? resAcc.fieldType?.kind === "basic" && resAcc.fieldType.name === "Bytes"
@@ -2690,6 +2765,8 @@ function translateModularArrayCalleeLength(
             calleeStringParams.add(param.name);
             const lenExpr = resolveKnownLengthExpr(callerTctx, arg, "string");
             if (lenExpr !== null) calleeVars.set(`__str_len_${param.name}`, lenExpr);
+            const byteLenExpr = resolveKnownLengthExpr(callerTctx, arg, "string_byte");
+            if (byteLenExpr !== null) calleeVars.set(`__str_byte_len_${param.name}`, byteLenExpr);
             continue;
         }
         if (resolvedParamType?.kind === "basic" && resolvedParamType.name === "Bytes") {
@@ -3433,6 +3510,8 @@ function translateModularBytesCalleeLength(
             calleeStringParams.add(param.name);
             const lenExpr = resolveKnownLengthExpr(callerTctx, arg, "string");
             if (lenExpr !== null) calleeVars.set(`__str_len_${param.name}`, lenExpr);
+            const byteLenExpr = resolveKnownLengthExpr(callerTctx, arg, "string_byte");
+            if (byteLenExpr !== null) calleeVars.set(`__str_byte_len_${param.name}`, byteLenExpr);
             continue;
         }
         if (resolvedParamType?.kind === "basic" && resolvedParamType.name === "Bytes") {
@@ -3812,6 +3891,8 @@ export function translateBytesLengthExpr(
                 if (arg.kind === "literal" && typeof arg.value === "string") {
                     return ctx.Int.val(utf8ByteLength(arg.value));
                 }
+                const knownByteLen = resolveKnownLengthExpr(tctx, arg, "string_byte");
+                if (knownByteLen !== null) return knownByteLen;
                 const seq = tctx.builtinCounter ?? 0;
                 tctx.builtinCounter = seq + 1;
                 markOverApprox(tctx);
@@ -4084,6 +4165,14 @@ function emitRecordCopyConstraints(
             if (srcLen !== undefined) {
                 const dstLen = getOrCreateFieldLengthVar(tctx, "__str_len_", dstVarName, dstVarName);
                 out.push(dstLen.eq(srcLen));
+            }
+            let srcByteLen = tctx.variables.get(`__str_byte_len_${srcVarName}`);
+            if (srcByteLen === undefined && srcIsBacked) {
+                srcByteLen = getOrCreateFieldLengthVar(tctx, "__str_byte_len_", srcVarName, srcSmtName);
+            }
+            if (srcByteLen !== undefined) {
+                const dstByteLen = getOrCreateFieldLengthVar(tctx, "__str_byte_len_", dstVarName, dstVarName);
+                out.push(dstByteLen.eq(srcByteLen));
             }
             continue;
         }
@@ -4404,6 +4493,8 @@ function emitModularRecordCalleeConstraints(
             calleeStringParams.add(param.name);
             const lenExpr = resolveKnownLengthExpr(callerTctx, arg, "string");
             if (lenExpr !== null) calleeVars.set(`__str_len_${param.name}`, lenExpr);
+            const byteLenExpr = resolveKnownLengthExpr(callerTctx, arg, "string_byte");
+            if (byteLenExpr !== null) calleeVars.set(`__str_byte_len_${param.name}`, byteLenExpr);
             continue;
         }
         if (resolvedParamType?.kind === "basic" && resolvedParamType.name === "Bytes") {
@@ -4933,6 +5024,17 @@ function emitRecordValueConstraints(
                         out.push(targetLenVar.eq(lenExpr));
                     } else if (tctx.paramConstraints) {
                         tctx.paramConstraints.length = paramBefore;
+                    }
+                    const byteParamBefore = tctx.paramConstraints?.length ?? 0;
+                    const byteLenExpr = resolveKnownLengthExpr(tctx, init, "string_byte");
+                    if (byteLenExpr !== null) {
+                        if (tctx.paramConstraints && tctx.paramConstraints.length > byteParamBefore) {
+                            out.push(...tctx.paramConstraints.splice(byteParamBefore));
+                        }
+                        const targetByteLenVar = getOrCreateFieldLengthVar(tctx, "__str_byte_len_", fieldVarName, fieldVarName);
+                        out.push(targetByteLenVar.eq(byteLenExpr));
+                    } else if (tctx.paramConstraints) {
+                        tctx.paramConstraints.length = byteParamBefore;
                     }
                     continue;
                 }
@@ -5539,6 +5641,8 @@ function deletePatternBindings(tctx: TranslationContext, pattern: Pattern): void
         case "binding":
             tctx.variables.delete(pattern.name);
             tctx.variables.delete(`__str_len_${pattern.name}`);
+            tctx.variables.delete(`__str_byte_len_${pattern.name}`);
+            tctx.variables.delete(`__str_byte_len_ident_${pattern.name}`);
             tctx.variables.delete(`__arr_len_${pattern.name}`);
             tctx.variables.delete(`__bytes_len_${pattern.name}`);
             tctx.variables.delete(`__json_len_ident_${pattern.name}`);
@@ -5808,6 +5912,69 @@ function translateCall(
             }
         }
         tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "call:string_length:unsupported_arg" });
+        return null;
+    }
+
+    // Built-in string_byte_length(s): exact UTF-8 byte count on literals,
+    // deterministic non-negative __str_byte_len_<s> per variable/field, or fresh >= 0 Int
+    if (calleeName === "string_byte_length") {
+        if (expr.args.length !== 1) {
+            tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "call:arity:string_byte_length" });
+            return null;
+        }
+        const arg = expr.args[0]!;
+        if (arg.kind === "literal" && typeof arg.value === "string") {
+            return tctx.ctx.Int.val(utf8ByteLength(arg.value));
+        }
+        if (arg.kind === "ident") {
+            const byteLenVar = tctx.variables.get(`__str_byte_len_${arg.name}`);
+            if (byteLenVar !== undefined) {
+                return byteLenVar;
+            }
+            if (tctx.inContractPredicate && tctx.unsupportedParams?.has(arg.name)) {
+                tctx.errors.push({
+                    contractId,
+                    functionName,
+                    unsupportedNodeKind: `ident:${arg.name}`,
+                    unsupportedParam: arg.name,
+                });
+                return null;
+            }
+            if (!tctx.inContractPredicate) {
+                const key = `__str_byte_len_ident_${arg.name}`;
+                let lenVar = tctx.variables.get(key);
+                if (!lenVar) {
+                    const seq = tctx.builtinCounter ?? 0;
+                    tctx.builtinCounter = seq + 1;
+                    markOverApprox(tctx);
+                    lenVar = tctx.ctx.Int.const(`__str_byte_len_ident_${arg.name}_${seq}`);
+                    tctx.variables.set(key, lenVar);
+                    if (!tctx.paramConstraints) tctx.paramConstraints = [];
+                    tctx.paramConstraints.push(lenVar.ge(tctx.ctx.Int.val(0)));
+                }
+                return lenVar;
+            }
+        }
+        if (arg.kind === "access") {
+            const resolved = resolveAccessChain(tctx, arg);
+            if (resolved) {
+                const existing = tctx.variables.get(`__str_byte_len_${resolved.varName}`);
+                if (existing !== undefined) return existing;
+                if (resolved.fieldType?.kind === "basic" && resolved.fieldType.name === "String") {
+                    return getOrCreateFieldLengthVar(tctx, "__str_byte_len_", resolved.varName, resolved.smtName);
+                }
+            }
+        }
+        if (!tctx.inContractPredicate) {
+            const seq = tctx.builtinCounter ?? 0;
+            tctx.builtinCounter = seq + 1;
+            markOverApprox(tctx);
+            const lenVar = tctx.ctx.Int.const(`__str_byte_len_expr_${seq}`);
+            if (!tctx.paramConstraints) tctx.paramConstraints = [];
+            tctx.paramConstraints.push(lenVar.ge(tctx.ctx.Int.val(0)));
+            return lenVar;
+        }
+        tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "call:string_byte_length:unsupported_arg" });
         return null;
     }
 
@@ -6404,6 +6571,8 @@ function translateCall(
             const lenExpr = resolveKnownLengthExpr(tctx, arg, "string");
             if (lenExpr !== null) nextVars.set(`__str_len_${param.name}`, lenExpr);
             else argOverApproximated = true;
+            const byteLenExpr = resolveKnownLengthExpr(tctx, arg, "string_byte");
+            if (byteLenExpr !== null) nextVars.set(`__str_byte_len_${param.name}`, byteLenExpr);
             continue;
         }
 

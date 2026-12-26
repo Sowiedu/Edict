@@ -315,12 +315,17 @@ function foldExpr(expr: IRExpr): IRExpr {
             return { ...expr, operand };
         }
 
-        case "ir_call":
+        case "ir_call": {
+            const fn = foldExpr(expr.fn);
+            const args = expr.args.map(foldExpr);
+            const foldedCall = foldBuiltinCall(expr, fn, args);
+            if (foldedCall) return foldedCall;
             return {
                 ...expr,
-                fn: foldExpr(expr.fn),
-                args: expr.args.map(foldExpr),
+                fn,
+                args,
             };
+        }
 
         case "ir_if": {
             const condition = foldExpr(expr.condition);
@@ -396,6 +401,94 @@ function foldExpr(expr: IRExpr): IRExpr {
                 parts: expr.parts.map(p => ({ ...p, expr: foldExpr(p.expr) })),
             };
     }
+}
+
+// =============================================================================
+// Builtin Call Folding
+// =============================================================================
+
+const FLOAT_TYPE: TypeExpr = { kind: "basic", name: "Float" };
+const FLOAT_EXP_FN_TYPE: TypeExpr = {
+    kind: "fn_type",
+    params: [FLOAT_TYPE],
+    effects: ["pure"],
+    returnType: FLOAT_TYPE,
+};
+
+/**
+ * Fold pure math builtin calls when operands are statically known:
+ *   - `float_pow(c1, c2)` with finite Float literals and finite `Math.pow(c1, c2)` → `ir_literal`
+ *   - `float_pow(c, exp)` with finite strictly-positive literal `c > 0` → `float_exp(Math.log(c) * exp)`
+ *     (exact IEEE-754/ECMA-262 match for `0`, `NaN`, `±Inf`, `c === 1.0`, and lets codegen
+ *     tree-shake `float_pow` completely in favor of compact `float_exp`).
+ */
+function foldBuiltinCall(
+    expr: IRExpr & { kind: "ir_call" },
+    fn: IRExpr,
+    args: IRExpr[],
+): IRExpr | undefined {
+    if (
+        expr.callKind !== "builtin" ||
+        fn.kind !== "ir_ident" ||
+        fn.name !== "float_pow" ||
+        args.length !== 2 ||
+        Object.keys(expr.argCoercions).length > 0
+    ) {
+        return undefined;
+    }
+
+    const base = args[0]!;
+    const exp = args[1]!;
+
+    if (
+        base.kind === "ir_literal" &&
+        typeof base.value === "number" &&
+        Number.isFinite(base.value)
+    ) {
+        // Case 1: both operands are finite Float literals and the result is finite
+        if (
+            exp.kind === "ir_literal" &&
+            typeof exp.value === "number" &&
+            Number.isFinite(exp.value)
+        ) {
+            const val = Math.pow(base.value, exp.value);
+            if (Number.isFinite(val)) {
+                return mkLiteral(expr.sourceId, expr.resolvedType, val);
+            }
+        }
+
+        // Case 2: strictly-positive finite constant base -> float_exp(ln(base) * exp)
+        if (base.value > 0) {
+            const lnBase = mkLiteral(base.sourceId, FLOAT_TYPE, Math.log(base.value));
+            const scaledExp: IRExpr = {
+                kind: "ir_binop",
+                sourceId: expr.sourceId,
+                resolvedType: FLOAT_TYPE,
+                op: "*",
+                left: lnBase,
+                right: exp,
+                resolvedOperandType: FLOAT_TYPE,
+            };
+            return {
+                kind: "ir_call",
+                sourceId: expr.sourceId,
+                resolvedType: expr.resolvedType,
+                fn: {
+                    kind: "ir_ident",
+                    sourceId: fn.sourceId,
+                    resolvedType: FLOAT_EXP_FN_TYPE,
+                    name: "float_exp",
+                    scope: "function",
+                },
+                args: [scaledExp],
+                callKind: "builtin",
+                stringParamIndices: [],
+                argCoercions: {},
+            };
+        }
+    }
+
+    return undefined;
 }
 
 // =============================================================================

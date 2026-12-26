@@ -1018,6 +1018,21 @@ export function generateStringLength(mod: binaryen.Module): void {
 }
 
 /**
+ * string_byte_length(sPtr: i32) -> i32
+ * O(1) UTF-8 byte length: reads the leading 32-bit byte-length header stored at `sPtr`
+ * (0 allocations, 0 host imports, 0 calls).
+ */
+export function generateStringByteLength(mod: binaryen.Module): void {
+    mod.addFunction(
+        "string_byte_length",
+        binaryen.createType([binaryen.i32]),
+        binaryen.i32,
+        [],
+        mod.i32.load(0, 0, mod.local.get(0, binaryen.i32)),
+    );
+}
+
+/**
  * intToString(n: i32) -> i32
  * Converts a signed 32-bit integer to its decimal ASCII string [len:i32][bytes...].
  * Uses negative-domain division/remainder so INT32_MIN (-2147483648) never overflows.
@@ -9502,9 +9517,8 @@ export function generateFloatLog(mod: binaryen.Module): void {
  * float_pow(base: f64, exponent: f64) -> f64
  * Self-contained, zero-import, zero-allocation pure-WASM IEEE-754 exponentiation (`base^exponent`).
  * Matches ECMAScript `Math.pow(x, y)` on all IEEE-754 special cases (NaN, ±0.0, ±1.0, ±Inf,
- * negative base with odd/even/non-integer exponents), uses double-double exponentiation-by-squaring
- * for bounded integer exponents `|y| <= 1024`, and uses double-double `exp(y * ln(|x|))` with
- * Dekker/Veltkamp `TwoProd` + Knuth `TwoSum` for general exponents within `<= 2 ULP` of `Math.pow`.
+ * negative base with odd/even/non-integer exponents), and uses double-double `exp(y * ln(|x|))`
+ * with Dekker/Veltkamp `TwoProd` + Knuth `TwoSum` for general exponents within `<= 2 ULP` of `Math.pow`.
  */
 export function generateFloatPow(mod: binaryen.Module): void {
     const i32 = binaryen.i32;
@@ -9521,8 +9535,6 @@ export function generateFloatPow(mod: binaryen.Module): void {
     const yIsInt = alloc(i32);
     const yIsOddInt = alloc(i32);
     const negRes = alloc(i32);
-    const n = alloc(i32);
-    const sqOk = alloc(i32);
 
     // Double-double scratch locals for inline TwoSum & TwoProd
     const aTmp = alloc(f64);
@@ -9538,14 +9550,9 @@ export function generateFloatPow(mod: binaryen.Module): void {
     const tpBLo = alloc(f64);
     const splitC = alloc(f64);
 
-    // Squaring & log-exp working locals
-    const rHi = alloc(f64);
-    const rLo = alloc(f64);
-    const bHi = alloc(f64);
-    const bLo = alloc(f64);
+    // Log-exp working locals
     const pH = alloc(f64);
     const pL = alloc(f64);
-    const q1 = alloc(f64);
 
     const mx = alloc(f64);
     const bits = alloc(i64);
@@ -9641,6 +9648,31 @@ export function generateFloatPow(mod: binaryen.Module): void {
             ),
         ], binaryen.none);
 
+    /** Inline Dekker/Veltkamp TwoSquare: `(dstHi, dstLo) = a * a` with a single split. */
+    const emitTwoSquare = (
+        dstHi: number,
+        dstLo: number,
+        aExpr: binaryen.ExpressionRef,
+    ): binaryen.ExpressionRef =>
+        mod.block(null, [
+            mod.local.set(aTmp, aExpr),
+            mod.local.set(tpP, mod.f64.mul(g(aTmp), g(aTmp))),
+            mod.local.set(tpCa, mod.f64.mul(g(splitC), g(aTmp))),
+            mod.local.set(tpAHi, mod.f64.sub(g(tpCa), mod.f64.sub(g(tpCa), g(aTmp)))),
+            mod.local.set(tpALo, mod.f64.sub(g(aTmp), g(tpAHi))),
+            mod.local.set(dstHi, g(tpP)),
+            mod.local.set(
+                dstLo,
+                mod.f64.add(
+                    mod.f64.add(
+                        mod.f64.sub(mod.f64.mul(g(tpAHi), g(tpAHi)), g(tpP)),
+                        mod.f64.mul(mod.f64.const(2.0), mod.f64.mul(g(tpAHi), g(tpALo))),
+                    ),
+                    mod.f64.mul(g(tpALo), g(tpALo)),
+                ),
+            ),
+        ], binaryen.none);
+
     /** Apply `negRes` sign flip to `res` and exit `__fpow_done`. */
     const emitSignedReturn = (magExpr: binaryen.ExpressionRef): binaryen.ExpressionRef =>
         mod.block(null, [
@@ -9651,19 +9683,9 @@ export function generateFloatPow(mod: binaryen.Module): void {
             mod.br("__fpow_done"),
         ], binaryen.none);
 
-    /** Check whether `val` is out of safe double-double squaring range `(1e-150, 1e150)`. */
-    const isOutOfSqRange = (valIdx: number): binaryen.ExpressionRef =>
-        mod.i32.or(
-            mod.f64.ne(g(valIdx), g(valIdx)),
-            mod.i32.or(
-                mod.f64.gt(mod.f64.abs(g(valIdx)), mod.f64.const(1e150)),
-                mod.f64.lt(mod.f64.abs(g(valIdx)), mod.f64.const(1e-150)),
-            ),
-        );
-
-    // Horner polynomial for 2 * s * z^2 * (1/5 + z/7 + ... + z^10/25)
+    // Horner polynomial for 2 * s * z^2 * (1/5 + z/7 + ... + z^9/23)
     const polyTailCoeffs = [
-        1 / 5, 1 / 7, 1 / 9, 1 / 11, 1 / 13, 1 / 15, 1 / 17, 1 / 19, 1 / 21, 1 / 23, 1 / 25,
+        1 / 5, 1 / 7, 1 / 9, 1 / 11, 1 / 13, 1 / 15, 1 / 17, 1 / 19, 1 / 21, 1 / 23,
     ];
     let polyHorner: binaryen.ExpressionRef = mod.f64.const(polyTailCoeffs[polyTailCoeffs.length - 1]!);
     for (let idx = polyTailCoeffs.length - 2; idx >= 0; idx--) {
@@ -9868,98 +9890,8 @@ export function generateFloatPow(mod: binaryen.Module): void {
                     ),
                 ),
             ),
-            // 13. Fast double-double exponentiation-by-squaring for integer |y| <= 1024
+            // 13. General extended-precision exp(y * ln(ax))
             mod.local.set(splitC, mod.f64.const(F64_VELTKAMP_SPLIT)),
-            mod.if(
-                mod.i32.and(
-                    gi(yIsInt),
-                    mod.i32.and(
-                        mod.f64.le(g(ay), mod.f64.const(1024.0)),
-                        mod.i32.and(
-                            mod.f64.gt(g(ax), mod.f64.const(1e-150)),
-                            mod.f64.lt(g(ax), mod.f64.const(1e150)),
-                        ),
-                    ),
-                ),
-                mod.block(null, [
-                    mod.local.set(n, mod.i32.trunc_s_sat.f64(g(ay))),
-                    mod.local.set(rHi, mod.f64.const(1.0)),
-                    mod.local.set(rLo, mod.f64.const(0.0)),
-                    mod.local.set(bHi, g(ax)),
-                    mod.local.set(bLo, mod.f64.const(0.0)),
-                    mod.local.set(sqOk, mod.i32.const(1)),
-                    mod.block("__fpow_sq_done", [
-                        mod.loop("__fpow_sq_loop", mod.block(null, [
-                            mod.if(
-                                mod.i32.and(gi(n), mod.i32.const(1)),
-                                mod.block(null, [
-                                    emitTwoProd(pH, pL, g(rHi), g(bHi)),
-                                    emitTwoSum(
-                                        rHi,
-                                        rLo,
-                                        g(pH),
-                                        mod.f64.add(
-                                            mod.f64.add(g(pL), mod.f64.mul(g(rHi), g(bLo))),
-                                            mod.f64.mul(g(rLo), g(bHi)),
-                                        ),
-                                    ),
-                                    mod.if(
-                                        isOutOfSqRange(rHi),
-                                        mod.block(null, [
-                                            mod.local.set(sqOk, mod.i32.const(0)),
-                                            mod.br("__fpow_sq_done"),
-                                        ], binaryen.none),
-                                    ),
-                                ], binaryen.none),
-                            ),
-                            mod.local.set(n, mod.i32.shr_u(gi(n), mod.i32.const(1))),
-                            mod.br("__fpow_sq_done", mod.i32.eqz(gi(n))),
-                            emitTwoProd(pH, pL, g(bHi), g(bHi)),
-                            emitTwoSum(
-                                bHi,
-                                bLo,
-                                g(pH),
-                                mod.f64.add(g(pL), mod.f64.mul(mod.f64.const(2.0), mod.f64.mul(g(bHi), g(bLo)))),
-                            ),
-                            mod.if(
-                                isOutOfSqRange(bHi),
-                                mod.block(null, [
-                                    mod.local.set(sqOk, mod.i32.const(0)),
-                                    mod.br("__fpow_sq_done"),
-                                ], binaryen.none),
-                            ),
-                            mod.br("__fpow_sq_loop"),
-                        ], binaryen.none)),
-                    ], binaryen.none),
-                    mod.if(
-                        gi(sqOk),
-                        mod.block(null, [
-                            mod.if(
-                                mod.f64.lt(g(y), mod.f64.const(0.0)),
-                                mod.block(null, [
-                                    // Accurate 1 / (rHi + rLo) with one double-double residual step
-                                    mod.local.set(q1, mod.f64.div(mod.f64.const(1.0), g(rHi))),
-                                    emitTwoProd(pH, pL, g(q1), g(rHi)),
-                                    emitSignedReturn(
-                                        mod.f64.add(
-                                            g(q1),
-                                            mod.f64.div(
-                                                mod.f64.sub(
-                                                    mod.f64.sub(mod.f64.sub(mod.f64.const(1.0), g(pH)), g(pL)),
-                                                    mod.f64.mul(g(q1), g(rLo)),
-                                                ),
-                                                g(rHi),
-                                            ),
-                                        ),
-                                    ),
-                                ], binaryen.none),
-                                emitSignedReturn(mod.f64.add(g(rHi), g(rLo))),
-                            ),
-                        ], binaryen.none),
-                    ),
-                ], binaryen.none),
-            ),
-            // 14. General extended-precision exp(y * ln(ax))
             mod.local.set(mx, g(ax)),
             mod.local.set(bits, mod.i64.reinterpret.f64(g(mx))),
             mod.local.set(expBits, mod.i32.wrap.i64(mod.i64.shr_u(gl(bits), mod.i64.const(52, 0)))),
@@ -10010,7 +9942,7 @@ export function generateFloatPow(mod: binaryen.Module): void {
                 ),
             ),
             // z = s^2 (double-double)
-            emitTwoProd(zH, zL, g(sHi), g(sHi)),
+            emitTwoSquare(zH, zL, g(sHi)),
             mod.local.set(zL, mod.f64.add(g(zL), mod.f64.mul(mod.f64.const(2.0), mod.f64.mul(g(sHi), g(sLo))))),
             // s^3 = s * z (double-double)
             emitTwoProd(s3H, s3L, g(sHi), g(zH)),
@@ -10145,11 +10077,110 @@ export function generateFloatPow(mod: binaryen.Module): void {
 }
 
 /**
+ * Emit a compact branchless 4-byte `i32` SWAR test returning `0` iff all 4 packed bytes
+ * in `wIdx` belong to `[A-Za-z0-9]` (covering 62/64 = 96.9% of RFC 4648 Base64 data bytes).
+ *
+ * For any byte `0 <= b <= 127` and range `[lo, hi]` with `lo <= hi <= 127`:
+ * `A = b + (128 - lo) > B = b + (127 - hi)`, so bit 7 of `A ^ B` is 1 iff `lo <= b <= hi`.
+ */
+function emitSwarBadAlnumI32(
+    mod: binaryen.Module,
+    wIdx: number,
+    wLowIdx: number,
+): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    const gi = (idx: number): binaryen.ExpressionRef => mod.local.get(idx, i32);
+    const M80 = -2139062144; // 0x80808080 as signed i32
+
+    const validAlpha = mod.i32.xor(
+        mod.i32.add(gi(wLowIdx), mod.i32.const(0x1f1f1f1f)),
+        mod.i32.add(gi(wLowIdx), mod.i32.const(0x05050505)),
+    );
+    const validDigit = mod.i32.xor(
+        mod.i32.add(gi(wIdx), mod.i32.const(0x50505050)),
+        mod.i32.add(gi(wIdx), mod.i32.const(0x46464646)),
+    );
+
+    return mod.i32.and(
+        mod.i32.or(
+            gi(wIdx),
+            mod.i32.xor(mod.i32.or(validAlpha, validDigit), mod.i32.const(-1)),
+        ),
+        mod.i32.const(M80),
+    );
+}
+
+/**
+ * Emit a branchless 8-byte `i64` SWAR test returning `0n` iff all 8 packed bytes
+ * in `wIdx` belong to the RFC 4648 Base64 data alphabet `[A-Za-z0-9+/]`.
+ *
+ * Uses non-carrying bytewise XOR-range tests valid whenever all high bits are 0:
+ *   - `[A-Za-z]`: `wLow = w | 0x20..20`, `(wLow + 0x1f..1f) ^ (wLow + 0x05..05)` bit 7 = 1
+ *   - `[0-9]`:    `(w + 0x50..50) ^ (w + 0x46..46)` bit 7 = 1
+ *   - `'+'|'/'`:  `wPs = w | 0x04..04`, `(wPs + 0x51..51) ^ (wPs + 0x50..50)` bit 7 = 1
+ * Combining with `(w | ~valid) & 0x80..80` guarantees non-zero whenever any byte >= 0x80
+ * (even if carries occurred) OR any ASCII byte is outside `[A-Za-z0-9+/]`.
+ */
+function emitSwarBadBase64I64(
+    mod: binaryen.Module,
+    wIdx: number,
+    wLowIdx: number,
+    wPsIdx: number,
+): binaryen.ExpressionRef {
+    const i64 = binaryen.i64;
+    const gl = (idx: number): binaryen.ExpressionRef => mod.local.get(idx, i64);
+
+    const validAlpha = mod.i64.xor(
+        mod.i64.add(gl(wLowIdx), i64ConstBig(mod, 0x1f1f1f1f1f1f1f1fn)),
+        mod.i64.add(gl(wLowIdx), i64ConstBig(mod, 0x0505050505050505n)),
+    );
+    const validDigit = mod.i64.xor(
+        mod.i64.add(gl(wIdx), i64ConstBig(mod, 0x5050505050505050n)),
+        mod.i64.add(gl(wIdx), i64ConstBig(mod, 0x4646464646464646n)),
+    );
+    const validPlusSlash = mod.i64.xor(
+        mod.i64.add(gl(wPsIdx), i64ConstBig(mod, 0x5151515151515151n)),
+        mod.i64.add(gl(wPsIdx), i64ConstBig(mod, 0x5050505050505050n)),
+    );
+
+    return mod.block(null, [
+        mod.local.set(wLowIdx, mod.i64.or(gl(wIdx), i64ConstBig(mod, 0x2020202020202020n))),
+        mod.local.set(wPsIdx, mod.i64.or(gl(wIdx), i64ConstBig(mod, 0x0404040404040404n))),
+        mod.i64.and(
+            mod.i64.or(
+                gl(wIdx),
+                mod.i64.xor(mod.i64.or(validAlpha, mod.i64.or(validDigit, validPlusSlash)), mod.i64.const(-1, -1)),
+            ),
+            i64ConstBig(mod, 0x8080808080808080n),
+        ),
+    ], i64);
+}
+
+/**
+ * Branchless single-byte check for RFC 4648 Base64 data alphabet `[A-Za-z0-9+/]`.
+ */
+function emitIsB64DataByte(mod: binaryen.Module, chExpr: binaryen.ExpressionRef, tmpIdx: number): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    const gi = (idx: number): binaryen.ExpressionRef => mod.local.get(idx, i32);
+    return mod.block(null, [
+        mod.local.set(tmpIdx, chExpr),
+        mod.i32.or(
+            mod.i32.le_u(mod.i32.sub(mod.i32.or(gi(tmpIdx), mod.i32.const(32)), mod.i32.const(97)), mod.i32.const(25)),
+            mod.i32.or(
+                mod.i32.le_u(mod.i32.sub(gi(tmpIdx), mod.i32.const(48)), mod.i32.const(9)),
+                mod.i32.eq(mod.i32.or(gi(tmpIdx), mod.i32.const(4)), mod.i32.const(47)),
+            ),
+        ),
+    ], i32);
+}
+
+/**
  * bytes_is_valid_base64(sPtr: i32) -> i32 (Bool)
  * Zero-import, zero-allocation pure-WASM RFC 4648 standard Base64 validator matching
- * `isSome(bytes_decode_base64(s))` identically on every input: ignores ASCII whitespace
- * (` `, `\t`, `\n`, `\r`), validates `[A-Za-z0-9+/]` alphabet and trailing `=` / `==` padding
- * alignment, and rejects invalid characters, embedded padding, or `dataCount % 4 === 1`.
+ * `isSome(bytes_decode_base64(s))` identically on every input: uses a 4-byte SWAR
+ * fast-path inside the main loop for clean `[A-Za-z0-9]` chunks, ignores ASCII whitespace
+ * (` `, `\t`, `\n`, `\r`), validates trailing `=` / `==` padding alignment, and rejects
+ * invalid characters, embedded padding, or `dataCount % 4 === 1`.
  */
 export function generateBytesIsValidBase64(mod: binaryen.Module): void {
     const i32 = binaryen.i32;
@@ -10157,113 +10188,204 @@ export function generateBytesIsValidBase64(mod: binaryen.Module): void {
     const locals: binaryen.Type[] = [];
     const alloc = (t: binaryen.Type): number => 1 + (locals.push(t) - 1);
 
-    const inLen = alloc(i32);
+    const nonWs = alloc(i32);
     const ptr = alloc(i32);
     const end = alloc(i32);
-    const dataCount = alloc(i32);
     const padCount = alloc(i32);
     const valid = alloc(i32);
     const ch = alloc(i32);
+    const w32 = alloc(i32);
+    const wLow = alloc(i32);
 
     const gi = (idx: number): binaryen.ExpressionRef => mod.local.get(idx, i32);
 
-    // Branchless check for RFC 4648 Base64 data alphabet [A-Za-z0-9+/]:
-    //   [A-Za-z]: ((ch | 32) - 97) <=u 25
-    //   [0-9]:    (ch - 48) <=u 9
-    //   '+' | '/': ((ch ^ 43) & -5) == 0  (43 = 0x2B, 47 = 0x2F differ only in bit 2)
+    // Branchless check for RFC 4648 Base64 data alphabet [A-Za-z0-9+/]
     const isB64Data = (): binaryen.ExpressionRef =>
         mod.i32.or(
             mod.i32.le_u(mod.i32.sub(mod.i32.or(gi(ch), mod.i32.const(32)), mod.i32.const(97)), mod.i32.const(25)),
             mod.i32.or(
                 mod.i32.le_u(mod.i32.sub(gi(ch), mod.i32.const(48)), mod.i32.const(9)),
-                mod.i32.eqz(mod.i32.and(mod.i32.xor(gi(ch), mod.i32.const(43)), mod.i32.const(-5))),
-            ),
-        );
-
-    const isAsciiWs = (): binaryen.ExpressionRef =>
-        mod.i32.or(
-            mod.i32.or(
-                mod.i32.eq(gi(ch), mod.i32.const(32)), // ' '
-                mod.i32.eq(gi(ch), mod.i32.const(10)), // '\n'
-            ),
-            mod.i32.or(
-                mod.i32.eq(gi(ch), mod.i32.const(13)), // '\r'
-                mod.i32.eq(gi(ch), mod.i32.const(9)),  // '\t'
+                mod.i32.eq(mod.i32.or(gi(ch), mod.i32.const(4)), mod.i32.const(47)),
             ),
         );
 
     const body = mod.block(null, [
-        mod.local.set(inLen, mod.i32.load(0, 0, gi(sPtr))),
-        mod.local.set(dataCount, mod.i32.const(0)),
-        mod.local.set(padCount, mod.i32.const(0)),
-        mod.local.set(valid, mod.i32.const(1)),
-        mod.if(
-            mod.i32.gt_s(gi(inLen), mod.i32.const(0)),
-            mod.block("__b64v_done", [
-                mod.local.set(ptr, mod.i32.add(gi(sPtr), mod.i32.const(4))),
-                mod.local.set(end, mod.i32.add(gi(ptr), gi(inLen))),
+        mod.local.set(nonWs, mod.i32.load(0, 0, gi(sPtr))),
+        mod.local.set(ptr, mod.i32.add(gi(sPtr), mod.i32.const(4))),
+        mod.local.set(end, mod.i32.add(gi(ptr), gi(nonWs))),
+        mod.block("__b64v_done", [
+            mod.block("__b64v_loop_end", [
                 mod.loop("__b64v_loop", mod.block(null, [
+                    mod.br("__b64v_loop_end", mod.i32.ge_u(gi(ptr), gi(end))),
+                    // 4-byte SWAR fast-path when no padding has been seen yet
+                    mod.if(
+                        mod.i32.and(
+                            mod.i32.eqz(gi(padCount)),
+                            mod.i32.le_u(mod.i32.add(gi(ptr), mod.i32.const(4)), gi(end)),
+                        ),
+                        mod.block(null, [
+                            mod.local.set(w32, mod.i32.load(0, 0, gi(ptr))),
+                            mod.local.set(wLow, mod.i32.or(gi(w32), mod.i32.const(0x20202020))),
+                            mod.if(
+                                mod.i32.eqz(emitSwarBadAlnumI32(mod, w32, wLow)),
+                                mod.block(null, [
+                                    mod.local.set(ptr, mod.i32.add(gi(ptr), mod.i32.const(4))),
+                                    mod.br("__b64v_loop"),
+                                ], binaryen.none),
+                            ),
+                        ], binaryen.none),
+                    ),
                     mod.local.set(ch, mod.i32.load8_u(0, 0, gi(ptr))),
                     mod.if(
                         isB64Data(),
-                        mod.block(null, [
-                            mod.if(
-                                mod.i32.gt_s(gi(padCount), mod.i32.const(0)),
-                                mod.block(null, [
-                                    mod.local.set(valid, mod.i32.const(0)),
-                                    mod.br("__b64v_done"),
-                                ], binaryen.none),
-                            ),
-                            mod.local.set(dataCount, mod.i32.add(gi(dataCount), mod.i32.const(1))),
-                        ], binaryen.none),
+                        mod.br("__b64v_done", gi(padCount)),
                         mod.if(
                             mod.i32.eq(gi(ch), mod.i32.const(61)), // '='
                             mod.block(null, [
                                 mod.local.set(padCount, mod.i32.add(gi(padCount), mod.i32.const(1))),
-                                mod.if(
-                                    mod.i32.gt_s(gi(padCount), mod.i32.const(2)),
-                                    mod.block(null, [
-                                        mod.local.set(valid, mod.i32.const(0)),
-                                        mod.br("__b64v_done"),
-                                    ], binaryen.none),
-                                ),
+                                mod.br("__b64v_done", mod.i32.gt_s(gi(padCount), mod.i32.const(2))),
                             ], binaryen.none),
-                            mod.if(
-                                isAsciiWs(),
-                                mod.nop(),
-                                mod.block(null, [
-                                    mod.local.set(valid, mod.i32.const(0)),
-                                    mod.br("__b64v_done"),
-                                ], binaryen.none),
-                            ),
+                            mod.block(null, [
+                                mod.local.set(w32, mod.i32.sub(gi(ch), mod.i32.const(9))),
+                                mod.br(
+                                    "__b64v_done",
+                                    mod.i32.eqz(
+                                        mod.i32.and(
+                                            mod.i32.le_u(gi(w32), mod.i32.const(23)),
+                                            mod.i32.and(mod.i32.shr_u(mod.i32.const(0x800013), gi(w32)), mod.i32.const(1)),
+                                        ),
+                                    ),
+                                ),
+                                mod.local.set(nonWs, mod.i32.sub(gi(nonWs), mod.i32.const(1))),
+                            ], binaryen.none),
                         ),
                     ),
                     mod.local.set(ptr, mod.i32.add(gi(ptr), mod.i32.const(1))),
-                    mod.br("__b64v_loop", mod.i32.lt_u(gi(ptr), gi(end))),
+                    mod.br("__b64v_loop"),
                 ], binaryen.none)),
             ], binaryen.none),
-        ),
-        // Validate dataCount % 4 !== 1 and padding alignment (matches bytes_decode_base64)
-        mod.if(
-            gi(valid),
-            mod.if(
-                mod.i32.or(
-                    mod.i32.eq(mod.i32.and(gi(dataCount), mod.i32.const(3)), mod.i32.const(1)),
-                    mod.i32.and(
-                        mod.i32.gt_s(gi(padCount), mod.i32.const(0)),
-                        mod.i32.ne(
-                            mod.i32.and(mod.i32.add(gi(dataCount), gi(padCount)), mod.i32.const(3)),
-                            mod.i32.const(0),
-                        ),
-                    ),
+            // Validate dataCount % 4 !== 1 and padding alignment (nonWs = dataCount + padCount)
+            mod.local.set(
+                valid,
+                mod.if(
+                    gi(padCount),
+                    mod.i32.eqz(mod.i32.and(gi(nonWs), mod.i32.const(3))),
+                    mod.i32.ne(mod.i32.and(gi(nonWs), mod.i32.const(3)), mod.i32.const(1)),
                 ),
-                mod.local.set(valid, mod.i32.const(0)),
             ),
-        ),
+        ], binaryen.none),
         gi(valid),
     ], i32);
 
     mod.addFunction("bytes_is_valid_base64", binaryen.createType([i32]), i32, locals, body);
+}
+
+/**
+ * bytes_is_valid_base64_strict(sPtr: i32) -> i32 (Bool)
+ * Zero-import, zero-allocation pure-WASM strict single-line RFC 4648 Base64 validator
+ * matching `(s.length % 4 === 0) && /^[A-Za-z0-9+/]*={0,2}$/.test(s)` identically:
+ * rejects all whitespace, non-multiple-of-4 lengths, embedded `=`, and `===`/`====`.
+ * Uses an 8-byte `i64` SWAR hot loop over `[0 .. len - 4)` with a compact 4-byte tail
+ * check and exact final-quantum padding validation.
+ */
+export function generateBytesIsValidBase64Strict(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const i64 = binaryen.i64;
+    const sPtr = 0;
+    const locals: binaryen.Type[] = [];
+    const alloc = (t: binaryen.Type): number => 1 + (locals.push(t) - 1);
+
+    const inLen = alloc(i32);
+    const ptr = alloc(i32);
+    const bodyEnd = alloc(i32);
+    const loop8End = alloc(i32);
+    const res = alloc(i32);
+    const w64 = alloc(i64);
+    const w64Low = alloc(i64);
+    const w64Ps = alloc(i64);
+    const c2 = alloc(i32);
+    const c3 = alloc(i32);
+    const tmp = alloc(i32);
+
+    const gi = (idx: number): binaryen.ExpressionRef => mod.local.get(idx, i32);
+
+    const body = mod.block(null, [
+        mod.local.set(inLen, mod.i32.load(0, 0, gi(sPtr))),
+        mod.block("__b64s_done", [
+            // Empty string is valid RFC 4648 base64
+            mod.if(
+                mod.i32.eqz(gi(inLen)),
+                mod.block(null, [
+                    mod.local.set(res, mod.i32.const(1)),
+                    mod.br("__b64s_done"),
+                ], binaryen.none),
+            ),
+            // Strict: length must be positive and a multiple of 4 (res defaults to 0)
+            mod.br(
+                "__b64s_done",
+                mod.i32.or(
+                    mod.i32.lt_s(gi(inLen), mod.i32.const(0)),
+                    mod.i32.and(gi(inLen), mod.i32.const(3)),
+                ),
+            ),
+            mod.local.set(ptr, mod.i32.add(gi(sPtr), mod.i32.const(4))),
+            mod.local.set(bodyEnd, mod.i32.add(gi(ptr), mod.i32.sub(gi(inLen), mod.i32.const(4)))),
+            // 8-byte i64 SWAR hot loop over [0 .. len - 4)
+            mod.if(
+                mod.i32.ge_u(mod.i32.sub(gi(bodyEnd), gi(ptr)), mod.i32.const(8)),
+                mod.block(null, [
+                    mod.local.set(loop8End, mod.i32.sub(gi(bodyEnd), mod.i32.const(8))),
+                    mod.loop("__b64s_loop8", mod.block(null, [
+                        mod.local.set(w64, mod.i64.load(0, 0, gi(ptr))),
+                        mod.br(
+                            "__b64s_done",
+                            mod.i64.ne(emitSwarBadBase64I64(mod, w64, w64Low, w64Ps), mod.i64.const(0, 0)),
+                        ),
+                        mod.local.set(ptr, mod.i32.add(gi(ptr), mod.i32.const(8))),
+                        mod.br("__b64s_loop8", mod.i32.le_u(gi(ptr), gi(loop8End))),
+                    ], binaryen.none)),
+                ], binaryen.none),
+            ),
+            // Optional 4-byte tail in body (when (len - 4) % 8 === 4)
+            mod.if(
+                mod.i32.lt_u(gi(ptr), gi(bodyEnd)),
+                mod.loop("__b64s_tail", mod.block(null, [
+                    mod.br("__b64s_done", mod.i32.eqz(emitIsB64DataByte(mod, mod.i32.load8_u(0, 0, gi(ptr)), tmp))),
+                    mod.local.set(ptr, mod.i32.add(gi(ptr), mod.i32.const(1))),
+                    mod.br("__b64s_tail", mod.i32.lt_u(gi(ptr), gi(bodyEnd))),
+                ], binaryen.none)),
+            ),
+            // Final 4-byte quantum at bodyEnd: c0, c1 must be data; c2..c3 allow 0, 1, or 2 '='
+            mod.br(
+                "__b64s_done",
+                mod.i32.eqz(
+                    mod.i32.and(
+                        emitIsB64DataByte(mod, mod.i32.load8_u(0, 0, gi(bodyEnd)), tmp),
+                        emitIsB64DataByte(mod, mod.i32.load8_u(1, 0, gi(bodyEnd)), tmp),
+                    ),
+                ),
+            ),
+            mod.local.set(c2, mod.i32.load8_u(2, 0, gi(bodyEnd))),
+            mod.local.set(c3, mod.i32.load8_u(3, 0, gi(bodyEnd))),
+            mod.local.set(
+                res,
+                mod.if(
+                    mod.i32.eq(gi(c2), mod.i32.const(61)),
+                    mod.i32.eq(gi(c3), mod.i32.const(61)),
+                    mod.i32.and(
+                        emitIsB64DataByte(mod, gi(c2), tmp),
+                        mod.i32.or(
+                            mod.i32.eq(gi(c3), mod.i32.const(61)),
+                            emitIsB64DataByte(mod, gi(c3), tmp),
+                        ),
+                    ),
+                ),
+            ),
+        ], binaryen.none),
+        gi(res),
+    ], i32);
+
+    mod.addFunction("bytes_is_valid_base64_strict", binaryen.createType([i32]), i32, locals, body);
 }
 
 /**
@@ -10272,6 +10394,7 @@ export function generateBytesIsValidBase64(mod: binaryen.Module): void {
  */
 export const WASM_NATIVE_STRING_GENERATORS: Readonly<Record<string, (mod: binaryen.Module) => void>> = {
     string_length: generateStringLength,
+    string_byte_length: generateStringByteLength,
     string_concat: generateStringConcat,
     substring: generateSubstring,
     intToString: generateIntToString,
@@ -10529,4 +10652,15 @@ export const WASM_NATIVE_ROUND15_GENERATORS: ReadonlyMap<string, (mod: binaryen.
     ["float_log", generateFloatLog],
     ["float_pow", generateFloatPow],
     ["bytes_is_valid_base64", generateBytesIsValidBase64],
+]);
+
+/**
+ * Registry of Round 16 zero-import, zero-allocation pure-WASM leaf builtin generators:
+ * O(1) UTF-8 byte length (`string_byte_length`) and strict single-line RFC 4648 Base64
+ * validation (`bytes_is_valid_base64_strict`), Stage 2 single-body sentinel extractable
+ * with 0 calls.
+ */
+export const WASM_NATIVE_ROUND16_GENERATORS: ReadonlyMap<string, (mod: binaryen.Module) => void> = new Map([
+    ["string_byte_length", generateStringByteLength],
+    ["bytes_is_valid_base64_strict", generateBytesIsValidBase64Strict],
 ]);

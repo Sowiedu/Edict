@@ -21,6 +21,7 @@ import {
     generateBytesEncodeBase64,
     generateBytesDecodeBase64,
     generateBytesIsValidBase64,
+    generateBytesIsValidBase64Strict,
     generateBytesReadU16Le,
     generateBytesReadU32Le,
     generateBytesReadU32LeI64,
@@ -402,6 +403,11 @@ export const BYTES_BUILTINS: BuiltinDef[] = [
         name: "bytes_is_valid_base64",
         type: { kind: "fn_type", params: [STRING_TYPE], effects: ["pure"], returnType: BOOL_TYPE },
         impl: { kind: "wasm", generator: generateBytesIsValidBase64 },
+    },
+    {
+        name: "bytes_is_valid_base64_strict",
+        type: { kind: "fn_type", params: [STRING_TYPE], effects: ["pure"], returnType: BOOL_TYPE },
+        impl: { kind: "wasm", generator: generateBytesIsValidBase64Strict },
     },
     {
         name: "bytes_read_u16_le",
