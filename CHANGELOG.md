@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.52.0](https://github.com/Sowiedu/Edict/compare/v1.51.0...v1.52.0) (2026-12-26)
+
+
+### Features
+
+* **wasi,ci:** wire pure-Edict bridge-gen into unified edict.wasm (8th MCP tool) and add Zero-TS Bootstrap CI gate ([1799bcf](https://github.com/Sowiedu/Edict/commit/1799bcf7a691dd33050cd0a1a5bedcd097513b3e))
+
 ## [1.51.0](https://github.com/Sowiedu/Edict/compare/v1.50.0...v1.51.0) (2026-12-26)
 
 
