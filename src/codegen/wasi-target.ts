@@ -1,11 +1,13 @@
 // =============================================================================
 // WASI Preview 1 Codegen Target, WASI P2 Component Packaging & Cranelift AOT
 // =============================================================================
-// Compiles Edict AST modules into standalone WASI Preview 1 core WebAssembly
-// binaries with ZERO JS/host imports (only tree-shaken wasi_snapshot_preview1
-// syscalls), validates/packages WASI Preview 2 components via wasm-tools,
-// compiles to Cranelift native AOT machine code (.cwasm) via wasmtime compile,
-// and executes WASI/AOT binaries directly via wasmtime run.
+// Compiles Edict AST modules via Stage 2 `compileWithSelfHosted()` and
+// statically links pure-WASM `wasi_snapshot_preview1` adapters via
+// `wasi-wasm-linker.ts` into standalone WASI Preview 1 core WebAssembly
+// binaries with ZERO JS/host imports, validates/packages WASI Preview 2
+// components via `wasm-tools`, compiles to Cranelift native AOT machine code
+// (`.cwasm`) via `wasmtime compile`, and executes WASI/AOT binaries directly
+// via `wasmtime run`.
 
 import { execFileSync, spawnSync } from "node:child_process";
 import {
@@ -21,44 +23,22 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 import * as binaryen from "./wasm-encoder.js";
-import type { EdictModule } from "../ast/nodes.js";
-import { BUILTIN_FUNCTIONS } from "../builtins/builtins.js";
-import { generateWasmBuiltins } from "../builtins/registry.js";
+import type { EdictModule, FunctionDef } from "../ast/nodes.js";
+import { isBuiltin } from "../builtins/builtin-meta.js";
 import { typeCheck, type TypedModuleInfo } from "../checker/check.js";
 import { type StructuredError, wasmValidationError } from "../errors/structured-errors.js";
-import { lowerModule } from "../ir/lower.js";
-import { optimize } from "../ir/optimize.js";
-import { collectStrings } from "./collect-strings.js";
-import {
-    collectIRStrings,
-    collectUsedWasmBuiltins,
-    compileFunctionFromIR,
-    generateAllocHelper,
-    generateStringEqHelper,
-} from "./codegen.js";
-import { compileIRExpr } from "./compile-ir-expr.js";
-import { normalizeMaxMemoryPages } from "./self-hosted-compiler.js";
-import { StringTable } from "./string-table.js";
+import { compileWithSelfHosted, normalizeMaxMemoryPages } from "./self-hosted-compiler.js";
 import { buildAbiManifest, type AbiManifest } from "./ts-bridge.js";
+import { disassembleWasmToWat } from "./wasm-disassembler.js";
 import {
-    type CompilationContext,
-    type EnumLayout,
-    type FunctionSig,
-    type RecordLayout,
-    FunctionContext,
-    edictTypeToWasm,
-} from "./types.js";
-import { generateWasmArray64Builtins } from "./wasm-array64-builtins.js";
-import {
-    REGEX_STATIC_NFA_MAP,
-    WASM_NATIVE_REGEX_NFA_GENERATORS,
-    generateRegexExecCompiled,
-    generateRegexExecCompiledCls,
-    generateRegexExecCompiledLean,
-    generateRegexExecCompiledNoLazy,
-    selectRegexExecTier,
-} from "./wasm-regex-builtins.js";
-import { ARRAY_MAGIC, generateStringCmp } from "./wasm-runtime-builtins.js";
+    StaticStringPool,
+    inspectUserWasm,
+    linkWasiAdapter,
+    type WasmFuncSignature,
+} from "./wasi-wasm-linker.js";
+
+/** Magic header identifying Edict dynamic heap arrays (`"EDAR"`). */
+const ARRAY_MAGIC = 0x45444152;
 
 // =============================================================================
 // Public Types
@@ -66,7 +46,7 @@ import { ARRAY_MAGIC, generateStringCmp } from "./wasm-runtime-builtins.js";
 
 /** Options for compiling an Edict module to a standalone WASI Preview 1 binary. */
 export interface WasiCompileOptions {
-    /** Maximum WASM memory pages (64 KiB each). Default: 256 (16 MiB). */
+    /** Maximum WASM memory pages (64 KiB each). Default: 4096 (256 MiB). */
     maxMemoryPages?: number;
     /** Emit WAT text alongside the WASM binary. Default: false. */
     emitWat?: boolean;
@@ -336,7 +316,7 @@ const WASI_SYSCALL_SIGS: Record<WasiSyscallName, WasiSyscallSig> = {
     },
 };
 
-/** Builtins supported in WASI target (all non-__wasm builtins that have WASI/pure-WASM implementations). */
+/** Host builtins supported in WASI Preview 1 target. */
 const WASI_SUPPORTED_HOST_BUILTINS: ReadonlySet<string> = new Set([
     // WASI I/O builtins
     "stdout_write",
@@ -401,12 +381,13 @@ interface WasiErrnoStrings {
 }
 
 // =============================================================================
-// 1. Pure-WASM WASI Preview 1 Codegen Target
+// 1. Stage 2 + Static Linker WASI Preview 1 Codegen Target
 // =============================================================================
 
 /**
  * Compile a validated Edict module AST into a standalone WASI Preview 1
- * WebAssembly binary with zero JavaScript host imports.
+ * WebAssembly binary with zero JavaScript host imports using the Stage 2
+ * self-hosted compiler (`dist/compiler.wasm`) and static WASI adapter linking.
  *
  * Exports `memory` and `_start` (WASI Preview 1 command entrypoint), and
  * optionally preserves `main` and `export: true` functions. All required
@@ -421,70 +402,15 @@ export function compileToWasi(
     module: EdictModule,
     options?: WasiCompileOptions,
 ): WasiCompileResult {
-    const mod = new binaryen.Module();
-    const strings = new StringTable();
     const errors: StructuredError[] = [];
     const requestedMaxPages = normalizeMaxMemoryPages(options?.maxMemoryPages);
     const abiManifest = buildAbiManifest(module);
 
     try {
-        // ─── IR Pipeline: lower AST -> optimize -> codegen ────────────
-        let typeInfo = options?.typeInfo;
-        if (!typeInfo) {
-            try {
-                typeInfo = typeCheck(module).typeInfo;
-            } catch {
-                typeInfo = {
-                    inferredReturnTypes: new Map(),
-                    inferredLetTypes: new Map(),
-                    inferredLambdaParamTypes: new Map(),
-                    callArgCoercions: new Map(),
-                    stringInterpCoercions: new Map(),
-                    resolvedCallSiteEffects: new Map(),
-                    inferredLiteralTypes: new Map(),
-                };
-            }
-        }
-        const irModule = optimize(lowerModule(module, typeInfo));
-
-        // Pre-scan string literals from AST and optimized IR
-        for (const def of module.definitions) {
-            if (def.kind === "fn") {
-                collectStrings(def.body, strings);
-            }
-            if (def.kind === "const") {
-                collectStrings([def.value], strings);
-            }
-        }
-        const staticNfaFeatureMask = collectIRStrings(irModule, strings);
-
-        // Collect all referenced builtins for tree-shaking
-        const usedBuiltins = collectUsedWasmBuiltins(irModule, options?.provenSafeNodes);
-
-        // Reject unsupported JS-only host builtins cleanly instead of emitting broken imports
-        const unsupportedHostBuiltins: string[] = [];
-        for (const name of usedBuiltins) {
-            const b = BUILTIN_FUNCTIONS.get(name);
-            if (!b) continue;
-            if (b.wasmImport[0] === "__wasm") continue;
-            if (!WASI_SUPPORTED_HOST_BUILTINS.has(name)) {
-                unsupportedHostBuiltins.push(name);
-            }
-        }
-        if (unsupportedHostBuiltins.length > 0) {
-            unsupportedHostBuiltins.sort();
-            errors.push(
-                wasmValidationError(
-                    `WASI target does not support host-only builtin(s): ${unsupportedHostBuiltins.join(", ")}`,
-                ),
-            );
-            return { ok: false, errors };
-        }
-
-        // Reject non-WASI module-level external imports
+        // Reject non-WASI module-level external imports up front
         for (const imp of module.imports) {
             if (imp.module !== "wasi_snapshot_preview1") {
-                const nonBuiltins = imp.names.filter(n => !BUILTIN_FUNCTIONS.has(n));
+                const nonBuiltins = imp.names.filter(n => !isBuiltin(n));
                 if (nonBuiltins.length > 0) {
                     errors.push(
                         wasmValidationError(
@@ -496,255 +422,88 @@ export function compileToWasi(
             }
         }
 
-        // Intern small static error/helper strings ONLY when needed by filesystem/env builtins
-        const needsFs =
-            usedBuiltins.has("fs_read_file")
-            || usedBuiltins.has("fs_write_file")
-            || usedBuiltins.has("readFile")
-            || usedBuiltins.has("writeFile");
-        const needsEmptyStr = needsFs || usedBuiltins.has("env") || usedBuiltins.has("string_repeat");
-        let errnoStrs: WasiErrnoStrings | undefined;
-        let emptyStrPtr = 0;
-        if (needsEmptyStr) {
-            emptyStrPtr = strings.intern("").offset;
-        }
-        if (needsFs) {
-            errnoStrs = {
-                enoent: strings.intern("ENOENT").offset,
-                eacces: strings.intern("EACCES").offset,
-                ebadf: strings.intern("EBADF").offset,
-                eexist: strings.intern("EEXIST").offset,
-                eisdir: strings.intern("EISDIR").offset,
-                eperm: strings.intern("EPERM").offset,
-                eio: strings.intern("EIO").offset,
-                generic: strings.intern("wasi_io_error").offset,
-                ok: strings.intern("ok").offset,
-                empty: emptyStrPtr,
-            };
-        }
-
-        // Determine main function and whether _start may call proc_exit(ret)
-        const mainFn = irModule.functions.find(f => f.name === "main");
-        const mainReturnsInt =
-            mainFn !== undefined
-            && mainFn.body.length > 0
-            && mainFn.resolvedReturnType.kind === "basic"
-            && mainFn.resolvedReturnType.name === "Int";
-
-        // Determine minimal tree-shaken set of wasi_snapshot_preview1 syscalls
-        const neededSyscalls = computeNeededWasiSyscalls(usedBuiltins, mainReturnsInt);
-
-        // Reserve 128-byte aligned scratch region right after static strings
-        const scratchBase = Math.max(8, Math.ceil(strings.totalBytes / 8) * 8);
-        const heapStart = scratchBase + SCRATCH_SIZE;
-
-        // Setup linear memory with string data segments
-        const segments = strings.toMemorySegments(mod);
-        const pages = Math.max(1, Math.ceil(heapStart / 65536));
-        const maxPages = Math.max(pages, requestedMaxPages);
-        mod.setMemory(pages, maxPages, "memory", segments);
-
-        // Build RecordLayout / EnumLayout registries from IR definitions
-        const recordLayouts = new Map<string, RecordLayout>();
-        const enumLayouts = new Map<string, EnumLayout>();
-        for (const rec of irModule.records) {
-            const fields = rec.fields.map((f, i) => ({
-                name: f.name,
-                offset: i * 8,
-                wasmType: edictTypeToWasm(f.resolvedType),
-            }));
-            recordLayouts.set(rec.name, { fields, totalSize: rec.fields.length * 8 });
-        }
-        for (const en of irModule.enums) {
-            const variants = en.variants.map(v => {
-                const fields = v.fields.map((f, i) => ({
-                    name: f.name,
-                    offset: 8 + i * 8,
-                    wasmType: edictTypeToWasm(f.resolvedType),
-                }));
-                return {
-                    name: v.name,
-                    tag: v.tag,
-                    fields,
-                    totalSize: 8 + v.fields.length * 8,
-                };
-            });
-            enumLayouts.set(en.name, { variants });
-        }
-        if (!enumLayouts.has("Option")) {
-            enumLayouts.set("Option", {
-                variants: [
-                    { name: "None", tag: 0, fields: [], totalSize: 8 },
-                    { name: "Some", tag: 1, fields: [{ name: "value", offset: 8, wasmType: binaryen.i32 }], totalSize: 16 },
-                ],
-            });
-        }
-        if (!enumLayouts.has("Result")) {
-            enumLayouts.set("Result", {
-                variants: [
-                    { name: "Ok", tag: 0, fields: [{ name: "value", offset: 8, wasmType: binaryen.i32 }], totalSize: 16 },
-                    { name: "Err", tag: 1, fields: [{ name: "error", offset: 8, wasmType: binaryen.i32 }], totalSize: 16 },
-                ],
-            });
-        }
-
-        // Bump allocator globals
-        mod.addGlobal("__heap_start", binaryen.i32, false, mod.i32.const(heapStart));
-        mod.addGlobal("__heap_ptr", binaryen.i32, true, mod.i32.const(heapStart));
-
-        // Function signature registry
-        const fnSigs = new Map<string, FunctionSig>();
-        for (const [name, builtin] of BUILTIN_FUNCTIONS) {
-            fnSigs.set(name, {
-                returnType: edictTypeToWasm(builtin.type.returnType),
-                paramTypes: builtin.type.params.map(p => edictTypeToWasm(p)),
-            });
-        }
-        for (const irFn of irModule.functions) {
-            const wasmParamTypes: binaryen.Type[] = [binaryen.i32];
-            for (const p of irFn.params) {
-                wasmParamTypes.push(edictTypeToWasm(p.resolvedType));
-            }
-            const returnType = irFn.body.length === 0
-                ? binaryen.none
-                : edictTypeToWasm(irFn.resolvedReturnType);
-            fnSigs.set(irFn.name, { returnType, paramTypes: wasmParamTypes });
-        }
-
-        // Function table mapping
-        const userFnNames = new Set(irModule.functions.map(f => f.name));
-        const wasmFnNames = new Map<string, string>();
-        const tableFunctions: string[] = [];
-        const fnTableIndices = new Map<string, number>();
-        for (const irFn of irModule.functions) {
-            let wasmName = irFn.name;
-            if (BUILTIN_FUNCTIONS.has(wasmName)) {
-                wasmName = `__user_${irFn.name}`;
-                while (userFnNames.has(wasmName) || BUILTIN_FUNCTIONS.has(wasmName)) {
-                    wasmName = `_${wasmName}`;
-                }
-            }
-            wasmFnNames.set(irFn.name, wasmName);
-            fnTableIndices.set(irFn.name, tableFunctions.length);
-            tableFunctions.push(wasmName);
-        }
-
-        // Emit ONLY tree-shaken wasi_snapshot_preview1 imports
-        const sortedSyscalls = [...neededSyscalls].sort();
-        for (const syscall of sortedSyscalls) {
-            const sig = WASI_SYSCALL_SIGS[syscall];
-            mod.addFunctionImport(
-                sig.internalName,
-                "wasi_snapshot_preview1",
-                syscall,
-                sig.params.length > 0 ? binaryen.createType(sig.params) : binaryen.none,
-                sig.result,
-            );
-        }
-
-        // Compile constants
-        const constGlobals = new Map<string, binaryen.Type>();
-        const cc: CompilationContext = {
-            mod,
-            strings,
-            fnSigs,
-            errors,
-            constGlobals,
-            recordLayouts,
-            enumLayouts,
-            fnTableIndices,
-            tableFunctions,
+        // Compile Edict AST to clean Stage 2 core WASM (imports only `host.<name>`)
+        const stage2Res = compileWithSelfHosted(module, {
             provenSafeNodes: options?.provenSafeNodes,
-        };
-        for (const irConst of irModule.constants) {
-            const wasmType = edictTypeToWasm(irConst.resolvedType);
-            const tmpCtx = new FunctionContext([]);
-            const initExpr = compileIRExpr(irConst.value, cc, tmpCtx);
-            mod.addGlobal(irConst.name, wasmType, false, initExpr);
-            constGlobals.set(irConst.name, wasmType);
+            maxMemoryPages: requestedMaxPages,
+        });
+        if (!stage2Res) {
+            errors.push(
+                wasmValidationError(
+                    "Self-hosted Stage 2 compiler (dist/compiler.wasm) is not available",
+                ),
+            );
+            return { ok: false, errors };
+        }
+        if (!stage2Res.ok) {
+            return { ok: false, errors: stage2Res.errors };
         }
 
-        // Compile all IR functions
-        for (const irFn of irModule.functions) {
-            compileFunctionFromIR(irFn, irModule.functions, wasmFnNames.get(irFn.name)!, cc);
-        }
+        // Inspect Stage 2 output for exact host imports, exports, and memory layout
+        const userInfo = inspectUserWasm(stage2Res.wasm);
 
-        // Generate internal WASM runtime helpers
-        generateAllocHelper(mod);
-        generateStringEqHelper(mod);
-        if (usedBuiltins.has("__string_cmp")) {
-            generateStringCmp(mod);
-        }
-
-        // Generate referenced WASM-native builtins (arrays, strings, JSON, crypto, etc.)
-        generateWasmBuiltins(mod, usedBuiltins);
-        generateWasmArray64Builtins(mod, usedBuiltins);
-
-        const hasDynamicRegex = Object.keys(REGEX_STATIC_NFA_MAP).some(name => usedBuiltins.has(name));
-        const hasStaticRegexNfa = Array.from(WASM_NATIVE_REGEX_NFA_GENERATORS.keys()).some(name => usedBuiltins.has(name));
-        if (hasStaticRegexNfa && !hasDynamicRegex) {
-            const tier = selectRegexExecTier(staticNfaFeatureMask, false);
-            if (tier === 0) generateRegexExecCompiledLean(mod);
-            else if (tier === 1) generateRegexExecCompiledCls(mod);
-            else if (tier === 2) generateRegexExecCompiledNoLazy(mod);
-            else generateRegexExecCompiled(mod);
-        }
-        for (const [nfaName, genFn] of WASM_NATIVE_REGEX_NFA_GENERATORS) {
-            if (usedBuiltins.has(nfaName)) {
-                genFn(mod);
-            }
-        }
-
-        // Generate pure-WASM / WASI implementations for all referenced host-kind builtins
-        emitWasiAndRuntimeBuiltins(mod, usedBuiltins, scratchBase, emptyStrPtr, errnoStrs);
-
-        // Build function table if indirect calls or user functions exist
-        mod.addTable("__fn_table", tableFunctions.length, tableFunctions.length);
-        if (tableFunctions.length > 0) {
-            mod.addActiveElementSegment("__fn_table", "__fn_elems", tableFunctions, mod.i32.const(0));
-        }
-
-        // Emit WASI Preview 1 command entrypoint: `_start() -> ()`
-        emitWasiStartFunction(mod, mainFn, wasmFnNames, mainReturnsInt);
-
-        // Preserve user function exports (`main` and `export: true`) if requested
-        if (options?.preserveExports !== false) {
-            const exportedNames = new Set<string>(["_start"]);
-            for (const irFn of irModule.functions) {
-                if (irFn.name !== "main" && irFn.export !== true) continue;
-                if (exportedNames.has(irFn.name)) continue;
-                exportedNames.add(irFn.name);
-
-                const userParamTypes = irFn.params.map(p => edictTypeToWasm(p.resolvedType));
-                const wrapperParamType = userParamTypes.length > 0
-                    ? binaryen.createType(userParamTypes)
-                    : binaryen.none;
-                const returnType = irFn.body.length === 0
-                    ? binaryen.none
-                    : edictTypeToWasm(irFn.resolvedReturnType);
-                const callArgs: binaryen.ExpressionRef[] = [
-                    mod.i32.const(0),
-                    ...userParamTypes.map((wt, i) => mod.local.get(i, wt)),
-                ];
-                const wrapperName = `__export_${irFn.name}`;
-                const targetWasmName = wasmFnNames.get(irFn.name) ?? irFn.name;
-                mod.addFunction(
-                    wrapperName,
-                    wrapperParamType,
-                    returnType,
-                    [],
-                    mod.call(targetWasmName, callArgs, returnType),
-                );
-                mod.addFunctionExport(wrapperName, irFn.name);
-            }
-        }
-
-        if (errors.length > 0) {
+        if (userInfo.otherImports.length > 0) {
+            const list = userInfo.otherImports.map(i => `${i.module}.${i.name}`).sort();
+            errors.push(
+                wasmValidationError(
+                    `WASI target cannot link non-host external import(s): ${list.join(", ")}`,
+                ),
+            );
             return { ok: false, errors };
         }
 
-        const wat = options?.emitWat ? mod.emitText() : undefined;
-        const wasm = mod.emitBinary();
+        // Reject unsupported JS-only host builtins cleanly instead of emitting broken imports
+        const usedHostBuiltins = new Set<string>(userInfo.hostImports);
+        const unsupportedHostBuiltins = userInfo.hostImports
+            .filter(name => !WASI_SUPPORTED_HOST_BUILTINS.has(name))
+            .sort();
+        if (unsupportedHostBuiltins.length > 0) {
+            errors.push(
+                wasmValidationError(
+                    `WASI target does not support host-only builtin(s): ${unsupportedHostBuiltins.join(", ")}`,
+                ),
+            );
+            return { ok: false, errors };
+        }
+
+        // Determine main function signature and whether `_start` forwards non-zero Int exit code
+        const mainExport = userInfo.exportFuncs.get("main");
+        const mainReturnsInt =
+            mainExport !== undefined
+            && mainExport.sig.results.length === 1
+            && mainExport.sig.results[0] === binaryen.i32
+            && doesMainReturnInt(module, options?.typeInfo);
+
+        // Compute minimal tree-shaken set of wasi_snapshot_preview1 syscalls
+        const neededSyscalls = computeNeededWasiSyscalls(usedHostBuiltins, mainReturnsInt);
+        const sortedSyscalls = [...neededSyscalls].sort();
+
+        // Build pure-WASM WASI Preview 1 adapter module placed after user's static data
+        const { adapterWasm, newHeapStart } = buildWasiP1AdapterModule({
+            usedBuiltins: usedHostBuiltins,
+            sortedSyscalls,
+            adapterStaticBase: userInfo.adapterStaticBase,
+            mainSig: mainExport?.sig,
+            mainReturnsInt,
+        });
+
+        // Compute user exports to preserve alongside `memory` and `_start`
+        let preserveUserExports: Set<string> | undefined;
+        if (options?.preserveExports !== false) {
+            preserveUserExports = new Set<string>();
+            for (const def of module.definitions) {
+                if (def.kind === "fn" && (def.name === "main" || def.export === true)) {
+                    preserveUserExports.add(def.name);
+                }
+            }
+        }
+
+        // Statically link Stage 2 user WASM + WASI Preview 1 adapter
+        const wasm = linkWasiAdapter(stage2Res.wasm, adapterWasm, {
+            newHeapStart,
+            adapterExportsToPublish: ["_start"],
+            preserveUserExports,
+        });
 
         // Validate that emitted WASM binary has ZERO non-WASI imports
         if (options?.validateImports !== false) {
@@ -758,6 +517,8 @@ export function compileToWasi(
                 return { ok: false, errors };
             }
         }
+
+        const wat = options?.emitWat ? disassembleWasmToWat(wasm) : undefined;
 
         return {
             ok: true,
@@ -1129,11 +890,27 @@ export function runWasi(
 }
 
 // =============================================================================
-// Internal Helpers - Syscall Tree-Shaking, Import Inspection, Shell Quoting
+// Internal Helpers - AST Inspection, Syscall Tree-Shaking, Adapter Builder
 // =============================================================================
 
 function shellQuote(s: string): string {
     return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+function doesMainReturnInt(module: EdictModule, providedTypeInfo?: TypedModuleInfo): boolean {
+    const mainFn = module.definitions.find(
+        (d): d is FunctionDef => d.kind === "fn" && d.name === "main",
+    );
+    if (!mainFn || mainFn.body.length === 0) return false;
+    let retType = mainFn.returnType ?? providedTypeInfo?.inferredReturnTypes.get(mainFn.id);
+    if (!retType) {
+        try {
+            retType = typeCheck(module).typeInfo.inferredReturnTypes.get(mainFn.id);
+        } catch {
+            return false;
+        }
+    }
+    return retType?.kind === "basic" && retType.name === "Int";
 }
 
 function computeNeededWasiSyscalls(
@@ -1227,27 +1004,115 @@ function inspectNonWasiImports(wasm: Uint8Array): string[] {
         .map(imp => `${imp.module}.${imp.name}`);
 }
 
+interface BuildP1AdapterParams {
+    usedBuiltins: ReadonlySet<string>;
+    sortedSyscalls: readonly WasiSyscallName[];
+    adapterStaticBase: number;
+    mainSig?: WasmFuncSignature;
+    mainReturnsInt: boolean;
+}
+
+function buildWasiP1AdapterModule(
+    params: BuildP1AdapterParams,
+): { adapterWasm: Uint8Array; newHeapStart: number } {
+    const { usedBuiltins, sortedSyscalls, adapterStaticBase, mainSig, mainReturnsInt } = params;
+    const mod = new binaryen.Module();
+    const strings = new StaticStringPool(adapterStaticBase);
+
+    // Intern small static error/helper strings ONLY when needed
+    const needsFs =
+        usedBuiltins.has("fs_read_file")
+        || usedBuiltins.has("fs_write_file")
+        || usedBuiltins.has("readFile")
+        || usedBuiltins.has("writeFile");
+    const needsEmptyStr = needsFs || usedBuiltins.has("env") || usedBuiltins.has("string_repeat");
+    let errnoStrs: WasiErrnoStrings | undefined;
+    let emptyStrPtr = 0;
+    if (needsEmptyStr) {
+        emptyStrPtr = strings.intern("");
+    }
+    if (needsFs) {
+        errnoStrs = {
+            enoent: strings.intern("ENOENT"),
+            eacces: strings.intern("EACCES"),
+            ebadf: strings.intern("EBADF"),
+            eexist: strings.intern("EEXIST"),
+            eisdir: strings.intern("EISDIR"),
+            eperm: strings.intern("EPERM"),
+            eio: strings.intern("EIO"),
+            generic: strings.intern("wasi_io_error"),
+            ok: strings.intern("ok"),
+            empty: emptyStrPtr,
+        };
+    }
+
+    // Reserve aligned scratch region only when any WASI syscall requires scratch memory
+    const needsScratch = sortedSyscalls.some(s => s !== "proc_exit");
+    const scratchBase = Math.max(8, Math.ceil(strings.endOffset / 8) * 8);
+    const newHeapStart = needsScratch ? scratchBase + SCRATCH_SIZE : scratchBase;
+
+    // Attach adapter static string segments (linker merges them into memory 0)
+    const segments = strings.toMemorySegments(mod);
+    const pages = Math.max(1, Math.ceil(newHeapStart / 65536));
+    mod.setMemory(pages, pages, "", segments);
+
+    // Import ONLY tree-shaken wasi_snapshot_preview1 syscalls
+    for (const syscall of sortedSyscalls) {
+        const sig = WASI_SYSCALL_SIGS[syscall];
+        mod.addFunctionImport(
+            sig.internalName,
+            "wasi_snapshot_preview1",
+            syscall,
+            sig.params.length > 0 ? binaryen.createType(sig.params) : binaryen.none,
+            sig.result,
+        );
+    }
+
+    // Import `__alloc` from Stage 2 user module (resolved statically by linker)
+    mod.addFunctionImport(
+        "__alloc",
+        "__user",
+        "__alloc",
+        binaryen.createType([binaryen.i32]),
+        binaryen.i32,
+    );
+
+    // Import user's exported `main` when present
+    if (mainSig) {
+        const mainRetType = mainSig.results.length === 1 ? mainSig.results[0]! : binaryen.none;
+        const mainParamType = mainSig.params.length > 0 ? binaryen.createType(mainSig.params) : binaryen.none;
+        mod.addFunctionImport("__user_main", "__user", "main", mainParamType, mainRetType);
+    }
+
+    // Emit pure-WASM / WASI implementations for all referenced host-kind builtins
+    emitWasiAndRuntimeBuiltins(mod, usedBuiltins, scratchBase, emptyStrPtr, errnoStrs);
+
+    // Emit WASI Preview 1 command entrypoint: `_start() -> ()`
+    emitWasiStartFunction(mod, mainSig, mainReturnsInt);
+
+    return {
+        adapterWasm: mod.emitBinary(),
+        newHeapStart,
+    };
+}
+
 // =============================================================================
 // _start Entrypoint Emission
 // =============================================================================
 
 function emitWasiStartFunction(
     mod: binaryen.Module,
-    mainFn: import("../ir/types.js").IRFunction | undefined,
-    wasmFnNames: ReadonlyMap<string, string>,
+    mainSig: WasmFuncSignature | undefined,
     mainReturnsInt: boolean,
 ): void {
-    if (!mainFn) {
+    if (!mainSig || mainSig.params.length > 0) {
         mod.addFunction("_start", binaryen.none, binaryen.none, [], mod.nop());
         mod.addFunctionExport("_start", "_start");
         return;
     }
 
-    const targetName = wasmFnNames.get("main") ?? "main";
-    const returnType = mainFn.body.length === 0
-        ? binaryen.none
-        : edictTypeToWasm(mainFn.resolvedReturnType);
-    const callMain = mod.call(targetName, [mod.i32.const(0)], returnType);
+    const returnType = mainSig.results.length === 1 ? mainSig.results[0]! : binaryen.none;
+    const callMain = mod.call("__user_main", [], returnType);
 
     if (returnType === binaryen.none) {
         mod.addFunction("_start", binaryen.none, binaryen.none, [], callMain);
@@ -1280,8 +1145,18 @@ function emitWasiAndRuntimeBuiltins(
 ): void {
     const i32 = binaryen.i32;
     const i64 = binaryen.i64;
-    const f64 = binaryen.f64;
     const none = binaryen.none;
+
+    const addHostBuiltin = (
+        name: string,
+        paramType: binaryen.Type,
+        resultType: binaryen.Type,
+        vars: binaryen.Type[],
+        body: binaryen.ExpressionRef,
+    ): void => {
+        mod.addFunction(name, paramType, resultType, vars, body);
+        mod.addFunctionExport(name, name);
+    };
 
     // ── Shared low-level WASI I/O helpers ─────────────────────────────
     const needsWriteAll =
@@ -1315,7 +1190,6 @@ function emitWasiAndRuntimeBuiltins(
 
     // ── stdout_write(s: String) -> Int ────────────────────────────────
     if (used.has("stdout_write")) {
-        // param 0: strPtr (i32)
         const body = mod.call(
             "__wasi_write_all",
             [
@@ -1325,7 +1199,7 @@ function emitWasiAndRuntimeBuiltins(
             ],
             i32,
         );
-        mod.addFunction("stdout_write", binaryen.createType([i32]), i32, [], body);
+        addHostBuiltin("stdout_write", binaryen.createType([i32]), i32, [], body);
     }
 
     // ── stderr_write(s: String) -> Int ────────────────────────────────
@@ -1339,7 +1213,7 @@ function emitWasiAndRuntimeBuiltins(
             ],
             i32,
         );
-        mod.addFunction("stderr_write", binaryen.createType([i32]), i32, [], body);
+        addHostBuiltin("stderr_write", binaryen.createType([i32]), i32, [], body);
     }
 
     // ── print(s: String) -> String ────────────────────────────────────
@@ -1358,12 +1232,11 @@ function emitWasiAndRuntimeBuiltins(
             ),
             mod.local.get(0, i32),
         ], i32);
-        mod.addFunction("print", binaryen.createType([i32]), i32, [], body);
+        addHostBuiltin("print", binaryen.createType([i32]), i32, [], body);
     }
 
     // ── println(s: String) -> String (single 2-iovec batched fd_write) ─
     if (used.has("println")) {
-        // param 0: strPtr; local 1: len; local 2: err; local 3: nwritten
         const strPtr = 0, len = 1, err = 2, nwritten = 3;
         const body = mod.block(null, [
             mod.local.set(len, mod.i32.load(0, 0, mod.local.get(strPtr, i32))),
@@ -1389,7 +1262,6 @@ function emitWasiAndRuntimeBuiltins(
                 mod.i32.eq(mod.local.get(err, i32), mod.i32.const(0)),
                 mod.block(null, [
                     mod.local.set(nwritten, mod.i32.load(0, 0, mod.i32.const(scratch + OFF_NBYTES))),
-                    // Handle rare partial write cleanly without double-writing
                     mod.if(
                         mod.i32.lt_u(mod.local.get(nwritten, i32), mod.i32.add(mod.local.get(len, i32), mod.i32.const(1))),
                         mod.block(null, [
@@ -1423,19 +1295,19 @@ function emitWasiAndRuntimeBuiltins(
             ),
             mod.local.get(strPtr, i32),
         ], i32);
-        mod.addFunction("println", binaryen.createType([i32]), i32, [i32, i32, i32], body);
+        addHostBuiltin("println", binaryen.createType([i32]), i32, [i32, i32, i32], body);
     }
 
     // ── stdin_read_all() -> String ────────────────────────────────────
     if (used.has("stdin_read_all")) {
-        // Reads fd=0 in 64 KiB chunks with exponential doubling via memory.copy
         const body = mod.call("__wasi_read_fd_all", [mod.i32.const(0), mod.i32.const(65536)], i32);
-        mod.addFunction("stdin_read_all", none, i32, [], body);
+        addHostBuiltin("stdin_read_all", none, i32, [], body);
     }
 
     // ── cli_args() -> Array<String> ───────────────────────────────────
     if (used.has("cli_args")) {
         emitCliArgs(mod, scratch);
+        mod.addFunctionExport("cli_args", "cli_args");
     }
 
     // ── env_get(name: String) -> Option<String> & env(name) -> String ─
@@ -1443,7 +1315,6 @@ function emitWasiAndRuntimeBuiltins(
         emitEnvLookupHelper(mod, scratch);
     }
     if (used.has("env_get")) {
-        // param 0: namePtr -> returns Option<String> (None: tag 0; Some(s): tag 1, offset 8 = strPtr)
         const strPtr = 1, opt = 2;
         const body = mod.block(null, [
             mod.local.set(strPtr, mod.call("__wasi_env_find", [mod.local.get(0, i32)], i32)),
@@ -1461,7 +1332,7 @@ function emitWasiAndRuntimeBuiltins(
             ),
             mod.local.get(opt, i32),
         ], i32);
-        mod.addFunction("env_get", binaryen.createType([i32]), i32, [i32, i32], body);
+        addHostBuiltin("env_get", binaryen.createType([i32]), i32, [i32, i32], body);
     }
     if (used.has("env")) {
         const strPtr = 1;
@@ -1473,7 +1344,7 @@ function emitWasiAndRuntimeBuiltins(
                 mod.local.get(strPtr, i32),
             ),
         ], i32);
-        mod.addFunction("env", binaryen.createType([i32]), i32, [i32], body);
+        addHostBuiltin("env", binaryen.createType([i32]), i32, [i32], body);
     }
 
     // ── clock_now_ms() -> Int64 & now() -> Int64 ──────────────────────
@@ -1497,7 +1368,7 @@ function emitWasiAndRuntimeBuiltins(
                 ),
             ),
         ], i64);
-        mod.addFunction(fnName, none, i64, [i32], body);
+        addHostBuiltin(fnName, none, i64, [i32], body);
     };
     if (used.has("clock_now_ms")) emitClockMsFn("clock_now_ms");
     if (used.has("now")) emitClockMsFn("now");
@@ -1505,22 +1376,26 @@ function emitWasiAndRuntimeBuiltins(
     // ── fs_read_file(path) -> Result<String, String> & readFile ───────
     if (used.has("fs_read_file") && errnoStrs) {
         emitFsReadFile(mod, "fs_read_file", scratch);
+        mod.addFunctionExport("fs_read_file", "fs_read_file");
     }
     if (used.has("readFile") && errnoStrs) {
         emitFsReadFile(mod, "readFile", scratch);
+        mod.addFunctionExport("readFile", "readFile");
     }
 
     // ── fs_write_file(path, content) -> Result<Int, String> & writeFile
     if (used.has("fs_write_file") && errnoStrs) {
         emitFsWriteFile(mod, "fs_write_file", scratch, false, errnoStrs.ok);
+        mod.addFunctionExport("fs_write_file", "fs_write_file");
     }
     if (used.has("writeFile") && errnoStrs) {
         emitFsWriteFile(mod, "writeFile", scratch, true, errnoStrs.ok);
+        mod.addFunctionExport("writeFile", "writeFile");
     }
 
     // ── proc_exit(code: Int) -> Void & exit(code: Int) -> Int ─────────
     if (used.has("proc_exit")) {
-        mod.addFunction(
+        addHostBuiltin(
             "proc_exit",
             binaryen.createType([i32]),
             none,
@@ -1529,7 +1404,7 @@ function emitWasiAndRuntimeBuiltins(
         );
     }
     if (used.has("exit")) {
-        mod.addFunction(
+        addHostBuiltin(
             "exit",
             binaryen.createType([i32]),
             i32,
@@ -1544,23 +1419,27 @@ function emitWasiAndRuntimeBuiltins(
     // ── Random builtins via WASI random_get ───────────────────────────
     if (used.has("randomInt")) {
         emitWasiRandomInt(mod, scratch);
+        mod.addFunctionExport("randomInt", "randomInt");
     }
     if (used.has("randomFloat")) {
         emitWasiRandomFloat(mod, scratch);
+        mod.addFunctionExport("randomFloat", "randomFloat");
     }
     if (used.has("randomUuid")) {
         emitWasiRandomUuid(mod, scratch);
+        mod.addFunctionExport("randomUuid", "randomUuid");
     }
 
     // ── Pure inline WASM replacements for host-kind stdlib builtins ───
     if (used.has("toString")) {
-        mod.addFunction("toString", binaryen.createType([i32]), i32, [], mod.local.get(0, i32));
+        addHostBuiltin("toString", binaryen.createType([i32]), i32, [], mod.local.get(0, i32));
     }
     if (used.has("string_repeat")) {
         emitWasmStringRepeat(mod, emptyStrPtr);
+        mod.addFunctionExport("string_repeat", "string_repeat");
     }
     if (used.has("isSome")) {
-        mod.addFunction(
+        addHostBuiltin(
             "isSome",
             binaryen.createType([i32]),
             i32,
@@ -1569,7 +1448,7 @@ function emitWasiAndRuntimeBuiltins(
         );
     }
     if (used.has("isNone")) {
-        mod.addFunction(
+        addHostBuiltin(
             "isNone",
             binaryen.createType([i32]),
             i32,
@@ -1578,7 +1457,7 @@ function emitWasiAndRuntimeBuiltins(
         );
     }
     if (used.has("unwrap")) {
-        mod.addFunction(
+        addHostBuiltin(
             "unwrap",
             binaryen.createType([i32]),
             i32,
@@ -1591,7 +1470,7 @@ function emitWasiAndRuntimeBuiltins(
         );
     }
     if (used.has("unwrapOr")) {
-        mod.addFunction(
+        addHostBuiltin(
             "unwrapOr",
             binaryen.createType([i32, i32]),
             i32,
@@ -1604,7 +1483,7 @@ function emitWasiAndRuntimeBuiltins(
         );
     }
     if (used.has("isOk")) {
-        mod.addFunction(
+        addHostBuiltin(
             "isOk",
             binaryen.createType([i32]),
             i32,
@@ -1613,7 +1492,7 @@ function emitWasiAndRuntimeBuiltins(
         );
     }
     if (used.has("isErr")) {
-        mod.addFunction(
+        addHostBuiltin(
             "isErr",
             binaryen.createType([i32]),
             i32,
@@ -1622,7 +1501,7 @@ function emitWasiAndRuntimeBuiltins(
         );
     }
     if (used.has("unwrapOk")) {
-        mod.addFunction(
+        addHostBuiltin(
             "unwrapOk",
             binaryen.createType([i32]),
             i32,
@@ -1635,7 +1514,7 @@ function emitWasiAndRuntimeBuiltins(
         );
     }
     if (used.has("unwrapErr")) {
-        mod.addFunction(
+        addHostBuiltin(
             "unwrapErr",
             binaryen.createType([i32]),
             i32,
@@ -1648,7 +1527,7 @@ function emitWasiAndRuntimeBuiltins(
         );
     }
     if (used.has("unwrapOkOr")) {
-        mod.addFunction(
+        addHostBuiltin(
             "unwrapOkOr",
             binaryen.createType([i32, i32]),
             i32,
@@ -1661,7 +1540,7 @@ function emitWasiAndRuntimeBuiltins(
         );
     }
     if (used.has("unwrapErrOr")) {
-        mod.addFunction(
+        addHostBuiltin(
             "unwrapErrOr",
             binaryen.createType([i32, i32]),
             i32,
@@ -1673,9 +1552,6 @@ function emitWasiAndRuntimeBuiltins(
             ),
         );
     }
-
-    // Keep unused f64 reference clean
-    void f64;
 }
 
 /**
@@ -1686,7 +1562,6 @@ function emitWasiAndRuntimeBuiltins(
 function emitWasiWriteAllHelper(mod: binaryen.Module, scratch: number): void {
     const i32 = binaryen.i32;
     const none = binaryen.none;
-    // params: 0=fd, 1=ptr, 2=len; locals: 3=written, 4=err, 5=n
     const fd = 0, ptr = 1, len = 2, written = 3, err = 4, n = 5;
     const body = mod.block(null, [
         mod.local.set(written, mod.i32.const(0)),
@@ -1743,8 +1618,6 @@ function emitWasiWriteAllHelper(mod: binaryen.Module, scratch: number): void {
 function emitWasiReadAllHelper(mod: binaryen.Module, scratch: number): void {
     const i32 = binaryen.i32;
     const none = binaryen.none;
-    // params: 0=fd, 1=initialCap
-    // locals: 2=cap, 3=buf, 4=total, 5=err, 6=n, 7=newCap, 8=newBuf
     const fd = 0, initCap = 1, cap = 2, buf = 3, total = 4, err = 5, n = 6, newCap = 7, newBuf = 8;
 
     const body = mod.block(null, [
@@ -1761,7 +1634,6 @@ function emitWasiReadAllHelper(mod: binaryen.Module, scratch: number): void {
         mod.local.set(total, mod.i32.const(0)),
         mod.block("__r_done", [
             mod.loop("__r_loop", mod.block(null, [
-                // Grow buffer exponentially when full
                 mod.if(
                     mod.i32.ge_u(mod.local.get(total, i32), mod.local.get(cap, i32)),
                     mod.block(null, [
@@ -1779,7 +1651,6 @@ function emitWasiReadAllHelper(mod: binaryen.Module, scratch: number): void {
                         mod.local.set(cap, mod.local.get(newCap, i32)),
                     ], none),
                 ),
-                // iov = { buf + 4 + total, cap - total }
                 mod.i32.store(
                     0, 0,
                     mod.i32.const(scratch + OFF_IOV0_PTR),
@@ -1836,8 +1707,6 @@ function emitWasiReadAllHelper(mod: binaryen.Module, scratch: number): void {
 function emitCliArgs(mod: binaryen.Module, scratch: number): void {
     const i32 = binaryen.i32;
     const none = binaryen.none;
-    // locals: 0=err, 1=argc, 2=bufSize, 3=argvPtr, 4=argvBuf, 5=arrBase, 6=arrPtr,
-    //         7=userCount, 8=i, 9=cstr, 10=slen, 11=strPtr
     const err = 0, argc = 1, bufSize = 2, argvPtr = 3, argvBuf = 4;
     const arrBase = 5, arrPtr = 6, userCount = 7, i = 8, cstr = 9, slen = 10, strPtr = 11;
 
@@ -1895,7 +1764,6 @@ function emitCliArgs(mod: binaryen.Module, scratch: number): void {
                             ),
                         ),
                     ),
-                    // strlen(cstr)
                     mod.local.set(slen, mod.i32.const(0)),
                     mod.block("__slen_done", [
                         mod.loop("__slen_loop", mod.block(null, [
@@ -1941,9 +1809,6 @@ function emitCliArgs(mod: binaryen.Module, scratch: number): void {
 function emitEnvLookupHelper(mod: binaryen.Module, scratch: number): void {
     const i32 = binaryen.i32;
     const none = binaryen.none;
-    // param 0: namePtr
-    // locals: 1=nameLen, 2=err, 3=count, 4=bufSize, 5=envPtrs, 6=envBuf,
-    //         7=i, 8=entry, 9=j, 10=matched, 11=valStart, 12=valLen, 13=result
     const namePtr = 0, nameLen = 1, err = 2, count = 3, bufSize = 4;
     const envPtrs = 5, envBuf = 6, i = 7, entry = 8, j = 9, matched = 10;
     const valStart = 11, valLen = 12, result = 13;
@@ -1979,7 +1844,6 @@ function emitEnvLookupHelper(mod: binaryen.Module, scratch: number): void {
                             mod.i32.add(mod.local.get(envPtrs, i32), mod.i32.shl(mod.local.get(i, i32), mod.i32.const(2))),
                         ),
                     ),
-                    // Check entry[0..nameLen-1] == name[0..nameLen-1] and entry[nameLen] == '='
                     mod.local.set(matched, mod.i32.const(1)),
                     mod.local.set(j, mod.i32.const(0)),
                     mod.block("__cmp_done", [
@@ -2061,9 +1925,6 @@ function emitWasiOpenPathHelper(mod: binaryen.Module, scratch: number): void {
     const i32 = binaryen.i32;
     const i64 = binaryen.i64;
     const none = binaryen.none;
-    // params: 0=pathPtr, 1=oflags, 2=rightsBase (i64), 3=outFdPtr
-    // locals: 4=fd, 5=preErr, 6=preLen, 7=preBuf, 8=pathData, 9=pathLen,
-    //         10=relPtr, 11=relLen, 12=openErr, 13=lastErr, 14=isAbs, 15=j, 16=match
     const pathPtr = 0, oflags = 1, rightsBase = 2, outFdPtr = 3;
     const fd = 4, preErr = 5, preLen = 6, preBuf = 7, pathData = 8, pathLen = 9;
     const relPtr = 10, relLen = 11, openErr = 12, lastErr = 13, isAbs = 14, j = 15, match = 16;
@@ -2087,14 +1948,12 @@ function emitWasiOpenPathHelper(mod: binaryen.Module, scratch: number): void {
                     mod.call("__wasi_fd_prestat_get", [mod.local.get(fd, i32), mod.i32.const(scratch + OFF_NBYTES)], i32),
                 ),
                 mod.br("__open_done", mod.i32.ne(mod.local.get(preErr, i32), mod.i32.const(0))),
-                // Only consider PREOPENTYPE_DIR (tag == 0)
                 mod.if(
                     mod.i32.eq(mod.i32.load8_u(0, 0, mod.i32.const(scratch + OFF_NBYTES)), mod.i32.const(0)),
                     mod.block(null, [
                         mod.local.set(preLen, mod.i32.load(0, 0, mod.i32.const(scratch + OFF_SIZE2))),
                         mod.if(
                             mod.i32.eq(mod.local.get(isAbs, i32), mod.i32.const(0)),
-                            // Relative path: strip optional leading "./"
                             mod.block(null, [
                                 mod.local.set(relPtr, mod.local.get(pathData, i32)),
                                 mod.local.set(relLen, mod.local.get(pathLen, i32)),
@@ -2102,8 +1961,8 @@ function emitWasiOpenPathHelper(mod: binaryen.Module, scratch: number): void {
                                     mod.i32.and(
                                         mod.i32.ge_u(mod.local.get(relLen, i32), mod.i32.const(2)),
                                         mod.i32.and(
-                                            mod.i32.eq(mod.i32.load8_u(0, 0, mod.local.get(relPtr, i32)), mod.i32.const(0x2E)), // '.'
-                                            mod.i32.eq(mod.i32.load8_u(1, 0, mod.local.get(relPtr, i32)), mod.i32.const(0x2F)), // '/'
+                                            mod.i32.eq(mod.i32.load8_u(0, 0, mod.local.get(relPtr, i32)), mod.i32.const(0x2E)),
+                                            mod.i32.eq(mod.i32.load8_u(1, 0, mod.local.get(relPtr, i32)), mod.i32.const(0x2F)),
                                         ),
                                     ),
                                     mod.block(null, [
@@ -2117,7 +1976,7 @@ function emitWasiOpenPathHelper(mod: binaryen.Module, scratch: number): void {
                                         "__wasi_path_open",
                                         [
                                             mod.local.get(fd, i32),
-                                            mod.i32.const(1), // SYMLINK_FOLLOW
+                                            mod.i32.const(1),
                                             mod.local.get(relPtr, i32),
                                             mod.local.get(relLen, i32),
                                             mod.local.get(oflags, i32),
@@ -2138,7 +1997,6 @@ function emitWasiOpenPathHelper(mod: binaryen.Module, scratch: number): void {
                                     mod.local.set(lastErr, mod.local.get(openErr, i32)),
                                 ),
                             ], none),
-                            // Absolute path: match against preopen dir name prefix
                             mod.block(null, [
                                 mod.local.set(preBuf, mod.call("__alloc", [mod.i32.add(mod.local.get(preLen, i32), mod.i32.const(1))], i32)),
                                 mod.drop(
@@ -2148,7 +2006,6 @@ function emitWasiOpenPathHelper(mod: binaryen.Module, scratch: number): void {
                                         i32,
                                     ),
                                 ),
-                                // Strip trailing NUL or '/' (except root "/")
                                 mod.if(
                                     mod.i32.and(
                                         mod.i32.gt_u(mod.local.get(preLen, i32), mod.i32.const(0)),
@@ -2192,7 +2049,6 @@ function emitWasiOpenPathHelper(mod: binaryen.Module, scratch: number): void {
                                                 mod.br("__pm_loop"),
                                             ], none)),
                                         ], none),
-                                        // If preopen != "/", next byte in path must be '/'
                                         mod.if(
                                             mod.i32.and(
                                                 mod.local.get(match, i32),
@@ -2213,7 +2069,6 @@ function emitWasiOpenPathHelper(mod: binaryen.Module, scratch: number): void {
                                     mod.block(null, [
                                         mod.local.set(relPtr, mod.i32.add(mod.local.get(pathData, i32), mod.local.get(preLen, i32))),
                                         mod.local.set(relLen, mod.i32.sub(mod.local.get(pathLen, i32), mod.local.get(preLen, i32))),
-                                        // Skip leading '/'
                                         mod.if(
                                             mod.i32.and(
                                                 mod.i32.gt_u(mod.local.get(relLen, i32), mod.i32.const(0)),
@@ -2316,11 +2171,7 @@ function emitFsReadFile(mod: binaryen.Module, fnName: string, scratch: number): 
     const i32 = binaryen.i32;
     const i64 = binaryen.i64;
     const none = binaryen.none;
-    // param 0: pathPtr
-    // locals: 1=err, 2=fd, 3=initCap, 4=strPtr, 5=res, 6=statSize (i64)
     const pathPtr = 0, err = 1, fd = 2, initCap = 3, strPtr = 4, res = 5, statSize = 6;
-
-    // RIGHT_FD_READ (1<<1 = 2) | RIGHT_FD_FILESTAT_GET (1<<21 = 2097152) = 2097154
     const readRights = mod.i64.const(2097154, 0);
 
     const body = mod.block(null, [
@@ -2392,11 +2243,7 @@ function emitFsWriteFile(
 ): void {
     const i32 = binaryen.i32;
     const none = binaryen.none;
-    // params: 0=pathPtr, 1=contentPtr
-    // locals: 2=err, 3=fd, 4=written, 5=res
     const pathPtr = 0, contentPtr = 1, err = 2, fd = 3, written = 4, res = 5;
-
-    // oflags: O_CREAT (1) | O_TRUNC (8) = 9; rights: RIGHT_FD_WRITE (1<<6 = 64)
     const writeRights = mod.i64.const(64, 0);
 
     const body = mod.block(null, [
@@ -2498,7 +2345,6 @@ function emitWasiRandomFloat(mod: binaryen.Module, scratch: number): void {
 function emitWasiRandomUuid(mod: binaryen.Module, scratch: number): void {
     const i32 = binaryen.i32;
     const none = binaryen.none;
-    // locals: 0=out, 1=bi, 2=pos, 3=byte, 4=hi, 5=lo
     const out = 0, bi = 1, pos = 2, byte = 3, hi = 4, lo = 5;
     const toHex = (nib: binaryen.ExpressionRef): binaryen.ExpressionRef =>
         mod.if(
@@ -2509,7 +2355,6 @@ function emitWasiRandomUuid(mod: binaryen.Module, scratch: number): void {
 
     const body = mod.block(null, [
         mod.drop(mod.call("__wasi_random_get", [mod.i32.const(scratch + OFF_RAND), mod.i32.const(16)], i32)),
-        // Set version 4 and RFC 4122 variant bits
         mod.i32.store8(
             6, 0,
             mod.i32.const(scratch + OFF_RAND),
@@ -2531,7 +2376,6 @@ function emitWasiRandomUuid(mod: binaryen.Module, scratch: number): void {
         mod.local.set(bi, mod.i32.const(0)),
         mod.local.set(pos, mod.i32.add(mod.local.get(out, i32), mod.i32.const(4))),
         mod.loop("__uuid_loop", mod.block(null, [
-            // Insert '-' before byte indices 4, 6, 8, 10
             mod.if(
                 mod.i32.or(
                     mod.i32.or(

@@ -1,8 +1,9 @@
 // =============================================================================
 // WASI Preview 2 HTTP Components (wasi:http/proxy@0.2.0 + outgoing-handler)
 // =============================================================================
-// Compiles Edict AST modules into genuine WASI Preview 2 WebAssembly components
-// targeting:
+// Compiles Edict AST modules via Stage 2 `compileWithSelfHosted()` and
+// statically links pure-WASM WASI Preview 2 Canonical ABI adapters via
+// `wasi-wasm-linker.ts` into genuine WASI Preview 2 WebAssembly components:
 //   1. `wasi:http/proxy@0.2.0` (`compileToWasiHttpServer`) — native HTTP server
 //      components runnable directly under `wasmtime serve` (and Cranelift AOT
 //      `wasmtime serve --allow-precompiled <component.cwasm>`).
@@ -11,7 +12,7 @@
 //      runnable directly under `wasmtime run -S http` (and Cranelift AOT
 //      `wasmtime run --allow-precompiled -S http <component.cwasm>`).
 //
-// Zero Node.js, zero JavaScript runtime, and zero TypeScript inside the guest.
+// Zero Node.js, zero JavaScript runtime, and zero Stage 0 TypeScript codegen.
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import {
@@ -26,46 +27,23 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 import * as binaryen from "./wasm-encoder.js";
-import type { EdictModule } from "../ast/nodes.js";
-import { BUILTIN_FUNCTIONS } from "../builtins/builtins.js";
-import { generateWasmBuiltins } from "../builtins/registry.js";
+import type { EdictModule, FunctionDef, RecordDef } from "../ast/nodes.js";
+import { isBuiltin } from "../builtins/builtin-meta.js";
 import { typeCheck, type TypedModuleInfo } from "../checker/check.js";
 import { type StructuredError, wasmValidationError } from "../errors/structured-errors.js";
-import { lowerModule } from "../ir/lower.js";
-import { optimize } from "../ir/optimize.js";
-import type { IRFunction, IRModule } from "../ir/types.js";
-import { collectStrings } from "./collect-strings.js";
-import {
-    collectIRStrings,
-    collectUsedWasmBuiltins,
-    compileFunctionFromIR,
-    generateAllocHelper,
-    generateStringEqHelper,
-} from "./codegen.js";
-import { compileIRExpr } from "./compile-ir-expr.js";
-import { normalizeMaxMemoryPages } from "./self-hosted-compiler.js";
-import { StringTable } from "./string-table.js";
+import { compileWithSelfHosted, normalizeMaxMemoryPages } from "./self-hosted-compiler.js";
 import { buildAbiManifest, type AbiManifest } from "./ts-bridge.js";
-import {
-    type CompilationContext,
-    type EnumLayout,
-    type FunctionSig,
-    type RecordLayout,
-    FunctionContext,
-    edictTypeToWasm,
-} from "./types.js";
-import { generateWasmArray64Builtins } from "./wasm-array64-builtins.js";
-import {
-    REGEX_STATIC_NFA_MAP,
-    WASM_NATIVE_REGEX_NFA_GENERATORS,
-    generateRegexExecCompiled,
-    generateRegexExecCompiledCls,
-    generateRegexExecCompiledLean,
-    generateRegexExecCompiledNoLazy,
-    selectRegexExecTier,
-} from "./wasm-regex-builtins.js";
-import { ARRAY_MAGIC, generateStringCmp } from "./wasm-runtime-builtins.js";
+import { disassembleWasmToWat } from "./wasm-disassembler.js";
 import type { RunWasiResult } from "./wasi-target.js";
+import {
+    StaticStringPool,
+    inspectUserWasm,
+    linkWasiAdapter,
+    type WasmFuncSignature,
+} from "./wasi-wasm-linker.js";
+
+/** Magic header identifying Edict dynamic heap arrays (`"EDAR"`). */
+const ARRAY_MAGIC = 0x45444152;
 
 // =============================================================================
 // Public Types
@@ -73,7 +51,7 @@ import type { RunWasiResult } from "./wasi-target.js";
 
 /** Common options shared by WASI Preview 2 HTTP component compilation targets. */
 export interface WasiHttpComponentBaseOptions {
-    /** Maximum WASM memory pages (64 KiB each). Default: 256 (16 MiB). */
+    /** Maximum WASM memory pages (64 KiB each). Default: 4096 (256 MiB). */
     maxMemoryPages?: number;
     /** Optional precomputed type-checker side-table from `check()` or `typeCheck()`. */
     typeInfo?: TypedModuleInfo;
@@ -806,15 +784,15 @@ const WASI_P2_IMPORTS: Record<string, WasiP2ImportDef> = {
         module: "wasi:http/types@0.2.0",
         name: "[static]response-outparam.set",
         params: [
-            binaryen.i32, // param: response-outparam
-            binaryen.i32, // result tag (0 = Ok, 1 = Err)
-            binaryen.i32, // ok: outgoing-response | err tag
-            binaryen.i32, // err payload word 1
-            binaryen.i64, // err payload word 2
-            binaryen.i32, // err payload word 3
-            binaryen.i32, // err payload word 4
-            binaryen.i32, // err payload word 5
-            binaryen.i32, // err payload word 6
+            binaryen.i32,
+            binaryen.i32,
+            binaryen.i32,
+            binaryen.i32,
+            binaryen.i64,
+            binaryen.i32,
+            binaryen.i32,
+            binaryen.i32,
+            binaryen.i32,
         ],
         result: binaryen.none,
     },
@@ -986,7 +964,7 @@ const OFF_NEWLINE = 240;   // 1 byte: '\n'
 const WASI_P2_MAX_WRITE_CHUNK = 4096;
 
 interface HandlerBinding {
-    irFn: IRFunction;
+    name: string;
     arity: 0 | 1 | 2 | 3;
     responseKind: "string" | "record";
     statusFieldOffset?: number;
@@ -1017,7 +995,8 @@ interface OutgoingHttpInternedStrings {
 /**
  * Compile a validated Edict module AST into a genuine WASI Preview 2
  * `wasi:http/proxy@0.2.0` component (`.wasm`) runnable natively under
- * `wasmtime serve` with zero Node.js, zero JS runtime, and zero TypeScript.
+ * `wasmtime serve` using Stage 2 `compileWithSelfHosted()` and static WASI P2
+ * adapter linking (zero Node.js, zero JS runtime, zero Stage 0 TS codegen).
  *
  * Supports handlers with signature:
  * - `(method: String, path: String, body: String) -> String`
@@ -1037,37 +1016,39 @@ export function compileToWasiHttpServer(
 ): WasiHttpServerResult {
     const defaultStatus = options?.defaultStatus ?? 200;
     const defaultContentType = options?.defaultContentType ?? "text/plain; charset=utf-8";
+    const abiManifest = buildAbiManifest(module);
 
-    const prepared = prepareIrModule(module, options?.typeInfo, PROXY_SUPPORTED_BUILTINS);
-    if (!prepared.ok) {
+    // Reject external JS module imports up front
+    const importErr = checkExternalModuleImports(module);
+    if (importErr) {
         return {
             ok: false,
             error: "compile_failed",
-            message: prepared.message,
-            errors: prepared.errors,
+            message: importErr.message,
+            errors: [importErr.structured],
         };
     }
 
-    const { irModule, usedBuiltins, abiManifest, recordLayouts, enumLayouts } = prepared;
-
-    // Resolve and validate the HTTP handler function
-    const handlerRes = resolveHttpHandler(irModule, recordLayouts, options?.handlerName);
+    // Resolve and validate HTTP handler signature directly from AST (+ optional typeInfo)
+    const handlerRes = resolveHttpHandler(module, options?.typeInfo, options?.handlerName);
     if (!handlerRes.ok) {
         return handlerRes;
     }
     const handler = handlerRes.binding;
 
-    // Build core WASM module targeting wasi:http/proxy@0.2.0
-    const coreRes = emitWasiP2CoreModule({
+    // Ensure Stage 2 exports the handler function so the linker can bind `__user.<handler>`
+    const compileModule = ensureFunctionExported(module, handler.name);
+
+    // Compile via Stage 2 + link WASI Preview 2 proxy adapter
+    const coreRes = compileAndLinkWasiP2Core({
         mode: "proxy",
-        module,
-        irModule,
-        usedBuiltins,
-        recordLayouts,
-        enumLayouts,
+        module: compileModule,
+        originalModule: module,
+        supportedBuiltins: PROXY_SUPPORTED_BUILTINS,
         handler,
         defaultStatus,
         defaultContentType,
+        typeInfo: options?.typeInfo,
         maxMemoryPages: options?.maxMemoryPages,
         provenSafeNodes: options?.provenSafeNodes,
         emitWat: options?.emitWat,
@@ -1076,7 +1057,7 @@ export function compileToWasiHttpServer(
         return {
             ok: false,
             error: "compile_failed",
-            message: coreRes.errors[0]?.error ?? "Core WASM generation failed",
+            message: coreRes.message,
             errors: coreRes.errors,
         };
     }
@@ -1115,7 +1096,7 @@ export function compileToWasiHttpServer(
         component: wrapped.component,
         coreWasm: coreRes.coreWasm,
         ...(cwasm ? { cwasm } : {}),
-        handlerName: handler.irFn.name,
+        handlerName: handler.name,
         responseKind: handler.responseKind,
         wasiInterfaces: coreRes.wasiInterfaces,
         abiManifest,
@@ -1134,7 +1115,8 @@ export function compileToWasiHttpServer(
 /**
  * Compile a validated Edict module AST into a genuine WASI Preview 2 command
  * component (`wasi:cli/run@0.2.0` + `wasi:http/outgoing-handler@0.2.0`)
- * runnable natively under `wasmtime run -S http` with zero Node.js and zero JS.
+ * runnable natively under `wasmtime run -S http` using Stage 2
+ * `compileWithSelfHosted()` and static WASI P2 adapter linking.
  *
  * Wires Edict's `httpGet`, `httpPost`, `httpPut`, and `httpDelete` builtins
  * directly to WASI Preview 2 `wasi:http/outgoing-handler@0.2.0`, alongside
@@ -1148,27 +1130,26 @@ export function compileToWasiHttpClient(
     module: EdictModule,
     options?: WasiHttpClientOptions,
 ): WasiHttpClientResult {
-    const prepared = prepareIrModule(module, options?.typeInfo, CLIENT_SUPPORTED_BUILTINS);
-    if (!prepared.ok) {
+    const abiManifest = buildAbiManifest(module);
+
+    const importErr = checkExternalModuleImports(module);
+    if (importErr) {
         return {
             ok: false,
             error: "compile_failed",
-            message: prepared.message,
-            errors: prepared.errors,
+            message: importErr.message,
+            errors: [importErr.structured],
         };
     }
 
-    const { irModule, usedBuiltins, abiManifest, recordLayouts, enumLayouts } = prepared;
-
-    const coreRes = emitWasiP2CoreModule({
+    const coreRes = compileAndLinkWasiP2Core({
         mode: "client",
         module,
-        irModule,
-        usedBuiltins,
-        recordLayouts,
-        enumLayouts,
+        originalModule: module,
+        supportedBuiltins: CLIENT_SUPPORTED_BUILTINS,
         defaultStatus: 200,
         defaultContentType: "text/plain; charset=utf-8",
+        typeInfo: options?.typeInfo,
         maxMemoryPages: options?.maxMemoryPages,
         provenSafeNodes: options?.provenSafeNodes,
         emitWat: options?.emitWat,
@@ -1177,7 +1158,7 @@ export function compileToWasiHttpClient(
         return {
             ok: false,
             error: "compile_failed",
-            message: coreRes.errors[0]?.error ?? "Core WASM generation failed",
+            message: coreRes.message,
             errors: coreRes.errors,
         };
     }
@@ -1477,142 +1458,77 @@ export async function startWasiHttpServer(
 }
 
 // =============================================================================
-// IR Preparation & Handler Signature Validation
+// AST Validation & Handler Resolution (Zero IR / Stage 0 Dependencies)
 // =============================================================================
 
-interface PreparedModule {
-    ok: true;
-    irModule: IRModule;
-    usedBuiltins: Set<string>;
-    abiManifest: AbiManifest;
-    recordLayouts: Map<string, RecordLayout>;
-    enumLayouts: Map<string, EnumLayout>;
+function checkExternalModuleImports(
+    module: EdictModule,
+): { message: string; structured: StructuredError } | null {
+    for (const imp of module.imports) {
+        const nonBuiltins = imp.names.filter(n => !isBuiltin(n));
+        if (nonBuiltins.length > 0) {
+            const message = `WASI Preview 2 HTTP target cannot import external JS module "${imp.module}": ${nonBuiltins.join(", ")}`;
+            return { message, structured: wasmValidationError(message) };
+        }
+    }
+    return null;
 }
 
-function prepareIrModule(
-    module: EdictModule,
-    providedTypeInfo: TypedModuleInfo | undefined,
-    supportedBuiltins: ReadonlySet<string>,
-): PreparedModule | { ok: false; message: string; errors: StructuredError[] } {
-    const errors: StructuredError[] = [];
-    const abiManifest = buildAbiManifest(module);
+function ensureFunctionExported(module: EdictModule, fnName: string): EdictModule {
+    const needsExport = module.definitions.some(
+        d => d.kind === "fn" && d.name === fnName && d.export !== true,
+    );
+    if (!needsExport) return module;
+    return {
+        ...module,
+        definitions: module.definitions.map(d =>
+            d.kind === "fn" && d.name === fnName ? { ...d, export: true } : d,
+        ),
+    };
+}
 
-    let typeInfo = providedTypeInfo;
-    if (!typeInfo) {
+function doesMainReturnInt(module: EdictModule, providedTypeInfo?: TypedModuleInfo): boolean {
+    const mainFn = module.definitions.find(
+        (d): d is FunctionDef => d.kind === "fn" && d.name === "main",
+    );
+    if (!mainFn || mainFn.body.length === 0) return false;
+    let retType = mainFn.returnType ?? providedTypeInfo?.inferredReturnTypes.get(mainFn.id);
+    if (!retType) {
         try {
-            typeInfo = typeCheck(module).typeInfo;
+            retType = typeCheck(module).typeInfo.inferredReturnTypes.get(mainFn.id);
         } catch {
-            typeInfo = {
-                inferredReturnTypes: new Map(),
-                inferredLetTypes: new Map(),
-                inferredLambdaParamTypes: new Map(),
-                callArgCoercions: new Map(),
-                stringInterpCoercions: new Map(),
-                resolvedCallSiteEffects: new Map(),
-                inferredLiteralTypes: new Map(),
-            };
+            return false;
         }
     }
-
-    const irModule = optimize(lowerModule(module, typeInfo));
-    const usedBuiltins = collectUsedWasmBuiltins(irModule);
-
-    const unsupported: string[] = [];
-    for (const name of usedBuiltins) {
-        const b = BUILTIN_FUNCTIONS.get(name);
-        if (!b) continue;
-        if (b.wasmImport[0] === "__wasm") continue;
-        if (!supportedBuiltins.has(name)) {
-            unsupported.push(name);
-        }
-    }
-    if (unsupported.length > 0) {
-        unsupported.sort();
-        const msg = `WASI Preview 2 HTTP target does not support host-only builtin(s): ${unsupported.join(", ")}`;
-        errors.push(wasmValidationError(msg));
-        return { ok: false, message: msg, errors };
-    }
-
-    for (const imp of module.imports) {
-        const nonBuiltins = imp.names.filter(n => !BUILTIN_FUNCTIONS.has(n));
-        if (nonBuiltins.length > 0) {
-            const msg = `WASI Preview 2 HTTP target cannot import external JS module "${imp.module}": ${nonBuiltins.join(", ")}`;
-            errors.push(wasmValidationError(msg));
-            return { ok: false, message: msg, errors };
-        }
-    }
-
-    const recordLayouts = new Map<string, RecordLayout>();
-    const enumLayouts = new Map<string, EnumLayout>();
-    for (const rec of irModule.records) {
-        const fields = rec.fields.map((f, i) => ({
-            name: f.name,
-            offset: i * 8,
-            wasmType: edictTypeToWasm(f.resolvedType),
-        }));
-        recordLayouts.set(rec.name, { fields, totalSize: rec.fields.length * 8 });
-    }
-    for (const en of irModule.enums) {
-        const variants = en.variants.map(v => {
-            const fields = v.fields.map((f, i) => ({
-                name: f.name,
-                offset: 8 + i * 8,
-                wasmType: edictTypeToWasm(f.resolvedType),
-            }));
-            return {
-                name: v.name,
-                tag: v.tag,
-                fields,
-                totalSize: 8 + v.fields.length * 8,
-            };
-        });
-        enumLayouts.set(en.name, { variants });
-    }
-    if (!enumLayouts.has("Option")) {
-        enumLayouts.set("Option", {
-            variants: [
-                { name: "None", tag: 0, fields: [], totalSize: 8 },
-                { name: "Some", tag: 1, fields: [{ name: "value", offset: 8, wasmType: binaryen.i32 }], totalSize: 16 },
-            ],
-        });
-    }
-    if (!enumLayouts.has("Result")) {
-        enumLayouts.set("Result", {
-            variants: [
-                { name: "Ok", tag: 0, fields: [{ name: "value", offset: 8, wasmType: binaryen.i32 }], totalSize: 16 },
-                { name: "Err", tag: 1, fields: [{ name: "error", offset: 8, wasmType: binaryen.i32 }], totalSize: 16 },
-            ],
-        });
-    }
-
-    return { ok: true, irModule, usedBuiltins, abiManifest, recordLayouts, enumLayouts };
+    return retType?.kind === "basic" && retType.name === "Int";
 }
 
 function resolveHttpHandler(
-    irModule: IRModule,
-    recordLayouts: ReadonlyMap<string, RecordLayout>,
+    module: EdictModule,
+    providedTypeInfo: TypedModuleInfo | undefined,
     requestedName?: string,
 ): { ok: true; binding: HandlerBinding } | WasiHttpServerFailure {
-    let fn: IRFunction | undefined;
+    const fnDefs = module.definitions.filter((d): d is FunctionDef => d.kind === "fn");
+    let fn: FunctionDef | undefined;
     if (requestedName) {
-        fn = irModule.functions.find(f => f.name === requestedName);
+        fn = fnDefs.find(f => f.name === requestedName);
         if (!fn) {
             return {
                 ok: false,
                 error: "handler_not_found",
-                message: `HTTP handler function "${requestedName}" was not found in module "${irModule.name}"`,
+                message: `HTTP handler function "${requestedName}" was not found in module "${module.name}"`,
             };
         }
     } else {
         fn =
-            irModule.functions.find(f => f.name === "handle_request")
-            ?? irModule.functions.find(f => f.name === "handle")
-            ?? irModule.functions.find(f => f.name === "main");
+            fnDefs.find(f => f.name === "handle_request")
+            ?? fnDefs.find(f => f.name === "handle")
+            ?? fnDefs.find(f => f.name === "main");
         if (!fn) {
             return {
                 ok: false,
                 error: "handler_not_found",
-                message: `Module "${irModule.name}" must define "handle_request", "handle", or "main" (or specify options.handlerName)`,
+                message: `Module "${module.name}" must define "handle_request", "handle", or "main" (or specify options.handlerName)`,
             };
         }
     }
@@ -1626,7 +1542,7 @@ function resolveHttpHandler(
     }
 
     for (const p of fn.params) {
-        if (p.resolvedType.kind !== "basic" || p.resolvedType.name !== "String") {
+        if (!p.type || p.type.kind !== "basic" || p.type.name !== "String") {
             return {
                 ok: false,
                 error: "invalid_handler_signature",
@@ -1636,60 +1552,73 @@ function resolveHttpHandler(
     }
 
     const arity = fn.params.length as 0 | 1 | 2 | 3;
-    const ret = fn.resolvedReturnType;
+    let ret = fn.returnType ?? providedTypeInfo?.inferredReturnTypes.get(fn.id);
+    if (!ret) {
+        try {
+            ret = typeCheck(module).typeInfo.inferredReturnTypes.get(fn.id);
+        } catch {
+            // Fall through to invalid_handler_signature
+        }
+    }
 
-    if (ret.kind === "basic" && ret.name === "String") {
+    if (ret?.kind === "basic" && ret.name === "String") {
         return {
             ok: true,
-            binding: { irFn: fn, arity, responseKind: "string" },
+            binding: { name: fn.name, arity, responseKind: "string" },
         };
     }
 
-    if (ret.kind === "named") {
-        const layout = recordLayouts.get(ret.name);
-        const recDef = irModule.records.find(r => r.name === ret.name);
-        if (!layout || !recDef) {
+    if (ret?.kind === "named") {
+        const recDef = module.definitions.find(
+            (d): d is RecordDef => d.kind === "record" && d.name === ret!.name,
+        );
+        if (!recDef) {
             return {
                 ok: false,
                 error: "invalid_handler_signature",
                 message: `HTTP handler "${fn.name}" return type "${ret.name}" is not a known record layout`,
             };
         }
-        const bodyField = layout.fields.find(f => f.name === "body");
-        const bodyDef = recDef.fields.find(f => f.name === "body");
-        if (!bodyField || !bodyDef || bodyDef.resolvedType.kind !== "basic" || bodyDef.resolvedType.name !== "String") {
+        // Stage 2 lays out record fields consecutively at 8-byte offsets (field[i] -> i * 8)
+        const fieldOffset = (name: string): { index: number; offset: number } | undefined => {
+            const idx = recDef.fields.findIndex(f => f.name === name);
+            return idx >= 0 ? { index: idx, offset: idx * 8 } : undefined;
+        };
+
+        const bodyField = fieldOffset("body");
+        const bodyType = bodyField ? recDef.fields[bodyField.index]!.type : undefined;
+        if (!bodyField || !bodyType || bodyType.kind !== "basic" || bodyType.name !== "String") {
             return {
                 ok: false,
                 error: "invalid_handler_signature",
                 message: `HTTP response record "${ret.name}" must contain a "body: String" field`,
             };
         }
-        const statusField = layout.fields.find(f => f.name === "status");
-        const statusDef = recDef.fields.find(f => f.name === "status");
-        if (statusField && statusDef && (statusDef.resolvedType.kind !== "basic" || statusDef.resolvedType.name !== "Int")) {
+
+        const statusField = fieldOffset("status");
+        const statusType = statusField ? recDef.fields[statusField.index]!.type : undefined;
+        if (statusField && statusType && (statusType.kind !== "basic" || statusType.name !== "Int")) {
             return {
                 ok: false,
                 error: "invalid_handler_signature",
                 message: `HTTP response record "${ret.name}" field "status" must have type Int`,
             };
         }
-        const ctField =
-            layout.fields.find(f => f.name === "contentType")
-            ?? layout.fields.find(f => f.name === "content_type");
-        const ctDef =
-            recDef.fields.find(f => f.name === "contentType")
-            ?? recDef.fields.find(f => f.name === "content_type");
-        if (ctField && ctDef && (ctDef.resolvedType.kind !== "basic" || ctDef.resolvedType.name !== "String")) {
+
+        const ctField = fieldOffset("contentType") ?? fieldOffset("content_type");
+        const ctType = ctField ? recDef.fields[ctField.index]!.type : undefined;
+        if (ctField && ctType && (ctType.kind !== "basic" || ctType.name !== "String")) {
             return {
                 ok: false,
                 error: "invalid_handler_signature",
                 message: `HTTP response record "${ret.name}" content-type field must have type String`,
             };
         }
+
         return {
             ok: true,
             binding: {
-                irFn: fn,
+                name: fn.name,
                 arity,
                 responseKind: "record",
                 statusFieldOffset: statusField?.offset,
@@ -1707,292 +1636,291 @@ function resolveHttpHandler(
 }
 
 // =============================================================================
-// Core WASM Module Emission (WASI Preview 2 Canonical ABI)
+// Stage 2 Compilation + Static WASI Preview 2 Adapter Linking
 // =============================================================================
 
-interface EmitCoreParams {
+interface CompileAndLinkP2Params {
     mode: "proxy" | "client";
     module: EdictModule;
-    irModule: IRModule;
-    usedBuiltins: Set<string>;
-    recordLayouts: Map<string, RecordLayout>;
-    enumLayouts: Map<string, EnumLayout>;
+    originalModule: EdictModule;
+    supportedBuiltins: ReadonlySet<string>;
     handler?: HandlerBinding;
     defaultStatus: number;
     defaultContentType: string;
+    typeInfo?: TypedModuleInfo;
     maxMemoryPages?: number;
     provenSafeNodes?: ReadonlySet<string>;
     emitWat?: boolean;
 }
 
-function emitWasiP2CoreModule(
-    params: EmitCoreParams,
-): { ok: true; coreWasm: Uint8Array; wasiInterfaces: string[]; wat?: string } | { ok: false; errors: StructuredError[] } {
+function compileAndLinkWasiP2Core(
+    params: CompileAndLinkP2Params,
+):
+    | { ok: true; coreWasm: Uint8Array; wasiInterfaces: string[]; wat?: string }
+    | { ok: false; message: string; errors: StructuredError[] } {
     const {
         mode,
         module,
-        irModule,
-        usedBuiltins,
-        recordLayouts,
-        enumLayouts,
+        originalModule,
+        supportedBuiltins,
         handler,
         defaultStatus,
         defaultContentType,
     } = params;
-
-    const mod = new binaryen.Module();
-    const strings = new StringTable();
-    const errors: StructuredError[] = [];
     const requestedMaxPages = normalizeMaxMemoryPages(params.maxMemoryPages);
 
     try {
-        // Pre-scan string literals from AST and optimized IR
-        for (const def of module.definitions) {
-            if (def.kind === "fn") collectStrings(def.body, strings);
-            if (def.kind === "const") collectStrings([def.value], strings);
+        // 1. Compile Edict AST to clean Stage 2 core WASM
+        const stage2Res = compileWithSelfHosted(module, {
+            provenSafeNodes: params.provenSafeNodes,
+            maxMemoryPages: requestedMaxPages,
+        });
+        if (!stage2Res) {
+            const msg = "Self-hosted Stage 2 compiler (dist/compiler.wasm) is not available";
+            return { ok: false, message: msg, errors: [wasmValidationError(msg)] };
         }
-        const staticNfaFeatureMask = collectIRStrings(irModule, strings);
+        if (!stage2Res.ok) {
+            return {
+                ok: false,
+                message: stage2Res.errors[0]?.error ?? "Stage 2 compilation failed",
+                errors: stage2Res.errors,
+            };
+        }
 
-        // Determine whether outgoing HTTP builtins are used
+        // 2. Inspect Stage 2 imports, exports, and static memory boundary
+        const userInfo = inspectUserWasm(stage2Res.wasm);
+
+        if (userInfo.otherImports.length > 0) {
+            const list = userInfo.otherImports.map(i => `${i.module}.${i.name}`).sort();
+            const msg = `WASI Preview 2 HTTP target cannot link external import(s): ${list.join(", ")}`;
+            return { ok: false, message: msg, errors: [wasmValidationError(msg)] };
+        }
+
+        const usedBuiltins = new Set<string>(userInfo.hostImports);
+        const unsupported = userInfo.hostImports
+            .filter(name => !supportedBuiltins.has(name))
+            .sort();
+        if (unsupported.length > 0) {
+            const msg = `WASI Preview 2 HTTP target does not support host-only builtin(s): ${unsupported.join(", ")}`;
+            return { ok: false, message: msg, errors: [wasmValidationError(msg)] };
+        }
+
         const usesOutgoingHttp =
             usedBuiltins.has("httpGet")
             || usedBuiltins.has("httpPost")
             || usedBuiltins.has("httpPut")
             || usedBuiltins.has("httpDelete");
 
-        // Intern required static strings
-        let serverStrs: ServerInternedStrings | undefined;
-        if (mode === "proxy") {
-            serverStrs = {
-                methods: [
-                    strings.intern("GET").offset,
-                    strings.intern("HEAD").offset,
-                    strings.intern("POST").offset,
-                    strings.intern("PUT").offset,
-                    strings.intern("DELETE").offset,
-                    strings.intern("CONNECT").offset,
-                    strings.intern("OPTIONS").offset,
-                    strings.intern("TRACE").offset,
-                    strings.intern("PATCH").offset,
-                ],
-                slash: strings.intern("/").offset,
-                empty: strings.intern("").offset,
-                contentTypeHeader: strings.intern("content-type").offset,
-                defaultContentType: strings.intern(defaultContentType).offset,
-            };
-        }
-
-        let outgoingStrs: OutgoingHttpInternedStrings | undefined;
-        if (usesOutgoingHttp) {
-            outgoingStrs = {
-                slash: strings.intern("/").offset,
-                empty: strings.intern("").offset,
-                invalidUrl: strings.intern("invalid_url").offset,
-                requestFailed: strings.intern("http_request_failed").offset,
-                responseError: strings.intern("http_response_error").offset,
-            };
-        }
-
-        const emptyStrPtr =
-            serverStrs?.empty
-            ?? outgoingStrs?.empty
-            ?? strings.intern("").offset;
-
-        // Compute minimal tree-shaken set of WASI Preview 2 Canonical ABI imports
-        const mainFn = mode === "client" ? irModule.functions.find(f => f.name === "main") : undefined;
+        const mainExport = mode === "client" ? userInfo.exportFuncs.get("main") : undefined;
         const mainReturnsInt =
-            mainFn !== undefined
-            && mainFn.body.length > 0
-            && mainFn.resolvedReturnType.kind === "basic"
-            && mainFn.resolvedReturnType.name === "Int";
+            mode === "client"
+            && mainExport !== undefined
+            && mainExport.sig.results.length === 1
+            && mainExport.sig.results[0] === binaryen.i32
+            && doesMainReturnInt(originalModule, params.typeInfo);
 
-        const neededImports = computeNeededP2Imports(mode, usedBuiltins, usesOutgoingHttp, handler, mainReturnsInt);
+        // 3. Build pure-WASM WASI Preview 2 adapter module
+        const { adapterWasm, newHeapStart, wasiInterfaces } = buildWasiP2AdapterModule({
+            mode,
+            usedBuiltins,
+            usesOutgoingHttp,
+            adapterStaticBase: userInfo.adapterStaticBase,
+            handler,
+            defaultStatus,
+            defaultContentType,
+            mainSig: mainExport?.sig,
+            mainReturnsInt,
+        });
 
-        // Reserve 256-byte 8-byte-aligned scratch region right after static strings
-        const scratchBase = Math.max(8, Math.ceil(strings.totalBytes / 8) * 8);
-        const heapStart = scratchBase + SCRATCH_SIZE;
-
-        // Linear memory with string segments (exported as "memory")
-        const segments = strings.toMemorySegments(mod);
-        const pages = Math.max(1, Math.ceil(heapStart / 65536));
-        const maxPages = Math.max(pages, requestedMaxPages);
-        mod.setMemory(pages, maxPages, "memory", segments);
-
-        // Bump allocator globals
-        mod.addGlobal("__heap_start", binaryen.i32, false, mod.i32.const(heapStart));
-        mod.addGlobal("__heap_ptr", binaryen.i32, true, mod.i32.const(heapStart));
-
-        // Function signature registry
-        const fnSigs = new Map<string, FunctionSig>();
-        for (const [name, builtin] of BUILTIN_FUNCTIONS) {
-            fnSigs.set(name, {
-                returnType: edictTypeToWasm(builtin.type.returnType),
-                paramTypes: builtin.type.params.map(p => edictTypeToWasm(p)),
-            });
-        }
-        for (const irFn of irModule.functions) {
-            const wasmParamTypes: binaryen.Type[] = [binaryen.i32];
-            for (const p of irFn.params) {
-                wasmParamTypes.push(edictTypeToWasm(p.resolvedType));
-            }
-            const returnType = irFn.body.length === 0
-                ? binaryen.none
-                : edictTypeToWasm(irFn.resolvedReturnType);
-            fnSigs.set(irFn.name, { returnType, paramTypes: wasmParamTypes });
-        }
-
-        // Function table mapping
-        const userFnNames = new Set(irModule.functions.map(f => f.name));
-        const wasmFnNames = new Map<string, string>();
-        const tableFunctions: string[] = [];
-        const fnTableIndices = new Map<string, number>();
-        for (const irFn of irModule.functions) {
-            let wasmName = irFn.name;
-            if (BUILTIN_FUNCTIONS.has(wasmName)) {
-                wasmName = `__user_${irFn.name}`;
-                while (userFnNames.has(wasmName) || BUILTIN_FUNCTIONS.has(wasmName)) {
-                    wasmName = `_${wasmName}`;
-                }
-            }
-            wasmFnNames.set(irFn.name, wasmName);
-            fnTableIndices.set(irFn.name, tableFunctions.length);
-            tableFunctions.push(wasmName);
-        }
-
-        // Emit ONLY tree-shaken WASI Preview 2 imports
-        const sortedKeys = [...neededImports].sort();
-        const interfaceSet = new Set<string>();
-        for (const key of sortedKeys) {
-            const def = WASI_P2_IMPORTS[key]!;
-            interfaceSet.add(def.module);
-            mod.addFunctionImport(
-                def.internalName,
-                def.module,
-                def.name,
-                def.params.length > 0 ? binaryen.createType(def.params) : binaryen.none,
-                def.result,
-            );
-        }
-
-        // Compile module constants
-        const constGlobals = new Map<string, binaryen.Type>();
-        const cc: CompilationContext = {
-            mod,
-            strings,
-            fnSigs,
-            errors,
-            constGlobals,
-            recordLayouts,
-            enumLayouts,
-            fnTableIndices,
-            tableFunctions,
-            provenSafeNodes: params.provenSafeNodes,
-        };
-        for (const irConst of irModule.constants) {
-            const wasmType = edictTypeToWasm(irConst.resolvedType);
-            const tmpCtx = new FunctionContext([]);
-            const initExpr = compileIRExpr(irConst.value, cc, tmpCtx);
-            mod.addGlobal(irConst.name, wasmType, false, initExpr);
-            constGlobals.set(irConst.name, wasmType);
-        }
-
-        // Compile all IR functions
-        for (const irFn of irModule.functions) {
-            compileFunctionFromIR(irFn, irModule.functions, wasmFnNames.get(irFn.name)!, cc);
-        }
-
-        // Core runtime helpers
-        generateAllocHelper(mod);
-        generateStringEqHelper(mod);
-        if (usedBuiltins.has("__string_cmp")) {
-            generateStringCmp(mod);
-        }
-
-        // Canonical ABI allocator export: cabi_realloc
-        emitCabiRealloc(mod);
-
-        // Referenced WASM-native builtins (arrays, strings, JSON DOM, crypto, regex)
-        generateWasmBuiltins(mod, usedBuiltins);
-        generateWasmArray64Builtins(mod, usedBuiltins);
-
-        const hasDynamicRegex = Object.keys(REGEX_STATIC_NFA_MAP).some(name => usedBuiltins.has(name));
-        const hasStaticRegexNfa = Array.from(WASM_NATIVE_REGEX_NFA_GENERATORS.keys()).some(name => usedBuiltins.has(name));
-        if (hasStaticRegexNfa && !hasDynamicRegex) {
-            const tier = selectRegexExecTier(staticNfaFeatureMask, false);
-            if (tier === 0) generateRegexExecCompiledLean(mod);
-            else if (tier === 1) generateRegexExecCompiledCls(mod);
-            else if (tier === 2) generateRegexExecCompiledNoLazy(mod);
-            else generateRegexExecCompiled(mod);
-        }
-        for (const [nfaName, genFn] of WASM_NATIVE_REGEX_NFA_GENERATORS) {
-            if (usedBuiltins.has(nfaName)) genFn(mod);
-        }
-
-        // Shared WASI P2 stream helpers
-        const needsReadStream =
-            (mode === "proxy" && handler !== undefined && handler.arity === 3)
-            || usesOutgoingHttp
-            || usedBuiltins.has("stdin_read_all");
-        const needsWriteStream =
+        // 4. Statically link Stage 2 user WASM + WASI Preview 2 adapter
+        const adapterExportsToPublish =
             mode === "proxy"
-            || usesOutgoingHttp
-            || usedBuiltins.has("stdout_write")
-            || usedBuiltins.has("stderr_write")
-            || usedBuiltins.has("print")
-            || usedBuiltins.has("println");
+                ? ["cabi_realloc", "wasi:http/incoming-handler@0.2.0#handle"]
+                : ["cabi_realloc", "wasi:cli/run@0.2.0#run"];
 
-        if (needsReadStream) {
-            emitWasiP2ReadInputStream(mod, scratchBase);
-        }
-        if (needsWriteStream) {
-            emitWasiP2WriteOutputStream(mod, scratchBase);
-        }
+        const coreWasm = linkWasiAdapter(stage2Res.wasm, adapterWasm, {
+            newHeapStart,
+            adapterExportsToPublish,
+        });
 
-        // Outgoing HTTP client builtin implementation (works in both proxy & client worlds!)
-        if (usesOutgoingHttp && outgoingStrs) {
-            emitWasiP2OutgoingHttp(mod, usedBuiltins, scratchBase, outgoingStrs);
-        }
-
-        // WASI P2 CLI/clock/random/inline-host builtins
-        emitWasiP2Builtins(mod, usedBuiltins, scratchBase, emptyStrPtr);
-
-        // Function table
-        mod.addTable("__fn_table", tableFunctions.length, tableFunctions.length);
-        if (tableFunctions.length > 0) {
-            mod.addActiveElementSegment("__fn_table", "__fn_elems", tableFunctions, mod.i32.const(0));
-        }
-
-        // Component entrypoint export
-        if (mode === "proxy" && handler && serverStrs) {
-            emitWasiHttpIncomingHandler(
-                mod,
-                handler,
-                wasmFnNames.get(handler.irFn.name)!,
-                scratchBase,
-                serverStrs,
-                defaultStatus,
-            );
-        } else if (mode === "client") {
-            emitWasiCliRunEntrypoint(mod, mainFn, wasmFnNames, mainReturnsInt);
-        }
-
-        if (errors.length > 0) {
-            return { ok: false, errors };
-        }
-
-        const wat = params.emitWat ? mod.emitText() : undefined;
-        const coreWasm = mod.emitBinary();
-
+        const wat = params.emitWat ? disassembleWasmToWat(coreWasm) : undefined;
         return {
             ok: true,
             coreWasm,
-            wasiInterfaces: [...interfaceSet].sort(),
+            wasiInterfaces,
             ...(wat ? { wat } : {}),
         };
     } catch (e) {
-        errors.push(wasmValidationError(e instanceof Error ? e.message : String(e)));
-        return { ok: false, errors };
+        const msg = e instanceof Error ? e.message : String(e);
+        return { ok: false, message: msg, errors: [wasmValidationError(msg)] };
     }
+}
+
+interface BuildP2AdapterParams {
+    mode: "proxy" | "client";
+    usedBuiltins: ReadonlySet<string>;
+    usesOutgoingHttp: boolean;
+    adapterStaticBase: number;
+    handler?: HandlerBinding;
+    defaultStatus: number;
+    defaultContentType: string;
+    mainSig?: WasmFuncSignature;
+    mainReturnsInt: boolean;
+}
+
+function buildWasiP2AdapterModule(
+    params: BuildP2AdapterParams,
+): { adapterWasm: Uint8Array; newHeapStart: number; wasiInterfaces: string[] } {
+    const {
+        mode,
+        usedBuiltins,
+        usesOutgoingHttp,
+        adapterStaticBase,
+        handler,
+        defaultStatus,
+        defaultContentType,
+        mainSig,
+        mainReturnsInt,
+    } = params;
+
+    const mod = new binaryen.Module();
+    const strings = new StaticStringPool(adapterStaticBase);
+
+    // Intern required static strings
+    let serverStrs: ServerInternedStrings | undefined;
+    if (mode === "proxy") {
+        serverStrs = {
+            methods: [
+                strings.intern("GET"),
+                strings.intern("HEAD"),
+                strings.intern("POST"),
+                strings.intern("PUT"),
+                strings.intern("DELETE"),
+                strings.intern("CONNECT"),
+                strings.intern("OPTIONS"),
+                strings.intern("TRACE"),
+                strings.intern("PATCH"),
+            ],
+            slash: strings.intern("/"),
+            empty: strings.intern(""),
+            contentTypeHeader: strings.intern("content-type"),
+            defaultContentType: strings.intern(defaultContentType),
+        };
+    }
+
+    let outgoingStrs: OutgoingHttpInternedStrings | undefined;
+    if (usesOutgoingHttp) {
+        outgoingStrs = {
+            slash: strings.intern("/"),
+            empty: strings.intern(""),
+            invalidUrl: strings.intern("invalid_url"),
+            requestFailed: strings.intern("http_request_failed"),
+            responseError: strings.intern("http_response_error"),
+        };
+    }
+
+    const emptyStrPtr =
+        serverStrs?.empty
+        ?? outgoingStrs?.empty
+        ?? (usedBuiltins.has("env") || usedBuiltins.has("string_repeat") ? strings.intern("") : 0);
+
+    // Reserve 256-byte 8-byte-aligned scratch region right after adapter static strings
+    const scratchBase = Math.max(8, Math.ceil(strings.endOffset / 8) * 8);
+    const newHeapStart = scratchBase + SCRATCH_SIZE;
+
+    const segments = strings.toMemorySegments(mod);
+    const pages = Math.max(1, Math.ceil(newHeapStart / 65536));
+    mod.setMemory(pages, pages, "", segments);
+
+    // Emit ONLY tree-shaken WASI Preview 2 Canonical ABI imports
+    const neededImports = computeNeededP2Imports(mode, usedBuiltins, usesOutgoingHttp, handler, mainReturnsInt);
+    const sortedKeys = [...neededImports].sort();
+    const interfaceSet = new Set<string>();
+    for (const key of sortedKeys) {
+        const def = WASI_P2_IMPORTS[key]!;
+        interfaceSet.add(def.module);
+        mod.addFunctionImport(
+            def.internalName,
+            def.module,
+            def.name,
+            def.params.length > 0 ? binaryen.createType(def.params) : binaryen.none,
+            def.result,
+        );
+    }
+
+    // Import Stage 2 user heap helpers (eliminated by static linker)
+    mod.addFunctionImport(
+        "__alloc",
+        "__user",
+        "__alloc",
+        binaryen.createType([binaryen.i32]),
+        binaryen.i32,
+    );
+    mod.addFunctionImport("__get_heap_ptr", "__user", "__get_heap_ptr", binaryen.none, binaryen.i32);
+    mod.addFunctionImport(
+        "__set_heap_ptr",
+        "__user",
+        "__set_heap_ptr",
+        binaryen.createType([binaryen.i32]),
+        binaryen.none,
+    );
+
+    // Import target entrypoint from Stage 2 user module
+    if (mode === "proxy" && handler) {
+        const handlerParamType =
+            handler.arity > 0
+                ? binaryen.createType(new Array(handler.arity).fill(binaryen.i32))
+                : binaryen.none;
+        mod.addFunctionImport("__user_handler", "__user", handler.name, handlerParamType, binaryen.i32);
+    } else if (mode === "client" && mainSig) {
+        const mainRetType = mainSig.results.length === 1 ? mainSig.results[0]! : binaryen.none;
+        const mainParamType = mainSig.params.length > 0 ? binaryen.createType(mainSig.params) : binaryen.none;
+        mod.addFunctionImport("__user_main", "__user", "main", mainParamType, mainRetType);
+    }
+
+    // Canonical ABI allocator export: cabi_realloc
+    emitCabiRealloc(mod);
+
+    // Shared WASI P2 stream helpers
+    const needsReadStream =
+        (mode === "proxy" && handler !== undefined && handler.arity === 3)
+        || usesOutgoingHttp
+        || usedBuiltins.has("stdin_read_all");
+    const needsWriteStream =
+        mode === "proxy"
+        || usesOutgoingHttp
+        || usedBuiltins.has("stdout_write")
+        || usedBuiltins.has("stderr_write")
+        || usedBuiltins.has("print")
+        || usedBuiltins.has("println");
+
+    if (needsReadStream) {
+        emitWasiP2ReadInputStream(mod, scratchBase);
+    }
+    if (needsWriteStream) {
+        emitWasiP2WriteOutputStream(mod, scratchBase);
+    }
+
+    // Outgoing HTTP client builtin implementation (works in both proxy & client worlds)
+    if (usesOutgoingHttp && outgoingStrs) {
+        emitWasiP2OutgoingHttp(mod, usedBuiltins, scratchBase, outgoingStrs);
+    }
+
+    // WASI P2 CLI/clock/random/inline-host builtins (exported for linker binding)
+    emitWasiP2Builtins(mod, usedBuiltins, scratchBase, emptyStrPtr);
+
+    // Component entrypoint export
+    if (mode === "proxy" && handler && serverStrs) {
+        emitWasiHttpIncomingHandler(mod, handler, scratchBase, serverStrs, defaultStatus);
+    } else if (mode === "client") {
+        emitWasiCliRunEntrypoint(mod, mainSig, mainReturnsInt);
+    }
+
+    return {
+        adapterWasm: mod.emitBinary(),
+        newHeapStart,
+        wasiInterfaces: [...interfaceSet].sort(),
+    };
 }
 
 function computeNeededP2Imports(
@@ -2005,7 +1933,6 @@ function computeNeededP2Imports(
     const imps = new Set<WasiP2ImportKey>();
 
     if (mode === "proxy") {
-        // Incoming request extraction + outgoing response writing
         imps.add("http_incoming_req_drop");
         if (handler && handler.arity >= 2) {
             imps.add("http_incoming_req_method");
@@ -2106,14 +2033,13 @@ function computeNeededP2Imports(
 
 /**
  * Emit `cabi_realloc(oldPtr: i32, oldSize: i32, align: i32, newSize: i32) -> i32`.
- * Allocates `newSize` bytes aligned to `max(align, 8)` on the bump heap with
- * overflow-safe `memory.grow`, copying existing bytes when `oldPtr != 0`.
+ * Allocates `newSize` bytes aligned to `max(align, 8)` on Stage 2's bump heap
+ * via `__get_heap_ptr` / `__set_heap_ptr` with overflow-safe `memory.grow`,
+ * copying existing bytes when `oldPtr != 0`.
  */
 function emitCabiRealloc(mod: binaryen.Module): void {
     const i32 = binaryen.i32;
     const none = binaryen.none;
-    // params: 0=oldPtr, 1=oldSize, 2=align, 3=newSize
-    // locals: 4=effAlign, 5=ptr, 6=newPtr, 7=curPages, 8=pagesNeeded, 9=copyLen
     const oldPtr = 0, oldSize = 1, align = 2, newSize = 3;
     const effAlign = 4, ptr = 5, newPtr = 6, curPages = 7, pagesNeeded = 8, copyLen = 9;
 
@@ -2126,7 +2052,6 @@ function emitCabiRealloc(mod: binaryen.Module): void {
                 mod.local.get(align, i32),
             ),
         ),
-        // Zero-size canonical allocation returns valid aligned pointer
         mod.if(
             mod.i32.eq(mod.local.get(newSize, i32), mod.i32.const(0)),
             mod.local.get(effAlign, i32),
@@ -2135,7 +2060,7 @@ function emitCabiRealloc(mod: binaryen.Module): void {
                     ptr,
                     mod.i32.and(
                         mod.i32.add(
-                            mod.global.get("__heap_ptr", i32),
+                            mod.call("__get_heap_ptr", [], i32),
                             mod.i32.sub(mod.local.get(effAlign, i32), mod.i32.const(1)),
                         ),
                         mod.i32.sub(mod.i32.const(0), mod.local.get(effAlign, i32)),
@@ -2175,7 +2100,7 @@ function emitCabiRealloc(mod: binaryen.Module): void {
                         ),
                     ], none),
                 ),
-                mod.global.set("__heap_ptr", mod.local.get(newPtr, i32)),
+                mod.call("__set_heap_ptr", [mod.local.get(newPtr, i32)], none),
                 mod.if(
                     mod.i32.and(
                         mod.i32.ne(mod.local.get(oldPtr, i32), mod.i32.const(0)),
@@ -2215,13 +2140,10 @@ function emitWasiP2ReadInputStream(mod: binaryen.Module, scratch: number): void 
     const i32 = binaryen.i32;
     const none = binaryen.none;
     const retPtr = scratch + OFF_STREAM;
-    // param: 0=stream
-    // locals: 1=cap, 2=buf, 3=total, 4=chunkPtr, 5=chunkLen, 6=needed, 7=newCap, 8=newBuf
     const stream = 0, cap = 1, buf = 2, total = 3;
     const chunkPtr = 4, chunkLen = 5, needed = 6, newCap = 7, newBuf = 8;
 
     const body = mod.block(null, [
-        // Start lean (256B) for fast empty/small HTTP GETs; double geometrically for large bodies
         mod.local.set(cap, mod.i32.const(256)),
         mod.local.set(buf, mod.call("__alloc", [mod.i32.add(mod.local.get(cap, i32), mod.i32.const(4))], i32)),
         mod.local.set(total, mod.i32.const(0)),
@@ -2232,11 +2154,9 @@ function emitWasiP2ReadInputStream(mod: binaryen.Module, scratch: number): void 
                     [mod.local.get(stream, i32), mod.i64.const(65536, 0), mod.i32.const(retPtr)],
                     none,
                 ),
-                // result<list<u8>, stream-error>: offset 0 = tag (0=Ok, 1=Err)
                 mod.if(
                     mod.i32.ne(mod.i32.load8_u(0, 0, mod.i32.const(retPtr)), mod.i32.const(0)),
                     mod.block(null, [
-                        // Err: offset 4 = stream-error tag (0=last-operation-failed(error), 1=closed)
                         mod.if(
                             mod.i32.eq(mod.i32.load8_u(4, 0, mod.i32.const(retPtr)), mod.i32.const(0)),
                             mod.call("__p2_error_drop", [mod.i32.load(8, 0, mod.i32.const(retPtr))], none),
@@ -2304,8 +2224,6 @@ function emitWasiP2WriteOutputStream(mod: binaryen.Module, scratch: number): voi
     const i32 = binaryen.i32;
     const none = binaryen.none;
     const retPtr = scratch + OFF_STREAM;
-    // params: 0=stream, 1=ptr, 2=len
-    // locals: 3=offset, 4=rem, 5=chunk, 6=status
     const stream = 0, ptr = 1, len = 2, offset = 3, rem = 4, chunk = 5, status = 6;
 
     const body = mod.block(null, [
@@ -2367,7 +2285,6 @@ function emitWasiP2WriteOutputStream(mod: binaryen.Module, scratch: number): voi
 function emitWasiHttpIncomingHandler(
     mod: binaryen.Module,
     handler: HandlerBinding,
-    targetWasmName: string,
     scratch: number,
     strs: ServerInternedStrings,
     defaultStatus: number,
@@ -2377,12 +2294,6 @@ function emitWasiHttpIncomingHandler(
     const retPtr = scratch + OFF_RET;
     const miscPtr = scratch + OFF_MISC;
 
-    // params: 0=reqHandle, 1=respOutHandle
-    // locals:
-    //   2=methodStr, 3=pathStr, 4=bodyStr, 5=tmpPtr, 6=tmpLen, 7=tag
-    //   8=inBody, 9=inStream, 10=handlerRet
-    //   11=respStatus, 12=respCtStr, 13=respBodyStr
-    //   14=headersHandle, 15=outRespHandle, 16=outBodyHandle, 17=outStreamHandle
     const reqHandle = 0, respOutHandle = 1;
     const methodStr = 2, pathStr = 3, bodyStr = 4, tmpPtr = 5, tmpLen = 6, tag = 7;
     const inBody = 8, inStream = 9, handlerRet = 10;
@@ -2393,7 +2304,6 @@ function emitWasiHttpIncomingHandler(
 
     // 1. Read HTTP method (when handler takes method: arity >= 2)
     if (handler.arity >= 2) {
-        // variant method: tag 0..8 standard methods, tag 9 = other(string at +4,+8)
         const methodSelect = (idx: number): binaryen.ExpressionRef => {
             if (idx >= strs.methods.length) {
                 return mod.block(null, [
@@ -2481,8 +2391,8 @@ function emitWasiHttpIncomingHandler(
     // Drop incoming-request resource now that all fields/body have been extracted
     stmts.push(mod.call("__p2_in_req_drop", [mod.local.get(reqHandle, i32)], none));
 
-    // 4. Invoke the compiled Edict handler function (param 0 is implicit envPtr = 0)
-    const callArgs: binaryen.ExpressionRef[] = [mod.i32.const(0)];
+    // 4. Invoke the Stage 2 exported Edict handler wrapper (no envPtr argument needed)
+    const callArgs: binaryen.ExpressionRef[] = [];
     if (handler.arity === 1) {
         callArgs.push(mod.local.get(pathStr, i32));
     } else if (handler.arity === 2) {
@@ -2494,7 +2404,7 @@ function emitWasiHttpIncomingHandler(
             mod.local.get(bodyStr, i32),
         );
     }
-    stmts.push(mod.local.set(handlerRet, mod.call(targetWasmName, callArgs, i32)));
+    stmts.push(mod.local.set(handlerRet, mod.call("__user_handler", callArgs, i32)));
 
     // 5. Extract status, content-type, and body from handler return value
     if (handler.responseKind === "string") {
@@ -2533,7 +2443,6 @@ function emitWasiHttpIncomingHandler(
             ),
             mod.local.set(respStatus, mod.i32.const(500)),
         ),
-        // Fallback to default content-type if empty string
         mod.if(
             mod.i32.eq(mod.i32.load(0, 0, mod.local.get(respCtStr, i32)), mod.i32.const(0)),
             mod.local.set(respCtStr, mod.i32.const(strs.defaultContentType)),
@@ -2555,7 +2464,6 @@ function emitWasiHttpIncomingHandler(
             ],
             none,
         ),
-        // outgoing-response constructor consumes headersHandle
         mod.local.set(outRespHandle, mod.call("__p2_out_resp_new", [mod.local.get(headersHandle, i32)], i32)),
         mod.drop(
             mod.call(
@@ -2564,18 +2472,15 @@ function emitWasiHttpIncomingHandler(
                 i32,
             ),
         ),
-        // Acquire outgoing-body BEFORE response-outparam.set consumes outRespHandle
         mod.call("__p2_out_resp_body", [mod.local.get(outRespHandle, i32), mod.i32.const(retPtr)], none),
         mod.local.set(outBodyHandle, mod.i32.load(4, 0, mod.i32.const(retPtr))),
-        // Acquire output-stream from outgoing-body
         mod.call("__p2_out_body_write", [mod.local.get(outBodyHandle, i32), mod.i32.const(retPtr)], none),
         mod.local.set(outStreamHandle, mod.i32.load(4, 0, mod.i32.const(retPtr))),
-        // Publish response headers + status via response-outparam.set(param, Ok(outRespHandle))
         mod.call(
             "__p2_resp_outparam_set",
             [
                 mod.local.get(respOutHandle, i32),
-                mod.i32.const(0), // Ok
+                mod.i32.const(0),
                 mod.local.get(outRespHandle, i32),
                 mod.i32.const(0),
                 mod.i64.const(0, 0),
@@ -2586,7 +2491,6 @@ function emitWasiHttpIncomingHandler(
             ],
             none,
         ),
-        // Stream response body bytes (chunked <= 4096B per blocking-write-and-flush)
         mod.drop(
             mod.call(
                 "__wasi_p2_write_output_stream",
@@ -2598,9 +2502,7 @@ function emitWasiHttpIncomingHandler(
                 i32,
             ),
         ),
-        // Drop output-stream BEFORE outgoing-body.finish (required by WASI HTTP spec)
         mod.call("__p2_output_stream_drop", [mod.local.get(outStreamHandle, i32)], none),
-        // Finish outgoing-body (consumes outBodyHandle; trailers = None)
         mod.call(
             "__p2_out_body_finish",
             [mod.local.get(outBodyHandle, i32), mod.i32.const(0), mod.i32.const(0), mod.i32.const(retPtr)],
@@ -2633,15 +2535,6 @@ function emitWasiP2OutgoingHttp(
     const none = binaryen.none;
     const retPtr = scratch + OFF_RET;
 
-    // Emit shared `__wasi_p2_http_fetch(methodTag: i32, urlPtr: i32, hasBody: i32, bodyPtr: i32) -> i32`
-    // Returns Edict Result<String, String> (16 bytes: offset 0 = 0(Ok)|1(Err), offset 8 = strPtr).
-    // params: 0=methodTag, 1=urlPtr, 2=hasBody, 3=bodyPtr
-    // locals:
-    //   4=urlData, 5=urlLen, 6=schemeTag, 7=afterScheme, 8=pos, 9=ch
-    //   10=authPtr, 11=authLen, 12=pathPtr, 13=pathLen
-    //   14=headers, 15=req, 16=outBody, 17=outStream, 18=bodyLen
-    //   19=future, 20=pollable, 21=resp, 22=status, 23=inBody, 24=inStream
-    //   25=respBodyStr, 26=errStr, 27=res, 28=d0, 29=d1, 30=d2
     const methodTag = 0, urlPtr = 1, hasBody = 2, bodyPtr = 3;
     const urlData = 4, urlLen = 5, schemeTag = 6, afterScheme = 7, pos = 8, ch = 9;
     const authPtr = 10, authLen = 11, pathPtr = 12, pathLen = 13;
@@ -2674,288 +2567,273 @@ function emitWasiP2OutgoingHttp(
     const body = mod.block(null, [
         mod.block("__http_done", [
             mod.local.set(urlData, mod.i32.add(mod.local.get(urlPtr, i32), mod.i32.const(4))),
-        mod.local.set(urlLen, mod.i32.load(0, 0, mod.local.get(urlPtr, i32))),
-        // 1. Parse scheme ("http://" -> 0, "https://" -> 1)
-        mod.if(
-            checkPrefix("http://"),
-            mod.block(null, [
-                mod.local.set(schemeTag, mod.i32.const(0)),
-                mod.local.set(afterScheme, mod.i32.const(7)),
-            ], none),
+            mod.local.set(urlLen, mod.i32.load(0, 0, mod.local.get(urlPtr, i32))),
             mod.if(
-                checkPrefix("https://"),
+                checkPrefix("http://"),
                 mod.block(null, [
-                    mod.local.set(schemeTag, mod.i32.const(1)),
-                    mod.local.set(afterScheme, mod.i32.const(8)),
+                    mod.local.set(schemeTag, mod.i32.const(0)),
+                    mod.local.set(afterScheme, mod.i32.const(7)),
                 ], none),
+                mod.if(
+                    checkPrefix("https://"),
+                    mod.block(null, [
+                        mod.local.set(schemeTag, mod.i32.const(1)),
+                        mod.local.set(afterScheme, mod.i32.const(8)),
+                    ], none),
+                    makeErrReturn(mod.i32.const(strs.invalidUrl)),
+                ),
+            ),
+            mod.local.set(pos, mod.local.get(afterScheme, i32)),
+            mod.block("__url_scan_done", [
+                mod.loop("__url_scan_loop", mod.block(null, [
+                    mod.br("__url_scan_done", mod.i32.ge_u(mod.local.get(pos, i32), mod.local.get(urlLen, i32))),
+                    mod.local.set(ch, mod.i32.load8_u(0, 0, mod.i32.add(mod.local.get(urlData, i32), mod.local.get(pos, i32)))),
+                    mod.br(
+                        "__url_scan_done",
+                        mod.i32.or(
+                            mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(0x2F)),
+                            mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(0x3F)),
+                        ),
+                    ),
+                    mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                    mod.br("__url_scan_loop"),
+                ], none)),
+            ], none),
+            mod.local.set(authPtr, mod.i32.add(mod.local.get(urlData, i32), mod.local.get(afterScheme, i32))),
+            mod.local.set(authLen, mod.i32.sub(mod.local.get(pos, i32), mod.local.get(afterScheme, i32))),
+            mod.if(
+                mod.i32.eq(mod.local.get(authLen, i32), mod.i32.const(0)),
                 makeErrReturn(mod.i32.const(strs.invalidUrl)),
             ),
-        ),
-        // 2. Split authority and path-with-query
-        mod.local.set(pos, mod.local.get(afterScheme, i32)),
-        mod.block("__url_scan_done", [
-            mod.loop("__url_scan_loop", mod.block(null, [
-                mod.br("__url_scan_done", mod.i32.ge_u(mod.local.get(pos, i32), mod.local.get(urlLen, i32))),
-                mod.local.set(ch, mod.i32.load8_u(0, 0, mod.i32.add(mod.local.get(urlData, i32), mod.local.get(pos, i32)))),
-                mod.br(
-                    "__url_scan_done",
-                    mod.i32.or(
-                        mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(0x2F)), // '/'
-                        mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(0x3F)), // '?'
-                    ),
-                ),
-                mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
-                mod.br("__url_scan_loop"),
-            ], none)),
-        ], none),
-        mod.local.set(authPtr, mod.i32.add(mod.local.get(urlData, i32), mod.local.get(afterScheme, i32))),
-        mod.local.set(authLen, mod.i32.sub(mod.local.get(pos, i32), mod.local.get(afterScheme, i32))),
-        mod.if(
-            mod.i32.eq(mod.local.get(authLen, i32), mod.i32.const(0)),
-            makeErrReturn(mod.i32.const(strs.invalidUrl)),
-        ),
-        mod.if(
-            mod.i32.ge_u(mod.local.get(pos, i32), mod.local.get(urlLen, i32)),
-            mod.block(null, [
-                mod.local.set(pathPtr, mod.i32.const(strs.slash + 4)),
-                mod.local.set(pathLen, mod.i32.const(1)),
-            ], none),
             mod.if(
-                mod.i32.eq(
-                    mod.i32.load8_u(0, 0, mod.i32.add(mod.local.get(urlData, i32), mod.local.get(pos, i32))),
-                    mod.i32.const(0x2F),
+                mod.i32.ge_u(mod.local.get(pos, i32), mod.local.get(urlLen, i32)),
+                mod.block(null, [
+                    mod.local.set(pathPtr, mod.i32.const(strs.slash + 4)),
+                    mod.local.set(pathLen, mod.i32.const(1)),
+                ], none),
+                mod.if(
+                    mod.i32.eq(
+                        mod.i32.load8_u(0, 0, mod.i32.add(mod.local.get(urlData, i32), mod.local.get(pos, i32))),
+                        mod.i32.const(0x2F),
+                    ),
+                    mod.block(null, [
+                        mod.local.set(pathPtr, mod.i32.add(mod.local.get(urlData, i32), mod.local.get(pos, i32))),
+                        mod.local.set(pathLen, mod.i32.sub(mod.local.get(urlLen, i32), mod.local.get(pos, i32))),
+                    ], none),
+                    mod.block(null, [
+                        mod.local.set(
+                            pathLen,
+                            mod.i32.add(mod.i32.sub(mod.local.get(urlLen, i32), mod.local.get(pos, i32)), mod.i32.const(1)),
+                        ),
+                        mod.local.set(pathPtr, mod.call("__alloc", [mod.local.get(pathLen, i32)], i32)),
+                        mod.i32.store8(0, 0, mod.local.get(pathPtr, i32), mod.i32.const(0x2F)),
+                        mod.mem.copy(
+                            mod.i32.add(mod.local.get(pathPtr, i32), mod.i32.const(1)),
+                            mod.i32.add(mod.local.get(urlData, i32), mod.local.get(pos, i32)),
+                            mod.i32.sub(mod.local.get(urlLen, i32), mod.local.get(pos, i32)),
+                        ),
+                    ], none),
+                ),
+            ),
+            mod.local.set(headers, mod.call("__p2_fields_new", [], i32)),
+            mod.local.set(req, mod.call("__p2_out_req_new", [mod.local.get(headers, i32)], i32)),
+            mod.if(
+                mod.i32.or(
+                    mod.i32.or(
+                        mod.i32.ne(
+                            mod.call(
+                                "__p2_out_req_set_method",
+                                [mod.local.get(req, i32), mod.local.get(methodTag, i32), mod.i32.const(0), mod.i32.const(0)],
+                                i32,
+                            ),
+                            mod.i32.const(0),
+                        ),
+                        mod.i32.ne(
+                            mod.call(
+                                "__p2_out_req_set_scheme",
+                                [
+                                    mod.local.get(req, i32),
+                                    mod.i32.const(1),
+                                    mod.local.get(schemeTag, i32),
+                                    mod.i32.const(0),
+                                    mod.i32.const(0),
+                                ],
+                                i32,
+                            ),
+                            mod.i32.const(0),
+                        ),
+                    ),
+                    mod.i32.or(
+                        mod.i32.ne(
+                            mod.call(
+                                "__p2_out_req_set_authority",
+                                [mod.local.get(req, i32), mod.i32.const(1), mod.local.get(authPtr, i32), mod.local.get(authLen, i32)],
+                                i32,
+                            ),
+                            mod.i32.const(0),
+                        ),
+                        mod.i32.ne(
+                            mod.call(
+                                "__p2_out_req_set_path",
+                                [mod.local.get(req, i32), mod.i32.const(1), mod.local.get(pathPtr, i32), mod.local.get(pathLen, i32)],
+                                i32,
+                            ),
+                            mod.i32.const(0),
+                        ),
+                    ),
                 ),
                 mod.block(null, [
-                    mod.local.set(pathPtr, mod.i32.add(mod.local.get(urlData, i32), mod.local.get(pos, i32))),
-                    mod.local.set(pathLen, mod.i32.sub(mod.local.get(urlLen, i32), mod.local.get(pos, i32))),
+                    mod.call("__p2_out_req_drop", [mod.local.get(req, i32)], none),
+                    makeErrReturn(mod.i32.const(strs.invalidUrl)),
                 ], none),
-                // Query without leading '/': prepend '/'
+            ),
+            mod.local.set(outBody, mod.i32.const(0)),
+            mod.local.set(outStream, mod.i32.const(0)),
+            mod.local.set(bodyLen, mod.i32.const(0)),
+            mod.if(
+                mod.local.get(hasBody, i32),
                 mod.block(null, [
-                    mod.local.set(
-                        pathLen,
-                        mod.i32.add(mod.i32.sub(mod.local.get(urlLen, i32), mod.local.get(pos, i32)), mod.i32.const(1)),
-                    ),
-                    mod.local.set(pathPtr, mod.call("__alloc", [mod.local.get(pathLen, i32)], i32)),
-                    mod.i32.store8(0, 0, mod.local.get(pathPtr, i32), mod.i32.const(0x2F)),
-                    mod.mem.copy(
-                        mod.i32.add(mod.local.get(pathPtr, i32), mod.i32.const(1)),
-                        mod.i32.add(mod.local.get(urlData, i32), mod.local.get(pos, i32)),
-                        mod.i32.sub(mod.local.get(urlLen, i32), mod.local.get(pos, i32)),
+                    mod.local.set(bodyLen, mod.i32.load(0, 0, mod.local.get(bodyPtr, i32))),
+                    mod.if(
+                        mod.i32.gt_u(mod.local.get(bodyLen, i32), mod.i32.const(0)),
+                        mod.block(null, [
+                            mod.call("__p2_out_req_body", [mod.local.get(req, i32), mod.i32.const(retPtr)], none),
+                            mod.if(
+                                mod.i32.eq(mod.i32.load8_u(0, 0, mod.i32.const(retPtr)), mod.i32.const(0)),
+                                mod.block(null, [
+                                    mod.local.set(outBody, mod.i32.load(4, 0, mod.i32.const(retPtr))),
+                                    mod.call("__p2_out_body_write", [mod.local.get(outBody, i32), mod.i32.const(retPtr)], none),
+                                    mod.if(
+                                        mod.i32.eq(mod.i32.load8_u(0, 0, mod.i32.const(retPtr)), mod.i32.const(0)),
+                                        mod.local.set(outStream, mod.i32.load(4, 0, mod.i32.const(retPtr))),
+                                    ),
+                                ], none),
+                            ),
+                        ], none),
                     ),
                 ], none),
             ),
-        ),
-        // 3. Construct outgoing-request
-        mod.local.set(headers, mod.call("__p2_fields_new", [], i32)),
-        mod.local.set(req, mod.call("__p2_out_req_new", [mod.local.get(headers, i32)], i32)),
-        mod.if(
-            mod.i32.or(
-                mod.i32.or(
-                    mod.i32.ne(
-                        mod.call(
-                            "__p2_out_req_set_method",
-                            [mod.local.get(req, i32), mod.local.get(methodTag, i32), mod.i32.const(0), mod.i32.const(0)],
-                            i32,
-                        ),
-                        mod.i32.const(0),
+            mod.call(
+                "__p2_outgoing_handle",
+                [mod.local.get(req, i32), mod.i32.const(0), mod.i32.const(0), mod.i32.const(retPtr)],
+                none,
+            ),
+            mod.if(
+                mod.i32.ne(mod.i32.load8_u(0, 0, mod.i32.const(retPtr)), mod.i32.const(0)),
+                mod.block(null, [
+                    mod.if(
+                        mod.i32.ne(mod.local.get(outStream, i32), mod.i32.const(0)),
+                        mod.call("__p2_output_stream_drop", [mod.local.get(outStream, i32)], none),
                     ),
-                    mod.i32.ne(
+                    mod.if(
+                        mod.i32.ne(mod.local.get(outBody, i32), mod.i32.const(0)),
                         mod.call(
-                            "__p2_out_req_set_scheme",
+                            "__p2_out_body_finish",
+                            [mod.local.get(outBody, i32), mod.i32.const(0), mod.i32.const(0), mod.i32.const(retPtr)],
+                            none,
+                        ),
+                    ),
+                    makeErrReturn(mod.i32.const(strs.requestFailed)),
+                ], none),
+            ),
+            mod.local.set(future, mod.i32.load(8, 0, mod.i32.const(retPtr))),
+            mod.if(
+                mod.i32.ne(mod.local.get(outStream, i32), mod.i32.const(0)),
+                mod.block(null, [
+                    mod.drop(
+                        mod.call(
+                            "__wasi_p2_write_output_stream",
                             [
-                                mod.local.get(req, i32),
-                                mod.i32.const(1), // Some
-                                mod.local.get(schemeTag, i32),
-                                mod.i32.const(0),
-                                mod.i32.const(0),
+                                mod.local.get(outStream, i32),
+                                mod.i32.add(mod.local.get(bodyPtr, i32), mod.i32.const(4)),
+                                mod.local.get(bodyLen, i32),
                             ],
                             i32,
                         ),
-                        mod.i32.const(0),
                     ),
-                ),
-                mod.i32.or(
-                    mod.i32.ne(
-                        mod.call(
-                            "__p2_out_req_set_authority",
-                            [mod.local.get(req, i32), mod.i32.const(1), mod.local.get(authPtr, i32), mod.local.get(authLen, i32)],
-                            i32,
-                        ),
-                        mod.i32.const(0),
-                    ),
-                    mod.i32.ne(
-                        mod.call(
-                            "__p2_out_req_set_path",
-                            [mod.local.get(req, i32), mod.i32.const(1), mod.local.get(pathPtr, i32), mod.local.get(pathLen, i32)],
-                            i32,
-                        ),
-                        mod.i32.const(0),
-                    ),
-                ),
-            ),
-            mod.block(null, [
-                mod.call("__p2_out_req_drop", [mod.local.get(req, i32)], none),
-                makeErrReturn(mod.i32.const(strs.invalidUrl)),
-            ], none),
-        ),
-        // 4. Acquire outgoing-body & output-stream BEFORE outgoing-handler.handle
-        //    (so large POST/PUT bodies > 4096 bytes stream while the host drains them)
-        mod.local.set(outBody, mod.i32.const(0)),
-        mod.local.set(outStream, mod.i32.const(0)),
-        mod.local.set(bodyLen, mod.i32.const(0)),
-        mod.if(
-            mod.local.get(hasBody, i32),
-            mod.block(null, [
-                mod.local.set(bodyLen, mod.i32.load(0, 0, mod.local.get(bodyPtr, i32))),
-                mod.if(
-                    mod.i32.gt_u(mod.local.get(bodyLen, i32), mod.i32.const(0)),
-                    mod.block(null, [
-                        mod.call("__p2_out_req_body", [mod.local.get(req, i32), mod.i32.const(retPtr)], none),
-                        mod.if(
-                            mod.i32.eq(mod.i32.load8_u(0, 0, mod.i32.const(retPtr)), mod.i32.const(0)),
-                            mod.block(null, [
-                                mod.local.set(outBody, mod.i32.load(4, 0, mod.i32.const(retPtr))),
-                                mod.call("__p2_out_body_write", [mod.local.get(outBody, i32), mod.i32.const(retPtr)], none),
-                                mod.if(
-                                    mod.i32.eq(mod.i32.load8_u(0, 0, mod.i32.const(retPtr)), mod.i32.const(0)),
-                                    mod.local.set(outStream, mod.i32.load(4, 0, mod.i32.const(retPtr))),
-                                ),
-                            ], none),
-                        ),
-                    ], none),
-                ),
-            ], none),
-        ),
-        // 5. Send via wasi:http/outgoing-handler@0.2.0#handle (consumes req; starts request & body drain)
-        // result<future-incoming-response, error-code>: align 8 -> tag at +0, future handle at +8
-        mod.call(
-            "__p2_outgoing_handle",
-            [mod.local.get(req, i32), mod.i32.const(0), mod.i32.const(0), mod.i32.const(retPtr)],
-            none,
-        ),
-        mod.if(
-            mod.i32.ne(mod.i32.load8_u(0, 0, mod.i32.const(retPtr)), mod.i32.const(0)),
-            mod.block(null, [
-                mod.if(
-                    mod.i32.ne(mod.local.get(outStream, i32), mod.i32.const(0)),
                     mod.call("__p2_output_stream_drop", [mod.local.get(outStream, i32)], none),
+                ], none),
+            ),
+            mod.if(
+                mod.i32.ne(mod.local.get(outBody, i32), mod.i32.const(0)),
+                mod.call(
+                    "__p2_out_body_finish",
+                    [mod.local.get(outBody, i32), mod.i32.const(0), mod.i32.const(0), mod.i32.const(retPtr)],
+                    none,
                 ),
-                mod.if(
-                    mod.i32.ne(mod.local.get(outBody, i32), mod.i32.const(0)),
-                    mod.call(
-                        "__p2_out_body_finish",
-                        [mod.local.get(outBody, i32), mod.i32.const(0), mod.i32.const(0), mod.i32.const(retPtr)],
-                        none,
+            ),
+            mod.block("__poll_done", [
+                mod.loop("__poll_loop", mod.block(null, [
+                    mod.call("__p2_future_resp_get", [mod.local.get(future, i32), mod.i32.const(retPtr)], none),
+                    mod.br("__poll_done", mod.i32.ne(mod.i32.load8_u(0, 0, mod.i32.const(retPtr)), mod.i32.const(0))),
+                    mod.local.set(pollable, mod.call("__p2_future_resp_subscribe", [mod.local.get(future, i32)], i32)),
+                    mod.call("__p2_pollable_block", [mod.local.get(pollable, i32)], none),
+                    mod.call("__p2_pollable_drop", [mod.local.get(pollable, i32)], none),
+                    mod.br("__poll_loop"),
+                ], none)),
+            ], none),
+            mod.call("__p2_future_resp_drop", [mod.local.get(future, i32)], none),
+            mod.if(
+                mod.i32.or(
+                    mod.i32.ne(mod.i32.load8_u(8, 0, mod.i32.const(retPtr)), mod.i32.const(0)),
+                    mod.i32.ne(mod.i32.load8_u(16, 0, mod.i32.const(retPtr)), mod.i32.const(0)),
+                ),
+                makeErrReturn(mod.i32.const(strs.responseError)),
+            ),
+            mod.local.set(resp, mod.i32.load(24, 0, mod.i32.const(retPtr))),
+            mod.local.set(status, mod.call("__p2_in_resp_status", [mod.local.get(resp, i32)], i32)),
+            mod.local.set(respBodyStr, mod.i32.const(strs.empty)),
+            mod.call("__p2_in_resp_consume", [mod.local.get(resp, i32), mod.i32.const(retPtr)], none),
+            mod.if(
+                mod.i32.eq(mod.i32.load8_u(0, 0, mod.i32.const(retPtr)), mod.i32.const(0)),
+                mod.block(null, [
+                    mod.local.set(inBody, mod.i32.load(4, 0, mod.i32.const(retPtr))),
+                    mod.call("__p2_in_body_stream", [mod.local.get(inBody, i32), mod.i32.const(retPtr)], none),
+                    mod.if(
+                        mod.i32.eq(mod.i32.load8_u(0, 0, mod.i32.const(retPtr)), mod.i32.const(0)),
+                        mod.block(null, [
+                            mod.local.set(inStream, mod.i32.load(4, 0, mod.i32.const(retPtr))),
+                            mod.local.set(
+                                respBodyStr,
+                                mod.call("__wasi_p2_read_input_stream", [mod.local.get(inStream, i32)], i32),
+                            ),
+                            mod.call("__p2_input_stream_drop", [mod.local.get(inStream, i32)], none),
+                        ], none),
                     ),
+                    mod.call("__p2_in_body_drop", [mod.local.get(inBody, i32)], none),
+                ], none),
+            ),
+            mod.call("__p2_in_resp_drop", [mod.local.get(resp, i32)], none),
+            mod.local.set(res, mod.call("__alloc", [mod.i32.const(16)], i32)),
+            mod.if(
+                mod.i32.and(
+                    mod.i32.ge_s(mod.local.get(status, i32), mod.i32.const(200)),
+                    mod.i32.lt_s(mod.local.get(status, i32), mod.i32.const(300)),
                 ),
-                makeErrReturn(mod.i32.const(strs.requestFailed)),
-            ], none),
-        ),
-        mod.local.set(future, mod.i32.load(8, 0, mod.i32.const(retPtr))),
-        // 5b. Stream outgoing request body bytes (handles arbitrarily large payloads > 4096B) & finish body
-        mod.if(
-            mod.i32.ne(mod.local.get(outStream, i32), mod.i32.const(0)),
-            mod.block(null, [
-                mod.drop(
-                    mod.call(
-                        "__wasi_p2_write_output_stream",
-                        [
-                            mod.local.get(outStream, i32),
-                            mod.i32.add(mod.local.get(bodyPtr, i32), mod.i32.const(4)),
-                            mod.local.get(bodyLen, i32),
-                        ],
-                        i32,
+                mod.block(null, [
+                    mod.i32.store(0, 0, mod.local.get(res, i32), mod.i32.const(0)),
+                    mod.i32.store(8, 0, mod.local.get(res, i32), mod.local.get(respBodyStr, i32)),
+                ], none),
+                mod.block(null, [
+                    mod.local.set(bodyLen, mod.i32.load(0, 0, mod.local.get(respBodyStr, i32))),
+                    mod.local.set(errStr, mod.call("__alloc", [mod.i32.add(mod.local.get(bodyLen, i32), mod.i32.const(8))], i32)),
+                    mod.i32.store(0, 0, mod.local.get(errStr, i32), mod.i32.add(mod.local.get(bodyLen, i32), mod.i32.const(4))),
+                    mod.local.set(d0, mod.i32.div_s(mod.local.get(status, i32), mod.i32.const(100))),
+                    mod.local.set(d1, mod.i32.rem_s(mod.i32.div_s(mod.local.get(status, i32), mod.i32.const(10)), mod.i32.const(10))),
+                    mod.local.set(d2, mod.i32.rem_s(mod.local.get(status, i32), mod.i32.const(10))),
+                    mod.i32.store8(4, 0, mod.local.get(errStr, i32), mod.i32.add(mod.local.get(d0, i32), mod.i32.const(48))),
+                    mod.i32.store8(5, 0, mod.local.get(errStr, i32), mod.i32.add(mod.local.get(d1, i32), mod.i32.const(48))),
+                    mod.i32.store8(6, 0, mod.local.get(errStr, i32), mod.i32.add(mod.local.get(d2, i32), mod.i32.const(48))),
+                    mod.i32.store8(7, 0, mod.local.get(errStr, i32), mod.i32.const(32)),
+                    mod.mem.copy(
+                        mod.i32.add(mod.local.get(errStr, i32), mod.i32.const(8)),
+                        mod.i32.add(mod.local.get(respBodyStr, i32), mod.i32.const(4)),
+                        mod.local.get(bodyLen, i32),
                     ),
-                ),
-                mod.call("__p2_output_stream_drop", [mod.local.get(outStream, i32)], none),
-            ], none),
-        ),
-        mod.if(
-            mod.i32.ne(mod.local.get(outBody, i32), mod.i32.const(0)),
-            mod.call(
-                "__p2_out_body_finish",
-                [mod.local.get(outBody, i32), mod.i32.const(0), mod.i32.const(0), mod.i32.const(retPtr)],
-                none,
+                    mod.i32.store(0, 0, mod.local.get(res, i32), mod.i32.const(1)),
+                    mod.i32.store(8, 0, mod.local.get(res, i32), mod.local.get(errStr, i32)),
+                ], none),
             ),
-        ),
-        // 6. Block on pollable until future-incoming-response.get returns Some(...)
-        // option<result<result<incoming-response, error-code>>>:
-        //   +0 = option tag (1=Some), +8 = outer result tag (0=Ok), +16 = inner result tag (0=Ok), +24 = resp handle
-        mod.block("__poll_done", [
-            mod.loop("__poll_loop", mod.block(null, [
-                mod.call("__p2_future_resp_get", [mod.local.get(future, i32), mod.i32.const(retPtr)], none),
-                mod.br("__poll_done", mod.i32.ne(mod.i32.load8_u(0, 0, mod.i32.const(retPtr)), mod.i32.const(0))),
-                mod.local.set(pollable, mod.call("__p2_future_resp_subscribe", [mod.local.get(future, i32)], i32)),
-                mod.call("__p2_pollable_block", [mod.local.get(pollable, i32)], none),
-                mod.call("__p2_pollable_drop", [mod.local.get(pollable, i32)], none),
-                mod.br("__poll_loop"),
-            ], none)),
-        ], none),
-        mod.call("__p2_future_resp_drop", [mod.local.get(future, i32)], none),
-        mod.if(
-            mod.i32.or(
-                mod.i32.ne(mod.i32.load8_u(8, 0, mod.i32.const(retPtr)), mod.i32.const(0)),
-                mod.i32.ne(mod.i32.load8_u(16, 0, mod.i32.const(retPtr)), mod.i32.const(0)),
-            ),
-            makeErrReturn(mod.i32.const(strs.responseError)),
-        ),
-        mod.local.set(resp, mod.i32.load(24, 0, mod.i32.const(retPtr))),
-        // 7. Read HTTP status and response body
-        mod.local.set(status, mod.call("__p2_in_resp_status", [mod.local.get(resp, i32)], i32)),
-        mod.local.set(respBodyStr, mod.i32.const(strs.empty)),
-        mod.call("__p2_in_resp_consume", [mod.local.get(resp, i32), mod.i32.const(retPtr)], none),
-        mod.if(
-            mod.i32.eq(mod.i32.load8_u(0, 0, mod.i32.const(retPtr)), mod.i32.const(0)),
-            mod.block(null, [
-                mod.local.set(inBody, mod.i32.load(4, 0, mod.i32.const(retPtr))),
-                mod.call("__p2_in_body_stream", [mod.local.get(inBody, i32), mod.i32.const(retPtr)], none),
-                mod.if(
-                    mod.i32.eq(mod.i32.load8_u(0, 0, mod.i32.const(retPtr)), mod.i32.const(0)),
-                    mod.block(null, [
-                        mod.local.set(inStream, mod.i32.load(4, 0, mod.i32.const(retPtr))),
-                        mod.local.set(
-                            respBodyStr,
-                            mod.call("__wasi_p2_read_input_stream", [mod.local.get(inStream, i32)], i32),
-                        ),
-                        mod.call("__p2_input_stream_drop", [mod.local.get(inStream, i32)], none),
-                    ], none),
-                ),
-                mod.call("__p2_in_body_drop", [mod.local.get(inBody, i32)], none),
-            ], none),
-        ),
-        mod.call("__p2_in_resp_drop", [mod.local.get(resp, i32)], none),
-        // 8. Return Ok(body) for 2xx, or Err("<status> <body>") for non-2xx (matching NodeHostAdapter)
-        mod.local.set(res, mod.call("__alloc", [mod.i32.const(16)], i32)),
-        mod.if(
-            mod.i32.and(
-                mod.i32.ge_s(mod.local.get(status, i32), mod.i32.const(200)),
-                mod.i32.lt_s(mod.local.get(status, i32), mod.i32.const(300)),
-            ),
-            mod.block(null, [
-                mod.i32.store(0, 0, mod.local.get(res, i32), mod.i32.const(0)),
-                mod.i32.store(8, 0, mod.local.get(res, i32), mod.local.get(respBodyStr, i32)),
-            ], none),
-            mod.block(null, [
-                // Format 3-digit HTTP status + ' ' + respBodyStr
-                mod.local.set(bodyLen, mod.i32.load(0, 0, mod.local.get(respBodyStr, i32))),
-                mod.local.set(errStr, mod.call("__alloc", [mod.i32.add(mod.local.get(bodyLen, i32), mod.i32.const(8))], i32)),
-                mod.i32.store(0, 0, mod.local.get(errStr, i32), mod.i32.add(mod.local.get(bodyLen, i32), mod.i32.const(4))),
-                mod.local.set(d0, mod.i32.div_s(mod.local.get(status, i32), mod.i32.const(100))),
-                mod.local.set(d1, mod.i32.rem_s(mod.i32.div_s(mod.local.get(status, i32), mod.i32.const(10)), mod.i32.const(10))),
-                mod.local.set(d2, mod.i32.rem_s(mod.local.get(status, i32), mod.i32.const(10))),
-                mod.i32.store8(4, 0, mod.local.get(errStr, i32), mod.i32.add(mod.local.get(d0, i32), mod.i32.const(48))),
-                mod.i32.store8(5, 0, mod.local.get(errStr, i32), mod.i32.add(mod.local.get(d1, i32), mod.i32.const(48))),
-                mod.i32.store8(6, 0, mod.local.get(errStr, i32), mod.i32.add(mod.local.get(d2, i32), mod.i32.const(48))),
-                mod.i32.store8(7, 0, mod.local.get(errStr, i32), mod.i32.const(32)), // ' '
-                mod.mem.copy(
-                    mod.i32.add(mod.local.get(errStr, i32), mod.i32.const(8)),
-                    mod.i32.add(mod.local.get(respBodyStr, i32), mod.i32.const(4)),
-                    mod.local.get(bodyLen, i32),
-                ),
-                mod.i32.store(0, 0, mod.local.get(res, i32), mod.i32.const(1)),
-                mod.i32.store(8, 0, mod.local.get(res, i32), mod.local.get(errStr, i32)),
-            ], none),
-        ),
         ], none),
         mod.local.get(res, i32),
     ], i32);
@@ -2976,6 +2854,7 @@ function emitWasiP2OutgoingHttp(
             [],
             mod.call("__wasi_p2_http_fetch", [mod.i32.const(0), mod.local.get(0, i32), mod.i32.const(0), mod.i32.const(0)], i32),
         );
+        mod.addFunctionExport("httpGet", "httpGet");
     }
     if (used.has("httpPost")) {
         mod.addFunction(
@@ -2985,6 +2864,7 @@ function emitWasiP2OutgoingHttp(
             [],
             mod.call("__wasi_p2_http_fetch", [mod.i32.const(2), mod.local.get(0, i32), mod.i32.const(1), mod.local.get(1, i32)], i32),
         );
+        mod.addFunctionExport("httpPost", "httpPost");
     }
     if (used.has("httpPut")) {
         mod.addFunction(
@@ -2994,6 +2874,7 @@ function emitWasiP2OutgoingHttp(
             [],
             mod.call("__wasi_p2_http_fetch", [mod.i32.const(3), mod.local.get(0, i32), mod.i32.const(1), mod.local.get(1, i32)], i32),
         );
+        mod.addFunctionExport("httpPut", "httpPut");
     }
     if (used.has("httpDelete")) {
         mod.addFunction(
@@ -3003,6 +2884,7 @@ function emitWasiP2OutgoingHttp(
             [],
             mod.call("__wasi_p2_http_fetch", [mod.i32.const(4), mod.local.get(0, i32), mod.i32.const(0), mod.i32.const(0)], i32),
         );
+        mod.addFunctionExport("httpDelete", "httpDelete");
     }
 }
 
@@ -3022,10 +2904,20 @@ function emitWasiP2Builtins(
     const none = binaryen.none;
     const retPtr = scratch + OFF_RET;
 
-    // stdout_write / stderr_write / print / println
+    const addHostBuiltin = (
+        name: string,
+        paramType: binaryen.Type,
+        resultType: binaryen.Type,
+        vars: binaryen.Type[],
+        body: binaryen.ExpressionRef,
+    ): void => {
+        mod.addFunction(name, paramType, resultType, vars, body);
+        mod.addFunctionExport(name, name);
+    };
+
     if (used.has("stdout_write")) {
         const out = 1, len = 2, err = 3;
-        mod.addFunction(
+        addHostBuiltin(
             "stdout_write",
             binaryen.createType([i32]),
             i32,
@@ -3049,7 +2941,7 @@ function emitWasiP2Builtins(
 
     if (used.has("stderr_write")) {
         const out = 1, len = 2, err = 3;
-        mod.addFunction(
+        addHostBuiltin(
             "stderr_write",
             binaryen.createType([i32]),
             i32,
@@ -3073,7 +2965,7 @@ function emitWasiP2Builtins(
 
     if (used.has("print")) {
         const out = 1;
-        mod.addFunction(
+        addHostBuiltin(
             "print",
             binaryen.createType([i32]),
             i32,
@@ -3099,7 +2991,7 @@ function emitWasiP2Builtins(
 
     if (used.has("println")) {
         const out = 1;
-        mod.addFunction(
+        addHostBuiltin(
             "println",
             binaryen.createType([i32]),
             i32,
@@ -3133,7 +3025,7 @@ function emitWasiP2Builtins(
 
     if (used.has("stdin_read_all")) {
         const inp = 0, str = 1;
-        mod.addFunction(
+        addHostBuiltin(
             "stdin_read_all",
             none,
             i32,
@@ -3147,7 +3039,6 @@ function emitWasiP2Builtins(
         );
     }
 
-    // cli_args() -> Array<String> (skipping argv[0] to match Edict / Node convention)
     if (used.has("cli_args")) {
         const listPtr = 0, count = 1, userCount = 2, arrBase = 3, arrPtr = 4, i = 5, sPtr = 6, sLen = 7, edictStr = 8;
         const makeEmpty = mod.block(null, [
@@ -3158,7 +3049,7 @@ function emitWasiP2Builtins(
             mod.i32.add(mod.local.get(arrBase, i32), mod.i32.const(8)),
         ], i32);
 
-        mod.addFunction(
+        addHostBuiltin(
             "cli_args",
             none,
             i32,
@@ -3231,9 +3122,7 @@ function emitWasiP2Builtins(
         );
     }
 
-    // env_get / env
     if (used.has("env_get") || used.has("env")) {
-        // __p2_env_find(namePtr: i32) -> i32 (Edict String ptr or 0)
         const namePtr = 0, nameLen = 1, listPtr = 2, count = 3, i = 4, entry = 5;
         const kPtr = 6, kLen = 7, vPtr = 8, vLen = 9, j = 10, matched = 11, result = 12;
         mod.addFunction(
@@ -3312,7 +3201,7 @@ function emitWasiP2Builtins(
 
     if (used.has("env_get")) {
         const s = 1, opt = 2;
-        mod.addFunction(
+        addHostBuiltin(
             "env_get",
             binaryen.createType([i32]),
             i32,
@@ -3338,7 +3227,7 @@ function emitWasiP2Builtins(
 
     if (used.has("env")) {
         const s = 1;
-        mod.addFunction(
+        addHostBuiltin(
             "env",
             binaryen.createType([i32]),
             i32,
@@ -3350,9 +3239,8 @@ function emitWasiP2Builtins(
         );
     }
 
-    // clock_now_ms / now via wasi:clocks/wall-clock@0.2.0#now
     const emitClock = (fnName: string): void => {
-        mod.addFunction(
+        addHostBuiltin(
             fnName,
             none,
             i64,
@@ -3372,9 +3260,8 @@ function emitWasiP2Builtins(
     if (used.has("clock_now_ms")) emitClock("clock_now_ms");
     if (used.has("now")) emitClock("now");
 
-    // proc_exit / exit via wasi:cli/exit@0.2.0#exit
     if (used.has("proc_exit")) {
-        mod.addFunction(
+        addHostBuiltin(
             "proc_exit",
             binaryen.createType([i32]),
             none,
@@ -3383,7 +3270,7 @@ function emitWasiP2Builtins(
         );
     }
     if (used.has("exit")) {
-        mod.addFunction(
+        addHostBuiltin(
             "exit",
             binaryen.createType([i32]),
             i32,
@@ -3395,10 +3282,9 @@ function emitWasiP2Builtins(
         );
     }
 
-    // randomInt / randomFloat / randomUuid via wasi:random/random@0.2.0#get-random-u64
     if (used.has("randomInt")) {
         const min = 0, max = 1, span = 2, r = 3;
-        mod.addFunction(
+        addHostBuiltin(
             "randomInt",
             binaryen.createType([i32, i32]),
             i32,
@@ -3428,7 +3314,7 @@ function emitWasiP2Builtins(
     }
 
     if (used.has("randomFloat")) {
-        mod.addFunction(
+        addHostBuiltin(
             "randomFloat",
             none,
             f64,
@@ -3448,7 +3334,7 @@ function emitWasiP2Builtins(
                 mod.i32.add(nib, mod.i32.const(48)),
                 mod.i32.add(nib, mod.i32.const(87)),
             );
-        mod.addFunction(
+        addHostBuiltin(
             "randomUuid",
             none,
             i32,
@@ -3458,7 +3344,6 @@ function emitWasiP2Builtins(
                 mod.local.set(r1, mod.call("__p2_random_u64", [], i64)),
                 mod.i64.store(0, 0, mod.i32.const(scratch + OFF_MISC), mod.local.get(r0, i64)),
                 mod.i64.store(8, 0, mod.i32.const(scratch + OFF_MISC), mod.local.get(r1, i64)),
-                // Set RFC 4122 v4 version & variant bits
                 mod.i32.store8(
                     6, 0, mod.i32.const(scratch + OFF_MISC),
                     mod.i32.or(
@@ -3508,13 +3393,12 @@ function emitWasiP2Builtins(
         );
     }
 
-    // Pure inline WASM host-kind stdlib builtins
     if (used.has("toString")) {
-        mod.addFunction("toString", binaryen.createType([i32]), i32, [], mod.local.get(0, i32));
+        addHostBuiltin("toString", binaryen.createType([i32]), i32, [], mod.local.get(0, i32));
     }
     if (used.has("string_repeat")) {
         const s = 0, count = 1, slen = 2, total = 3, dst = 4, i = 5;
-        mod.addFunction(
+        addHostBuiltin(
             "string_repeat",
             binaryen.createType([i32, i32]),
             i32,
@@ -3552,13 +3436,13 @@ function emitWasiP2Builtins(
         );
     }
     if (used.has("isSome")) {
-        mod.addFunction("isSome", binaryen.createType([i32]), i32, [], mod.i32.eq(mod.i32.load(0, 0, mod.local.get(0, i32)), mod.i32.const(1)));
+        addHostBuiltin("isSome", binaryen.createType([i32]), i32, [], mod.i32.eq(mod.i32.load(0, 0, mod.local.get(0, i32)), mod.i32.const(1)));
     }
     if (used.has("isNone")) {
-        mod.addFunction("isNone", binaryen.createType([i32]), i32, [], mod.i32.eq(mod.i32.load(0, 0, mod.local.get(0, i32)), mod.i32.const(0)));
+        addHostBuiltin("isNone", binaryen.createType([i32]), i32, [], mod.i32.eq(mod.i32.load(0, 0, mod.local.get(0, i32)), mod.i32.const(0)));
     }
     if (used.has("unwrap")) {
-        mod.addFunction(
+        addHostBuiltin(
             "unwrap",
             binaryen.createType([i32]),
             i32,
@@ -3571,7 +3455,7 @@ function emitWasiP2Builtins(
         );
     }
     if (used.has("unwrapOr")) {
-        mod.addFunction(
+        addHostBuiltin(
             "unwrapOr",
             binaryen.createType([i32, i32]),
             i32,
@@ -3584,13 +3468,13 @@ function emitWasiP2Builtins(
         );
     }
     if (used.has("isOk")) {
-        mod.addFunction("isOk", binaryen.createType([i32]), i32, [], mod.i32.eq(mod.i32.load(0, 0, mod.local.get(0, i32)), mod.i32.const(0)));
+        addHostBuiltin("isOk", binaryen.createType([i32]), i32, [], mod.i32.eq(mod.i32.load(0, 0, mod.local.get(0, i32)), mod.i32.const(0)));
     }
     if (used.has("isErr")) {
-        mod.addFunction("isErr", binaryen.createType([i32]), i32, [], mod.i32.eq(mod.i32.load(0, 0, mod.local.get(0, i32)), mod.i32.const(1)));
+        addHostBuiltin("isErr", binaryen.createType([i32]), i32, [], mod.i32.eq(mod.i32.load(0, 0, mod.local.get(0, i32)), mod.i32.const(1)));
     }
     if (used.has("unwrapOk")) {
-        mod.addFunction(
+        addHostBuiltin(
             "unwrapOk",
             binaryen.createType([i32]),
             i32,
@@ -3603,7 +3487,7 @@ function emitWasiP2Builtins(
         );
     }
     if (used.has("unwrapErr")) {
-        mod.addFunction(
+        addHostBuiltin(
             "unwrapErr",
             binaryen.createType([i32]),
             i32,
@@ -3616,7 +3500,7 @@ function emitWasiP2Builtins(
         );
     }
     if (used.has("unwrapOkOr")) {
-        mod.addFunction(
+        addHostBuiltin(
             "unwrapOkOr",
             binaryen.createType([i32, i32]),
             i32,
@@ -3629,7 +3513,7 @@ function emitWasiP2Builtins(
         );
     }
     if (used.has("unwrapErrOr")) {
-        mod.addFunction(
+        addHostBuiltin(
             "unwrapErrOr",
             binaryen.createType([i32, i32]),
             i32,
@@ -3649,22 +3533,20 @@ function emitWasiP2Builtins(
 
 function emitWasiCliRunEntrypoint(
     mod: binaryen.Module,
-    mainFn: IRFunction | undefined,
-    wasmFnNames: ReadonlyMap<string, string>,
+    mainSig: WasmFuncSignature | undefined,
     mainReturnsInt: boolean,
 ): void {
     const i32 = binaryen.i32;
     const none = binaryen.none;
 
-    if (!mainFn) {
+    if (!mainSig || mainSig.params.length > 0) {
         mod.addFunction("__wasi_cli_run", none, i32, [], mod.i32.const(0));
         mod.addFunctionExport("__wasi_cli_run", "wasi:cli/run@0.2.0#run");
         return;
     }
 
-    const targetName = wasmFnNames.get("main") ?? "main";
-    const returnType = mainFn.body.length === 0 ? none : edictTypeToWasm(mainFn.resolvedReturnType);
-    const callMain = mod.call(targetName, [mod.i32.const(0)], returnType);
+    const returnType = mainSig.results.length === 1 ? mainSig.results[0]! : none;
+    const callMain = mod.call("__user_main", [], returnType);
 
     if (returnType === none) {
         mod.addFunction(
