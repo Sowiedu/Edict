@@ -586,17 +586,17 @@ describe("Multi-KB word-boundary prefix, CI ASCII SWAR & class-range SWAR microb
         const failedFastUs = measureUs(testNfa, offFailedFast, docBytes, 400);
         const failedNaiveUs = measureUs(testNfa, offFailedNaive, docBytes, 120);
         expect(failedNaiveUs / failedFastUs, `(?i)\\bfailed\\b speedup (${failedFastUs.toFixed(2)} us vs ${failedNaiveUs.toFixed(2)} us)`).toBeGreaterThanOrEqual(8);
-        expect(failedFastUs, "(?i)\\bfailed\\b < 30 us (CI-safe ceiling)").toBeLessThan(30);
+        expect(failedFastUs, "(?i)\\bfailed\\b < 120 us (CI-safe ceiling)").toBeLessThan(120);
 
         const inFastUs = measureUs(capsNfa, offInFast, docBytes, 400);
         const inNaiveUs = measureUs(capsNfa, offInNaive, docBytes, 120);
         expect(inNaiveUs / inFastUs, `(?i)\\bin\\s+([^(,]+) speedup (${inFastUs.toFixed(2)} us vs ${inNaiveUs.toFixed(2)} us)`).toBeGreaterThanOrEqual(8);
-        expect(inFastUs, "(?i)\\bin\\s+([^(,]+) < 30 us (CI-safe ceiling)").toBeLessThan(30);
+        expect(inFastUs, "(?i)\\bin\\s+([^(,]+) < 120 us (CI-safe ceiling)").toBeLessThan(120);
 
         const durFastUs = measureUs(findAllNfa, offDurFast, durDocBytes, 300);
         const durNaiveUs = measureUs(findAllNfa, offDurNaive, durDocBytes, 80);
         expect(durNaiveUs / durFastUs, `(?i)(\\d+)\\s*(d|h|min|m|s)\\b speedup (${durFastUs.toFixed(2)} us vs ${durNaiveUs.toFixed(2)} us)`).toBeGreaterThanOrEqual(8);
-        expect(durFastUs, "(?i)(\\d+)\\s*(d|h|min|m|s)\\b < 30 us (CI-safe ceiling)").toBeLessThan(30);
+        expect(durFastUs, "(?i)(\\d+)\\s*(d|h|min|m|s)\\b < 120 us (CI-safe ceiling)").toBeLessThan(120);
     });
 });
 

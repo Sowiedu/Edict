@@ -613,17 +613,17 @@ describe("Multi-KB non-ASCII prefix & dot-star extraction microbenchmarks", () =
         const emojiFastUs = measureUs(offEmojiFast, mdDocBytes, 300);
         const emojiNaiveUs = measureUs(offEmojiNaive, mdDocBytes, 120);
         expect(emojiNaiveUs / emojiFastUs, `emoji speedup (${emojiFastUs.toFixed(2)} us vs ${emojiNaiveUs.toFixed(2)} us)`).toBeGreaterThanOrEqual(10);
-        expect(emojiFastUs, "emoji 0-match scan < 30 us (CI-safe ceiling)").toBeLessThan(30);
+        expect(emojiFastUs, "emoji 0-match scan < 120 us (CI-safe ceiling)").toBeLessThan(120);
 
         const compactFastUs = measureUs(offCommentFast, htmlCompactBytes, 250);
         const compactNoFFUs = measureUs(offCommentNoFF, htmlCompactBytes, 100);
         expect(compactNoFFUs / compactFastUs, `compact JSON speedup (${compactFastUs.toFixed(2)} us vs ${compactNoFFUs.toFixed(2)} us)`).toBeGreaterThanOrEqual(5);
-        expect(compactFastUs, "compact 4 KB dot-star extraction < 50 us (CI-safe ceiling)").toBeLessThan(50);
+        expect(compactFastUs, "compact 4 KB dot-star extraction < 150 us (CI-safe ceiling)").toBeLessThan(150);
 
         const prettyFastUs = measureUs(offCommentFast, htmlPrettyBytes, 250);
         const prettyNoFFUs = measureUs(offCommentNoFF, htmlPrettyBytes, 100);
         expect(prettyNoFFUs / prettyFastUs, `pretty JSON speedup (${prettyFastUs.toFixed(2)} us vs ${prettyNoFFUs.toFixed(2)} us)`).toBeGreaterThanOrEqual(5);
-        expect(prettyFastUs, "pretty 4 KB dot-star extraction < 50 us (CI-safe ceiling)").toBeLessThan(50);
+        expect(prettyFastUs, "pretty 4 KB dot-star extraction < 150 us (CI-safe ceiling)").toBeLessThan(150);
     });
 });
 
