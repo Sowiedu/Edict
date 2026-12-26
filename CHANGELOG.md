@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.47.0](https://github.com/Sowiedu/Edict/compare/v1.46.0...v1.47.0) (2026-12-26)
+
+
+### Features
+
+* **contracts:** model exact crypto builtin output lengths in Z3, Tier-1 SMT, and proven-safe ([9d11ea7](https://github.com/Sowiedu/Edict/commit/9d11ea76f8a8d8bd2188674be2828a66fce8a6ce))
+* **crypto,bytes:** add zero-copy hmac_sha256_sign_str and constant-time bytes_ct_eq ([a1b1f5a](https://github.com/Sowiedu/Edict/commit/a1b1f5a7e3777add192c0cb210fe8013a2819955))
+
+
+### Performance Improvements
+
+* **ts-bridge:** lower non-Node ASCII write cutoff to 32 and raise autoResetHeap rewind threshold to 4096 ([6a652a1](https://github.com/Sowiedu/Edict/commit/6a652a18b6a0f99e29a9a2f22fe22c3c31dc819d))
+
 ## [1.46.0](https://github.com/Sowiedu/Edict/compare/v1.45.0...v1.46.0) (2026-12-26)
 
 
