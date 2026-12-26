@@ -9,11 +9,13 @@ export const emitBridgeTool: EdictMcpTool = {
         ast: z.any().describe("The Edict JSON AST (full or compact format) to emit a TypeScript bridge for"),
         defaultAutoResetHeap: z.boolean().optional().describe("Default value for autoResetHeap in generated bridge (default: true)"),
         bridgeInterfaceName: z.string().optional().describe("Name of the generated TypeScript bridge interface (default: EdictBridge)"),
+        target: z.enum(["default", "workers"]).optional().describe("Target runtime for generated bridge: 'default' (Node/browser/Deno/Bun) or 'workers' (Cloudflare Workers/workerd, static WebAssembly.Module only)"),
     },
-    handler: async ({ ast, defaultAutoResetHeap, bridgeInterfaceName }) => {
+    handler: async ({ ast, defaultAutoResetHeap, bridgeInterfaceName, target }) => {
         const result = await handleEmitBridge(ast, {
             ...(defaultAutoResetHeap !== undefined ? { defaultAutoResetHeap } : {}),
             ...(bridgeInterfaceName !== undefined ? { bridgeInterfaceName } : {}),
+            ...(target !== undefined ? { target } : {}),
         });
         if (result.ok) {
             return {

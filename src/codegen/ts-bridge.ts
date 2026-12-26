@@ -83,6 +83,18 @@ export interface TsBridgeOptions {
      * return Promises transparently. Defaults to `false`.
      */
     asyncHostImports?: boolean;
+    /**
+     * Target runtime environment for the generated TypeScript bridge.
+     * - `"default"` (default): works in Node.js, browsers, Deno, Bun, and edge
+     *   runtimes; accepts `Uint8Array | WebAssembly.Module` and enables
+     *   optional Node `Buffer` fast paths when available at runtime.
+     * - `"workers"`: generates a strict Cloudflare Workers (`workerd`) bridge
+     *   accepting only a statically imported `WebAssembly.Module` (no
+     *   `Uint8Array`, `BufferSource`, `new WebAssembly.Module`, or Node
+     *   `Buffer` references), compiling cleanly against
+     *   `@cloudflare/workers-types`. Cannot be combined with `embedWasm`.
+     */
+    target?: "default" | "workers";
 }
 
 /** WASM signature entry for a single exported function in an ABI manifest. */
@@ -317,8 +329,8 @@ function needsUint8View(u: HelperUsage): boolean {
     return u.needsReadString || u.needsWriteString || u.needsReadBytes || u.needsWriteBytes;
 }
 
-function needsNodeBuf(u: HelperUsage): boolean {
-    return u.needsReadString || u.needsWriteString;
+function needsNodeBuf(u: HelperUsage, isWorkers: boolean): boolean {
+    return !isWorkers && (u.needsReadString || u.needsWriteString);
 }
 
 function emitNodeBufferDecls(eagerBufExpr: string | null): string[] {
@@ -1250,6 +1262,7 @@ function emitStringAndTypeHelpers(
     records: RecordDef[],
     enums: EnumDef[],
     index: ModuleTypeIndex,
+    isWorkers: boolean,
 ): string[] {
     const lines: string[] = [];
 
@@ -1303,7 +1316,11 @@ function emitStringAndTypeHelpers(
         lines.push(`                    const b = __readAsciiSmall(start + 16, len - 16);`);
         lines.push(`                    if (b !== null) return a + b;`);
         lines.push(`                }`);
-        lines.push(`            } else if (__cachedNodeBuf === null && len <= 64) {`);
+        lines.push(
+            isWorkers
+                ? `            } else if (len <= 64) {`
+                : `            } else if (__cachedNodeBuf === null && len <= 64) {`,
+        );
         lines.push(`                let s = "";`);
         lines.push(`                let i = start;`);
         lines.push(`                const end16 = start + (len & ~15);`);
@@ -1323,9 +1340,11 @@ function emitStringAndTypeHelpers(
         lines.push(`                }`);
         lines.push(`            }`);
         lines.push(`        }`);
-        lines.push(`        if (__cachedNodeBuf !== null) {`);
-        lines.push(`            return __cachedNodeBuf.toString("utf8", start, end);`);
-        lines.push(`        }`);
+        if (!isWorkers) {
+            lines.push(`        if (__cachedNodeBuf !== null) {`);
+            lines.push(`            return __cachedNodeBuf.toString("utf8", start, end);`);
+            lines.push(`        }`);
+        }
         lines.push(`        return __textDecoder.decode(__cachedU8.subarray(start, end));`);
         lines.push(`    }`);
     }
@@ -1342,7 +1361,11 @@ function emitStringAndTypeHelpers(
         lines.push(`            __cachedDV.setInt32(ptr, 0, true);`);
         lines.push(`            return ptr;`);
         lines.push(`        }`);
-        lines.push(`        if (slen <= (__nodeBufCtor !== null ? 24 : 64)) {`);
+        lines.push(
+            isWorkers
+                ? `        if (slen <= 64) {`
+                : `        if (slen <= (__nodeBufCtor !== null ? 24 : 64)) {`,
+        );
         lines.push(`            const ptr = __alloc(4 + slen);`);
         lines.push(`            __syncViews();`);
         lines.push(`            const off = ptr + 4;`);
@@ -1364,29 +1387,35 @@ function emitStringAndTypeHelpers(
         lines.push(`            const maxLen = slen * 3;`);
         lines.push(`            const ptr = __alloc(4 + maxLen);`);
         lines.push(`            __syncViews();`);
-        lines.push(`            const written = __cachedNodeBuf !== null`);
-        lines.push(`                ? (__cachedNodeBuf.utf8Write`);
-        lines.push(`                    ? __cachedNodeBuf.utf8Write(str, ptr + 4, maxLen)`);
-        lines.push(`                    : __cachedNodeBuf.write(str, ptr + 4, maxLen, "utf8"))`);
-        lines.push(`                : __textEncoder.encodeInto(str, __cachedU8.subarray(ptr + 4, ptr + 4 + maxLen)).written;`);
+        if (isWorkers) {
+            lines.push(`            const written = __textEncoder.encodeInto(str, __cachedU8.subarray(ptr + 4, ptr + 4 + maxLen)).written ?? 0;`);
+        } else {
+            lines.push(`            const written = __cachedNodeBuf !== null`);
+            lines.push(`                ? (__cachedNodeBuf.utf8Write`);
+            lines.push(`                    ? __cachedNodeBuf.utf8Write(str, ptr + 4, maxLen)`);
+            lines.push(`                    : __cachedNodeBuf.write(str, ptr + 4, maxLen, "utf8"))`);
+            lines.push(`                : __textEncoder.encodeInto(str, __cachedU8.subarray(ptr + 4, ptr + 4 + maxLen)).written;`);
+        }
         lines.push(`            __cachedDV.setInt32(ptr, written, true);`);
         lines.push(`            if ((!__autoResetHeap || maxLen - written > 256) && __setHeapPtr && __getHeapPtr && __getHeapPtr() === ptr + ((4 + maxLen + 7) & ~7)) {`);
         lines.push(`                __setHeapPtr(ptr + ((4 + written + 7) & ~7));`);
         lines.push(`            }`);
         lines.push(`            return ptr;`);
         lines.push(`        }`);
-        lines.push(`        if (__nodeBufCtor !== null && typeof __nodeBufCtor.byteLength === "function") {`);
-        lines.push(`            const byteLen = __nodeBufCtor.byteLength(str, "utf8");`);
-        lines.push(`            const ptr = __alloc(4 + byteLen);`);
-        lines.push(`            __syncViews();`);
-        lines.push(`            const written = __cachedNodeBuf !== null`);
-        lines.push(`                ? (__cachedNodeBuf.utf8Write`);
-        lines.push(`                    ? __cachedNodeBuf.utf8Write(str, ptr + 4, byteLen)`);
-        lines.push(`                    : __cachedNodeBuf.write(str, ptr + 4, byteLen, "utf8"))`);
-        lines.push(`                : __textEncoder.encodeInto(str, __cachedU8.subarray(ptr + 4, ptr + 4 + byteLen)).written;`);
-        lines.push(`            __cachedDV.setInt32(ptr, written, true);`);
-        lines.push(`            return ptr;`);
-        lines.push(`        }`);
+        if (!isWorkers) {
+            lines.push(`        if (__nodeBufCtor !== null && typeof __nodeBufCtor.byteLength === "function") {`);
+            lines.push(`            const byteLen = __nodeBufCtor.byteLength(str, "utf8");`);
+            lines.push(`            const ptr = __alloc(4 + byteLen);`);
+            lines.push(`            __syncViews();`);
+            lines.push(`            const written = __cachedNodeBuf !== null`);
+            lines.push(`                ? (__cachedNodeBuf.utf8Write`);
+            lines.push(`                    ? __cachedNodeBuf.utf8Write(str, ptr + 4, byteLen)`);
+            lines.push(`                    : __cachedNodeBuf.write(str, ptr + 4, byteLen, "utf8"))`);
+            lines.push(`                : __textEncoder.encodeInto(str, __cachedU8.subarray(ptr + 4, ptr + 4 + byteLen)).written;`);
+            lines.push(`            __cachedDV.setInt32(ptr, written, true);`);
+            lines.push(`            return ptr;`);
+            lines.push(`        }`);
+        }
         lines.push(`        const bytes = __textEncoder.encode(str);`);
         lines.push(`        const ptr = __alloc(4 + bytes.length);`);
         lines.push(`        __syncViews();`);
@@ -1397,11 +1426,11 @@ function emitStringAndTypeHelpers(
     }
 
     if (usage.needsReadBytes) {
-        const hasNodeBuf = needsNodeBuf(usage);
+        const hasNodeBuf = needsNodeBuf(usage, isWorkers);
         if (lines.length > 0) lines.push(``);
         lines.push(`    let __bytesSlab: ArrayBuffer | null = null;`);
         lines.push(`    let __bytesSlabOff = 0;`);
-        if (!hasNodeBuf) {
+        if (!isWorkers && !hasNodeBuf) {
             lines.push(`    const __bytesCopy = ((): ((this: Uint8Array, target: Uint8Array, targetStart?: number, sourceStart?: number, sourceEnd?: number) => number) | null => {`);
             lines.push(`        const b = (globalThis as unknown as {`);
             lines.push(`            Buffer?: {`);
@@ -1435,7 +1464,9 @@ function emitStringAndTypeHelpers(
         lines.push(`            }`);
         lines.push(`            const out = new Uint8Array(__bytesSlab, __bytesSlabOff, len);`);
         lines.push(`            __bytesSlabOff += len;`);
-        if (hasNodeBuf) {
+        if (isWorkers) {
+            lines.push(`            out.set(__cachedU8.subarray(start, start + len));`);
+        } else if (hasNodeBuf) {
             lines.push(`            if (__cachedNodeBuf !== null && __cachedNodeBuf.copy) {`);
             lines.push(`                __cachedNodeBuf.copy(out, 0, start, start + len);`);
             lines.push(`            } else {`);
@@ -1496,6 +1527,7 @@ function emitBridgeRuntime(
     records: RecordDef[],
     enums: EnumDef[],
     index: ModuleTypeIndex,
+    isWorkers: boolean,
 ): string[] {
     const lines: string[] = [];
     const needsU8 = needsUint8View(unionUsage);
@@ -1537,12 +1569,12 @@ function emitBridgeRuntime(
     }
 
     if (unionUsage.needsGetViews) {
-        lines.push(`    let __cachedBuf: ArrayBufferLike = new ArrayBuffer(0);`);
+        lines.push(`    let __cachedBuf: ${isWorkers ? "ArrayBuffer" : "ArrayBufferLike"} = new ArrayBuffer(0);`);
         lines.push(`    let __cachedDV = new DataView(__cachedBuf);`);
         if (needsU8) {
             lines.push(`    let __cachedU8 = new Uint8Array(__cachedBuf);`);
         }
-        if (needsNodeBuf(unionUsage)) {
+        if (needsNodeBuf(unionUsage, isWorkers)) {
             lines.push(...emitNodeBufferDecls(null));
         }
         lines.push(``);
@@ -1561,7 +1593,7 @@ function emitBridgeRuntime(
         if (needsU8) {
             lines.push(`            __cachedU8 = new Uint8Array(buf);`);
         }
-        if (needsNodeBuf(unionUsage)) {
+        if (needsNodeBuf(unionUsage, isWorkers)) {
             lines.push(`            __cachedNodeBuf = __nodeBufCtor ? __nodeBufCtor.from(buf) : null;`);
         }
         lines.push(`        }`);
@@ -1615,7 +1647,7 @@ function emitBridgeRuntime(
         lines.push(`    }`);
     }
 
-    lines.push(...emitStringAndTypeHelpers(unionUsage, records, enums, index));
+    lines.push(...emitStringAndTypeHelpers(unionUsage, records, enums, index, isWorkers));
 
     const exportedHelpers = getRuntimeHelperNames(unionUsage, records, enums);
     lines.push(``);
@@ -1914,6 +1946,9 @@ function encodeBase64(bytes: Uint8Array): string {
  * - Optional WebAssembly JSPI async host adapters (`options.asyncHostImports`)
  *   with `AsyncHostImports`, `Async<BridgeInterface>`, `createAsyncHostImports()`,
  *   `createAsyncBridge()`, and `loadAsyncBridge()`.
+ * - Optional `options.target: "workers"` mode for Cloudflare Workers (`workerd`)
+ *   emitting static `WebAssembly.Module`-only loaders and omitting Node `Buffer`
+ *   references so output typechecks cleanly against `@cloudflare/workers-types`.
  * - Full ABI marshalling for `Int`, `Int64` (`bigint`), `Float`, `Bool`, `String`,
  *   `Bytes` (`Uint8Array`), `Void`, `Record`, `Enum`, `Array<T>`, `Option<T>`,
  *   `Result<T, E>`, and `Tuple`.
@@ -1928,6 +1963,13 @@ export function generateTsBridge(
     module: EdictModule,
     options?: TsBridgeOptions,
 ): string {
+    const target = options?.target ?? "default";
+    const isWorkers = target === "workers";
+    if (isWorkers && options?.embedWasm !== undefined) {
+        throw new Error(
+            'Cannot combine target: "workers" with embedWasm: Workers/workerd forbids runtime WebAssembly compilation from raw bytes; import a static WebAssembly.Module instead.',
+        );
+    }
     const defaultAutoResetHeap = options?.defaultAutoResetHeap ?? true;
     const bridgeInterfaceName = options?.bridgeInterfaceName ?? options?.interfaceName ?? "EdictBridge";
     const hostImportsInterfaceName = options?.hostImportsInterfaceName
@@ -2035,7 +2077,11 @@ export function generateTsBridge(
     const lines: string[] = [];
 
     lines.push(`// Auto-generated standalone TypeScript bridge for Edict module "${module.name}"`);
-    lines.push(`// Zero external dependencies - safe for Node.js, browsers, Deno, Bun, and Workers.`);
+    if (isWorkers) {
+        lines.push(`// Zero external dependencies - Cloudflare Workers (workerd) target (static WebAssembly.Module only).`);
+    } else {
+        lines.push(`// Zero external dependencies - safe for Node.js, browsers, Deno, Bun, and Workers.`);
+    }
     lines.push(``);
 
     // --- ABI Drift Guard Constants ---
@@ -2217,7 +2263,7 @@ export function generateTsBridge(
 
     // --- Shared deduplicated runtime helper factory (only for host-importing modules) ---
     if (hasHostImports && hasAnyRuntimeHelper(unionUsage)) {
-        lines.push(...emitBridgeRuntime(unionUsage, records, enums, index));
+        lines.push(...emitBridgeRuntime(unionUsage, records, enums, index, isWorkers));
         lines.push(``);
     }
 
@@ -2301,7 +2347,7 @@ export function generateTsBridge(
             if (needsU8) {
                 lines.push(`    let __cachedU8 = new Uint8Array(__cachedBuf);`);
             }
-            if (needsNodeBuf(usage)) {
+            if (needsNodeBuf(usage, isWorkers)) {
                 lines.push(...emitNodeBufferDecls("__cachedBuf"));
             }
             lines.push(``);
@@ -2313,7 +2359,7 @@ export function generateTsBridge(
             if (needsU8) {
                 lines.push(`            __cachedU8 = new Uint8Array(buf);`);
             }
-            if (needsNodeBuf(usage)) {
+            if (needsNodeBuf(usage, isWorkers)) {
                 lines.push(`            __cachedNodeBuf = __nodeBufCtor ? __nodeBufCtor.from(buf) : null;`);
             }
             lines.push(`        }`);
@@ -2375,7 +2421,7 @@ export function generateTsBridge(
             lines.push(`    }`);
         }
 
-        lines.push(...emitStringAndTypeHelpers(usage, records, enums, index));
+        lines.push(...emitStringAndTypeHelpers(usage, records, enums, index, isWorkers));
     }
 
     // Emit bridge return object
@@ -2457,7 +2503,100 @@ export function generateTsBridge(
     }
 
     // --- loadBridge, loadBridgeSync, and optional loadAsyncBridge ---
-    if (hasHostImports) {
+    if (isWorkers) {
+        if (hasHostImports) {
+            lines.push(`/**`);
+            lines.push(` * Instantiate a statically imported Edict WebAssembly.Module with typed host handlers and return a typed bridge.`);
+            lines.push(` */`);
+            lines.push(`export async function loadBridge(`);
+            lines.push(`    wasmModule: WebAssembly.Module,`);
+            lines.push(`    handlers: ${hostImportsInterfaceName},`);
+            lines.push(`    options?: BridgeOptions,`);
+            lines.push(`): Promise<${bridgeInterfaceName}> {`);
+            lines.push(`    let __inst: WebAssembly.Instance | null = null;`);
+            lines.push(`    const __wasmImports = createHostImports(handlers, () => {`);
+            lines.push(`        if (!__inst) {`);
+            lines.push(`            throw new Error("WASM instance not yet initialized");`);
+            lines.push(`        }`);
+            lines.push(`        return __inst;`);
+            lines.push(`    });`);
+            lines.push(`    const instance = await WebAssembly.instantiate(wasmModule, __wasmImports);`);
+            lines.push(`    __inst = instance;`);
+            lines.push(`    return createBridge(instance, options);`);
+            lines.push(`}`);
+            lines.push(``);
+
+            lines.push(`/**`);
+            lines.push(` * Synchronously instantiate a statically imported Edict WebAssembly.Module with typed host handlers and return a typed bridge.`);
+            lines.push(` */`);
+            lines.push(`export function loadBridgeSync(`);
+            lines.push(`    wasmModule: WebAssembly.Module,`);
+            lines.push(`    handlers: ${hostImportsInterfaceName},`);
+            lines.push(`    options?: BridgeOptions,`);
+            lines.push(`): ${bridgeInterfaceName} {`);
+            lines.push(`    let __inst: WebAssembly.Instance | null = null;`);
+            lines.push(`    const __wasmImports = createHostImports(handlers, () => {`);
+            lines.push(`        if (!__inst) {`);
+            lines.push(`            throw new Error("WASM instance not yet initialized");`);
+            lines.push(`        }`);
+            lines.push(`        return __inst;`);
+            lines.push(`    });`);
+            lines.push(`    const instance = new WebAssembly.Instance(wasmModule, __wasmImports);`);
+            lines.push(`    __inst = instance;`);
+            lines.push(`    return createBridge(instance, options);`);
+            lines.push(`}`);
+            lines.push(``);
+
+            if (emitAsyncHost) {
+                lines.push(`/**`);
+                lines.push(` * Instantiate a statically imported Edict WebAssembly.Module with sync or async JSPI host handlers and return an async typed bridge.`);
+                lines.push(` */`);
+                lines.push(`export async function loadAsyncBridge(`);
+                lines.push(`    wasmModule: WebAssembly.Module,`);
+                lines.push(`    handlers: ${asyncHostImportsName},`);
+                lines.push(`    options?: BridgeOptions,`);
+                lines.push(`): Promise<${asyncBridgeInterfaceName}> {`);
+                lines.push(`    let __inst: WebAssembly.Instance | null = null;`);
+                lines.push(`    const __wasmImports = createAsyncHostImports(handlers, () => {`);
+                lines.push(`        if (!__inst) {`);
+                lines.push(`            throw new Error("WASM instance not yet initialized");`);
+                lines.push(`        }`);
+                lines.push(`        return __inst;`);
+                lines.push(`    });`);
+                lines.push(`    const instance = await WebAssembly.instantiate(wasmModule, __wasmImports);`);
+                lines.push(`    __inst = instance;`);
+                lines.push(`    return createAsyncBridge(instance, options);`);
+                lines.push(`}`);
+                lines.push(``);
+            }
+        } else {
+            lines.push(`/**`);
+            lines.push(` * Instantiate a statically imported Edict WebAssembly.Module and return a typed bridge.`);
+            lines.push(` */`);
+            lines.push(`export async function loadBridge(`);
+            lines.push(`    wasmModule: WebAssembly.Module,`);
+            lines.push(`    imports?: WebAssembly.Imports,`);
+            lines.push(`    options?: BridgeOptions,`);
+            lines.push(`): Promise<${bridgeInterfaceName}> {`);
+            lines.push(`    const instance = await WebAssembly.instantiate(wasmModule, imports ?? {});`);
+            lines.push(`    return createBridge(instance, options);`);
+            lines.push(`}`);
+            lines.push(``);
+
+            lines.push(`/**`);
+            lines.push(` * Synchronously instantiate a statically imported Edict WebAssembly.Module and return a typed bridge.`);
+            lines.push(` */`);
+            lines.push(`export function loadBridgeSync(`);
+            lines.push(`    wasmModule: WebAssembly.Module,`);
+            lines.push(`    imports?: WebAssembly.Imports,`);
+            lines.push(`    options?: BridgeOptions,`);
+            lines.push(`): ${bridgeInterfaceName} {`);
+            lines.push(`    const instance = new WebAssembly.Instance(wasmModule, imports ?? {});`);
+            lines.push(`    return createBridge(instance, options);`);
+            lines.push(`}`);
+            lines.push(``);
+        }
+    } else if (hasHostImports) {
         if (hasEmbeddedWasm) {
             lines.push(`/**`);
             lines.push(` * Instantiate a compiled Edict WASM binary or precompiled WebAssembly.Module (or the cached embedded WebAssembly.Module when omitted) with typed host handlers and return a typed bridge.`);
