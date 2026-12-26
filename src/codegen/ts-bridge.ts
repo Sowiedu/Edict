@@ -317,6 +317,35 @@ function needsUint8View(u: HelperUsage): boolean {
     return u.needsReadString || u.needsWriteString || u.needsReadBytes || u.needsWriteBytes;
 }
 
+function needsNodeBuf(u: HelperUsage): boolean {
+    return u.needsReadString || u.needsWriteString;
+}
+
+function emitNodeBufferDecls(eagerBufExpr: string | null): string[] {
+    const lines: string[] = [
+        `    interface __NodeBuf {`,
+        `        toString(encoding: "utf8", start: number, end: number): string;`,
+        `        write(str: string, offset: number, length: number, encoding: "utf8"): number;`,
+        `        utf8Write?(str: string, offset: number, length: number): number;`,
+        `    }`,
+        `    const __NodeBuffer = (globalThis as unknown as {`,
+        `        Buffer?: {`,
+        `            from(buf: ArrayBufferLike): __NodeBuf;`,
+        `            byteLength?(str: string, encoding: "utf8"): number;`,
+        `        };`,
+        `    }).Buffer;`,
+        `    const __nodeBufCtor = typeof __NodeBuffer !== "undefined" && typeof __NodeBuffer.from === "function"`,
+        `        ? __NodeBuffer`,
+        `        : null;`,
+    ];
+    if (eagerBufExpr !== null) {
+        lines.push(`    let __cachedNodeBuf: __NodeBuf | null = __nodeBufCtor ? __nodeBufCtor.from(${eagerBufExpr}) : null;`);
+    } else {
+        lines.push(`    let __cachedNodeBuf: __NodeBuf | null = null;`);
+    }
+    return lines;
+}
+
 /**
  * Collect all typed host imports required by an Edict module:
  * 1. Declared external imports in `module.imports` with `imp.types[name]` of kind `fn_type`.
@@ -1312,7 +1341,7 @@ function emitStringAndTypeHelpers(
         lines.push(`            __cachedDV.setInt32(ptr, 0, true);`);
         lines.push(`            return ptr;`);
         lines.push(`        }`);
-        lines.push(`        if (slen <= 32) {`);
+        lines.push(`        if (slen <= (__nodeBufCtor !== null ? 32 : 64)) {`);
         lines.push(`            const ptr = __alloc(4 + slen);`);
         lines.push(`            __syncViews();`);
         lines.push(`            const off = ptr + 4;`);
@@ -1334,11 +1363,27 @@ function emitStringAndTypeHelpers(
         lines.push(`            const maxLen = slen * 3;`);
         lines.push(`            const ptr = __alloc(4 + maxLen);`);
         lines.push(`            __syncViews();`);
-        lines.push(`            const written = __textEncoder.encodeInto(str, __cachedU8.subarray(ptr + 4, ptr + 4 + maxLen)).written;`);
+        lines.push(`            const written = __cachedNodeBuf !== null`);
+        lines.push(`                ? (__cachedNodeBuf.utf8Write`);
+        lines.push(`                    ? __cachedNodeBuf.utf8Write(str, ptr + 4, maxLen)`);
+        lines.push(`                    : __cachedNodeBuf.write(str, ptr + 4, maxLen, "utf8"))`);
+        lines.push(`                : __textEncoder.encodeInto(str, __cachedU8.subarray(ptr + 4, ptr + 4 + maxLen)).written;`);
         lines.push(`            __cachedDV.setInt32(ptr, written, true);`);
         lines.push(`            if (__setHeapPtr && __getHeapPtr && __getHeapPtr() === ptr + ((4 + maxLen + 7) & ~7)) {`);
         lines.push(`                __setHeapPtr(ptr + ((4 + written + 7) & ~7));`);
         lines.push(`            }`);
+        lines.push(`            return ptr;`);
+        lines.push(`        }`);
+        lines.push(`        if (__nodeBufCtor !== null && typeof __nodeBufCtor.byteLength === "function") {`);
+        lines.push(`            const byteLen = __nodeBufCtor.byteLength(str, "utf8");`);
+        lines.push(`            const ptr = __alloc(4 + byteLen);`);
+        lines.push(`            __syncViews();`);
+        lines.push(`            const written = __cachedNodeBuf !== null`);
+        lines.push(`                ? (__cachedNodeBuf.utf8Write`);
+        lines.push(`                    ? __cachedNodeBuf.utf8Write(str, ptr + 4, byteLen)`);
+        lines.push(`                    : __cachedNodeBuf.write(str, ptr + 4, byteLen, "utf8"))`);
+        lines.push(`                : __textEncoder.encodeInto(str, __cachedU8.subarray(ptr + 4, ptr + 4 + byteLen)).written;`);
+        lines.push(`            __cachedDV.setInt32(ptr, written, true);`);
         lines.push(`            return ptr;`);
         lines.push(`        }`);
         lines.push(`        const bytes = __textEncoder.encode(str);`);
@@ -1444,18 +1489,8 @@ function emitBridgeRuntime(
         if (needsU8) {
             lines.push(`    let __cachedU8 = new Uint8Array(__cachedBuf);`);
         }
-        if (unionUsage.needsReadString) {
-            lines.push(`    const __NodeBuffer = (globalThis as unknown as {`);
-            lines.push(`        Buffer?: {`);
-            lines.push(`            from(buf: ArrayBufferLike): {`);
-            lines.push(`                toString(encoding: string, start?: number, end?: number): string;`);
-            lines.push(`            };`);
-            lines.push(`        };`);
-            lines.push(`    }).Buffer;`);
-            lines.push(`    const __nodeBufCtor = typeof __NodeBuffer !== "undefined" && typeof __NodeBuffer.from === "function"`);
-            lines.push(`        ? __NodeBuffer`);
-            lines.push(`        : null;`);
-            lines.push(`    let __cachedNodeBuf: { toString(encoding: string, start?: number, end?: number): string } | null = null;`);
+        if (needsNodeBuf(unionUsage)) {
+            lines.push(...emitNodeBufferDecls(null));
         }
         lines.push(``);
         lines.push(`    function __syncViews(): void {`);
@@ -1470,7 +1505,7 @@ function emitBridgeRuntime(
         if (needsU8) {
             lines.push(`            __cachedU8 = new Uint8Array(buf);`);
         }
-        if (unionUsage.needsReadString) {
+        if (needsNodeBuf(unionUsage)) {
             lines.push(`            __cachedNodeBuf = __nodeBufCtor ? __nodeBufCtor.from(buf) : null;`);
         }
         lines.push(`        }`);
@@ -2207,18 +2242,8 @@ export function generateTsBridge(
             if (needsU8) {
                 lines.push(`    let __cachedU8 = new Uint8Array(__cachedBuf);`);
             }
-            if (usage.needsReadString) {
-                lines.push(`    const __NodeBuffer = (globalThis as unknown as {`);
-                lines.push(`        Buffer?: {`);
-                lines.push(`            from(buf: ArrayBufferLike): {`);
-                lines.push(`                toString(encoding: string, start?: number, end?: number): string;`);
-                lines.push(`            };`);
-                lines.push(`        };`);
-                lines.push(`    }).Buffer;`);
-                lines.push(`    const __nodeBufCtor = typeof __NodeBuffer !== "undefined" && typeof __NodeBuffer.from === "function"`);
-                lines.push(`        ? __NodeBuffer`);
-                lines.push(`        : null;`);
-                lines.push(`    let __cachedNodeBuf = __nodeBufCtor ? __nodeBufCtor.from(__cachedBuf) : null;`);
+            if (needsNodeBuf(usage)) {
+                lines.push(...emitNodeBufferDecls("__cachedBuf"));
             }
             lines.push(``);
             lines.push(`    function __syncViews(): void {`);
@@ -2229,7 +2254,7 @@ export function generateTsBridge(
             if (needsU8) {
                 lines.push(`            __cachedU8 = new Uint8Array(buf);`);
             }
-            if (usage.needsReadString) {
+            if (needsNodeBuf(usage)) {
                 lines.push(`            __cachedNodeBuf = __nodeBufCtor ? __nodeBufCtor.from(buf) : null;`);
             }
             lines.push(`        }`);
