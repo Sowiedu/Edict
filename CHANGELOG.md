@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.52.3](https://github.com/Sowiedu/Edict/compare/v1.52.2...v1.52.3) (2026-12-26)
+
+
+### Performance Improvements
+
+* **codegen:** share single host-import runtime in loadBridge* and emit direct pure scalar exports (p24-1) ([55a7552](https://github.com/Sowiedu/Edict/commit/55a7552b9e751fc19355c1177c85bc912f1424ee))
+
 ## [1.52.2](https://github.com/Sowiedu/Edict/compare/v1.52.1...v1.52.2) (2026-12-26)
 
 
