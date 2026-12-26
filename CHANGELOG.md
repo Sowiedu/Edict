@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.50.0](https://github.com/Sowiedu/Edict/compare/v1.49.0...v1.50.0) (2026-12-26)
+
+
+### Features
+
+* **bootstrap:** add native Stage 2 QF-IDL/interval SMT verifier and hash-indexed checker optimizations ([982dddb](https://github.com/Sowiedu/Edict/commit/982dddbf9087c9a20e819634f9719887fdfe393a))
+* **bootstrap:** add zero-import pure-Edict WASM AST tooling (lint, patch, compose) ([fcc867d](https://github.com/Sowiedu/Edict/commit/fcc867de4be66e2fb257ed23c84d95087b4a3bab))
+* **wasi,mcp:** add standalone zero-Node WASI + Cranelift AOT MCP server ([4e6ad9e](https://github.com/Sowiedu/Edict/commit/4e6ad9ec651d394c31636f3016aa10b5064fcc88))
+* **wasi:** add WASI Preview 2 HTTP server (wasmtime serve) and outgoing HTTP client components ([7d928ea](https://github.com/Sowiedu/Edict/commit/7d928ea5711ba1903fab6db2db22a11ae600bc72))
+
 ## [1.49.0](https://github.com/Sowiedu/Edict/compare/v1.48.0...v1.49.0) (2026-12-26)
 
 
