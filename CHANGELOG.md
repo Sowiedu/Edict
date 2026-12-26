@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.40.0](https://github.com/Sowiedu/Edict/compare/v1.39.1...v1.40.0) (2026-12-26)
+
+
+### Features
+
+* **codegen:** add PREFIX_BOS_CLASS alternation prefix and static-NFA lean exec pruning ([4aa8025](https://github.com/Sowiedu/Edict/commit/4aa8025e58465f9ec014f1baed02f873c0f3529e))
+
+
+### Bug Fixes
+
+* **contracts:** sound Z3 and Tier-1 json_len(h) &gt;= 0 modeling on unmodeled handles ([111aa9d](https://github.com/Sowiedu/Edict/commit/111aa9da27897d860a49ee1be50baeaaa4533c82))
+
 ## [1.39.1](https://github.com/Sowiedu/Edict/compare/v1.39.0...v1.39.1) (2026-12-26)
 
 
