@@ -78,6 +78,7 @@ import {
     WASM_NATIVE_ROUND19_CRYPTO_HELPERS,
     WASM_NATIVE_ROUND19_CRYPTO_GENERATORS,
     WASM_NATIVE_ROUND20_STRING_GENERATORS,
+    WASM_NATIVE_ROUND21_CRYPTO_GENERATORS,
 } from "../src/codegen/wasm-runtime-builtins.js";
 import {
     WASM_NATIVE_JSON_GENERATORS,
@@ -996,7 +997,7 @@ const FN_SCAN_ADD_BUILTIN = fnDef("scan_add_builtin", [["res", TScanRes], ["name
                                                     if_(bin("==", id("name"), lit("hmac_bytes_raw")), [
                                                         call("map_set", call("map_set", id("h1"), lit("__sha256_raw"), lit(1)), lit("__md5_raw"), lit(1)),
                                                     ], [
-                                                        if_(bin("or", bin("==", id("name"), lit("hmac_sha256_prepare")), bin("==", id("name"), lit("hmac_sha256_sign"))), [
+                                                        if_(bin("or", bin("==", id("name"), lit("hmac_sha256_prepare")), bin("or", bin("==", id("name"), lit("hmac_sha256_sign")), bin("==", id("name"), lit("hmac_sha256_sign_str")))), [
                                                             call("map_set", id("h1"), lit("__sha256_compress"), lit(1)),
                                                         ], [
                                                             if_(call("string_startsWith", id("name"), lit("regex")), [
@@ -3724,6 +3725,7 @@ const ROUND3_STAGE2_SPECS: Round3Stage2Spec[] = [
         ...Object.fromEntries(WASM_NATIVE_ROUND16_GENERATORS),
         ...Object.fromEntries(WASM_NATIVE_ROUND19_CRYPTO_GENERATORS),
         ...Object.fromEntries(WASM_NATIVE_ROUND20_STRING_GENERATORS),
+        ...Object.fromEntries(WASM_NATIVE_ROUND21_CRYPTO_GENERATORS),
         ...WASM_NATIVE_JSON_GENERATORS,
         ...WASM_NATIVE_JSON_BUILDER_GENERATORS,
         ...Object.fromEntries(WASM_NATIVE_REGEX_GENERATORS),
