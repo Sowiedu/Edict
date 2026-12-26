@@ -2654,7 +2654,10 @@ const FN_SCAN_EXPR = fnDef("scan_expr", [
                                             bin("==", id("fnName"), lit("intToFloat")),
                                             bin("or", bin("==", id("fnName"), lit("sqrt")), bin("or",
                                                 bin("==", id("fnName"), lit("array_length")),
-                                                bin("and", acc(id("sc"), "inTco"), bin("==", id("fnName"), lit("floatToInt"))),
+                                                bin("or",
+                                                    bin("==", id("fnName"), lit("string_byte_length")),
+                                                    bin("and", acc(id("sc"), "inTco"), bin("==", id("fnName"), lit("floatToInt"))),
+                                                ),
                                             )),
                                         )),
                                         bin("and", acc(id("sc"), "inTco"), bin("and", bin("==", id("alen"), lit(2)), bin("==", id("fnName"), lit("array_get")))),
@@ -7810,7 +7813,10 @@ const FN_COMPILE_CONCAT_CHAIN = fnDef("compile_concat_chain", [
     ])])]),
 ]);
 
-// Tiny pure leaf-helper eligibility (<= 15 AST nodes, non-recursive, leaf, pure, no lambda/match)
+// Tiny pure leaf-helper eligibility:
+//   - <= 15 AST nodes for general pure leaf helpers (non-recursive, leaf, pure, no lambda/match)
+//   - <= 32 AST nodes for strictly pure scalar-only leaf helpers (all params & returnType
+//     in Int/Int64/Float/Bool, 0 allocations, only non-allocating scalar builtins)
 const FN_LEAF_COLLECT_PARAMS = fnDef("leaf_collect_params", [
     ["ps", TInt], ["idx", TInt], ["len", TInt], ["m", TInt],
 ], TInt, [
@@ -7823,66 +7829,127 @@ const FN_LEAF_COLLECT_PARAMS = fnDef("leaf_collect_params", [
     ]),
 ]);
 
+const FN_LEAF_PARAMS_ALL_SCALAR = fnDef("leaf_params_all_scalar", [
+    ["ps", TInt], ["idx", TInt], ["len", TInt], ["recFieldEdict", TInt],
+], TBool, [
+    if_(bin(">=", id("idx"), id("len")), [lit(true)], [
+        let_("p", TInt, call("json_at", id("ps"), id("idx"))),
+        if_(un("not", call("json_has", id("p"), lit("type"))), [lit(false)], [
+            let_("et", TStr, call("type_to_edict", call("json_field", id("p"), lit("type")), id("recFieldEdict"))),
+            if_(un("not", call("is_pure_scalar_edict", id("et"))), [lit(false)], [
+                call("leaf_params_all_scalar", id("ps"), bin("+", id("idx"), lit(1)), id("len"), id("recFieldEdict")),
+            ]),
+        ]),
+    ]),
+]);
+
+const FN_IS_NON_ALLOC_SCALAR_BUILTIN = fnDef("is_non_alloc_scalar_builtin", [["fnm", TStr]], TBool, [
+    match_(
+        id("fnm"),
+        arm(litPat("bit_and"), lit(true)),
+        arm(litPat("bit_or"), lit(true)),
+        arm(litPat("bit_xor"), lit(true)),
+        arm(litPat("bit_shl"), lit(true)),
+        arm(litPat("bit_shr"), lit(true)),
+        arm(litPat("bit_ushr"), lit(true)),
+        arm(litPat("bit_not"), lit(true)),
+        arm(litPat("intToFloat"), lit(true)),
+        arm(litPat("floatToInt"), lit(true)),
+        arm(litPat("intToInt64"), lit(true)),
+        arm(litPat("int64ToInt"), lit(true)),
+        arm(litPat("int64ToFloat"), lit(true)),
+        arm(litPat("floatToInt64"), lit(true)),
+        arm(litPat("abs"), lit(true)),
+        arm(litPat("min"), lit(true)),
+        arm(litPat("max"), lit(true)),
+        arm(litPat("floor"), lit(true)),
+        arm(litPat("ceil"), lit(true)),
+        arm(litPat("round"), lit(true)),
+        arm(litPat("sqrt"), lit(true)),
+        arm(litPat("pow"), lit(true)),
+        arm(litPat("float_abs"), lit(true)),
+        arm(litPat("float_min"), lit(true)),
+        arm(litPat("float_max"), lit(true)),
+        arm(litPat("float_floor"), lit(true)),
+        arm(litPat("float_ceil"), lit(true)),
+        arm(litPat("float_round"), lit(true)),
+        arm(litPat("float_sqrt"), lit(true)),
+        arm(litPat("float_pow"), lit(true)),
+        arm(litPat("float_exp"), lit(true)),
+        arm(litPat("float_log"), lit(true)),
+        arm(litPat("float_sin"), lit(true)),
+        arm(litPat("float_cos"), lit(true)),
+        arm(litPat("float_tan"), lit(true)),
+        arm(litPat("float_atan2"), lit(true)),
+        arm(litPat("float_is_nan"), lit(true)),
+        arm(litPat("float_is_finite"), lit(true)),
+        arm(litPat("int64_abs"), lit(true)),
+        arm(litPat("int64_min"), lit(true)),
+        arm(litPat("int64_max"), lit(true)),
+        arm(wildPat(), lit(false)),
+    ),
+]);
+
 const FN_LEAF_COUNT_LIST = fnDef("leaf_count_list", [
-    ["arr", TInt], ["idx", TInt], ["len", TInt], ["cnt", TInt], ["defNames", TInt], ["extImps", TInt], ["locals", TInt], ["bmeta", TInt],
+    ["arr", TInt], ["idx", TInt], ["len", TInt], ["cnt", TInt], ["defNames", TInt], ["extImps", TInt], ["locals", TInt], ["bmeta", TInt], ["maxNodes", TInt], ["scalarOnly", TBool],
 ], TInt, [
     if_(bin("or", bin("<", id("cnt"), lit(0)), bin(">=", id("idx"), id("len"))), [id("cnt")], [
-        let_("c1", TInt, call("leaf_count_expr", call("json_at", id("arr"), id("idx")), id("cnt"), id("defNames"), id("extImps"), id("locals"), id("bmeta"))),
-        call("leaf_count_list", id("arr"), bin("+", id("idx"), lit(1)), id("len"), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta")),
+        let_("c1", TInt, call("leaf_count_expr", call("json_at", id("arr"), id("idx")), id("cnt"), id("defNames"), id("extImps"), id("locals"), id("bmeta"), id("maxNodes"), id("scalarOnly"))),
+        call("leaf_count_list", id("arr"), bin("+", id("idx"), lit(1)), id("len"), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta"), id("maxNodes"), id("scalarOnly")),
     ]),
 ]);
 
 const FN_LEAF_COUNT_BODY = fnDef("leaf_count_body", [
-    ["arr", TInt], ["idx", TInt], ["len", TInt], ["cnt", TInt], ["defNames", TInt], ["extImps", TInt], ["locals", TInt], ["bmeta", TInt],
+    ["arr", TInt], ["idx", TInt], ["len", TInt], ["cnt", TInt], ["defNames", TInt], ["extImps", TInt], ["locals", TInt], ["bmeta", TInt], ["maxNodes", TInt], ["scalarOnly", TBool],
 ], TInt, [
     if_(bin("or", bin("<", id("cnt"), lit(0)), bin(">=", id("idx"), id("len"))), [id("cnt")], [
         let_("e", TInt, call("json_at", id("arr"), id("idx"))),
-        let_("c1", TInt, call("leaf_count_expr", id("e"), id("cnt"), id("defNames"), id("extImps"), id("locals"), id("bmeta"))),
+        let_("c1", TInt, call("leaf_count_expr", id("e"), id("cnt"), id("defNames"), id("extImps"), id("locals"), id("bmeta"), id("maxNodes"), id("scalarOnly"))),
         let_("nextLocals", TInt, if_(bin("==", call("json_field_str", id("e"), lit("kind")), lit("let")), [
             call("map_set", id("locals"), call("json_field_str", id("e"), lit("name")), lit(1)),
         ], [id("locals")])),
-        call("leaf_count_body", id("arr"), bin("+", id("idx"), lit(1)), id("len"), id("c1"), id("defNames"), id("extImps"), id("nextLocals"), id("bmeta")),
+        call("leaf_count_body", id("arr"), bin("+", id("idx"), lit(1)), id("len"), id("c1"), id("defNames"), id("extImps"), id("nextLocals"), id("bmeta"), id("maxNodes"), id("scalarOnly")),
     ]),
 ]);
 
 const FN_LEAF_COUNT_FIELDS = fnDef("leaf_count_fields", [
-    ["arr", TInt], ["idx", TInt], ["len", TInt], ["cnt", TInt], ["defNames", TInt], ["extImps", TInt], ["locals", TInt], ["bmeta", TInt],
+    ["arr", TInt], ["idx", TInt], ["len", TInt], ["cnt", TInt], ["defNames", TInt], ["extImps", TInt], ["locals", TInt], ["bmeta", TInt], ["maxNodes", TInt], ["scalarOnly", TBool],
 ], TInt, [
     if_(bin("or", bin("<", id("cnt"), lit(0)), bin(">=", id("idx"), id("len"))), [id("cnt")], [
         let_("fi", TInt, call("json_at", id("arr"), id("idx"))),
-        let_("c1", TInt, call("leaf_count_expr", call("json_field", id("fi"), lit("value")), id("cnt"), id("defNames"), id("extImps"), id("locals"), id("bmeta"))),
-        call("leaf_count_fields", id("arr"), bin("+", id("idx"), lit(1)), id("len"), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta")),
+        let_("c1", TInt, call("leaf_count_expr", call("json_field", id("fi"), lit("value")), id("cnt"), id("defNames"), id("extImps"), id("locals"), id("bmeta"), id("maxNodes"), id("scalarOnly"))),
+        call("leaf_count_fields", id("arr"), bin("+", id("idx"), lit(1)), id("len"), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta"), id("maxNodes"), id("scalarOnly")),
     ]),
 ]);
 
 const FN_LEAF_COUNT_EXPR = fnDef("leaf_count_expr", [
-    ["expr", TInt], ["cnt", TInt], ["defNames", TInt], ["extImps", TInt], ["locals", TInt], ["bmeta", TInt],
+    ["expr", TInt], ["cnt", TInt], ["defNames", TInt], ["extImps", TInt], ["locals", TInt], ["bmeta", TInt], ["maxNodes", TInt], ["scalarOnly", TBool],
 ], TInt, [
-    if_(bin("or", bin("<", id("cnt"), lit(0)), bin("or", bin("<", id("expr"), lit(0)), bin(">=", id("cnt"), lit(15)))), [lit(-1)], [
+    if_(bin("or", bin("<", id("cnt"), lit(0)), bin("or", bin("<", id("expr"), lit(0)), bin(">=", id("cnt"), id("maxNodes")))), [lit(-1)], [
         let_("c1", TInt, bin("+", id("cnt"), lit(1))),
         let_("k", TStr, call("json_field_str", id("expr"), lit("kind"))),
         match_(
             id("k"),
-            arm(litPat("literal"), id("c1")),
+            arm(litPat("literal"), if_(bin("and", id("scalarOnly"), bin("==", call("json_kind", call("json_field", id("expr"), lit("value"))), lit("string"))), [lit(-1)], [id("c1")])),
             arm(litPat("ident"), id("c1")),
             arm(litPat("binop"), blk(
-                let_("c2", TInt, call("leaf_count_expr", call("json_field", id("expr"), lit("left")), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta"))),
-                call("leaf_count_expr", call("json_field", id("expr"), lit("right")), id("c2"), id("defNames"), id("extImps"), id("locals"), id("bmeta")),
+                let_("c2", TInt, call("leaf_count_expr", call("json_field", id("expr"), lit("left")), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta"), id("maxNodes"), id("scalarOnly"))),
+                call("leaf_count_expr", call("json_field", id("expr"), lit("right")), id("c2"), id("defNames"), id("extImps"), id("locals"), id("bmeta"), id("maxNodes"), id("scalarOnly")),
             )),
-            arm(litPat("unop"), call("leaf_count_expr", call("json_field", id("expr"), lit("operand")), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta"))),
-            arm(litPat("let"), call("leaf_count_expr", call("json_field", id("expr"), lit("value")), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta"))),
-            arm(litPat("access"), call("leaf_count_expr", call("json_field", id("expr"), lit("target")), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta"))),
+            arm(litPat("unop"), call("leaf_count_expr", call("json_field", id("expr"), lit("operand")), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta"), id("maxNodes"), id("scalarOnly"))),
+            arm(litPat("let"), call("leaf_count_expr", call("json_field", id("expr"), lit("value")), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta"), id("maxNodes"), id("scalarOnly"))),
+            arm(litPat("access"), if_(id("scalarOnly"), [lit(-1)], [call("leaf_count_expr", call("json_field", id("expr"), lit("target")), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta"), id("maxNodes"), id("scalarOnly"))])),
             arm(litPat("block"), blk(
                 let_("bd", TInt, call("json_field", id("expr"), lit("body"))),
-                call("leaf_count_body", id("bd"), lit(0), call("json_len", id("bd")), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta")),
+                call("leaf_count_body", id("bd"), lit(0), call("json_len", id("bd")), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta"), id("maxNodes"), id("scalarOnly")),
             )),
             arm(litPat("if"), blk(
-                let_("c2", TInt, call("leaf_count_expr", call("json_field", id("expr"), lit("condition")), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta"))),
+                let_("c2", TInt, call("leaf_count_expr", call("json_field", id("expr"), lit("condition")), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta"), id("maxNodes"), id("scalarOnly"))),
                 let_("th", TInt, call("json_field", id("expr"), lit("then"))),
-                let_("c3", TInt, call("leaf_count_body", id("th"), lit(0), call("json_len", id("th")), id("c2"), id("defNames"), id("extImps"), id("locals"), id("bmeta"))),
+                let_("c3", TInt, call("leaf_count_body", id("th"), lit(0), call("json_len", id("th")), id("c2"), id("defNames"), id("extImps"), id("locals"), id("bmeta"), id("maxNodes"), id("scalarOnly"))),
                 if_(call("json_has", id("expr"), lit("else")), [
                     let_("el", TInt, call("json_field", id("expr"), lit("else"))),
-                    call("leaf_count_body", id("el"), lit(0), call("json_len", id("el")), id("c3"), id("defNames"), id("extImps"), id("locals"), id("bmeta")),
+                    call("leaf_count_body", id("el"), lit(0), call("json_len", id("el")), id("c3"), id("defNames"), id("extImps"), id("locals"), id("bmeta"), id("maxNodes"), id("scalarOnly")),
                 ], [id("c3")]),
             )),
             arm(litPat("call"), blk(
@@ -7891,36 +7958,36 @@ const FN_LEAF_COUNT_EXPR = fnDef("leaf_count_expr", [
                     let_("fnm", TStr, call("json_field_str", id("fnN"), lit("name"))),
                     if_(bin("or", bin("==", id("fnm"), lit("exit")), bin("or", call("map_has", id("locals"), id("fnm")), bin("or", call("map_has", id("defNames"), id("fnm")), call("map_has", id("extImps"), id("fnm"))))), [lit(-1)], [
                         let_("bs", TBuiltinSig, call("builtin_sig", id("bmeta"), id("fnm"))),
-                        if_(bin("or", un("not", acc(id("bs"), "found")), acc(id("bs"), "isIo")), [lit(-1)], [
+                        if_(bin("or", un("not", acc(id("bs"), "found")), bin("or", acc(id("bs"), "isIo"), bin("and", id("scalarOnly"), un("not", call("is_non_alloc_scalar_builtin", id("fnm")))))), [lit(-1)], [
                             let_("c2", TInt, bin("+", id("c1"), lit(1))),
-                            if_(bin(">", id("c2"), lit(15)), [lit(-1)], [
+                            if_(bin(">", id("c2"), id("maxNodes")), [lit(-1)], [
                                 let_("args", TInt, call("json_field", id("expr"), lit("args"))),
-                                call("leaf_count_list", id("args"), lit(0), call("json_len", id("args")), id("c2"), id("defNames"), id("extImps"), id("locals"), id("bmeta")),
+                                call("leaf_count_list", id("args"), lit(0), call("json_len", id("args")), id("c2"), id("defNames"), id("extImps"), id("locals"), id("bmeta"), id("maxNodes"), id("scalarOnly")),
                             ]),
                         ]),
                     ]),
                 ]),
             )),
-            arm(litPat("array"), blk(
+            arm(litPat("array"), if_(id("scalarOnly"), [lit(-1)], [blk(
                 let_("els", TInt, call("json_field", id("expr"), lit("elements"))),
-                call("leaf_count_list", id("els"), lit(0), call("json_len", id("els")), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta")),
-            )),
-            arm(litPat("tuple_expr"), blk(
+                call("leaf_count_list", id("els"), lit(0), call("json_len", id("els")), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta"), id("maxNodes"), id("scalarOnly")),
+            )])),
+            arm(litPat("tuple_expr"), if_(id("scalarOnly"), [lit(-1)], [blk(
                 let_("els", TInt, call("json_field", id("expr"), lit("elements"))),
-                call("leaf_count_list", id("els"), lit(0), call("json_len", id("els")), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta")),
-            )),
-            arm(litPat("record_expr"), blk(
+                call("leaf_count_list", id("els"), lit(0), call("json_len", id("els")), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta"), id("maxNodes"), id("scalarOnly")),
+            )])),
+            arm(litPat("record_expr"), if_(id("scalarOnly"), [lit(-1)], [blk(
                 let_("fs", TInt, call("json_field", id("expr"), lit("fields"))),
-                call("leaf_count_fields", id("fs"), lit(0), call("json_len", id("fs")), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta")),
-            )),
-            arm(litPat("enum_constructor"), blk(
+                call("leaf_count_fields", id("fs"), lit(0), call("json_len", id("fs")), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta"), id("maxNodes"), id("scalarOnly")),
+            )])),
+            arm(litPat("enum_constructor"), if_(id("scalarOnly"), [lit(-1)], [blk(
                 let_("fs", TInt, call("json_field", id("expr"), lit("fields"))),
-                call("leaf_count_fields", id("fs"), lit(0), call("json_len", id("fs")), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta")),
-            )),
-            arm(litPat("string_interp"), blk(
+                call("leaf_count_fields", id("fs"), lit(0), call("json_len", id("fs")), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta"), id("maxNodes"), id("scalarOnly")),
+            )])),
+            arm(litPat("string_interp"), if_(id("scalarOnly"), [lit(-1)], [blk(
                 let_("ps", TInt, call("json_field", id("expr"), lit("parts"))),
-                call("leaf_count_list", id("ps"), lit(0), call("json_len", id("ps")), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta")),
-            )),
+                call("leaf_count_list", id("ps"), lit(0), call("json_len", id("ps")), id("c1"), id("defNames"), id("extImps"), id("locals"), id("bmeta"), id("maxNodes"), id("scalarOnly")),
+            )])),
             arm(wildPat(), lit(-1)),
         ),
     ]),
@@ -7945,6 +8012,7 @@ const FN_COLLECT_LEAF_DEFS = fnDef("collect_leaf_defs", [
             ), [
                 let_("effs", TInt, call("json_field", id("d"), lit("effects"))),
                 let_("retW", TInt, call("map_get", acc(id("ctx"), "fnRetWasm"), id("fname"), lit(0x40))),
+                let_("retE", TStr, call("map_get", acc(id("ctx"), "fnRetEdict"), id("fname"), lit(""))),
                 let_("ps", TInt, call("json_field", id("d"), lit("params"))),
                 let_("plen", TInt, call("json_len", id("ps"))),
                 let_("bd", TInt, call("json_field", id("d"), lit("body"))),
@@ -7954,8 +8022,18 @@ const FN_COLLECT_LEAF_DEFS = fnDef("collect_leaf_defs", [
                     bin("and", bin("!=", id("retW"), lit(0x40)), bin("and", bin("<=", id("plen"), lit(6)), bin(">", id("blen"), lit(0)))),
                 ), [
                     let_("pMap", TInt, call("leaf_collect_params", id("ps"), lit(0), id("plen"), call("map_new"))),
-                    if_(bin("and", bin(">=", id("pMap"), lit(0)), bin(">", call("leaf_count_body", id("bd"), lit(0), id("blen"), lit(0), id("defNames"), id("extImps"), id("pMap"), id("bmeta")), lit(0))), [
-                        call("map_set", id("m"), id("fname"), id("d")),
+                    if_(bin(">=", id("pMap"), lit(0)), [
+                        let_("isScalarSig", TBool, bin("and",
+                            call("is_pure_scalar_edict", id("retE")),
+                            call("leaf_params_all_scalar", id("ps"), lit(0), id("plen"), acc(id("ctx"), "recFieldEdict")),
+                        )),
+                        let_("okScalar", TBool, if_(id("isScalarSig"), [
+                            bin(">", call("leaf_count_body", id("bd"), lit(0), id("blen"), lit(0), id("defNames"), id("extImps"), id("pMap"), id("bmeta"), lit(32), lit(true)), lit(0)),
+                        ], [lit(false)])),
+                        let_("okLeaf", TBool, if_(id("okScalar"), [lit(true)], [
+                            bin(">", call("leaf_count_body", id("bd"), lit(0), id("blen"), lit(0), id("defNames"), id("extImps"), id("pMap"), id("bmeta"), lit(15), lit(false)), lit(0)),
+                        ])),
+                        if_(id("okLeaf"), [call("map_set", id("m"), id("fname"), id("d"))], [id("m")]),
                     ], [id("m")]),
                 ], [id("m")]),
             ], [id("m")]),
@@ -8237,6 +8315,9 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                     ], [if_(bin("and", id("isUnshadowedBuiltin"), bin("and", bin("==", id("fname"), lit("array_length")), bin("==", id("alen"), lit(1)))), [
                         let_("sAl", TFnState, call("compile_expr", call("json_at", id("args"), lit(0)), id("ctx"), id("st"), lit(false))),
                         updateFnState("sAl", { code: call("emit_load", acc(id("sAl"), "code"), lit(0x7F), lit(0)), lastWasm: lit(0x7F), lastEdict: lit("Int") }),
+                    ], [if_(bin("and", id("isUnshadowedBuiltin"), bin("and", bin("==", id("fname"), lit("string_byte_length")), bin("==", id("alen"), lit(1)))), [
+                        let_("sSbl", TFnState, call("compile_expr", call("json_at", id("args"), lit(0)), id("ctx"), id("st"), lit(false))),
+                        updateFnState("sSbl", { code: call("emit_load", acc(id("sSbl"), "code"), lit(0x7F), lit(0)), lastWasm: lit(0x7F), lastEdict: lit("Int") }),
                     ], [if_(bin("and", id("isUnshadowedBuiltin"), bin("and", id("inTcoFn"), bin("and", bin("==", id("fname"), lit("floatToInt")), bin("==", id("alen"), lit(1))))), [
                         call("compile_inline_float_to_int", call("json_at", id("args"), lit(0)), id("ctx"), id("st")),
                     ], [if_(bin("and", id("isUnshadowedBuiltin"), bin("and", id("inTcoFn"), bin("and", bin("==", id("fname"), lit("array_get")), bin("==", id("alen"), lit(2))))), [
@@ -8434,7 +8515,7 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                             ],
                         )],
                     ),
-                    ])])])])])]),
+                    ])])])])])])]),
                         ],
                     ),
                         ],
@@ -8538,6 +8619,36 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                             )),
                             if_(id("isStrConcatPlus"), [
                                 call("compile_concat_chain", id("expr"), id("ctx"), id("st")),
+                            ], [if_(bin("==", id("op"), lit("and")), [
+                                // Short-circuit boolean `a and b`: a; if (result i32) { b } else { i32.const 0 }
+                                let_("sAndL", TFnState, call("compile_expr", id("lNode"), id("ctx"), id("st"), lit(false))),
+                                let_("cAndIf", TInt, pushBytes(acc(id("sAndL"), "code"), 0x04, 0x7F)),
+                                let_("sAndR", TFnState, call("compile_expr", id("rNode"), id("ctx"), updateFnState("sAndL", {
+                                    code: id("cAndIf"),
+                                    tcoDepth: bin("+", acc(id("sAndL"), "tcoDepth"), lit(1)),
+                                }), lit(false))),
+                                let_("cAndEnd", TInt, pushBytes(acc(id("sAndR"), "code"), 0x05, 0x41, 0x00, 0x0B)),
+                                updateFnState("sAndR", {
+                                    code: id("cAndEnd"),
+                                    tcoDepth: acc(id("sAndL"), "tcoDepth"),
+                                    lastWasm: lit(0x7F),
+                                    lastEdict: lit("Bool"),
+                                }),
+                            ], [if_(bin("==", id("op"), lit("or")), [
+                                // Short-circuit boolean `a or b`: a; if (result i32) { i32.const 1 } else { b }
+                                let_("sOrL", TFnState, call("compile_expr", id("lNode"), id("ctx"), id("st"), lit(false))),
+                                let_("cOrIf", TInt, pushBytes(acc(id("sOrL"), "code"), 0x04, 0x7F, 0x41, 0x01, 0x05)),
+                                let_("sOrR", TFnState, call("compile_expr", id("rNode"), id("ctx"), updateFnState("sOrL", {
+                                    code: id("cOrIf"),
+                                    tcoDepth: bin("+", acc(id("sOrL"), "tcoDepth"), lit(1)),
+                                }), lit(false))),
+                                let_("cOrEnd", TInt, call("bytes_push", acc(id("sOrR"), "code"), lit(0x0B))),
+                                updateFnState("sOrR", {
+                                    code: id("cOrEnd"),
+                                    tcoDepth: acc(id("sOrL"), "tcoDepth"),
+                                    lastWasm: lit(0x7F),
+                                    lastEdict: lit("Bool"),
+                                }),
                             ], [
                             let_("isLogOp", TBool, bin("or", bin("==", id("op"), lit("and")), bin("or", bin("==", id("op"), lit("or")), bin("==", id("op"), lit("implies"))))),
                             let_("isFloatBin", TBool, bin("and", un("not", id("isLogOp")), bin("or", bin("==", id("expEdict"), lit("Float")), bin("or", bin("==", id("lEd"), lit("Float")), bin("==", id("rEd"), lit("Float")))))),
@@ -8668,7 +8779,7 @@ const FN_COMPILE_EXPR_EXP = fnDef("compile_expr_exp", [
                             ),
                                 ],
                             ),
-                            ]),
+                            ])])]),
                         ],
                     ),
                 )),
@@ -10450,6 +10561,8 @@ const ALL_DEFINITIONS: Definition[] = [
     FN_COMPILE_CONCAT_PART,
     FN_COMPILE_CONCAT_CHAIN,
     FN_LEAF_COLLECT_PARAMS,
+    FN_LEAF_PARAMS_ALL_SCALAR,
+    FN_IS_NON_ALLOC_SCALAR_BUILTIN,
     FN_LEAF_COUNT_LIST,
     FN_LEAF_COUNT_BODY,
     FN_LEAF_COUNT_FIELDS,
