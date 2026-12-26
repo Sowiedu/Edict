@@ -655,13 +655,15 @@ describe("p19-1: Single-allocation batched String marshaling for 2, 4, and 8 par
                 expect(bridge.join2("\uD800", "ok-\uDFFF")).toBe("\uFFFD|ok-\uFFFD");
                 expect(getAllocCount()).toBe(1);
 
-                // Worst-case 3-byte UTF-8 at max fast-path length 1023 across all 8 args -> 1 __alloc!
+                // Worst-case 3-byte UTF-8 at max fast-path length 1023 across all 8 args:
+                // sumLen8 is proven non-allocating -> 0 __alloc via scratch-at-__heapStart!
+                // join8 allocates via string_concat -> 1 batched __alloc!
                 const maxFastUtf8 = Array.from({ length: 8 }, (_, i) =>
                     i % 2 === 0 ? "中".repeat(1023) : "語".repeat(1023),
                 );
                 resetAllocCount();
                 expect(bridge.sumLen8(...maxFastUtf8)).toBe(8 * 1023);
-                expect(getAllocCount()).toBe(1);
+                expect(getAllocCount()).toBe(0);
                 resetAllocCount();
                 expect(bridge.join8(...maxFastUtf8)).toBe(maxFastUtf8.join("|"));
                 expect(getAllocCount()).toBe(1);

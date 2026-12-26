@@ -27,6 +27,7 @@ import type {
     EdictModule,
     Expression,
     FunctionDef,
+    Pattern,
     RecordDef,
     EnumDef,
     TypeDef,
@@ -244,7 +245,11 @@ interface HelperUsage {
     needsGetDV: boolean;
     needsReadString: boolean;
     needsWriteString: boolean;
-    needsWriteStringBatch: boolean;
+    needsWriteStringAt: boolean;
+    needsFinishStringBatch: boolean;
+    needsWriteStringBatchSlow: boolean;
+    needsAllocStringBatch: boolean;
+    needsRecScratch: boolean;
     needsReadBytes: boolean;
     needsBorrowBytes: boolean;
     needsWriteBytes: boolean;
@@ -274,7 +279,11 @@ function createEmptyHelperUsage(): HelperUsage {
         needsGetDV: false,
         needsReadString: false,
         needsWriteString: false,
-        needsWriteStringBatch: false,
+        needsWriteStringAt: false,
+        needsFinishStringBatch: false,
+        needsWriteStringBatchSlow: false,
+        needsAllocStringBatch: false,
+        needsRecScratch: false,
         needsReadBytes: false,
         needsBorrowBytes: false,
         needsWriteBytes: false,
@@ -294,7 +303,11 @@ function mergeHelperUsage(a: HelperUsage, b: HelperUsage): HelperUsage {
         needsGetDV: a.needsGetDV || b.needsGetDV,
         needsReadString: a.needsReadString || b.needsReadString,
         needsWriteString: a.needsWriteString || b.needsWriteString,
-        needsWriteStringBatch: a.needsWriteStringBatch || b.needsWriteStringBatch,
+        needsWriteStringAt: a.needsWriteStringAt || b.needsWriteStringAt,
+        needsFinishStringBatch: a.needsFinishStringBatch || b.needsFinishStringBatch,
+        needsWriteStringBatchSlow: a.needsWriteStringBatchSlow || b.needsWriteStringBatchSlow,
+        needsAllocStringBatch: a.needsAllocStringBatch || b.needsAllocStringBatch,
+        needsRecScratch: a.needsRecScratch || b.needsRecScratch,
         needsReadBytes: a.needsReadBytes || b.needsReadBytes,
         needsBorrowBytes: a.needsBorrowBytes || b.needsBorrowBytes,
         needsWriteBytes: a.needsWriteBytes || b.needsWriteBytes,
@@ -313,7 +326,11 @@ function hasAnyRuntimeHelper(u: HelperUsage): boolean {
         || u.needsAlloc
         || u.needsReadString
         || u.needsWriteString
-        || u.needsWriteStringBatch
+        || u.needsWriteStringAt
+        || u.needsFinishStringBatch
+        || u.needsWriteStringBatchSlow
+        || u.needsAllocStringBatch
+        || u.needsRecScratch
         || u.needsReadBytes
         || u.needsBorrowBytes
         || u.needsWriteBytes
@@ -334,9 +351,10 @@ function getRuntimeHelperNames(
     if (u.needsAlloc) names.push("__alloc");
     if (u.needsReadString) names.push("__readString");
     if (u.needsWriteString) names.push("__writeString");
-    if (u.needsWriteStringBatch) {
-        names.push("__allocStringBatch", "__writeStringAt", "__finishStringBatch", "__writeStringBatchSlow");
-    }
+    if (u.needsAllocStringBatch) names.push("__allocStringBatch");
+    if (u.needsWriteStringAt) names.push("__writeStringAt");
+    if (u.needsFinishStringBatch) names.push("__finishStringBatch");
+    if (u.needsWriteStringBatchSlow) names.push("__writeStringBatchSlow");
     if (u.needsReadBytes) names.push("__readBytes");
     if (u.needsBorrowBytes) names.push("__borrowBytes");
     if (u.needsWriteBytes) names.push("__writeBytes");
@@ -355,14 +373,14 @@ function getRuntimeHelperNames(
 function needsUint8View(u: HelperUsage): boolean {
     return u.needsReadString
         || u.needsWriteString
-        || u.needsWriteStringBatch
+        || u.needsWriteStringAt
         || u.needsReadBytes
         || u.needsBorrowBytes
         || u.needsWriteBytes;
 }
 
 function needsNodeBuf(u: HelperUsage, isWorkers: boolean): boolean {
-    return !isWorkers && (u.needsReadString || u.needsWriteString || u.needsWriteStringBatch);
+    return !isWorkers && (u.needsReadString || u.needsWriteString || u.needsWriteStringAt);
 }
 
 function emitNodeBufferDecls(eagerBufExpr: string | null): string[] {
@@ -555,6 +573,445 @@ function getHostImportParamName(fnType: FunctionType, index: number): string {
 }
 
 /**
+ * Verified zero-allocation WASM leaf builtins.
+ *
+ * Every entry in this allowlist has been verified against `wasm-runtime-builtins.ts`,
+ * `wasm-array64-builtins.ts`, and `compile-ir-calls.ts` to emit zero calls to `__alloc`,
+ * zero reads/writes of `__heap_ptr`, zero `memory.grow`, and zero `call_indirect`.
+ * Builtins returning heap values (`String`, `Bytes`, `Array`, `Option`, `Result`,
+ * records, JSON/Map builders, regex, crypto) or performing host calls are intentionally
+ * excluded so any call to them conservatively marks the caller as heap-allocating.
+ */
+const ZERO_ALLOC_BUILTINS: ReadonlySet<string> = new Set([
+    // Pure math and numeric conversions
+    "abs",
+    "min",
+    "max",
+    "pow",
+    "sqrt",
+    "floor",
+    "ceil",
+    "round",
+    "floorFloat",
+    "ceilFloat",
+    "roundFloat",
+    "float_exp",
+    "float_log",
+    "float_pow",
+    "intToFloat",
+    "floatToInt",
+    "floatToInt64",
+    "intToInt64",
+    "int64ToInt",
+    "int64ToFloat",
+    // 32-bit bitwise operations
+    "bit_and",
+    "bit_or",
+    "bit_xor",
+    "bit_not",
+    "bit_shl",
+    "bit_shr",
+    "bit_ushr",
+    // Pure read-only string inspections
+    "string_length",
+    "string_byte_length",
+    "string_byte_at",
+    "string_charCodeAt",
+    "string_indexOf",
+    "string_startsWith",
+    "string_endsWith",
+    "string_contains",
+    "string_contains_ci",
+    "string_glob_match",
+    "string_compare_locale",
+    // Pure read-only array inspections
+    "array_length",
+    "array_get",
+    "array_isEmpty",
+    "array_contains",
+    // Pure read-only bytes inspections and in-place zeroing
+    "bytes_length",
+    "bytes_byte_at",
+    "bytes_is_valid_base64",
+    "bytes_is_valid_base64_strict",
+    "bytes_u16_le_at",
+    "bytes_u32_le_at",
+    "bytes_u16_be_at",
+    "bytes_u32_be_at",
+    "bytes_ct_eq",
+    "bytes_zero",
+    // Pure read-only JSON DOM scalar/handle inspections
+    "json_bool",
+    "json_int",
+    "json_float",
+    "json_is_int",
+    "json_len",
+    "json_at",
+    "json_has",
+    "json_field",
+    // Pure read-only Map inspections
+    "map_get",
+    "map_has",
+    "map_size",
+    // Pure scalar datetime arithmetic
+    "diffMs",
+    "datetime_week_start",
+]);
+
+function isNumericType(type: TypeExpr | null | undefined, index: ModuleTypeIndex): boolean {
+    if (!type) return false;
+    const rt = resolveRuntimeType(type, index);
+    return rt.kind === "basic" && (rt.name === "Int" || rt.name === "Int64" || rt.name === "Float");
+}
+
+function bindPatternTypes(
+    pattern: Pattern,
+    targetType: TypeExpr | null,
+    env: Map<string, TypeExpr | null>,
+    index: ModuleTypeIndex,
+): void {
+    switch (pattern.kind) {
+        case "binding":
+            env.set(pattern.name, targetType);
+            break;
+        case "constructor": {
+            const rt = targetType ? resolveRuntimeType(targetType, index) : null;
+            for (let i = 0; i < pattern.fields.length; i++) {
+                let fieldType: TypeExpr | null = null;
+                if (rt) {
+                    if (rt.kind === "option" && pattern.name === "Some" && i === 0) {
+                        fieldType = rt.inner;
+                    } else if (rt.kind === "result" && i === 0) {
+                        fieldType = pattern.name === "Ok" ? rt.ok : pattern.name === "Err" ? rt.err : null;
+                    } else if (rt.kind === "named") {
+                        const en = index.enums.get(rt.name);
+                        const variant = en?.variants.find((v) => v.name === pattern.name);
+                        fieldType = variant?.fields[i]?.type ?? null;
+                    }
+                }
+                bindPatternTypes(pattern.fields[i]!, fieldType, env, index);
+            }
+            break;
+        }
+        case "literal_pattern":
+        case "wildcard":
+            break;
+    }
+}
+
+function inferSimpleExprType(
+    expr: Expression,
+    env: Map<string, TypeExpr | null>,
+    userFns: ReadonlyMap<string, FunctionDef>,
+    constTypes: ReadonlyMap<string, TypeExpr>,
+    index: ModuleTypeIndex,
+): TypeExpr | null {
+    switch (expr.kind) {
+        case "literal":
+            if (expr.type) return expr.type;
+            if (typeof expr.value === "number") {
+                return Number.isInteger(expr.value)
+                    ? { kind: "basic", name: "Int" }
+                    : { kind: "basic", name: "Float" };
+            }
+            if (typeof expr.value === "boolean") return { kind: "basic", name: "Bool" };
+            return { kind: "basic", name: "String" };
+        case "ident":
+            if (env.has(expr.name)) return env.get(expr.name) ?? null;
+            return constTypes.get(expr.name) ?? null;
+        case "unop":
+            if (expr.op === "not") return { kind: "basic", name: "Bool" };
+            return inferSimpleExprType(expr.operand, env, userFns, constTypes, index) ?? DEFAULT_INT_TYPE;
+        case "binop":
+            if (expr.op === "-" || expr.op === "*" || expr.op === "/" || expr.op === "%") {
+                return inferSimpleExprType(expr.left, env, userFns, constTypes, index)
+                    ?? inferSimpleExprType(expr.right, env, userFns, constTypes, index)
+                    ?? DEFAULT_INT_TYPE;
+            }
+            if (expr.op === "+") {
+                const lt = inferSimpleExprType(expr.left, env, userFns, constTypes, index);
+                const rt = inferSimpleExprType(expr.right, env, userFns, constTypes, index);
+                if (isNumericType(lt, index) && isNumericType(rt, index)) {
+                    return lt;
+                }
+                return null;
+            }
+            return { kind: "basic", name: "Bool" };
+        case "call":
+            if (expr.fn.kind === "ident" && !env.has(expr.fn.name)) {
+                if (expr.fn.name === "array_get" && expr.args.length >= 1) {
+                    const arrType = inferSimpleExprType(expr.args[0]!, env, userFns, constTypes, index);
+                    const arrRt = arrType ? resolveRuntimeType(arrType, index) : null;
+                    if (arrRt && arrRt.kind === "array") {
+                        return arrRt.element;
+                    }
+                }
+                const ufn = userFns.get(expr.fn.name);
+                if (ufn) return ufn.returnType ?? null;
+                const builtin = BUILTIN_FUNCTIONS.get(expr.fn.name);
+                if (builtin) return builtin.type.returnType;
+            }
+            return null;
+        case "access": {
+            const targetType = inferSimpleExprType(expr.target, env, userFns, constTypes, index);
+            if (!targetType) return null;
+            const rt = resolveRuntimeType(targetType, index);
+            if (rt.kind === "named") {
+                const rec = index.records.get(rt.name);
+                const field = rec?.fields.find((f) => f.name === expr.field);
+                return field?.type ?? null;
+            }
+            if (rt.kind === "tuple") {
+                const idx = Number.parseInt(expr.field, 10);
+                return Number.isInteger(idx) && idx >= 0 && idx < rt.elements.length
+                    ? rt.elements[idx]!
+                    : null;
+            }
+            return null;
+        }
+        case "if": {
+            if (!expr.else || expr.else.length === 0 || expr.then.length === 0) return null;
+            const thenEnv = new Map(env);
+            let thenType: TypeExpr | null = null;
+            for (const e of expr.then) {
+                if (e.kind === "let") {
+                    thenEnv.set(e.name, e.type ?? inferSimpleExprType(e.value, thenEnv, userFns, constTypes, index));
+                    thenType = null;
+                } else {
+                    thenType = inferSimpleExprType(e, thenEnv, userFns, constTypes, index);
+                }
+            }
+            const elseEnv = new Map(env);
+            let elseType: TypeExpr | null = null;
+            for (const e of expr.else) {
+                if (e.kind === "let") {
+                    elseEnv.set(e.name, e.type ?? inferSimpleExprType(e.value, elseEnv, userFns, constTypes, index));
+                    elseType = null;
+                } else {
+                    elseType = inferSimpleExprType(e, elseEnv, userFns, constTypes, index);
+                }
+            }
+            if (isNumericType(thenType, index) && isNumericType(elseType, index)) {
+                return thenType;
+            }
+            return null;
+        }
+        case "block": {
+            const blockEnv = new Map(env);
+            let lastType: TypeExpr | null = null;
+            for (const e of expr.body) {
+                if (e.kind === "let") {
+                    blockEnv.set(e.name, e.type ?? inferSimpleExprType(e.value, blockEnv, userFns, constTypes, index));
+                    lastType = null;
+                } else {
+                    lastType = inferSimpleExprType(e, blockEnv, userFns, constTypes, index);
+                }
+            }
+            return lastType;
+        }
+        case "match": {
+            if (expr.arms.length === 0) return null;
+            const targetType = inferSimpleExprType(expr.target, env, userFns, constTypes, index);
+            let firstNumeric: TypeExpr | null = null;
+            for (const arm of expr.arms) {
+                if (arm.body.length === 0) return null;
+                const armEnv = new Map(env);
+                bindPatternTypes(arm.pattern, targetType, armEnv, index);
+                let armType: TypeExpr | null = null;
+                for (const e of arm.body) {
+                    if (e.kind === "let") {
+                        armEnv.set(e.name, e.type ?? inferSimpleExprType(e.value, armEnv, userFns, constTypes, index));
+                        armType = null;
+                    } else {
+                        armType = inferSimpleExprType(e, armEnv, userFns, constTypes, index);
+                    }
+                }
+                if (!isNumericType(armType, index)) return null;
+                if (firstNumeric === null) firstNumeric = armType;
+            }
+            return firstNumeric;
+        }
+        default:
+            return null;
+    }
+}
+
+/**
+ * Sound transitive call-graph analysis over `module.definitions` returning the
+ * set of module function names that may allocate on the WASM linear heap.
+ *
+ * Any function NOT in the returned set is statically proven never to call
+ * `__alloc`, never to read or mutate `__heap_ptr`, and never to invoke host
+ * imports or indirect closures.
+ */
+function analyzeHeapAllocatingFunctions(
+    module: EdictModule,
+    index: ModuleTypeIndex,
+): Set<string> {
+    const userFns = new Map<string, FunctionDef>();
+    const constTypes = new Map<string, TypeExpr>();
+    for (const def of module.definitions) {
+        if (def.kind === "fn") {
+            userFns.set(def.name, def);
+        } else if (def.kind === "const") {
+            constTypes.set(def.name, def.type);
+        }
+    }
+
+    const hostImportNames = new Set<string>();
+    for (const imp of module.imports) {
+        for (const name of imp.names) {
+            const builtin = BUILTIN_FUNCTIONS.get(name);
+            if (!builtin || builtin.wasmImport[0] !== "__wasm") {
+                hostImportNames.add(name);
+            }
+        }
+    }
+
+    const mayAlloc = new Set<string>();
+    const callEdges = new Map<string, Set<string>>();
+
+    for (const fn of userFns.values()) {
+        let directAlloc = false;
+        const callees = new Set<string>();
+
+        const visitBlock = (exprs: Expression[], parentEnv: Map<string, TypeExpr | null>): void => {
+            const env = new Map(parentEnv);
+            for (const e of exprs) {
+                if (directAlloc) return;
+                if (e.kind === "let") {
+                    visitExpr(e.value, env);
+                    if (directAlloc) return;
+                    env.set(e.name, e.type ?? inferSimpleExprType(e.value, env, userFns, constTypes, index));
+                } else {
+                    visitExpr(e, env);
+                }
+            }
+        };
+
+        const visitExpr = (expr: Expression, env: Map<string, TypeExpr | null>): void => {
+            if (directAlloc) return;
+            switch (expr.kind) {
+                case "literal":
+                    break;
+                case "ident":
+                    // Referencing a user function in value position allocates a closure pair
+                    if (!env.has(expr.name) && userFns.has(expr.name)) {
+                        directAlloc = true;
+                    }
+                    break;
+                case "binop":
+                    visitExpr(expr.left, env);
+                    visitExpr(expr.right, env);
+                    if (!directAlloc && expr.op === "+") {
+                        const lt = inferSimpleExprType(expr.left, env, userFns, constTypes, index);
+                        const rt = inferSimpleExprType(expr.right, env, userFns, constTypes, index);
+                        if (!isNumericType(lt, index) || !isNumericType(rt, index)) {
+                            directAlloc = true;
+                        }
+                    }
+                    break;
+                case "unop":
+                    visitExpr(expr.operand, env);
+                    break;
+                case "access":
+                    visitExpr(expr.target, env);
+                    break;
+                case "call":
+                    for (const arg of expr.args) {
+                        visitExpr(arg, env);
+                        if (directAlloc) return;
+                    }
+                    if (expr.fn.kind === "ident" && !env.has(expr.fn.name)) {
+                        const callee = expr.fn.name;
+                        if (userFns.has(callee)) {
+                            callees.add(callee);
+                        } else if (ZERO_ALLOC_BUILTINS.has(callee) && !hostImportNames.has(callee)) {
+                            // Verified zero-alloc WASM leaf builtin
+                        } else {
+                            directAlloc = true;
+                        }
+                    } else {
+                        // Indirect call (closure, param, or non-ident callee)
+                        directAlloc = true;
+                    }
+                    break;
+                case "if":
+                    visitExpr(expr.condition, env);
+                    if (!expr.else || expr.else.length === 0) {
+                        // if-without-else constructs an Option<T> via __alloc
+                        directAlloc = true;
+                        return;
+                    }
+                    visitBlock(expr.then, env);
+                    visitBlock(expr.else, env);
+                    break;
+                case "let":
+                    visitExpr(expr.value, env);
+                    env.set(expr.name, expr.type ?? inferSimpleExprType(expr.value, env, userFns, constTypes, index));
+                    break;
+                case "block":
+                    visitBlock(expr.body, env);
+                    break;
+                case "match": {
+                    visitExpr(expr.target, env);
+                    if (directAlloc) return;
+                    const targetType = inferSimpleExprType(expr.target, env, userFns, constTypes, index);
+                    for (const arm of expr.arms) {
+                        const armEnv = new Map(env);
+                        bindPatternTypes(arm.pattern, targetType, armEnv, index);
+                        visitBlock(arm.body, armEnv);
+                        if (directAlloc) return;
+                    }
+                    break;
+                }
+                case "array":
+                case "tuple_expr":
+                case "record_expr":
+                case "enum_constructor":
+                case "lambda":
+                case "string_interp":
+                case "tool_call":
+                case "forall":
+                case "exists":
+                    directAlloc = true;
+                    break;
+            }
+        };
+
+        const initEnv = new Map<string, TypeExpr | null>();
+        for (const p of fn.params) {
+            initEnv.set(p.name, p.type ?? DEFAULT_INT_TYPE);
+        }
+        visitBlock(fn.body, initEnv);
+
+        if (directAlloc) {
+            mayAlloc.add(fn.name);
+        } else {
+            callEdges.set(fn.name, callees);
+        }
+    }
+
+    // Transitive fixed-point propagation over direct user-function calls
+    let changed = true;
+    while (changed) {
+        changed = false;
+        for (const [fnName, callees] of callEdges) {
+            if (mayAlloc.has(fnName)) continue;
+            for (const callee of callees) {
+                if (mayAlloc.has(callee)) {
+                    mayAlloc.add(fnName);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    return mayAlloc;
+}
+
+/**
  * Determine whether an exported function only accepts and returns pure scalar
  * WASM values (Int, Int64, Float, Bool, or void) with no heap marshalling.
  */
@@ -709,6 +1166,160 @@ function isStringType(type: TypeExpr, index: ModuleTypeIndex): boolean {
     return rt.kind === "basic" && rt.name === "String";
 }
 
+function isBytesType(type: TypeExpr, index: ModuleTypeIndex): boolean {
+    const rt = resolveRuntimeType(type, index);
+    return rt.kind === "basic" && (rt.name as string) === "Bytes";
+}
+
+/**
+ * Determine whether a standalone exported function qualifies for the
+ * zero-crossing scratch-at-`__heapStart` fast path:
+ * - standalone (`!hasHostImports`)
+ * - statically proven never to allocate on the WASM heap (`!mayAllocFns.has(fn.name)`)
+ * - takes 1 or more `String` / `Bytes` parameters and zero other heap parameters
+ */
+function isScratchFastPathEligible(
+    fn: FunctionDef,
+    index: ModuleTypeIndex,
+    hasHostImports: boolean,
+    mayAllocFns: ReadonlySet<string>,
+): boolean {
+    if (hasHostImports || mayAllocFns.has(fn.name)) return false;
+    let hasStrOrBytes = false;
+    for (const p of fn.params) {
+        const pType = p.type ?? DEFAULT_INT_TYPE;
+        if (isStringType(pType, index) || isBytesType(pType, index)) {
+            hasStrOrBytes = true;
+        } else if (isHeapType(pType, index)) {
+            return false;
+        }
+    }
+    return hasStrOrBytes;
+}
+
+/**
+ * Emit the zero-crossing scratch-at-`__heapStart` fast path for a non-allocating
+ * standalone function taking `String` and/or `Bytes` parameters.
+ *
+ * Writes inputs directly at `__heapStart` with zero `__alloc` calls, zero
+ * `__heapReset` calls, and zero `try/finally`, falling through cleanly to the
+ * standard `__alloc` + `try/finally` path whenever `!__scratchReady`, any string
+ * exceeds 1024 UTF-16 code units, or the upper-bound total exceeds available memory.
+ */
+function emitScratchFastPath(
+    fn: FunctionDef,
+    fnVar: string,
+    paramNames: string[],
+    isVoid: boolean,
+    retType: TypeExpr,
+    index: ModuleTypeIndex,
+    indent: string,
+): string[] {
+    const lines: string[] = [];
+    const strParams: number[] = [];
+    const bytesParams: number[] = [];
+    const heapParamOrder: Array<{ idx: number; kind: "str" | "bytes" }> = [];
+
+    for (let i = 0; i < fn.params.length; i++) {
+        const pType = fn.params[i]!.type ?? DEFAULT_INT_TYPE;
+        if (isStringType(pType, index)) {
+            strParams.push(i);
+            heapParamOrder.push({ idx: i, kind: "str" });
+        } else if (isBytesType(pType, index)) {
+            bytesParams.push(i);
+            heapParamOrder.push({ idx: i, kind: "bytes" });
+        }
+    }
+
+    lines.push(`${indent}if (__scratchReady) {`);
+    for (const i of strParams) {
+        lines.push(`${indent}    const __sl${i} = ${paramNames[i]!}.length;`);
+    }
+    for (const i of bytesParams) {
+        lines.push(`${indent}    const __bl${i} = ${paramNames[i]!}.byteLength;`);
+    }
+
+    const innerIndent = strParams.length > 0 ? `${indent}        ` : `${indent}    `;
+    if (strParams.length > 0) {
+        const lenGuard = strParams.map((i) => `__sl${i} <= 1024`).join(" && ");
+        lines.push(`${indent}    if (${lenGuard}) {`);
+    }
+
+    lines.push(`${innerIndent}if (__cachedBuf.byteLength === 0) __syncViews();`);
+
+    const needTerms: string[] = [];
+    for (const hp of heapParamOrder) {
+        if (hp.kind === "str") {
+            needTerms.push(`((11 + __sl${hp.idx} * 3) & ~7)`);
+        } else {
+            needTerms.push(`((11 + __bl${hp.idx}) & ~7)`);
+        }
+    }
+    const needExpr = needTerms.length === 1 ? needTerms[0]! : `(${needTerms.join(" + ")})`;
+
+    lines.push(`${innerIndent}if (__heapStart + ${needExpr} <= __cachedU8.byteLength) {`);
+    const bodyIndent = `${innerIndent}    `;
+    const argExprs: string[] = new Array<string>(fn.params.length);
+
+    if (heapParamOrder.length === 1) {
+        const only = heapParamOrder[0]!;
+        if (only.kind === "str") {
+            lines.push(`${bodyIndent}__writeStringAt(${paramNames[only.idx]!}, __heapStart, __sl${only.idx});`);
+        } else {
+            lines.push(`${bodyIndent}__cachedDV.setInt32(__heapStart, __bl${only.idx}, true);`);
+            lines.push(`${bodyIndent}__cachedU8.set(${paramNames[only.idx]!}, __heapStart + 4);`);
+        }
+        argExprs[only.idx] = "__heapStart";
+    } else {
+        lines.push(`${bodyIndent}let __sOff = __heapStart;`);
+        for (let k = 0; k < heapParamOrder.length; k++) {
+            const hp = heapParamOrder[k]!;
+            const isLast = k === heapParamOrder.length - 1;
+            const ptrVar = `__sa${hp.idx}`;
+            lines.push(`${bodyIndent}const ${ptrVar} = __sOff;`);
+            if (hp.kind === "str") {
+                if (isLast) {
+                    lines.push(`${bodyIndent}__writeStringAt(${paramNames[hp.idx]!}, __sOff, __sl${hp.idx});`);
+                } else {
+                    lines.push(`${bodyIndent}__sOff = __writeStringAt(${paramNames[hp.idx]!}, __sOff, __sl${hp.idx});`);
+                }
+            } else {
+                lines.push(`${bodyIndent}__cachedDV.setInt32(__sOff, __bl${hp.idx}, true);`);
+                lines.push(`${bodyIndent}__cachedU8.set(${paramNames[hp.idx]!}, __sOff + 4);`);
+                if (!isLast) {
+                    lines.push(`${bodyIndent}__sOff += (11 + __bl${hp.idx}) & ~7;`);
+                }
+            }
+            argExprs[hp.idx] = ptrVar;
+        }
+    }
+
+    for (let i = 0; i < fn.params.length; i++) {
+        if (argExprs[i] === undefined) {
+            const pType = fn.params[i]!.type ?? DEFAULT_INT_TYPE;
+            argExprs[i] = emitEncodeWasmValue(paramNames[i]!, pType, index);
+        }
+    }
+
+    const callExpr = `${fnVar}(${argExprs.join(", ")})`;
+    if (isVoid) {
+        lines.push(`${bodyIndent}${callExpr};`);
+        lines.push(`${bodyIndent}return;`);
+    } else if (isHeapType(retType, index) || resolveRuntimeType(retType, index).kind === "basic") {
+        lines.push(`${bodyIndent}const __raw = ${callExpr};`);
+        lines.push(`${bodyIndent}return ${emitDecodeWasmValue("__raw", retType, index)};`);
+    } else {
+        lines.push(`${bodyIndent}return ${callExpr};`);
+    }
+
+    lines.push(`${innerIndent}}`);
+    if (strParams.length > 0) {
+        lines.push(`${indent}    }`);
+    }
+    lines.push(`${indent}}`);
+    return lines;
+}
+
 function getBatchedStringParamIndices(fn: FunctionDef, index: ModuleTypeIndex): number[] {
     const indices: number[] = [];
     for (let i = 0; i < fn.params.length; i++) {
@@ -861,8 +1472,23 @@ function markTypeUsage(
                     usage.writeRecordArrays.add(elemRec.name);
                     usage.needsGetViews = true;
                     usage.needsAlloc = true;
+                    let heapCount = 0;
+                    let allHeapAreString = true;
                     for (const f of elemRec.fields) {
+                        if (isHeapType(f.type, index)) {
+                            heapCount++;
+                            if (!isStringType(f.type, index)) {
+                                allHeapAreString = false;
+                            }
+                        }
                         markTypeUsage(f.type, "write", index, usage, false);
+                    }
+                    if (heapCount > 0) {
+                        usage.needsRecScratch = true;
+                        if (allHeapAreString) {
+                            usage.needsWriteStringAt = true;
+                            usage.needsFinishStringBatch = true;
+                        }
                     }
                     return;
                 }
@@ -1355,8 +1981,15 @@ function emitRecordWriter(rec: RecordDef, index: ModuleTypeIndex): string[] {
     return lines;
 }
 
-function emitRecordArrayWriter(rec: RecordDef, index: ModuleTypeIndex): string[] {
+function emitRecordArrayWriter(
+    rec: RecordDef,
+    index: ModuleTypeIndex,
+    internMode: "standalone" | "runtime",
+): string[] {
     const lines: string[] = [];
+    const syncViewsStmt = internMode === "standalone"
+        ? `if (__cachedBuf.byteLength === 0) __syncViews();`
+        : `__syncViews();`;
     const recSize = rec.fields.length * 8;
     const heapFields: Array<{ fieldIdx: number; heapIdx: number; isStr: boolean }> = [];
     const scalarFields: Array<{ fieldIdx: number }> = [];
@@ -1376,7 +2009,7 @@ function emitRecordArrayWriter(rec: RecordDef, index: ModuleTypeIndex): string[]
     if (heapFields.length === 0) {
         lines.push(`        const arrAligned = (12 + n * 4 + 7) & ~7;`);
         lines.push(`        const base = __alloc(arrAligned + n * ${recSize});`);
-        lines.push(`        __syncViews();`);
+        lines.push(`        ${syncViewsStmt}`);
         lines.push(`        const dv = __cachedDV;`);
         lines.push(`        dv.setInt32(base, ${ARRAY_MAGIC}, true);`);
         lines.push(`        dv.setInt32(base + 4, n, true);`);
@@ -1397,82 +2030,161 @@ function emitRecordArrayWriter(rec: RecordDef, index: ModuleTypeIndex): string[]
         lines.push(`        return ptr;`);
     } else {
         const heapCount = heapFields.length;
-        const hasStringField = heapFields.some((hf) => hf.isStr);
+        const allHeapAreString = heapFields.every((hf) => hf.isStr);
+
         lines.push(`        if (n === 0) {`);
         lines.push(`            const base = __alloc(12);`);
-        lines.push(`            __syncViews();`);
+        lines.push(`            ${syncViewsStmt}`);
         lines.push(`            __cachedDV.setInt32(base, ${ARRAY_MAGIC}, true);`);
         lines.push(`            __cachedDV.setInt32(base + 4, 0, true);`);
         lines.push(`            const ptr = base + 8;`);
         lines.push(`            __cachedDV.setInt32(ptr, 0, true);`);
         lines.push(`            return ptr;`);
         lines.push(`        }`);
-        if (hasStringField) {
-            lines.push(`        const strCache = n >= 4 ? new Map<string, number>() : null;`);
+
+        if (allHeapAreString) {
+            // Pass 1 (pure JS, 0 WASM calls, 0 JS allocations): check lengths <= 1024 and sum total chars
+            lines.push(`        let strSum = 0;`);
+            lines.push(`        let anyBig = false;`);
+            lines.push(`        for (let i = 0; i < n; i++) {`);
+            lines.push(`            const el = items[i] as ${rec.name};`);
+            const lenVars: string[] = [];
+            for (const hf of heapFields) {
+                const f = rec.fields[hf.fieldIdx]!;
+                const access = formatPropAccess("el", f.name);
+                const lv = `__l${hf.heapIdx}`;
+                lenVars.push(lv);
+                lines.push(`            const ${lv} = ${access}.length;`);
+            }
+            lines.push(`            if (${lenVars.map((lv) => `${lv} > 1024`).join(" || ")}) {`);
+            lines.push(`                anyBig = true;`);
+            lines.push(`                break;`);
+            lines.push(`            }`);
+            lines.push(`            strSum += ${lenVars.join(" + ")};`);
+            lines.push(`        }`);
+            lines.push(`        if (!anyBig) {`);
+            lines.push(`            const arrAligned = (12 + n * 4 + 7) & ~7;`);
+            lines.push(`            const strTotalMax = (n * ${heapCount * 11} + strSum * 3) & ~7;`);
+            lines.push(`            const slabTotal = arrAligned + n * ${recSize} + strTotalMax;`);
+            lines.push(`            const base = __alloc(slabTotal);`);
+            lines.push(`            ${syncViewsStmt}`);
+            lines.push(`            const dv = __cachedDV;`);
+            lines.push(`            dv.setInt32(base, ${ARRAY_MAGIC}, true);`);
+            lines.push(`            dv.setInt32(base + 4, n, true);`);
+            lines.push(`            const ptr = base + 8;`);
+            lines.push(`            dv.setInt32(ptr, n, true);`);
+            lines.push(`            const recBase = base + arrAligned;`);
+            lines.push(`            let strOff = recBase + n * ${recSize};`);
+            for (const hf of heapFields) {
+                lines.push(`            let __ls${hf.heapIdx}: string | undefined;`);
+                lines.push(`            let __lp${hf.heapIdx} = 0;`);
+            }
+            lines.push(`            for (let i = 0; i < n; i++) {`);
+            lines.push(`                const el = items[i] as ${rec.name};`);
+            lines.push(`                const recPtr = recBase + i * ${recSize};`);
+            lines.push(`                dv.setInt32(ptr + 4 + i * 4, recPtr, true);`);
+            let nextStrIdx = 0;
+            for (let i = 0; i < rec.fields.length; i++) {
+                const f = rec.fields[i]!;
+                const access = formatPropAccess("el", f.name);
+                if (isHeapType(f.type, index)) {
+                    const k = nextStrIdx++;
+                    const slotAddr = i === 0 ? "recPtr" : `recPtr + ${i * 8}`;
+                    lines.push(`                const __sv${k} = ${access};`);
+                    lines.push(`                if (__sv${k} === __ls${k}) {`);
+                    lines.push(`                    dv.setInt32(${slotAddr}, __lp${k}, true);`);
+                    lines.push(`                } else {`);
+                    lines.push(`                    __ls${k} = __sv${k};`);
+                    lines.push(`                    __lp${k} = strOff;`);
+                    lines.push(`                    dv.setInt32(${slotAddr}, strOff, true);`);
+                    lines.push(`                    strOff = __writeStringAt(__sv${k}, strOff, __sv${k}.length);`);
+                    lines.push(`                }`);
+                } else {
+                    const encoded = emitEncodeWasmValue(access, f.type, index);
+                    lines.push(`                ${emitStoreSlot("dv", "recPtr", i * 8, encoded, f.type, index)};`);
+                }
+            }
+            lines.push(`            }`);
+            if (internMode === "standalone") {
+                lines.push(`            if (!__autoResetHeap || slabTotal - (strOff - base) > 4096) {`);
+                lines.push(`                __finishStringBatch(base, slabTotal, strOff);`);
+                lines.push(`            }`);
+            } else {
+                lines.push(`            __finishStringBatch(base, slabTotal, strOff);`);
+            }
+            lines.push(`            return ptr;`);
+            lines.push(`        }`);
         }
+
+        // Reusable scratch-stack path (used for mixed/non-String heap fields and >1024-char fallback)
         const heapArrLen = heapCount === 1 ? `n` : `n * ${heapCount}`;
-        lines.push(`        const heapPtrs = new Int32Array(${heapArrLen});`);
-        lines.push(`        for (let i = 0; i < n; i++) {`);
-        lines.push(`            const el = items[i] as ${rec.name};`);
-        const baseIdxExpr = heapCount === 1 ? `i` : `i * ${heapCount}`;
+        lines.push(`        const scratchBase = __acquireRecScratch(${heapArrLen});`);
+        lines.push(`        try {`);
+        for (const hf of heapFields) {
+            if (hf.isStr) {
+                lines.push(`            let __fls${hf.heapIdx}: string | undefined;`);
+                lines.push(`            let __flp${hf.heapIdx} = 0;`);
+            }
+        }
+        lines.push(`            for (let i = 0; i < n; i++) {`);
+        lines.push(`                const el = items[i] as ${rec.name};`);
+        const baseIdxExpr = heapCount === 1 ? `scratchBase + i` : `scratchBase + i * ${heapCount}`;
         for (const hf of heapFields) {
             const f = rec.fields[hf.fieldIdx]!;
             const access = formatPropAccess("el", f.name);
             const slotIdxExpr = hf.heapIdx === 0 ? baseIdxExpr : `${baseIdxExpr} + ${hf.heapIdx}`;
             if (hf.isStr) {
                 const sv = `__sv${hf.heapIdx}`;
-                const sp = `__sp${hf.heapIdx}`;
-                const sc = `__sc${hf.heapIdx}`;
-                lines.push(`            const ${sv} = ${access};`);
-                lines.push(`            let ${sp}: number;`);
-                lines.push(`            if (strCache !== null) {`);
-                lines.push(`                const ${sc} = strCache.get(${sv});`);
-                lines.push(`                if (${sc} !== undefined) {`);
-                lines.push(`                    ${sp} = ${sc};`);
+                lines.push(`                const ${sv} = ${access};`);
+                lines.push(`                if (${sv} === __fls${hf.heapIdx}) {`);
+                lines.push(`                    __recScratch[${slotIdxExpr}] = __flp${hf.heapIdx};`);
                 lines.push(`                } else {`);
-                lines.push(`                    ${sp} = __writeString(${sv});`);
-                lines.push(`                    strCache.set(${sv}, ${sp});`);
+                lines.push(`                    const __sp${hf.heapIdx} = __writeString(${sv});`);
+                lines.push(`                    __fls${hf.heapIdx} = ${sv};`);
+                lines.push(`                    __flp${hf.heapIdx} = __sp${hf.heapIdx};`);
+                lines.push(`                    __recScratch[${slotIdxExpr}] = __sp${hf.heapIdx};`);
                 lines.push(`                }`);
-                lines.push(`            } else {`);
-                lines.push(`                ${sp} = __writeString(${sv});`);
-                lines.push(`            }`);
-                lines.push(`            heapPtrs[${slotIdxExpr}] = ${sp};`);
             } else {
                 const encoded = emitEncodeWasmValue(access, f.type, index);
-                lines.push(`            heapPtrs[${slotIdxExpr}] = ${encoded};`);
+                lines.push(`                const __hp${hf.heapIdx} = ${encoded};`);
+                lines.push(`                __recScratch[${slotIdxExpr}] = __hp${hf.heapIdx};`);
             }
         }
-        lines.push(`        }`);
-        lines.push(`        const arrAligned = (12 + n * 4 + 7) & ~7;`);
-        lines.push(`        const base = __alloc(arrAligned + n * ${recSize});`);
-        lines.push(`        __syncViews();`);
-        lines.push(`        const dv = __cachedDV;`);
-        lines.push(`        dv.setInt32(base, ${ARRAY_MAGIC}, true);`);
-        lines.push(`        dv.setInt32(base + 4, n, true);`);
-        lines.push(`        const ptr = base + 8;`);
-        lines.push(`        dv.setInt32(ptr, n, true);`);
-        lines.push(`        const recBase = base + arrAligned;`);
-        lines.push(`        for (let i = 0; i < n; i++) {`);
+        lines.push(`            }`);
+        lines.push(`            const arrAligned = (12 + n * 4 + 7) & ~7;`);
+        lines.push(`            const base = __alloc(arrAligned + n * ${recSize});`);
+        lines.push(`            ${syncViewsStmt}`);
+        lines.push(`            const dv = __cachedDV;`);
+        lines.push(`            const scratch = __recScratch;`);
+        lines.push(`            dv.setInt32(base, ${ARRAY_MAGIC}, true);`);
+        lines.push(`            dv.setInt32(base + 4, n, true);`);
+        lines.push(`            const ptr = base + 8;`);
+        lines.push(`            dv.setInt32(ptr, n, true);`);
+        lines.push(`            const recBase = base + arrAligned;`);
+        lines.push(`            for (let i = 0; i < n; i++) {`);
         if (scalarFields.length > 0) {
-            lines.push(`            const el = items[i] as ${rec.name};`);
+            lines.push(`                const el = items[i] as ${rec.name};`);
         }
-        lines.push(`            const recPtr = recBase + i * ${recSize};`);
-        lines.push(`            dv.setInt32(ptr + 4 + i * 4, recPtr, true);`);
+        lines.push(`                const recPtr = recBase + i * ${recSize};`);
+        lines.push(`                dv.setInt32(ptr + 4 + i * 4, recPtr, true);`);
         let nextHeapIdx = 0;
         for (let i = 0; i < rec.fields.length; i++) {
             const f = rec.fields[i]!;
             if (isHeapType(f.type, index)) {
                 const slotIdxExpr = nextHeapIdx === 0 ? baseIdxExpr : `${baseIdxExpr} + ${nextHeapIdx}`;
-                lines.push(`            dv.setInt32(${i === 0 ? "recPtr" : `recPtr + ${i * 8}`}, heapPtrs[${slotIdxExpr}] as number, true);`);
+                lines.push(`                dv.setInt32(${i === 0 ? "recPtr" : `recPtr + ${i * 8}`}, scratch[${slotIdxExpr}] as number, true);`);
                 nextHeapIdx++;
             } else {
                 const access = formatPropAccess("el", f.name);
                 const encoded = emitEncodeWasmValue(access, f.type, index);
-                lines.push(`            ${emitStoreSlot("dv", "recPtr", i * 8, encoded, f.type, index)};`);
+                lines.push(`                ${emitStoreSlot("dv", "recPtr", i * 8, encoded, f.type, index)};`);
             }
         }
+        lines.push(`            }`);
+        lines.push(`            return ptr;`);
+        lines.push(`        } finally {`);
+        lines.push(`            __recScratchTop = scratchBase;`);
         lines.push(`        }`);
-        lines.push(`        return ptr;`);
     }
 
     lines.push(`    }`);
@@ -1663,7 +2375,7 @@ function emitStringAndTypeHelpers(
         lines.push(`    }`);
     }
 
-    if (usage.needsWriteString || usage.needsWriteStringBatch) {
+    if (usage.needsWriteString || usage.needsWriteStringAt) {
         if (lines.length > 0) lines.push(``);
         lines.push(`    const __textEncoder = new TextEncoder();`);
         if (!isWorkers) {
@@ -1744,15 +2456,16 @@ function emitStringAndTypeHelpers(
         lines.push(`    }`);
     }
 
-    if (usage.needsWriteStringBatch) {
-        if (internMode === "runtime") {
-            lines.push(``);
-            lines.push(`    function __allocStringBatch(total: number): number {`);
-            lines.push(`        const base = __alloc(total);`);
-            lines.push(`        ${syncViewsStmt}`);
-            lines.push(`        return base;`);
-            lines.push(`    }`);
-        }
+    if (internMode === "runtime" && usage.needsAllocStringBatch) {
+        lines.push(``);
+        lines.push(`    function __allocStringBatch(total: number): number {`);
+        lines.push(`        const base = __alloc(total);`);
+        lines.push(`        ${syncViewsStmt}`);
+        lines.push(`        return base;`);
+        lines.push(`    }`);
+    }
+
+    if (usage.needsWriteStringAt) {
         lines.push(``);
         lines.push(`    function __writeStringAtUtf8(str: string, ptr: number, slen: number): number {`);
         lines.push(`        const maxLen = slen * 3;`);
@@ -1791,12 +2504,18 @@ function emitStringAndTypeHelpers(
         lines.push(`        }`);
         lines.push(`        return __writeStringAtUtf8(str, ptr, slen);`);
         lines.push(`    }`);
+    }
+
+    if (usage.needsFinishStringBatch) {
         lines.push(``);
         lines.push(`    function __finishStringBatch(base: number, total: number, end: number): void {`);
         lines.push(`        if ((!__autoResetHeap || total - (end - base) > 4096) && __setHeapPtr && __getHeapPtr && __getHeapPtr() === base + total) {`);
         lines.push(`            __setHeapPtr(end);`);
         lines.push(`        }`);
         lines.push(`    }`);
+    }
+
+    if (usage.needsWriteStringBatchSlow) {
         lines.push(``);
         lines.push(`    function __writeStringBatchSlow(strs: readonly string[]): number[] {`);
         lines.push(`        const n = strs.length;`);
@@ -1827,6 +2546,26 @@ function emitStringAndTypeHelpers(
         lines.push(`            }`);
         lines.push(`        }`);
         lines.push(`        return ptrs;`);
+        lines.push(`    }`);
+    }
+
+    if (usage.needsRecScratch) {
+        if (lines.length > 0) lines.push(``);
+        lines.push(`    let __recScratch = new Int32Array(256);`);
+        lines.push(`    let __recScratchTop = 0;`);
+        lines.push(``);
+        lines.push(`    function __acquireRecScratch(count: number): number {`);
+        lines.push(`        const start = __recScratchTop;`);
+        lines.push(`        const needed = start + count;`);
+        lines.push(`        if (needed > __recScratch.length) {`);
+        lines.push(`            let newCap = __recScratch.length;`);
+        lines.push(`            while (newCap < needed) newCap *= 2;`);
+        lines.push(`            const next = new Int32Array(newCap);`);
+        lines.push(`            next.set(__recScratch.subarray(0, start));`);
+        lines.push(`            __recScratch = next;`);
+        lines.push(`        }`);
+        lines.push(`        __recScratchTop = needed;`);
+        lines.push(`        return start;`);
         lines.push(`    }`);
     }
 
@@ -1922,7 +2661,7 @@ function emitStringAndTypeHelpers(
         }
         if (usage.writeRecordArrays.has(rec.name)) {
             lines.push(``);
-            lines.push(...emitRecordArrayWriter(rec, index));
+            lines.push(...emitRecordArrayWriter(rec, index, internMode));
         }
     }
 
@@ -1949,7 +2688,7 @@ function emitBridgeRuntime(
 ): string[] {
     const lines: string[] = [];
     const needsU8 = needsUint8View(unionUsage);
-    const runtimeParams = (unionUsage.needsWriteString || unionUsage.needsWriteStringBatch)
+    const runtimeParams = (unionUsage.needsWriteString || unionUsage.needsFinishStringBatch)
         ? `getInstance: () => WebAssembly.Instance, __autoResetHeap = false`
         : `getInstance: () => WebAssembly.Instance`;
     lines.push(`function __createBridgeRuntime(${runtimeParams}) {`);
@@ -2468,19 +3207,38 @@ export function generateTsBridge(
         }
     }
 
+    const mayAllocFns = analyzeHeapAllocatingFunctions(module, index);
+    const scratchEligibleFns = new Set<string>();
+
     // Mark marshalling helpers needed by exported function signatures
     for (const fn of exportedFns) {
+        const scratchEligible = isScratchFastPathEligible(fn, index, hasHostImports, mayAllocFns);
+        if (scratchEligible) {
+            scratchEligibleFns.add(fn.name);
+        }
         const batchIndices = getBatchedStringParamIndices(fn, index);
         const batchSet = new Set(batchIndices);
         if (batchIndices.length >= 2) {
-            usage.needsWriteStringBatch = true;
+            usage.needsWriteStringAt = true;
+            usage.needsFinishStringBatch = true;
+            usage.needsWriteStringBatchSlow = true;
             usage.needsWriteString = true;
             usage.needsAlloc = true;
             usage.needsGetViews = true;
-            bridgeDirect.needsWriteStringBatch = true;
+            if (hasHostImports) {
+                usage.needsAllocStringBatch = true;
+                bridgeDirect.needsAllocStringBatch = true;
+            }
+            bridgeDirect.needsWriteStringAt = true;
+            bridgeDirect.needsFinishStringBatch = true;
+            bridgeDirect.needsWriteStringBatchSlow = true;
         }
         for (let i = 0; i < fn.params.length; i++) {
             const pType = fn.params[i]!.type ?? DEFAULT_INT_TYPE;
+            if (scratchEligible && isStringType(pType, index)) {
+                usage.needsWriteStringAt = true;
+                usage.needsGetViews = true;
+            }
             markTypeUsage(pType, "write", index, usage);
             if (!batchSet.has(i)) {
                 markDirectTypeUsage(pType, "write", index, bridgeDirect);
@@ -2750,7 +3508,10 @@ export function generateTsBridge(
     lines.push(`    options?: BridgeOptions,`);
     lines.push(`): ${bridgeInterfaceName} {`);
     const hostAllocatesHeap = hasHostImports && hostUsage.needsAlloc;
-    const hasHeapExports = exportedFns.some((fn) => !isScalarOnlyFunction(fn, index) || hostAllocatesHeap);
+    const hasHeapExports = exportedFns.some((fn) =>
+        !isScalarOnlyFunction(fn, index) || mayAllocFns.has(fn.name) || hostAllocatesHeap,
+    );
+    const hasScratchFastPath = !hasHostImports && scratchEligibleFns.size > 0;
 
     lines.push(`    const __exports = instance.exports as Record<string, unknown>;`);
     lines.push(`    if (typeof __exports.__abi_hash === "function") {`);
@@ -2782,7 +3543,7 @@ export function generateTsBridge(
     lines.push(`        ? (__exports.__heap_reset as () => void)`);
     lines.push(`        : null;`);
 
-    const runtimeNeedsAutoResetHeap = unionUsage.needsWriteString || unionUsage.needsWriteStringBatch;
+    const runtimeNeedsAutoResetHeap = unionUsage.needsWriteString || unionUsage.needsFinishStringBatch;
     if (hasHostImports) {
         if (bridgeDirectNames.length > 0) {
             const runtimeArgs = runtimeNeedsAutoResetHeap ? `() => instance, __autoResetHeap` : `() => instance`;
@@ -2832,15 +3593,22 @@ export function generateTsBridge(
             lines.push(`        : null;`);
         }
 
-        if (usage.needsReadString) {
+        if (usage.needsReadString || hasScratchFastPath) {
             lines.push(`    const __getHeapStart = typeof __exports.__get_heap_start === "function"`);
             lines.push(`        ? (__exports.__get_heap_start as () => number)`);
             lines.push(`        : null;`);
-            lines.push(`    const __litCache = new Map<number, string>();`);
-            lines.push(`    let __heapStart = __getHeapStart ? __getHeapStart() : (__getHeapPtr ? __getHeapPtr() : 0);`);
-            lines.push(`    let __heapStartExact = __getHeapStart !== null || __heapStart === 0;`);
-            lines.push(`    let __heapResetPending = false;`);
-            lines.push(`    let __verifyNextReset = false;`);
+            if (usage.needsReadString) {
+                lines.push(`    const __litCache = new Map<number, string>();`);
+                lines.push(`    let __heapStart = __getHeapStart ? __getHeapStart() : (__getHeapPtr ? __getHeapPtr() : 0);`);
+                lines.push(`    let __heapStartExact = __getHeapStart !== null || __heapStart === 0;`);
+                lines.push(`    let __heapResetPending = false;`);
+                lines.push(`    let __verifyNextReset = false;`);
+            } else {
+                lines.push(`    const __heapStart = __getHeapStart ? __getHeapStart() : 0;`);
+            }
+            if (hasScratchFastPath) {
+                lines.push(`    const __scratchReady = __autoResetHeap && __getHeapStart !== null && __heapStart > 0;`);
+            }
         }
 
         if (usage.needsAlloc) {
@@ -2913,7 +3681,7 @@ export function generateTsBridge(
         const isVoid = isVoidReturn(fn, index);
         const retType = fn.returnType ?? DEFAULT_INT_TYPE;
         const retTs = isVoid ? "void" : typeToTs(retType, index);
-        const scalarOnly = isScalarOnlyFunction(fn, index) && !hostAllocatesHeap;
+        const scalarOnly = isScalarOnlyFunction(fn, index) && !mayAllocFns.has(fn.name) && !hostAllocatesHeap;
 
         lines.push(`        ${formatPropKey(fn.name)}(${paramsDecl}): ${retTs} {`);
         if (scalarOnly) {
@@ -2927,6 +3695,9 @@ export function generateTsBridge(
                 lines.push(`            return ${emitDecodeWasmValue(callExpr, retType, index)};`);
             }
         } else {
+            if (scratchEligibleFns.has(fn.name)) {
+                lines.push(...emitScratchFastPath(fn, fnVar, paramNames, isVoid, retType, index, "            "));
+            }
             lines.push(`            try {`);
             const { lines: paramLines, callArgs } = emitExportedFnParamMarshalling(
                 fn,

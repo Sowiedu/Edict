@@ -972,11 +972,11 @@ describe("p18-7: Bulk single-alloc Array<Record> + per-batch string deduplicatio
         expect(bridge.echoMetrics([])).toEqual([]);
         expect(allocCalls).toBe(1);
 
-        // 1 element -> 2 string allocs + 1 bulk alloc = 3
+        // 1 element -> 1 single-slab __alloc (array + record + inline strings)
         const oneRow: MetricRow[] = [{ host: "eu-west-1", stage: "ingest", latencyMs: 12.5, status: 200 }];
         allocCalls = 0;
         expect(bridge.echoMetrics(oneRow)).toEqual(oneRow);
-        expect(allocCalls).toBe(3);
+        expect(allocCalls).toBe(1);
 
         // 30 elements sharing 3 unique strings across 60 string fields
         const hosts = ["host-alpha", "host-beta"];
@@ -989,8 +989,8 @@ describe("p18-7: Bulk single-alloc Array<Record> + per-batch string deduplicatio
         }));
         allocCalls = 0;
         expect(bridge.echoMetrics(thirtyRows)).toEqual(thirtyRows);
-        // 3 unique strings + 1 single bulk __alloc = 4 total __alloc calls (vs 91 previously!)
-        expect(allocCalls).toBe(4);
+        // Single-slab packing (array + records + all strings <= 1024 chars) = 1 total __alloc call!
+        expect(allocCalls).toBe(1);
 
         // 200 elements with unique long strings forcing memory.grow() mid-batch
         const initialBytes = memory.buffer.byteLength;
@@ -1003,8 +1003,8 @@ describe("p18-7: Bulk single-alloc Array<Record> + per-batch string deduplicatio
         allocCalls = 0;
         const echoed200 = bridge.echoMetrics(twoHundredRows);
         expect(echoed200).toEqual(twoHundredRows);
-        // 5 unique nodes + 200 unique stages + 1 single bulk __alloc = 206 (vs 601 without bulk+dedup)
-        expect(allocCalls).toBe(206);
+        // Single-slab packing handles memory.grow() in 1 total __alloc call!
+        expect(allocCalls).toBe(1);
         expect(memory.buffer.byteLength).toBeGreaterThan(initialBytes);
     });
 
