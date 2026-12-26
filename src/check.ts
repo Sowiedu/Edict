@@ -11,6 +11,7 @@ import { resolve } from "./resolver/resolve.js";
 import { typeCheck, type TypedModuleInfo } from "./checker/check.js";
 import { complexityCheck } from "./checker/complexity.js";
 import { collectRegexDiagnostics } from "./checker/regex-diagnostics.js";
+import { collectModuleDiagnostics } from "./checker/module-diagnostics.js";
 import { effectCheck } from "./effects/effect-check.js";
 import { contractVerify } from "./contracts/verify.js";
 import { verifyRecordInvariants } from "./contracts/record-invariants.js";
@@ -114,7 +115,10 @@ export async function check(ast: unknown): Promise<CheckResult> {
     const provenSafe = analyzeProvenSafeChecks(module);
 
     // Advisory checker diagnostics (non-blocking, do not affect coverage or verdict status)
-    const checkerDiagnostics = collectRegexDiagnostics(module);
+    const checkerDiagnostics = [
+        ...collectRegexDiagnostics(module),
+        ...collectModuleDiagnostics(module),
+    ];
 
     // Combine all diagnostics
     const analysisDiagnostics = [...effectResult.diagnostics, ...contractResult.diagnostics];

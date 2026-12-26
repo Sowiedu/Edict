@@ -26,6 +26,7 @@ import {
     vacuousContract,
     regexReplaceSwappedArgs,
     dynamicRegexPattern,
+    noExportedFunctions,
     type LintWarning,
     type SuggestedSplit,
 } from "./warnings.js";
@@ -33,6 +34,7 @@ import {
     findSwappedRegexReplaceCalls,
     findDynamicRegexPatternCalls,
 } from "../checker/regex-diagnostics.js";
+import { findUnexportedModuleFunctions } from "../checker/module-diagnostics.js";
 import { walkExpression } from "../ast/walk.js";
 import type { TypeExpr } from "../ast/types.js";
 import { BUILTIN_FUNCTIONS } from "../builtins/builtins.js";
@@ -80,6 +82,7 @@ export function lint(module: EdictModule): LintWarning[] {
     checkMonomorphicContainers(module, warnings);
     checkVacuousContracts(module, warnings);
     checkRegexWarnings(module, warnings);
+    checkNoExportedFunctions(module, warnings);
 
     return warnings;
 }
@@ -1116,4 +1119,26 @@ function checkRegexWarnings(module: EdictModule, warnings: LintWarning[]): void 
             ),
         );
     }
+}
+
+// =============================================================================
+// Module export check - functions defined but none exported
+// =============================================================================
+
+/**
+ * Warn when a module defines one or more functions but exports none
+ * (`name === "main"` or `export === true`), resulting in a WASM binary
+ * with only runtime exports.
+ */
+function checkNoExportedFunctions(module: EdictModule, warnings: LintWarning[]): void {
+    const info = findUnexportedModuleFunctions(module);
+    if (!info) return;
+    warnings.push(
+        noExportedFunctions(
+            info.moduleId,
+            info.moduleName,
+            info.functionNames,
+            info.firstFunctionId,
+        ),
+    );
 }

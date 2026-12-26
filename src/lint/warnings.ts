@@ -31,7 +31,8 @@ export type LintWarning =
     | UnsupportedContainerWarning
     | VacuousContractWarning
     | RegexReplaceSwappedArgsWarning
-    | DynamicRegexPatternWarning;
+    | DynamicRegexPatternWarning
+    | NoExportedFunctionsWarning;
 
 // =============================================================================
 // Individual warning types
@@ -203,6 +204,15 @@ export interface DynamicRegexPatternWarning {
     functionName: string;
     builtinName: string;
     patternArgIndex: number;
+}
+
+export interface NoExportedFunctionsWarning {
+    warning: "no_exported_functions";
+    severity: "warning";
+    nodeId: string;
+    moduleName: string;
+    functionNames: string[];
+    suggestion?: FixSuggestion;
 }
 
 // =============================================================================
@@ -458,4 +468,28 @@ export function dynamicRegexPattern(
         builtinName,
         patternArgIndex,
     };
+}
+
+/** Create a warning when a module defines functions but exports none (`main` or `export: true`). */
+export function noExportedFunctions(
+    nodeId: string,
+    moduleName: string,
+    functionNames: string[],
+    firstFunctionId?: string,
+): NoExportedFunctionsWarning {
+    const w: NoExportedFunctionsWarning = {
+        warning: "no_exported_functions",
+        severity: "warning",
+        nodeId,
+        moduleName,
+        functionNames,
+    };
+    if (firstFunctionId !== undefined) {
+        w.suggestion = {
+            nodeId: firstFunctionId,
+            field: "export",
+            value: true,
+        };
+    }
+    return w;
 }

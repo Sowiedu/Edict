@@ -128,6 +128,7 @@ function fnDef(opts: {
         kind: "fn",
         id: uid(`fn-${opts.name}`),
         name: opts.name,
+        export: true,
         params: opts.params ?? [],
         effects: opts.effects ?? ["pure"],
         returnType: opts.returnType ?? INT,

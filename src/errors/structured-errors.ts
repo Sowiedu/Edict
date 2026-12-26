@@ -791,7 +791,8 @@ export type AnalysisDiagnosticKind =
     | "effect_skipped_unknown_callee"
     | "contract_skipped_unsupported_params"
     | "contract_skipped_unmodeled_callsite_arg"
-    | "regex_replace_swapped_args";
+    | "regex_replace_swapped_args"
+    | "no_exported_functions";
 
 export interface AnalysisDiagnostic {
     diagnostic: AnalysisDiagnosticKind;

@@ -69,6 +69,7 @@ function makeFn(
         kind: "fn",
         id: uid(`fn-${name}`),
         name,
+        export: true,
         params,
         effects: ["pure"],
         returnType,

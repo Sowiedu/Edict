@@ -99,6 +99,7 @@ function fnDef(overrides: Partial<FunctionDef> & { name: string; body: Expressio
         effects: ["pure"],
         returnType: INT,
         contracts: [],
+        export: true,
         ...overrides,
     };
 }

@@ -146,7 +146,7 @@ function fnDef(opts: {
         returnType: opts.returnType ?? INT,
         contracts: opts.contracts ?? [],
         ...(opts.total !== undefined ? { total: opts.total } : {}),
-        ...(opts.export !== undefined ? { export: opts.export } : {}),
+        export: opts.export ?? true,
         body: opts.body,
     };
 }
