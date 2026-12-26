@@ -882,8 +882,8 @@ function pushSkippedUnsupportedOnce(
 
 // Diagnostic kind for call-site preconditions skipped because a call-site argument
 // contained an unmodeled expression/builtin (rather than an unsupported parameter type).
-const UNMODELED_CALLSITE_ARG_DIAGNOSTIC =
-    "contract_skipped_unmodeled_callsite_arg" as unknown as AnalysisDiagnosticKind;
+const UNMODELED_CALLSITE_ARG_DIAGNOSTIC: AnalysisDiagnosticKind =
+    "contract_skipped_unmodeled_callsite_arg";
 
 function pushSkippedUnmodeledCallsiteArgOnce(
     diagnostics: AnalysisDiagnostic[],

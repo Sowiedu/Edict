@@ -118,7 +118,8 @@ export function computeVerificationCoverage(
         contractDiagnostics
             .filter(
                 d =>
-                    d.diagnostic === "contract_skipped_unsupported_params" &&
+                    (d.diagnostic === "contract_skipped_unsupported_params"
+                        || d.diagnostic === "contract_skipped_unmodeled_callsite_arg") &&
                     fnsWithContractsSet.has(d.functionName),
             )
             .map(d => d.functionName),

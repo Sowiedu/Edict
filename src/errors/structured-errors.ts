@@ -789,7 +789,8 @@ export function patchDeleteNotInArray(
 export type AnalysisDiagnosticKind =
     | "effect_skipped_import"
     | "effect_skipped_unknown_callee"
-    | "contract_skipped_unsupported_params";
+    | "contract_skipped_unsupported_params"
+    | "contract_skipped_unmodeled_callsite_arg";
 
 export interface AnalysisDiagnostic {
     diagnostic: AnalysisDiagnosticKind;

@@ -430,7 +430,11 @@ export function buildVerificationVerdict(input: BuildVerdictInput): Verification
 
     const contractSkipByFn = new Map<string, AnalysisDiagnostic>();
     for (const diag of diagnostics) {
-        if (diag.diagnostic === "contract_skipped_unsupported_params" && !contractSkipByFn.has(diag.functionName)) {
+        if (
+            (diag.diagnostic === "contract_skipped_unsupported_params"
+                || diag.diagnostic === "contract_skipped_unmodeled_callsite_arg")
+            && !contractSkipByFn.has(diag.functionName)
+        ) {
             contractSkipByFn.set(diag.functionName, diag);
         }
     }
