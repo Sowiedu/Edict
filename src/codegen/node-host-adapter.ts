@@ -84,6 +84,24 @@ function syncFetch(url: string, method: string, body?: string): { ok: boolean; d
 }
 
 /**
+ * Optional configuration for `NodeHostAdapter`.
+ */
+export interface NodeHostAdapterOptions {
+    /** Sandbox root directory for filesystem reads/writes. */
+    sandboxDir?: string;
+    /** Optional preloaded stdin text returned by `readStdin()`. */
+    stdin?: string;
+    /** Optional CLI argument list overriding `process.argv.slice(2)`. */
+    args?: string[];
+    /** Optional environment map overriding `process.env`. */
+    env?: Record<string, string>;
+    /** Optional callback invoked when `writeStdout()` writes UTF-8 text. */
+    onStdout?: (text: string) => void;
+    /** Optional callback invoked when `writeStderr()` writes UTF-8 text. */
+    onStderr?: (text: string) => void;
+}
+
+/**
  * Node.js implementation of the Edict host adapter.
  *
  * Uses Node.js-specific APIs for crypto, HTTP, and filesystem operations.
@@ -91,9 +109,27 @@ function syncFetch(url: string, method: string, body?: string): { ok: boolean; d
  */
 export class NodeHostAdapter implements EdictHostAdapter {
     private readonly sandboxDir?: string;
+    private readonly stdinText?: string;
+    private readonly argsOverride?: readonly string[];
+    private readonly envOverride?: Readonly<Record<string, string>>;
+    private readonly onStdout?: (text: string) => void;
+    private readonly onStderr?: (text: string) => void;
+    /** Captured stdout chunks written via `writeStdout()`. */
+    readonly stdoutParts: string[] = [];
+    /** Captured stderr chunks written via `writeStderr()`. */
+    readonly stderrParts: string[] = [];
 
-    constructor(sandboxDir?: string) {
-        this.sandboxDir = sandboxDir;
+    constructor(sandboxDirOrOptions?: string | NodeHostAdapterOptions) {
+        if (typeof sandboxDirOrOptions === "string" || sandboxDirOrOptions === undefined) {
+            this.sandboxDir = sandboxDirOrOptions;
+        } else {
+            this.sandboxDir = sandboxDirOrOptions.sandboxDir;
+            this.stdinText = sandboxDirOrOptions.stdin;
+            this.argsOverride = sandboxDirOrOptions.args;
+            this.envOverride = sandboxDirOrOptions.env;
+            this.onStdout = sandboxDirOrOptions.onStdout;
+            this.onStderr = sandboxDirOrOptions.onStderr;
+        }
     }
 
     // ── Crypto ──────────────────────────────────────────────────────────
@@ -160,11 +196,53 @@ export class NodeHostAdapter implements EdictHostAdapter {
     }
 
     env(name: string): string {
+        if (this.envOverride !== undefined) {
+            return Object.hasOwn(this.envOverride, name) ? this.envOverride[name]! : "";
+        }
         return process.env[name] ?? "";
     }
 
+    envGet(name: string): string | undefined {
+        if (this.envOverride !== undefined) {
+            return Object.hasOwn(this.envOverride, name) ? this.envOverride[name] : undefined;
+        }
+        return process.env[name];
+    }
+
     args(): string[] {
+        if (this.argsOverride !== undefined) {
+            return [...this.argsOverride];
+        }
         return process.argv.slice(2);
+    }
+
+    writeStdout(text: string): number {
+        const byteLen = Buffer.byteLength(text, "utf8");
+        this.stdoutParts.push(text);
+        this.onStdout?.(text);
+        return byteLen;
+    }
+
+    writeStderr(text: string): number {
+        const byteLen = Buffer.byteLength(text, "utf8");
+        this.stderrParts.push(text);
+        this.onStderr?.(text);
+        return byteLen;
+    }
+
+    readStdin(): string {
+        if (this.stdinText !== undefined) {
+            return this.stdinText;
+        }
+        try {
+            return readFileSync(0, "utf-8");
+        } catch {
+            return "";
+        }
+    }
+
+    clockNowMs(): bigint {
+        return BigInt(Date.now());
     }
 
     exit(code: number): never {

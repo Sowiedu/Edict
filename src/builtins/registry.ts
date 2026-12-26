@@ -54,11 +54,17 @@ export const ADAPTER_RECORDED_KINDS: ReadonlySet<string> = new Set([
     "readFile",
     "writeFile",
     "env",
+    "envGet",
     "args",
     "sha256",
     "md5",
     "hmac",
     "exit",
+    "cli_args",
+    "env_get",
+    "fs_read_file",
+    "readStdin",
+    "stdin_read_all",
 ]);
 
 /**

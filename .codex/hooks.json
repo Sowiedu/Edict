@@ -1,0 +1,27 @@
+{
+  "description": "Synced from .claude/settings.json by thisistheway sync --repo.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$(git rev-parse --show-toplevel)/scripts/hooks/language-generality-hook.mjs\"",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$(git rev-parse --show-toplevel)/scripts/hooks/pre-push-perf-gate.mjs\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

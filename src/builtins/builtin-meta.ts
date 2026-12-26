@@ -31,6 +31,7 @@ import { REGEX_BUILTINS } from "./domains/regex.js";
 import { CRYPTO_BUILTINS } from "./domains/crypto.js";
 import { HTTP_BUILTINS } from "./domains/http.js";
 import { IO_BUILTINS } from "./domains/io.js";
+import { WASI_BUILTINS } from "./domains/wasi.js";
 
 // =============================================================================
 // All builtins from all domains
@@ -56,6 +57,7 @@ export const ALL_BUILTINS: readonly BuiltinDef[] = [
     ...CRYPTO_BUILTINS,
     ...HTTP_BUILTINS,
     ...IO_BUILTINS,
+    ...WASI_BUILTINS,
 ];
 
 // =============================================================================

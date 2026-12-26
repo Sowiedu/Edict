@@ -1,0 +1,30 @@
+{
+  "language-generality-hook": {
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'a=\"$HOME/.claude/bin/hook-adapter\"; [ -x \"$a\" ] || { printf '\\''%s\\n'\\'' '\\''{\"decision\":\"allow\"}'\\''; exit 0; }; exec \"$a\" --event PreToolUse -- --sh '\\''node \"$(git rev-parse --show-toplevel)/scripts/hooks/language-generality-hook.mjs\"'\\'''",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "pre-push-perf-gate": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'a=\"$HOME/.claude/bin/hook-adapter\"; [ -x \"$a\" ] || { printf '\\''%s\\n'\\'' '\\''{\"decision\":\"allow\"}'\\''; exit 0; }; exec \"$a\" --event PreToolUse -- --sh '\\''node \"$(git rev-parse --show-toplevel)/scripts/hooks/pre-push-perf-gate.mjs\"'\\'''",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

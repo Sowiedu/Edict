@@ -511,12 +511,12 @@ export function compile(module: EdictModule, options?: CompileOptions): CompileR
 /**
  * Compile an IR function to WASM.
  *
- * Reads pre-resolved types from the IR — no heuristic type inference:
- * - Return type: `irFn.resolvedReturnType` (replaces 3-way fallback)
- * - Param types: `irParam.resolvedType` (replaces edictTypeName chain)
- * - Body compilation: `compileIRExpr` (replaces compileExpr + inferExprWasmType)
+ * Reads pre-resolved types from the IR - no heuristic type inference:
+ * - Return type: `irFn.resolvedReturnType`
+ * - Param types: `irParam.resolvedType`
+ * - Body compilation: `compileIRExpr`
  */
-function compileFunctionFromIR(
+export function compileFunctionFromIR(
     irFn: IRFunction,
     allFns: readonly IRFunction[],
     wasmFnName: string,
@@ -912,7 +912,7 @@ export function generateAllocHelper(mod: binaryen.Module): void {
  * Emit internal `__string_eq(a: i32, b: i32) -> i32` helper.
  * Compares length-prefixed UTF-8 strings by value ([len:i32][bytes...]).
  */
-function generateStringEqHelper(mod: binaryen.Module): void {
+export function generateStringEqHelper(mod: binaryen.Module): void {
     const a = 0, b = 1, lenA = 2, i = 3, res = 4;
     const check = mod.block("__streq_done", [
         mod.if(
@@ -968,7 +968,11 @@ function generateStringEqHelper(mod: binaryen.Module): void {
 // that don't exist in the original AST. These must be interned before
 // toMemorySegments() finalizes the string data section.
 
-function collectIRStrings(irModule: IRModuleType, strings: StringTable): number {
+/**
+ * Collect string literals and static regex NFA blobs from an optimized IR module.
+ * Returns the combined static NFA feature bitmask.
+ */
+export function collectIRStrings(irModule: IRModuleType, strings: StringTable): number {
     const state = { staticNfaFeatureMask: 0 };
     for (const fn of irModule.functions) {
         for (const expr of fn.body) collectIRStringExpr(expr, strings, state);
@@ -1058,7 +1062,7 @@ function collectIRStringExpr(
  * Collect all WASM-native builtin names referenced by an IRModule so unused
  * WASM runtime functions are not emitted into small binaries.
  */
-function collectUsedWasmBuiltins(
+export function collectUsedWasmBuiltins(
     irModule: IRModuleType,
     provenSafeNodes?: ReadonlySet<string>,
 ): Set<string> {

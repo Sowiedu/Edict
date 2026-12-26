@@ -40,4 +40,16 @@ export interface EdictHostAdapter {
     args(): string[];
     /** Terminate execution with the given exit code. */
     exit(code: number): never;
+
+    // ── Optional WASI I/O Parity Extensions ─────────────────────────────
+    /** Write UTF-8 text to stdout, returning UTF-8 byte count written. */
+    writeStdout?(text: string): number;
+    /** Write UTF-8 text to stderr, returning UTF-8 byte count written. */
+    writeStderr?(text: string): number;
+    /** Read all UTF-8 text from stdin until EOF. */
+    readStdin?(): string;
+    /** Read an environment variable, returning undefined when unset. */
+    envGet?(name: string): string | undefined;
+    /** Return current Unix epoch time in milliseconds. */
+    clockNowMs?(): bigint;
 }

@@ -288,6 +288,29 @@ export {
 // ---------------------------------------------------------------------------
 export { compile } from "./codegen/codegen.js";
 export {
+    compileToWasi,
+    compileToNativeAot,
+    packageWasiComponent,
+    runWasi,
+} from "./codegen/wasi-target.js";
+export type {
+    WasiCompileOptions,
+    WasiCompileResult,
+    WasiCompileSuccess,
+    WasiCompileFailure,
+    NativeAotOptions,
+    NativeAotResult,
+    NativeAotSuccess,
+    NativeAotFailure,
+    WasiComponentOptions,
+    WasiComponentResult,
+    WasiComponentSuccess,
+    WasiComponentFailure,
+    WasiDirMount,
+    RunWasiOptions,
+    RunWasiResult,
+} from "./codegen/wasi-target.js";
+export {
     compileWithSelfHosted,
     checkAndCompileWithSelfHosted,
     isSelfHostedCompilerAvailable,
@@ -336,6 +359,7 @@ export { BUILTIN_FUNCTIONS, isBuiltin, getBuiltin } from "./builtins/builtins.js
 // ---------------------------------------------------------------------------
 export type { EdictHostAdapter } from "./codegen/host-adapter.js";
 export { NodeHostAdapter } from "./codegen/node-host-adapter.js";
+export type { NodeHostAdapterOptions } from "./codegen/node-host-adapter.js";
 export { BrowserHostAdapter } from "./codegen/browser-host-adapter.js";
 export { CloudflareHostAdapter } from "./codegen/cloudflare-host-adapter.js";
 export type { CloudflareHostAdapterOptions } from "./codegen/cloudflare-host-adapter.js";
