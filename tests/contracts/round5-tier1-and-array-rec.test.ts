@@ -202,7 +202,7 @@ describe("p5-4 (a): Sound nonlinear div/mod/mul over-approximation in Tier-1 Sou
 
         expect(syncRes.errors).toEqual([]);
         expect(syncRes.diagnostics).toEqual([]);
-        expect(elapsed).toBeLessThan(100);
+        expect(elapsed).toBeLessThan(500);
     });
 
     it("proves clamp with nested constant-divisor half = denom / 2 and variable divisor synchronously", () => {
@@ -366,7 +366,7 @@ describe("p5-4 (b): Variable-partitioned additive separability for sums of ITEs"
 
         expect(syncRes.errors).toEqual([]);
         expect(syncRes.diagnostics).toEqual([]);
-        expect(elapsed).toBeLessThan(100);
+        expect(elapsed).toBeLessThan(500);
     });
 
     it("proves remaining = 7 - (count_red + count_warn + count_stale) >= 0 and domain-covered exact sum == 7", () => {

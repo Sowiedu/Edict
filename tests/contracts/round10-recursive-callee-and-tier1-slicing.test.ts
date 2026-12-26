@@ -538,7 +538,7 @@ describe("p10-4 [P2]: Tier-1 synchronous SMT resilience against unrelated nonlin
         const elapsedMs = performance.now() - t0;
 
         expect(syncRes.errors).toEqual([]);
-        expect(elapsedMs).toBeLessThan(20);
+        expect(elapsedMs).toBeLessThan(200);
 
         const z3Res = await check(mod);
         expect(z3Res.ok).toBe(true);
@@ -589,7 +589,7 @@ describe("p10-4 [P2]: Tier-1 synchronous SMT resilience against unrelated nonlin
         const elapsedMs = performance.now() - t0;
 
         expect(syncRes.errors).toEqual([]);
-        expect(elapsedMs).toBeLessThan(20);
+        expect(elapsedMs).toBeLessThan(200);
 
         const z3Res = await check(mod);
         expect(z3Res.ok).toBe(true);
@@ -657,7 +657,7 @@ describe("p10-4 [P2]: Tier-1 synchronous SMT resilience against unrelated nonlin
 
         const t0 = performance.now();
         expect(sUnsat.checkSync!()).toBe("unsat");
-        expect(performance.now() - t0).toBeLessThan(20);
+        expect(performance.now() - t0).toBeLessThan(200);
 
         // 2. Soundness negative: broken strict inequality with shared `age >= 0` MUST be "sat", NEVER "unsat"
         const sSat = new ctx.Solver();

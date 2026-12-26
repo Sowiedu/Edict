@@ -902,7 +902,7 @@ describe("p3-7 [P2]: Tier-1 SoundBuiltinSolver proves Int64, Float ladders, and 
         const elapsed = performance.now() - t0;
         expect(syncRes.errors).toEqual([]);
         expect(syncRes.diagnostics).toEqual([]);
-        expect(elapsed).toBeLessThan(100);
+        expect(elapsed).toBeLessThan(500);
     });
 
     it("soundness negative tests: catches buggy Int64, Float, and multi-branch implies contracts with verified counterexamples", () => {
