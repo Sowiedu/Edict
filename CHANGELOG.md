@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.51.0](https://github.com/Sowiedu/Edict/compare/v1.50.0...v1.51.0) (2026-12-26)
+
+
+### Features
+
+* **bootstrap:** add zero-import pure-Edict WASM TS/JS bridge generator (default + workers) ([0aa4bc2](https://github.com/Sowiedu/Edict/commit/0aa4bc25024d6c41800fc47a6f068b7c91bcdab2))
+* **wasi,bootstrap:** add unified zero-Node standalone edict CLI+MCP binary and zero-TS bootstrap verifier ([65a4957](https://github.com/Sowiedu/Edict/commit/65a49570a26db89a3e5c396e0797f45e2eac748c))
+
+
+### Bug Fixes
+
+* **bootstrap:** mirror short-circuit and/or/implies LHS path-fact propagation in Stage 2 native SMT ([aa433db](https://github.com/Sowiedu/Edict/commit/aa433db658831d86c518df15f813367b287320c3))
+* **contracts:** propagate short-circuit and/or/implies LHS path facts into RHS across Z3, Tier-1 SMT, and proven-safe ([9a8c631](https://github.com/Sowiedu/Edict/commit/9a8c631c12a013e61d7e013ced60c56026ccdd89))
+
+
+### Performance Improvements
+
+* **codegen:** lower Node ASCII write cutoff to 12B, add single-slab Array&lt;String&gt;, and streamline small-output TS bridge exports ([788fa5a](https://github.com/Sowiedu/Edict/commit/788fa5aeaa8de5f1efb9205a989e5929f1a887d0))
+* **codegen:** upgrade pure-WASM persistent map_* to 16-way lazy radix hash trie (41.9x faster 50k ops, 81ms WASI self-compile) ([2d0b229](https://github.com/Sowiedu/Edict/commit/2d0b229f19bf895d7d8f343ae80939c86de7a105))
+
 ## [1.50.0](https://github.com/Sowiedu/Edict/compare/v1.49.0...v1.50.0) (2026-12-26)
 
 
