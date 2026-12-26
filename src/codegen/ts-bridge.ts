@@ -1667,7 +1667,7 @@ function emitStringAndTypeHelpers(
         if (lines.length > 0) lines.push(``);
         lines.push(`    const __textEncoder = new TextEncoder();`);
         if (!isWorkers) {
-            lines.push(`    const __asciiWriteLimit = __nodeBufCtor !== null ? 24 : 64;`);
+            lines.push(`    const __asciiWriteLimit = __nodeBufCtor !== null ? 24 : 32;`);
         }
     }
 
@@ -1681,7 +1681,7 @@ function emitStringAndTypeHelpers(
         lines.push(`            __cachedDV.setInt32(ptr, 0, true);`);
         lines.push(`            return ptr;`);
         lines.push(`        }`);
-        lines.push(`        if (slen <= ${isWorkers ? "64" : "__asciiWriteLimit"}) {`);
+        lines.push(`        if (slen <= ${isWorkers ? "32" : "__asciiWriteLimit"}) {`);
         lines.push(`            const ptr = __alloc(4 + slen);`);
         lines.push(`            ${syncViewsStmt}`);
         lines.push(`            const u8 = __cachedU8;`);
@@ -1715,7 +1715,7 @@ function emitStringAndTypeHelpers(
             lines.push(`                : (__textEncoder.encodeInto(str, __cachedU8.subarray(ptr + 4, ptr + 4 + maxLen)).written ?? 0);`);
         }
         lines.push(`            __cachedDV.setInt32(ptr, written, true);`);
-        lines.push(`            if ((!__autoResetHeap || maxLen - written > 256) && __setHeapPtr && __getHeapPtr && __getHeapPtr() === ptr + ((11 + maxLen) & ~7)) {`);
+        lines.push(`            if ((!__autoResetHeap || maxLen - written > 4096) && __setHeapPtr && __getHeapPtr && __getHeapPtr() === ptr + ((11 + maxLen) & ~7)) {`);
         lines.push(`                __setHeapPtr(ptr + ((11 + written) & ~7));`);
         lines.push(`            }`);
         lines.push(`            return ptr;`);
@@ -1773,7 +1773,7 @@ function emitStringAndTypeHelpers(
         lines.push(`    function __writeStringAt(str: string, ptr: number, slen: number): number {`);
         lines.push(
             isWorkers
-                ? `        if (slen <= 64) {`
+                ? `        if (slen <= 32) {`
                 : `        if (slen <= __asciiWriteLimit) {`,
         );
         lines.push(`            const u8 = __cachedU8;`);

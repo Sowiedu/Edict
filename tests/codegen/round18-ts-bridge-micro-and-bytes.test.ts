@@ -18,7 +18,7 @@
 //    - 0-initial-page WebAssembly.Memory edge case (grows 0 -> 1 -> 2 pages).
 // 4. Tail-rewind optimization in __writeString:
 //    - autoResetHeap: true skips redundant __getHeapPtr/__setHeapPtr rewind
-//      when maxLen - written <= 256, while still rewinding for > 256.
+//      when maxLen - written <= 4096, while still rewinding for > 4096.
 //    - autoResetHeap: false always reclaims exact bump-heap tail bytes.
 // 5. Strict tsc (--strict --noUnusedLocals --noUnusedParameters
 //    --noUncheckedIndexedAccess) and zero-dep/oxlint hygiene across all bridge
@@ -792,7 +792,7 @@ describe("p18-1: Fast byteLength === 0 view-detach check & 0-initial-page memory
 // =============================================================================
 
 describe("p18-1: __writeString tail-rewind skipping vs reclamation", () => {
-    it("skips __get_heap_ptr/__set_heap_ptr tail rewind for maxLen - written <= 256 when autoResetHeap is true, and still rewinds for > 256 or autoResetHeap: false", () => {
+    it("skips __get_heap_ptr/__set_heap_ptr tail rewind for maxLen - written <= 4096 when autoResetHeap is true, and still rewinds for > 4096 or autoResetHeap: false", () => {
         const tsCode = generateTsBridge(combinedAst);
         const wasm = buildTestWasm({ initialPages: 2, maxPages: 16 });
         const rawInstance = new WebAssembly.Instance(new WebAssembly.Module(wasm as unknown as BufferSource), {});
@@ -822,9 +822,9 @@ describe("p18-1: __writeString tail-rewind skipping vs reclamation", () => {
             };
         };
 
-        // 1. autoResetHeap: true -> 33..128 B ASCII skips tail rewind completely (0 extra WASM crossings)
+        // 1. autoResetHeap: true -> 25..2048 B ASCII (maxLen - written <= 4096) skips tail rewind completely (0 extra WASM crossings)
         const fastBridge = mod.createBridge(spiedInstance, { autoResetHeap: true });
-        for (const len of [25, 33, 64, 128]) {
+        for (const len of [25, 33, 64, 128, 256, 434, 2048]) {
             getHeapCalls = 0;
             setHeapCalls = 0;
             const s = makeAscii(len);
@@ -833,10 +833,10 @@ describe("p18-1: __writeString tail-rewind skipping vs reclamation", () => {
             expect(setHeapCalls, `autoResetHeap=true len=${len} setHeapCalls`).toBe(0);
         }
 
-        // 2. autoResetHeap: true -> 256 B ASCII has maxLen - written = 512 > 256 -> still rewinds
+        // 2. autoResetHeap: true -> 2049 B ASCII has maxLen - written = 4098 > 4096 -> still rewinds
         getHeapCalls = 0;
         setHeapCalls = 0;
-        expect(fastBridge.echoStr(makeAscii(256))).toBe(makeAscii(256));
+        expect(fastBridge.echoStr(makeAscii(2049))).toBe(makeAscii(2049));
         expect(getHeapCalls).toBe(1);
         expect(setHeapCalls).toBe(1);
 
