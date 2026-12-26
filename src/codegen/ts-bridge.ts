@@ -219,6 +219,7 @@ interface ModuleTypeIndex {
 interface HelperUsage {
     needsAlloc: boolean;
     needsGetViews: boolean;
+    needsGetDV: boolean;
     needsReadString: boolean;
     needsWriteString: boolean;
     needsReadBytes: boolean;
@@ -245,6 +246,7 @@ function createEmptyHelperUsage(): HelperUsage {
     return {
         needsAlloc: false,
         needsGetViews: false,
+        needsGetDV: false,
         needsReadString: false,
         needsWriteString: false,
         needsReadBytes: false,
@@ -261,6 +263,7 @@ function mergeHelperUsage(a: HelperUsage, b: HelperUsage): HelperUsage {
     return {
         needsAlloc: a.needsAlloc || b.needsAlloc,
         needsGetViews: a.needsGetViews || b.needsGetViews,
+        needsGetDV: a.needsGetDV || b.needsGetDV,
         needsReadString: a.needsReadString || b.needsReadString,
         needsWriteString: a.needsWriteString || b.needsWriteString,
         needsReadBytes: a.needsReadBytes || b.needsReadBytes,
@@ -275,6 +278,7 @@ function mergeHelperUsage(a: HelperUsage, b: HelperUsage): HelperUsage {
 
 function hasAnyRuntimeHelper(u: HelperUsage): boolean {
     return u.needsGetViews
+        || u.needsGetDV
         || u.needsAlloc
         || u.needsReadString
         || u.needsWriteString
@@ -292,7 +296,7 @@ function getRuntimeHelperNames(
     enums: EnumDef[],
 ): string[] {
     const names: string[] = [];
-    if (u.needsGetViews) names.push("__getViews");
+    if (u.needsGetDV) names.push("__getDV");
     if (u.needsAlloc) names.push("__alloc");
     if (u.needsReadString) names.push("__readString");
     if (u.needsWriteString) names.push("__writeString");
@@ -307,6 +311,10 @@ function getRuntimeHelperNames(
         if (u.writeEnums.has(en.name)) names.push(`__writeEnum_${en.name}`);
     }
     return names;
+}
+
+function needsUint8View(u: HelperUsage): boolean {
+    return u.needsReadString || u.needsWriteString || u.needsReadBytes || u.needsWriteBytes;
 }
 
 /**
@@ -683,23 +691,29 @@ function markTypeUsage(
         }
         case "array":
             usage.needsGetViews = true;
+            usage.needsGetDV = true;
             if (dir === "write") usage.needsAlloc = true;
             markTypeUsage(rt.element, dir, index, usage);
             break;
         case "option":
             usage.needsGetViews = true;
+            usage.needsGetDV = true;
             if (dir === "write") usage.needsAlloc = true;
             markTypeUsage(rt.inner, dir, index, usage);
             break;
         case "result":
             usage.needsResultType = true;
             usage.needsGetViews = true;
+            usage.needsGetDV = true;
             if (dir === "write") usage.needsAlloc = true;
             markTypeUsage(rt.ok, dir, index, usage);
             markTypeUsage(rt.err, dir, index, usage);
             break;
         case "tuple":
-            if (rt.elements.length > 0) usage.needsGetViews = true;
+            if (rt.elements.length > 0) {
+                usage.needsGetViews = true;
+                usage.needsGetDV = true;
+            }
             if (dir === "write") usage.needsAlloc = true;
             for (const el of rt.elements) {
                 markTypeUsage(el, dir, index, usage);
@@ -742,6 +756,7 @@ function markDirectTypeUsage(
             break;
         case "array":
             direct.needsGetViews = true;
+            direct.needsGetDV = true;
             if (dir === "write") direct.needsAlloc = true;
             if (slotWasmKind(rt.element, index) === "i32") {
                 markDirectTypeUsage(rt.element, dir, index, direct);
@@ -749,6 +764,7 @@ function markDirectTypeUsage(
             break;
         case "option":
             direct.needsGetViews = true;
+            direct.needsGetDV = true;
             if (dir === "write") direct.needsAlloc = true;
             if (dir === "write" || slotWasmKind(rt.inner, index) === "i32") {
                 markDirectTypeUsage(rt.inner, dir, index, direct);
@@ -756,6 +772,7 @@ function markDirectTypeUsage(
             break;
         case "result":
             direct.needsGetViews = true;
+            direct.needsGetDV = true;
             if (dir === "write") direct.needsAlloc = true;
             if (dir === "write" || slotWasmKind(rt.ok, index) === "i32") {
                 markDirectTypeUsage(rt.ok, dir, index, direct);
@@ -769,6 +786,7 @@ function markDirectTypeUsage(
                 if (dir === "write") direct.needsAlloc = true;
             } else {
                 direct.needsGetViews = true;
+                direct.needsGetDV = true;
                 if (dir === "write") direct.needsAlloc = true;
                 for (const el of rt.elements) {
                     if (dir === "write" || slotWasmKind(el, index) === "i32") {
@@ -855,7 +873,7 @@ function emitDecodeWasmValue(
             const elemKind = slotWasmKind(rt.element, index);
             if (elemKind === "f64") {
                 return `((__arrPtr: number): ${typeToTs(rt, index)} => { `
-                    + `const { dv: __dv } = __getViews(); `
+                    + `const __dv = __getDV(); `
                     + `const __len = __dv.getInt32(__arrPtr, true); `
                     + `const __out: ${typeToTs(rt, index)} = []; `
                     + `for (let __i = 0; __i < __len; __i++) { `
@@ -864,7 +882,7 @@ function emitDecodeWasmValue(
             }
             if (elemKind === "i64") {
                 return `((__arrPtr: number): ${typeToTs(rt, index)} => { `
-                    + `const { dv: __dv } = __getViews(); `
+                    + `const __dv = __getDV(); `
                     + `const __len = __dv.getInt32(__arrPtr, true); `
                     + `const __out: ${typeToTs(rt, index)} = []; `
                     + `for (let __i = 0; __i < __len; __i++) { `
@@ -873,7 +891,7 @@ function emitDecodeWasmValue(
             }
             const elemDecode = emitDecodeWasmValue("__elem", rt.element, index);
             return `((__arrPtr: number): ${typeToTs(rt, index)} => { `
-                + `const { dv: __dv } = __getViews(); `
+                + `const __dv = __getDV(); `
                 + `const __len = __dv.getInt32(__arrPtr, true); `
                 + `const __out: ${typeToTs(rt, index)} = []; `
                 + `for (let __i = 0; __i < __len; __i++) { `
@@ -884,7 +902,7 @@ function emitDecodeWasmValue(
         case "option": {
             const innerLoad = emitLoadSlot("__dv", "__optPtr", 8, rt.inner, index);
             return `((__optPtr: number): ${typeToTs(rt, index)} => { `
-                + `const { dv: __dv } = __getViews(); `
+                + `const __dv = __getDV(); `
                 + `if (__dv.getInt32(__optPtr, true) === 0) return null; `
                 + `return ${innerLoad}; })(${rawExpr})`;
         }
@@ -892,7 +910,7 @@ function emitDecodeWasmValue(
             const okLoad = emitLoadSlot("__dv", "__resPtr", 8, rt.ok, index);
             const errLoad = emitLoadSlot("__dv", "__resPtr", 8, rt.err, index);
             return `((__resPtr: number): ${typeToTs(rt, index)} => { `
-                + `const { dv: __dv } = __getViews(); `
+                + `const __dv = __getDV(); `
                 + `if (__dv.getInt32(__resPtr, true) === 0) { return { ok: true, value: ${okLoad} }; } `
                 + `return { ok: false, error: ${errLoad} }; })(${rawExpr})`;
         }
@@ -902,7 +920,7 @@ function emitDecodeWasmValue(
             }
             const loads = rt.elements.map((el, i) => emitLoadSlot("__dv", "__tupPtr", i * 8, el, index));
             return `((__tupPtr: number): ${typeToTs(rt, index)} => { `
-                + `const { dv: __dv } = __getViews(); `
+                + `const __dv = __getDV(); `
                 + `return [${loads.join(", ")}]; })(${rawExpr})`;
         }
         default:
@@ -973,7 +991,7 @@ function emitEncodeWasmValue(
             if (elemKind === "f64") {
                 return `((__items: ${typeToTs(rt, index)}): number => { `
                     + `const __base = __alloc(12 + __items.length * 8); `
-                    + `const { dv: __dv } = __getViews(); `
+                    + `const __dv = __getDV(); `
                     + `__dv.setInt32(__base, ${ARRAY_MAGIC}, true); `
                     + `__dv.setInt32(__base + 4, __items.length, true); `
                     + `const __ptr = __base + 8; `
@@ -985,7 +1003,7 @@ function emitEncodeWasmValue(
             if (elemKind === "i64") {
                 return `((__items: ${typeToTs(rt, index)}): number => { `
                     + `const __base = __alloc(12 + __items.length * 8); `
-                    + `const { dv: __dv } = __getViews(); `
+                    + `const __dv = __getDV(); `
                     + `__dv.setInt32(__base, ${ARRAY_MAGIC}, true); `
                     + `__dv.setInt32(__base + 4, __items.length, true); `
                     + `const __ptr = __base + 8; `
@@ -998,7 +1016,7 @@ function emitEncodeWasmValue(
             return `((__items: ${typeToTs(rt, index)}): number => { `
                 + `const __rawElems = __items.map((__el) => ${elemEncode}); `
                 + `const __base = __alloc(12 + __rawElems.length * 4); `
-                + `const { dv: __dv } = __getViews(); `
+                + `const __dv = __getDV(); `
                 + `__dv.setInt32(__base, ${ARRAY_MAGIC}, true); `
                 + `__dv.setInt32(__base + 4, __rawElems.length, true); `
                 + `const __ptr = __base + 8; `
@@ -1013,12 +1031,12 @@ function emitEncodeWasmValue(
             return `((__val: ${typeToTs(rt, index)}): number => { `
                 + `if (__val === null || __val === undefined) { `
                 + `const __ptr = __alloc(8); `
-                + `const { dv: __dv } = __getViews(); `
+                + `const __dv = __getDV(); `
                 + `__dv.setInt32(__ptr, 0, true); `
                 + `return __ptr; } `
                 + `const __inner = ${innerEncoded}; `
                 + `const __ptr = __alloc(16); `
-                + `const { dv: __dv } = __getViews(); `
+                + `const __dv = __getDV(); `
                 + `__dv.setInt32(__ptr, 1, true); `
                 + `${innerStore}; `
                 + `return __ptr; })(${valExpr})`;
@@ -1032,13 +1050,13 @@ function emitEncodeWasmValue(
                 + `if (__val.ok) { `
                 + `const __payload = ${okEncoded}; `
                 + `const __ptr = __alloc(16); `
-                + `const { dv: __dv } = __getViews(); `
+                + `const __dv = __getDV(); `
                 + `__dv.setInt32(__ptr, 0, true); `
                 + `${okStore}; `
                 + `return __ptr; } `
                 + `const __payload = ${errEncoded}; `
                 + `const __ptr = __alloc(16); `
-                + `const { dv: __dv } = __getViews(); `
+                + `const __dv = __getDV(); `
                 + `__dv.setInt32(__ptr, 1, true); `
                 + `${errStore}; `
                 + `return __ptr; })(${valExpr})`;
@@ -1056,7 +1074,7 @@ function emitEncodeWasmValue(
             return `((__val: ${typeToTs(rt, index)}): number => { `
                 + `${preWrites.join(" ")} `
                 + `const __ptr = __alloc(${rt.elements.length * 8}); `
-                + `const { dv: __dv } = __getViews(); `
+                + `const __dv = __getDV(); `
                 + `${stores.join(" ")} `
                 + `return __ptr; })(${valExpr})`;
         }
@@ -1099,11 +1117,11 @@ function emitRecordReader(rec: RecordDef, index: ModuleTypeIndex): string[] {
         lines.push(`        void ptr;`);
         lines.push(`        return {};`);
     } else {
-        lines.push(`        const { dv } = __getViews();`);
+        lines.push(`        __syncViews();`);
         lines.push(`        return {`);
         for (let i = 0; i < rec.fields.length; i++) {
             const f = rec.fields[i]!;
-            const load = emitLoadSlot("dv", "ptr", i * 8, f.type, index);
+            const load = emitLoadSlot("__cachedDV", "ptr", i * 8, f.type, index);
             lines.push(`            ${formatPropKey(f.name)}: ${load},`);
         }
         lines.push(`        };`);
@@ -1120,17 +1138,17 @@ function emitRecordWriter(rec: RecordDef, index: ModuleTypeIndex): string[] {
         lines.push(`        return __alloc(0);`);
     } else {
         // Encode all field values (allocating any nested heap children) BEFORE
-        // allocating/writing into the parent record so memory.grow cannot detach dv.
+        // allocating/writing into the parent record so memory.grow cannot detach __cachedDV.
         for (let i = 0; i < rec.fields.length; i++) {
             const f = rec.fields[i]!;
             const access = formatPropAccess("val", f.name);
             lines.push(`        const __f${i} = ${emitEncodeWasmValue(access, f.type, index)};`);
         }
         lines.push(`        const ptr = __alloc(${rec.fields.length * 8});`);
-        lines.push(`        const { dv } = __getViews();`);
+        lines.push(`        __syncViews();`);
         for (let i = 0; i < rec.fields.length; i++) {
             const f = rec.fields[i]!;
-            lines.push(`        ${emitStoreSlot("dv", "ptr", i * 8, `__f${i}`, f.type, index)};`);
+            lines.push(`        ${emitStoreSlot("__cachedDV", "ptr", i * 8, `__f${i}`, f.type, index)};`);
         }
         lines.push(`        return ptr;`);
     }
@@ -1141,8 +1159,8 @@ function emitRecordWriter(rec: RecordDef, index: ModuleTypeIndex): string[] {
 function emitEnumReader(en: EnumDef, index: ModuleTypeIndex): string[] {
     const lines: string[] = [];
     lines.push(`    function __readEnum_${en.name}(ptr: number): ${en.name} {`);
-    lines.push(`        const { dv } = __getViews();`);
-    lines.push(`        const tag = dv.getInt32(ptr, true);`);
+    lines.push(`        __syncViews();`);
+    lines.push(`        const tag = __cachedDV.getInt32(ptr, true);`);
     lines.push(`        switch (tag) {`);
     for (let tag = 0; tag < en.variants.length; tag++) {
         const v = en.variants[tag]!;
@@ -1155,7 +1173,7 @@ function emitEnumReader(en: EnumDef, index: ModuleTypeIndex): string[] {
             lines.push(`                    tag: ${JSON.stringify(v.name)},`);
             for (let i = 0; i < v.fields.length; i++) {
                 const f = v.fields[i]!;
-                const load = emitLoadSlot("dv", "ptr", 8 + i * 8, f.type, index);
+                const load = emitLoadSlot("__cachedDV", "ptr", 8 + i * 8, f.type, index);
                 lines.push(`                    ${formatPropKey(f.name)}: ${load},`);
             }
             lines.push(`                };`);
@@ -1181,11 +1199,11 @@ function emitEnumWriter(en: EnumDef, index: ModuleTypeIndex): string[] {
             lines.push(`                const __f${i} = ${emitEncodeWasmValue(access, f.type, index)};`);
         }
         lines.push(`                const ptr = __alloc(${8 + v.fields.length * 8});`);
-        lines.push(`                const { dv } = __getViews();`);
-        lines.push(`                dv.setInt32(ptr, ${tag}, true);`);
+        lines.push(`                __syncViews();`);
+        lines.push(`                __cachedDV.setInt32(ptr, ${tag}, true);`);
         for (let i = 0; i < v.fields.length; i++) {
             const f = v.fields[i]!;
-            lines.push(`                ${emitStoreSlot("dv", "ptr", 8 + i * 8, `__f${i}`, f.type, index)};`);
+            lines.push(`                ${emitStoreSlot("__cachedDV", "ptr", 8 + i * 8, `__f${i}`, f.type, index)};`);
         }
         lines.push(`                return ptr;`);
         lines.push(`            }`);
@@ -1209,56 +1227,125 @@ function emitStringAndTypeHelpers(
         lines.push(`    const __textDecoder = new TextDecoder();`);
         lines.push(``);
         lines.push(`    function __readString(ptr: number): string {`);
-        lines.push(`        const { dv, u8 } = __getViews();`);
-        lines.push(`        const len = dv.getInt32(ptr, true);`);
+        lines.push(`        __syncViews();`);
+        lines.push(`        const len = __cachedDV.getInt32(ptr, true);`);
         lines.push(`        if (len === 0) return "";`);
         lines.push(`        const start = ptr + 4;`);
-        lines.push(`        if (len <= 64) {`);
-        lines.push(`            let ascii = true;`);
+        lines.push(`        if (__cachedNodeBuf !== null) {`);
+        lines.push(`            return __cachedNodeBuf.toString("utf8", start, start + len);`);
+        lines.push(`        }`);
+        lines.push(`        if (len <= 64 && start + len <= __cachedU8.length) {`);
         lines.push(`            let s = "";`);
-        lines.push(`            for (let i = 0; i < len; i++) {`);
-        lines.push(`                const b = u8[start + i];`);
-        lines.push(`                if (b === undefined || b >= 128) {`);
-        lines.push(`                    ascii = false;`);
-        lines.push(`                    break;`);
+        lines.push(`            let i = start;`);
+        lines.push(`            const end = start + len;`);
+        lines.push(`            const end16 = start + (len & ~15);`);
+        lines.push(`            for (; i < end16; i += 16) {`);
+        lines.push(`                const b0 = __cachedU8[i] as number;`);
+        lines.push(`                const b1 = __cachedU8[i + 1] as number;`);
+        lines.push(`                const b2 = __cachedU8[i + 2] as number;`);
+        lines.push(`                const b3 = __cachedU8[i + 3] as number;`);
+        lines.push(`                const b4 = __cachedU8[i + 4] as number;`);
+        lines.push(`                const b5 = __cachedU8[i + 5] as number;`);
+        lines.push(`                const b6 = __cachedU8[i + 6] as number;`);
+        lines.push(`                const b7 = __cachedU8[i + 7] as number;`);
+        lines.push(`                const b8 = __cachedU8[i + 8] as number;`);
+        lines.push(`                const b9 = __cachedU8[i + 9] as number;`);
+        lines.push(`                const b10 = __cachedU8[i + 10] as number;`);
+        lines.push(`                const b11 = __cachedU8[i + 11] as number;`);
+        lines.push(`                const b12 = __cachedU8[i + 12] as number;`);
+        lines.push(`                const b13 = __cachedU8[i + 13] as number;`);
+        lines.push(`                const b14 = __cachedU8[i + 14] as number;`);
+        lines.push(`                const b15 = __cachedU8[i + 15] as number;`);
+        lines.push(`                if (((b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7 | b8 | b9 | b10 | b11 | b12 | b13 | b14 | b15) & 128) !== 0) {`);
+        lines.push(`                    return __textDecoder.decode(__cachedU8.subarray(start, end));`);
+        lines.push(`                }`);
+        lines.push(`                s += String.fromCharCode(b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15);`);
+        lines.push(`            }`);
+        lines.push(`            if (i + 8 <= end) {`);
+        lines.push(`                const b0 = __cachedU8[i] as number;`);
+        lines.push(`                const b1 = __cachedU8[i + 1] as number;`);
+        lines.push(`                const b2 = __cachedU8[i + 2] as number;`);
+        lines.push(`                const b3 = __cachedU8[i + 3] as number;`);
+        lines.push(`                const b4 = __cachedU8[i + 4] as number;`);
+        lines.push(`                const b5 = __cachedU8[i + 5] as number;`);
+        lines.push(`                const b6 = __cachedU8[i + 6] as number;`);
+        lines.push(`                const b7 = __cachedU8[i + 7] as number;`);
+        lines.push(`                if (((b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7) & 128) !== 0) {`);
+        lines.push(`                    return __textDecoder.decode(__cachedU8.subarray(start, end));`);
+        lines.push(`                }`);
+        lines.push(`                s += String.fromCharCode(b0, b1, b2, b3, b4, b5, b6, b7);`);
+        lines.push(`                i += 8;`);
+        lines.push(`            }`);
+        lines.push(`            if (i + 4 <= end) {`);
+        lines.push(`                const b0 = __cachedU8[i] as number;`);
+        lines.push(`                const b1 = __cachedU8[i + 1] as number;`);
+        lines.push(`                const b2 = __cachedU8[i + 2] as number;`);
+        lines.push(`                const b3 = __cachedU8[i + 3] as number;`);
+        lines.push(`                if (((b0 | b1 | b2 | b3) & 128) !== 0) {`);
+        lines.push(`                    return __textDecoder.decode(__cachedU8.subarray(start, end));`);
+        lines.push(`                }`);
+        lines.push(`                s += String.fromCharCode(b0, b1, b2, b3);`);
+        lines.push(`                i += 4;`);
+        lines.push(`            }`);
+        lines.push(`            for (; i < end; i++) {`);
+        lines.push(`                const b = __cachedU8[i] as number;`);
+        lines.push(`                if (b >= 128) {`);
+        lines.push(`                    return __textDecoder.decode(__cachedU8.subarray(start, end));`);
         lines.push(`                }`);
         lines.push(`                s += String.fromCharCode(b);`);
         lines.push(`            }`);
-        lines.push(`            if (ascii) return s;`);
+        lines.push(`            return s;`);
         lines.push(`        }`);
-        lines.push(`        return __textDecoder.decode(u8.subarray(start, start + len));`);
+        lines.push(`        return __textDecoder.decode(__cachedU8.subarray(start, start + len));`);
         lines.push(`    }`);
     }
 
     if (usage.needsWriteString) {
+        if (lines.length > 0) lines.push(``);
         lines.push(`    const __textEncoder = new TextEncoder();`);
         lines.push(``);
         lines.push(`    function __writeString(str: string): number {`);
         lines.push(`        const slen = str.length;`);
-        lines.push(`        if (slen <= 64) {`);
-        lines.push(`            let ascii = true;`);
-        lines.push(`            for (let i = 0; i < slen; i++) {`);
-        lines.push(`                if (str.charCodeAt(i) >= 128) {`);
-        lines.push(`                    ascii = false;`);
-        lines.push(`                    break;`);
-        lines.push(`                }`);
+        lines.push(`        if (slen === 0) {`);
+        lines.push(`            const ptr = __alloc(4);`);
+        lines.push(`            __syncViews();`);
+        lines.push(`            __cachedDV.setInt32(ptr, 0, true);`);
+        lines.push(`            return ptr;`);
+        lines.push(`        }`);
+        lines.push(`        if (slen <= 32) {`);
+        lines.push(`            const ptr = __alloc(4 + slen);`);
+        lines.push(`            __syncViews();`);
+        lines.push(`            const off = ptr + 4;`);
+        lines.push(`            let i = 0;`);
+        lines.push(`            for (; i < slen; i++) {`);
+        lines.push(`                const c = str.charCodeAt(i);`);
+        lines.push(`                if (c >= 128) break;`);
+        lines.push(`                __cachedU8[off + i] = c;`);
         lines.push(`            }`);
-        lines.push(`            if (ascii) {`);
-        lines.push(`                const ptr = __alloc(4 + slen);`);
-        lines.push(`                const { dv, u8 } = __getViews();`);
-        lines.push(`                dv.setInt32(ptr, slen, true);`);
-        lines.push(`                const off = ptr + 4;`);
-        lines.push(`                for (let i = 0; i < slen; i++) {`);
-        lines.push(`                    u8[off + i] = str.charCodeAt(i);`);
-        lines.push(`                }`);
+        lines.push(`            if (i === slen) {`);
+        lines.push(`                __cachedDV.setInt32(ptr, slen, true);`);
         lines.push(`                return ptr;`);
         lines.push(`            }`);
+        lines.push(`            if (__setHeapPtr && __getHeapPtr && __getHeapPtr() === ptr + ((4 + slen + 7) & ~7)) {`);
+        lines.push(`                __setHeapPtr(ptr);`);
+        lines.push(`            }`);
+        lines.push(`        }`);
+        lines.push(`        if (slen <= 8192) {`);
+        lines.push(`            const maxLen = slen * 3;`);
+        lines.push(`            const ptr = __alloc(4 + maxLen);`);
+        lines.push(`            __syncViews();`);
+        lines.push(`            const written = __textEncoder.encodeInto(str, __cachedU8.subarray(ptr + 4, ptr + 4 + maxLen)).written;`);
+        lines.push(`            __cachedDV.setInt32(ptr, written, true);`);
+        lines.push(`            if (__setHeapPtr && __getHeapPtr && __getHeapPtr() === ptr + ((4 + maxLen + 7) & ~7)) {`);
+        lines.push(`                __setHeapPtr(ptr + ((4 + written + 7) & ~7));`);
+        lines.push(`            }`);
+        lines.push(`            return ptr;`);
         lines.push(`        }`);
         lines.push(`        const bytes = __textEncoder.encode(str);`);
         lines.push(`        const ptr = __alloc(4 + bytes.length);`);
-        lines.push(`        const { dv, u8 } = __getViews();`);
-        lines.push(`        dv.setInt32(ptr, bytes.length, true);`);
-        lines.push(`        u8.set(bytes, ptr + 4);`);
+        lines.push(`        __syncViews();`);
+        lines.push(`        __cachedDV.setInt32(ptr, bytes.length, true);`);
+        lines.push(`        __cachedU8.set(bytes, ptr + 4);`);
         lines.push(`        return ptr;`);
         lines.push(`    }`);
     }
@@ -1266,9 +1353,9 @@ function emitStringAndTypeHelpers(
     if (usage.needsReadBytes) {
         if (lines.length > 0) lines.push(``);
         lines.push(`    function __readBytes(ptr: number): Uint8Array {`);
-        lines.push(`        const { dv, u8 } = __getViews();`);
-        lines.push(`        const len = dv.getInt32(ptr, true);`);
-        lines.push(`        return u8.slice(ptr + 4, ptr + 4 + len);`);
+        lines.push(`        __syncViews();`);
+        lines.push(`        const len = __cachedDV.getInt32(ptr, true);`);
+        lines.push(`        return __cachedU8.slice(ptr + 4, ptr + 4 + len);`);
         lines.push(`    }`);
     }
 
@@ -1277,9 +1364,9 @@ function emitStringAndTypeHelpers(
         lines.push(`    function __writeBytes(bytes: Uint8Array): number {`);
         lines.push(`        const len = bytes.byteLength;`);
         lines.push(`        const ptr = __alloc(4 + len);`);
-        lines.push(`        const { dv, u8 } = __getViews();`);
-        lines.push(`        dv.setInt32(ptr, len, true);`);
-        lines.push(`        u8.set(bytes, ptr + 4);`);
+        lines.push(`        __syncViews();`);
+        lines.push(`        __cachedDV.setInt32(ptr, len, true);`);
+        lines.push(`        __cachedU8.set(bytes, ptr + 4);`);
         lines.push(`        return ptr;`);
         lines.push(`    }`);
     }
@@ -1316,75 +1403,114 @@ function emitBridgeRuntime(
     index: ModuleTypeIndex,
 ): string[] {
     const lines: string[] = [];
+    const needsU8 = needsUint8View(unionUsage);
     lines.push(`function __createBridgeRuntime(getInstance: () => WebAssembly.Instance) {`);
 
     if (!unionUsage.needsGetViews && !unionUsage.needsAlloc) {
         lines.push(`    void getInstance;`);
     } else {
         lines.push(`    let __cachedInst: WebAssembly.Instance | null = null;`);
-        lines.push(`    let __cachedExports: Record<string, unknown> | null = null;`);
+        lines.push(`    let __cachedMem: WebAssembly.Memory | null = null;`);
+        if (unionUsage.needsAlloc) {
+            lines.push(`    let __wasmAlloc: ((size: number) => number) | null = null;`);
+            lines.push(`    let __getHeapPtr: (() => number) | null = null;`);
+            lines.push(`    let __setHeapPtr: ((v: number) => void) | null = null;`);
+        }
         lines.push(``);
-        lines.push(`    function __getExports(): Record<string, unknown> {`);
+        lines.push(`    function __syncInstance(): void {`);
         lines.push(`        const inst = getInstance();`);
-        lines.push(`        if (__cachedInst !== inst || __cachedExports === null) {`);
+        lines.push(`        if (__cachedInst !== inst) {`);
         lines.push(`            __cachedInst = inst;`);
-        lines.push(`            __cachedExports = inst.exports as Record<string, unknown>;`);
+        lines.push(`            const exports = inst.exports as Record<string, unknown>;`);
+        lines.push(`            __cachedMem = exports.memory as WebAssembly.Memory;`);
+        if (unionUsage.needsAlloc) {
+            lines.push(`            __wasmAlloc = typeof exports.__alloc === "function"`);
+            lines.push(`                ? (exports.__alloc as (size: number) => number)`);
+            lines.push(`                : null;`);
+            lines.push(`            __getHeapPtr = typeof exports.__get_heap_ptr === "function"`);
+            lines.push(`                ? (exports.__get_heap_ptr as () => number)`);
+            lines.push(`                : null;`);
+            lines.push(`            __setHeapPtr = typeof exports.__set_heap_ptr === "function"`);
+            lines.push(`                ? (exports.__set_heap_ptr as (v: number) => void)`);
+            lines.push(`                : null;`);
+        }
         lines.push(`        }`);
-        lines.push(`        return __cachedExports;`);
         lines.push(`    }`);
     }
 
     if (unionUsage.needsGetViews) {
-        lines.push(`    let __cachedBuf: ArrayBufferLike | null = null;`);
-        lines.push(`    let __cachedDV: DataView | null = null;`);
-        lines.push(`    let __cachedU8: Uint8Array | null = null;`);
+        lines.push(`    let __cachedBuf: ArrayBufferLike = new ArrayBuffer(0);`);
+        lines.push(`    let __cachedDV = new DataView(__cachedBuf);`);
+        if (needsU8) {
+            lines.push(`    let __cachedU8 = new Uint8Array(__cachedBuf);`);
+        }
+        if (unionUsage.needsReadString) {
+            lines.push(`    const __NodeBuffer = (globalThis as unknown as {`);
+            lines.push(`        Buffer?: {`);
+            lines.push(`            from(buf: ArrayBufferLike): {`);
+            lines.push(`                toString(encoding: string, start?: number, end?: number): string;`);
+            lines.push(`            };`);
+            lines.push(`        };`);
+            lines.push(`    }).Buffer;`);
+            lines.push(`    const __nodeBufCtor = typeof __NodeBuffer !== "undefined" && typeof __NodeBuffer.from === "function"`);
+            lines.push(`        ? __NodeBuffer`);
+            lines.push(`        : null;`);
+            lines.push(`    let __cachedNodeBuf: { toString(encoding: string, start?: number, end?: number): string } | null = null;`);
+        }
         lines.push(``);
-        lines.push(`    function __getViews(): { dv: DataView; u8: Uint8Array } {`);
-        lines.push(`        const mem = __getExports().memory as WebAssembly.Memory;`);
-        lines.push(`        const buf = mem.buffer;`);
-        lines.push(`        if (__cachedBuf !== buf || __cachedDV === null || __cachedU8 === null) {`);
+        lines.push(`    function __syncViews(): void {`);
+        lines.push(`        __syncInstance();`);
+        lines.push(`        if (__cachedMem === null) {`);
+        lines.push(`            throw new Error("WASM instance exports no memory");`);
+        lines.push(`        }`);
+        lines.push(`        const buf = __cachedMem.buffer;`);
+        lines.push(`        if (__cachedBuf !== buf) {`);
         lines.push(`            __cachedBuf = buf;`);
         lines.push(`            __cachedDV = new DataView(buf);`);
-        lines.push(`            __cachedU8 = new Uint8Array(buf);`);
+        if (needsU8) {
+            lines.push(`            __cachedU8 = new Uint8Array(buf);`);
+        }
+        if (unionUsage.needsReadString) {
+            lines.push(`            __cachedNodeBuf = __nodeBufCtor ? __nodeBufCtor.from(buf) : null;`);
+        }
         lines.push(`        }`);
-        lines.push(`        return { dv: __cachedDV, u8: __cachedU8 };`);
         lines.push(`    }`);
+        if (unionUsage.needsGetDV) {
+            lines.push(``);
+            lines.push(`    function __getDV(): DataView {`);
+            lines.push(`        __syncViews();`);
+            lines.push(`        return __cachedDV;`);
+            lines.push(`    }`);
+        }
     }
 
     if (unionUsage.needsAlloc) {
         lines.push(``);
         lines.push(`    function __alloc(size: number): number {`);
-        lines.push(`        const exports = __getExports();`);
-        lines.push(`        if (typeof exports.__alloc === "function") {`);
-        lines.push(`            return (exports.__alloc as (s: number) => number)(size);`);
+        lines.push(`        __syncInstance();`);
+        lines.push(`        if (__wasmAlloc) {`);
+        lines.push(`            return __wasmAlloc(size);`);
         lines.push(`        }`);
-        lines.push(`        const getHeapPtr = typeof exports.__get_heap_ptr === "function"`);
-        lines.push(`            ? (exports.__get_heap_ptr as () => number)`);
-        lines.push(`            : null;`);
-        lines.push(`        const setHeapPtr = typeof exports.__set_heap_ptr === "function"`);
-        lines.push(`            ? (exports.__set_heap_ptr as (v: number) => void)`);
-        lines.push(`            : null;`);
-        lines.push(`        if (!getHeapPtr || !setHeapPtr) {`);
+        lines.push(`        if (!__getHeapPtr || !__setHeapPtr || !__cachedMem) {`);
         lines.push(`            throw new Error("WASM module exports neither __alloc nor __get_heap_ptr/__set_heap_ptr");`);
         lines.push(`        }`);
-        lines.push(`        const mem = exports.memory as WebAssembly.Memory;`);
-        lines.push(`        const ptr = getHeapPtr();`);
+        lines.push(`        const ptr = __getHeapPtr();`);
         lines.push(`        const aligned = (size + 7) & ~7;`);
         lines.push(`        const newPtr = ptr + aligned;`);
-        lines.push(`        const memSize = mem.buffer.byteLength;`);
+        lines.push(`        const memSize = __cachedMem.buffer.byteLength;`);
         lines.push(`        if (newPtr > memSize) {`);
         lines.push(`            const curPages = memSize >>> 16;`);
         lines.push(`            const pagesNeeded = ((newPtr - memSize) + 65535) >>> 16;`);
         lines.push(`            const growPages = pagesNeeded > curPages ? pagesNeeded : curPages;`);
         lines.push(`            let prev: number;`);
         lines.push(`            try {`);
-        lines.push(`                prev = mem.grow(growPages);`);
+        lines.push(`                prev = __cachedMem.grow(growPages);`);
         lines.push(`            } catch {`);
         lines.push(`                prev = -1;`);
         lines.push(`            }`);
         lines.push(`            if (prev === -1 && growPages > pagesNeeded) {`);
         lines.push(`                try {`);
-        lines.push(`                    prev = mem.grow(pagesNeeded);`);
+        lines.push(`                    prev = __cachedMem.grow(pagesNeeded);`);
         lines.push(`                } catch {`);
         lines.push(`                    prev = -1;`);
         lines.push(`                }`);
@@ -1393,7 +1519,7 @@ function emitBridgeRuntime(
         lines.push(`                throw new Error(\`WASM out of memory: requested \${size} bytes at offset \${ptr} (limit \${memSize})\`);`);
         lines.push(`            }`);
         lines.push(`        }`);
-        lines.push(`        setHeapPtr(newPtr);`);
+        lines.push(`        __setHeapPtr(newPtr);`);
         lines.push(`        return ptr;`);
         lines.push(`    }`);
     }
@@ -2075,19 +2201,46 @@ export function generateTsBridge(
         }
 
         if (usage.needsGetViews) {
+            const needsU8 = needsUint8View(usage);
             lines.push(`    let __cachedBuf = __memory.buffer;`);
             lines.push(`    let __cachedDV = new DataView(__cachedBuf);`);
-            lines.push(`    let __cachedU8 = new Uint8Array(__cachedBuf);`);
+            if (needsU8) {
+                lines.push(`    let __cachedU8 = new Uint8Array(__cachedBuf);`);
+            }
+            if (usage.needsReadString) {
+                lines.push(`    const __NodeBuffer = (globalThis as unknown as {`);
+                lines.push(`        Buffer?: {`);
+                lines.push(`            from(buf: ArrayBufferLike): {`);
+                lines.push(`                toString(encoding: string, start?: number, end?: number): string;`);
+                lines.push(`            };`);
+                lines.push(`        };`);
+                lines.push(`    }).Buffer;`);
+                lines.push(`    const __nodeBufCtor = typeof __NodeBuffer !== "undefined" && typeof __NodeBuffer.from === "function"`);
+                lines.push(`        ? __NodeBuffer`);
+                lines.push(`        : null;`);
+                lines.push(`    let __cachedNodeBuf = __nodeBufCtor ? __nodeBufCtor.from(__cachedBuf) : null;`);
+            }
             lines.push(``);
-            lines.push(`    function __getViews(): { dv: DataView; u8: Uint8Array } {`);
+            lines.push(`    function __syncViews(): void {`);
             lines.push(`        const buf = __memory.buffer;`);
             lines.push(`        if (__cachedBuf !== buf) {`);
             lines.push(`            __cachedBuf = buf;`);
             lines.push(`            __cachedDV = new DataView(buf);`);
-            lines.push(`            __cachedU8 = new Uint8Array(buf);`);
+            if (needsU8) {
+                lines.push(`            __cachedU8 = new Uint8Array(buf);`);
+            }
+            if (usage.needsReadString) {
+                lines.push(`            __cachedNodeBuf = __nodeBufCtor ? __nodeBufCtor.from(buf) : null;`);
+            }
             lines.push(`        }`);
-            lines.push(`        return { dv: __cachedDV, u8: __cachedU8 };`);
             lines.push(`    }`);
+            if (usage.needsGetDV) {
+                lines.push(``);
+                lines.push(`    function __getDV(): DataView {`);
+                lines.push(`        __syncViews();`);
+                lines.push(`        return __cachedDV;`);
+                lines.push(`    }`);
+            }
         }
 
         if (usage.needsAlloc) {

@@ -12,7 +12,7 @@
 //    surviving autoResetHeap: true).
 // 4. Deduplicated `__createBridgeRuntime` helper factory for host-importing
 //    modules (zero duplicate __alloc / __readString / __writeString / __readBytes
-//    / __writeBytes / __getViews / record / enum helpers).
+//    / __writeBytes / __syncViews / record / enum helpers).
 // 5. Live WebAssembly JSPI (`asyncHostImports: true`) end-to-end execution with
 //    real Edict-compiled WASM suspending on real Promises, resuming with async
 //    results, propagating rejections, and resetting the WASM heap.
@@ -1034,7 +1034,7 @@ describe("p7-4 (b): Bytes (Uint8Array) bidirectional ABI marshalling", () => {
 // =============================================================================
 
 describe("p7-4 (c): Runtime helper deduplication in host-importing bridges", () => {
-    it("emits __alloc, __getViews, __readString, __writeString, and record/enum helpers AT MOST ONCE across createHostImports, createBridge, createAsyncHostImports, and createAsyncBridge", async () => {
+    it("emits __alloc, __syncViews, __readString, __writeString, and record/enum helpers AT MOST ONCE across createHostImports, createBridge, createAsyncHostImports, and createAsyncBridge", async () => {
         const ast = {
             kind: "module",
             name: "dedup_check",
@@ -1118,7 +1118,7 @@ describe("p7-4 (c): Runtime helper deduplication in host-importing bridges", () 
             assertStrictTypeChecks(tsCode);
 
             expect(countOccurrences(tsCode, /\bfunction __createBridgeRuntime\b/g)).toBe(1);
-            expect(countOccurrences(tsCode, /\bfunction __getViews\b/g)).toBe(1);
+            expect(countOccurrences(tsCode, /\bfunction __syncViews\b/g)).toBe(1);
             expect(countOccurrences(tsCode, /\bfunction __alloc\b/g)).toBe(1);
             expect(countOccurrences(tsCode, /\bfunction __readString\b/g)).toBe(1);
             expect(countOccurrences(tsCode, /\bfunction __writeString\b/g)).toBe(1);
