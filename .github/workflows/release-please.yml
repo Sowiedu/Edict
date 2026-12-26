@@ -58,7 +58,7 @@ jobs:
         run: npm ci
 
       - name: Build
-        run: npm run build
+        run: npm run build && npm run build:edict-cli && npm run verify:zero-ts-bootstrap
 
       - name: Test
         run: npm test
