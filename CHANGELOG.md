@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.52.1](https://github.com/Sowiedu/Edict/compare/v1.52.0...v1.52.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **ci:** guard round20 leaf-inline timing flake under CI and build dist/edict.wasm in publish-npm ([d34b178](https://github.com/Sowiedu/Edict/commit/d34b178882760b7aeed2782d8c1aa858960bad17))
+
 ## [1.52.0](https://github.com/Sowiedu/Edict/compare/v1.51.0...v1.52.0) (2026-12-26)
 
 
