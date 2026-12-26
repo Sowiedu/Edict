@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.41.0](https://github.com/Sowiedu/Edict/compare/v1.40.0...v1.41.0) (2026-12-26)
+
+
+### Features
+
+* **bootstrap:** wire Round 15 float math & base64 validator into Stage 2 compiler (363,103 B fixed point) ([b0febd6](https://github.com/Sowiedu/Edict/commit/b0febd647fab7a79f5c335ffa76bf3ad18d58209))
+* **regex:** 4-tier per-feature exec pruning and zero-alloc 0-match fast reject ([c3f8c4f](https://github.com/Sowiedu/Edict/commit/c3f8c4f565d7d6a61aa788f0eb770e283f75d761))
+* **wasm:** add zero-import pure-WASM float_exp, float_log, float_pow, and bytes_is_valid_base64 (p15-2, p15-3b) ([fe4ceaf](https://github.com/Sowiedu/Edict/commit/fe4ceafaeeaeee30d9432ca98210b9a123441c5f))
+
 ## [1.40.0](https://github.com/Sowiedu/Edict/compare/v1.39.1...v1.40.0) (2026-12-26)
 
 
