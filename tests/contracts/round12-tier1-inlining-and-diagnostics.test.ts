@@ -254,7 +254,8 @@ describe("p12-1 [P1]: Exact pure non-recursive inlining stays fast in Tier-1 syn
         if (!selfHosted.ok) {
             expect(selfHosted.errors.some(e => e.error === "verification_timeout")).toBe(false);
         }
-        expect(selfHostedElapsedMs).toBeLessThan(150);
+        // Cold call includes one-time `new WebAssembly.Module(dist/compiler.wasm)` compilation
+        expect(selfHostedElapsedMs).toBeLessThan(500);
 
         // Full pipeline check() also succeeds cleanly
         const ck = await check(mod);
