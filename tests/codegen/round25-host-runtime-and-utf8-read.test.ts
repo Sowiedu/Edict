@@ -1054,20 +1054,22 @@ describe("p23-1: Live E2E host-import Bytes, memory.grow(), scratch, re-entrancy
                 expect(counters.getAllocCount()).toBe(0);
                 expect(counters.getHeapResetCount()).toBe(0);
 
-                // 6. Trigger memory.grow() INSIDE host import return writing (__writeBytes in createHostImports)!
+                // 6. Zero-copy 80 KB host return allocates ZERO linear-memory pages (pagesAfter === pagesBefore)!
                 const pagesBefore = mem.buffer.byteLength >>> 16;
                 mode = "expand-grow";
                 const smallSeed = makePatternBytes(128, 17);
                 const grownOut = bridge.compressDirect(smallSeed);
                 const pagesAfter = mem.buffer.byteLength >>> 16;
-                expect(pagesAfter).toBeGreaterThan(pagesBefore);
+                expect(pagesAfter).toBe(pagesBefore);
                 expect(grownOut.byteLength).toBe(80 * 1024);
                 expect(grownOut.buffer).not.toBe(mem.buffer);
                 for (let i = 0; i < grownOut.length; i += 257) {
                     expect(grownOut[i]).toBe(((smallSeed[i % smallSeed.length] ?? 0) ^ (i & 255)) & 255);
                 }
 
-                // 7. Scratch fast path refreshes views & __scratchLimit cleanly after memory.grow()!
+                // 7. Trigger memory.grow() and verify scratch fast path refreshes views & __scratchLimit cleanly!
+                mem.grow(1);
+                expect(mem.buffer.byteLength >>> 16).toBeGreaterThan(pagesBefore);
                 counters.resetCounters();
                 expect(bridge.hasMagicHeader(gzipHeader)).toBe(true);
                 expect(counters.getAllocCount()).toBe(0);
