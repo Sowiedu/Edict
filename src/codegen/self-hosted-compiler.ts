@@ -10,7 +10,7 @@
 
 import { readFileSync } from "node:fs";
 import type { EdictModule } from "../ast/nodes.js";
-import type { CompileResult } from "./types.js";
+import type { CompileResult, DebugMetadata } from "./types.js";
 import type {
     ContractVerificationUnsupportedError,
     StructuredError,
@@ -39,6 +39,8 @@ export interface SelfHostedCompileOptions {
     maxMemoryPages?: number;
     /** Emit disassembled WAT text alongside the unmodified WASM binary. Default: false. */
     emitWat?: boolean;
+    /** Instrument user functions with debug trace imports (`debug.__trace_enter` / `debug.__trace_exit`) and attach `debugMetadata`. Default: false. */
+    debugMode?: boolean;
 }
 
 /** Default maximum WASM memory pages (4096 pages = 256 MiB, grown lazily from 1 page). */
@@ -121,6 +123,16 @@ function loadCompilerModule(): WebAssembly.Module | null {
 }
 
 /**
+ * Preload the Stage 2 self-hosted compiler from raw WASM bytes (e.g., an
+ * embedded browser bundle) without touching `node:fs`.
+ *
+ * @param bytes - Valid WebAssembly binary bytes for `compiler.wasm`
+ */
+export function setCompilerWasmBytes(bytes: Uint8Array): void {
+    cachedModule = new WebAssembly.Module(bytes);
+}
+
+/**
  * Returns true if the prebuilt Stage 2 self-hosted compiler WASM binary is
  * available in this runtime environment.
  */
@@ -140,6 +152,7 @@ function attachCompilerMetadata(
     ast: unknown,
     provenSafeNodes?: ReadonlySet<string>,
     maxMemoryPages?: number,
+    debugMode?: boolean,
 ): unknown {
     const extras: Record<string, unknown> = {
         __maxMemoryPages: normalizeMaxMemoryPages(maxMemoryPages),
@@ -150,6 +163,9 @@ function attachCompilerMetadata(
             provenSafeMap[nodeId] = 1;
         }
         extras.__provenSafe = provenSafeMap;
+    }
+    if (debugMode) {
+        extras.__debugMode = 1;
     }
 
     if (Array.isArray(ast)) {
@@ -183,14 +199,63 @@ function computeProvenSafeNodes(normalizedAst: unknown): Set<string> {
     return proven;
 }
 
+function buildDebugMetadata(ast: unknown): DebugMetadata {
+    const fnMap: Record<string, string> = {};
+    const collectFromModule = (item: unknown): void => {
+        if (!item || typeof item !== "object") return;
+        const mod = item as { definitions?: unknown[]; d?: unknown[] };
+        const defs = Array.isArray(mod.definitions)
+            ? mod.definitions
+            : Array.isArray(mod.d)
+                ? mod.d
+                : [];
+        for (const def of defs) {
+            if (!def || typeof def !== "object") continue;
+            const d = def as {
+                kind?: unknown;
+                k?: unknown;
+                name?: unknown;
+                n?: unknown;
+                id?: unknown;
+                i?: unknown;
+            };
+            const kind = d.kind ?? d.k;
+            if (kind === "fn") {
+                const name = typeof d.name === "string"
+                    ? d.name
+                    : typeof d.n === "string"
+                        ? d.n
+                        : undefined;
+                const id = typeof d.id === "string"
+                    ? d.id
+                    : typeof d.i === "string"
+                        ? d.i
+                        : "";
+                if (name) {
+                    fnMap[name] = id;
+                }
+            }
+        }
+    };
+    if (Array.isArray(ast)) {
+        for (const item of ast) collectFromModule(item);
+    } else {
+        collectFromModule(ast);
+    }
+    return { fnMap };
+}
+
 function runSelfHostedExportNormalized(
     mod: WebAssembly.Module,
     normalizedAst: unknown,
     exportName: "compile_checked" | "main",
     provenSafeNodes?: ReadonlySet<string>,
     maxMemoryPages?: number,
+    debugMode?: boolean,
 ): CompileResult {
-    const serializedAst = JSON.stringify(attachCompilerMetadata(normalizedAst, provenSafeNodes, maxMemoryPages));
+    const serializedAst = JSON.stringify(
+        attachCompilerMetadata(normalizedAst, provenSafeNodes, maxMemoryPages, debugMode),
+    );
     const state: RuntimeState = {
         outputParts: [],
         instance: null,
@@ -229,11 +294,17 @@ function runSelfHostedExportNormalized(
     }
 }
 
-function attachWatIfRequested(res: CompileResult, emitWat?: boolean): CompileResult {
-    if (!emitWat || !res.ok) return res;
+function attachPostCompileOutputs(
+    res: CompileResult,
+    ast: unknown,
+    options?: SelfHostedCompileOptions,
+): CompileResult {
+    if (!res.ok) return res;
+    const withWat = options?.emitWat ? { ...res, wat: disassembleWasmToWat(res.wasm) } : res;
+    if (!options?.debugMode) return withWat;
     return {
-        ...res,
-        wat: disassembleWasmToWat(res.wasm),
+        ...withWat,
+        debugMetadata: buildDebugMetadata(ast),
     };
 }
 
@@ -247,7 +318,7 @@ function attachWatIfRequested(res: CompileResult, emitWat?: boolean): CompileRes
  * back cleanly to the TypeScript encoder.
  *
  * @param ast - Validated Edict module AST or multi-module array
- * @param options - Optional compilation settings (e.g., `provenSafeNodes`, `maxMemoryPages`, `emitWat`)
+ * @param options - Optional compilation settings (e.g., `provenSafeNodes`, `maxMemoryPages`, `emitWat`, `debugMode`)
  * @returns Compilation result or `null` if Stage 2 is unavailable
  */
 export function compileWithSelfHosted(
@@ -265,6 +336,7 @@ export function compileWithSelfHosted(
         "compile_checked",
         options?.provenSafeNodes,
         options?.maxMemoryPages,
+        options?.debugMode,
     );
     if (
         !res.ok &&
@@ -272,7 +344,7 @@ export function compileWithSelfHosted(
     ) {
         return null;
     }
-    return attachWatIfRequested(res, options?.emitWat);
+    return attachPostCompileOutputs(res, ast, options);
 }
 
 /**
@@ -347,6 +419,7 @@ export function checkAndCompileWithSelfHosted(
         "main",
         provenSafeNodes,
         options?.maxMemoryPages,
+        options?.debugMode,
     );
 
     if (stage2Res.ok) {
@@ -360,7 +433,7 @@ export function checkAndCompileWithSelfHosted(
                 }
             }
         }
-        return attachWatIfRequested(stage2Res, options?.emitWat);
+        return attachPostCompileOutputs(stage2Res, normalizedAst, options);
     }
 
     if (
@@ -373,15 +446,17 @@ export function checkAndCompileWithSelfHosted(
         const allErrors: StructuredError[] = [...contractRes.errors, ...termRes.errors];
 
         if (allErrors.length === 0) {
-            return attachWatIfRequested(
+            return attachPostCompileOutputs(
                 runSelfHostedExportNormalized(
                     mod,
                     singleMod,
                     "compile_checked",
                     provenSafeNodes,
                     options?.maxMemoryPages,
+                    options?.debugMode,
                 ),
-                options?.emitWat,
+                singleMod,
+                options,
             );
         }
 

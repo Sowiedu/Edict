@@ -413,6 +413,7 @@ const RECORDS: RecordDef[] = [
         ["cowRoMap", TInt],      // map: "fnName#slot" -> 1 for proven pure read-only user helper params
         ["defNames", TInt],      // map: defined top-level names -> 1
         ["checkIds", TBool],     // false in compile_checked() to skip duplicate_id
+        ["debugMode", TBool],    // true when __debugMode is set on root AST
         ["err", TStr],
     ]),
     recDef("TypePool", [
@@ -458,6 +459,9 @@ const RECORDS: RecordDef[] = [
         ["defNames", TInt],      // map: defined top-level names -> 1
         ["leafDefs", TInt],      // map: fnName -> AST json handle for eligible tiny pure leaf helpers
         ["strConcatShadowed", TBool], // true if string_concat is shadowed by a user definition
+        ["debugMode", TBool],    // true when __debugMode is set on root AST
+        ["traceEnterFnIdx", TInt],
+        ["traceExitFnIdx", TInt],
         ["lamIdMap", TInt],
         ["lamCapCount", TInt],
         ["lamCapName", TInt],
@@ -555,7 +559,7 @@ const SCAN_FIELDS = [
     "extImps", "extImpMod", "extImpParams", "extImpRetW", "extImpRetE", "extImpList", "extImpCount",
     "lamIdMap", "lamNodes", "lamNames", "lamCapCount", "lamCapName", "lamCapWasm", "lamCapEdict", "lamCount",
     "indSigs", "indSigList", "indSigRet", "indSigCount",
-    "callEdges", "callEdgeCnt", "firstClassFns", "strConcatShadowed", "hasFloatArr", "hasInt64Arr", "hasBytes", "regexFeatMask", "staticNfas", "provenSafe", "cowRoMap", "defNames", "checkIds", "err",
+    "callEdges", "callEdgeCnt", "firstClassFns", "strConcatShadowed", "hasFloatArr", "hasInt64Arr", "hasBytes", "regexFeatMask", "staticNfas", "provenSafe", "cowRoMap", "defNames", "checkIds", "debugMode", "err",
 ] as const;
 
 function updateScan(baseVar: string, overrides: Partial<Record<typeof SCAN_FIELDS[number], Expression>>): Expression {
@@ -570,7 +574,7 @@ const MOD_CTX_FIELDS = [
     "recSize", "recFieldOff", "recFieldWasm", "recFieldEdict",
     "enumTag", "enumSize", "enumFieldOff", "enumFieldWasm",
     "enumIdxOff", "enumIdxWasm", "enumIdxEdict",
-    "strOffsets", "staticNfas", "provenSafe", "cowRoMap", "defNames", "leafDefs", "strConcatShadowed",
+    "strOffsets", "staticNfas", "provenSafe", "cowRoMap", "defNames", "leafDefs", "strConcatShadowed", "debugMode", "traceEnterFnIdx", "traceExitFnIdx",
     "lamIdMap", "lamCapCount", "lamCapName", "lamCapWasm", "lamCapEdict",
     "typeSigMap", "allNames", "allNameCnt",
     "allocFnIdx", "strEqFnIdx", "strConcatFnIdx",
@@ -828,7 +832,8 @@ const FN_COMPACT_INFER_BARE_KIND = fnDef("compact_infer_bare_kind", [["parentFie
 
 const FN_COMPACT_IS_META_KEY = fnDef("compact_is_meta_key", [["k", TStr]], TBool, [
     bin("or", bin("==", id("k"), lit("__provenSafe")),
-        bin("or", bin("==", id("k"), lit("__staticNfas")), bin("==", id("k"), lit("__maxMemoryPages")))),
+        bin("or", bin("==", id("k"), lit("__staticNfas")),
+            bin("or", bin("==", id("k"), lit("__maxMemoryPages")), bin("==", id("k"), lit("__debugMode"))))),
 ]);
 
 const FN_AST_NEEDS_EXPAND_ARR = fnDef("ast_needs_expand_arr", [
@@ -3020,15 +3025,20 @@ const FN_SCAN_DEF_MAP = fnDef("scan_def_map", [
                 id("k"),
                 arm(litPat("fn"), blk(
                     let_("fname", TStr, call("json_field_str", id("d"), lit("name"))),
+                    let_("r0b", TScanRes, if_(
+                        bin("and", acc(id("r0"), "debugMode"), bin("!=", id("fname"), lit("__edict_regex_precompile_static"))),
+                        [call("scan_intern", id("r0"), id("fname"))],
+                        [id("r0")],
+                    )),
                     let_("ps", TInt, call("json_field", id("d"), lit("params"))),
                     let_("plen", TInt, call("json_len", id("ps"))),
-                    let_("r1a", TScanRes, call("scan_ids_list", id("r0"), id("ps"), lit(0), id("plen"))),
+                    let_("r1a", TScanRes, call("scan_ids_list", id("r0b"), id("ps"), lit(0), id("plen"))),
                     let_("r1b", TScanRes, call("scan_named_types_arr64", id("r1a"), id("ps"), lit(0), id("plen"))),
                     let_("r1", TScanRes, if_(call("json_has", id("d"), lit("returnType")), [
                         call("scan_type_arr64", id("r1b"), call("json_field", id("d"), lit("returnType"))),
                     ], [id("r1b")])),
                     let_("bd", TInt, call("json_field", id("d"), lit("body"))),
-                    let_("fnInTco", TBool, call("has_tco_body", id("bd"), id("fname"))),
+                    let_("fnInTco", TBool, bin("and", un("not", acc(id("r1"), "debugMode")), call("has_tco_body", id("bd"), id("fname")))),
                     let_("fnPlan", TCowPlan, if_(id("fnInTco"), [call("cow_compute_plan", id("ps"), id("plen"), id("bd"), id("fname"), acc(id("r1"), "fnRetMap"), acc(id("r1"), "cowRoMap"), acc(id("r1"), "defNames"))], [recExpr("CowPlan", { cowMap: call("map_new"), letSlot: call("map_new"), letSrc: call("map_new"), callVar: call("map_new"), ok: lit(true) })])),
                     let_("fnCowM", TInt, acc(id("fnPlan"), "cowMap")),
                     let_("fnCowP", TInt, if_(bin(">", call("map_size", id("fnCowM")), lit(0)), [call("collect_param_names", id("ps"), lit(0), id("plen"), call("map_new"))], [call("map_new")])),
@@ -9332,7 +9342,11 @@ const FN_COMPILE_USER_FN = fnDef("compile_user_fn", [
     let_("retW", TInt, call("map_get", acc(id("ctx"), "fnRetWasm"), id("fname"), lit(0x7F))),
     let_("retE", TStr, call("map_get", acc(id("ctx"), "fnRetEdict"), id("fname"), lit("Int"))),
     let_("blen", TInt, call("json_len", id("body"))),
-    let_("useTco", TBool, bin("and", un("not", id("isLambda")), call("has_tco_body", id("body"), id("fname")))),
+    let_("isDebugFn", TBool, bin("and",
+        acc(id("ctx"), "debugMode"),
+        bin("and", un("not", id("isLambda")), call("map_has", acc(id("ctx"), "strOffsets"), id("fname"))),
+    )),
+    let_("useTco", TBool, bin("and", un("not", id("isLambda")), bin("and", un("not", acc(id("ctx"), "debugMode")), call("has_tco_body", id("body"), id("fname"))))),
     let_("cowPlan", TCowPlan, if_(id("useTco"), [call("cow_compute_plan", id("ps"), id("plen"), id("body"), id("fname"), acc(id("ctx"), "recFieldEdict"), acc(id("ctx"), "cowRoMap"), acc(id("ctx"), "defNames"))], [recExpr("CowPlan", { cowMap: call("map_new"), letSlot: call("map_new"), letSrc: call("map_new"), callVar: call("map_new"), ok: lit(true) })])),
     let_("cowMap", TInt, acc(id("cowPlan"), "cowMap")),
     let_("hasCow", TBool, bin(">", call("map_size", id("cowMap")), lit(0))),
@@ -9381,8 +9395,9 @@ const FN_COMPILE_USER_FN = fnDef("compile_user_fn", [
         [recExpr("CompileOut", { ok: lit(false), wasmBytes: call("bytes_new"), err: acc(id("s3"), "err") })],
         [
             let_("hasAcq", TBool, bin("and", id("canAcquire"), bin(">", call("map_size", acc(id("s3"), "tcoAcquireMap")), lit(0)))),
+            let_("needDbgRetLoc", TBool, bin("and", id("isDebugFn"), bin("!=", id("retW"), lit(0x40)))),
             let_("resLoc", TInt, acc(id("s3"), "nextLocal")),
-            let_("s4", TFnState, if_(id("hasAcq"), [call("alloc_local", id("s3"), id("retW"))], [id("s3")])),
+            let_("s4", TFnState, if_(bin("or", id("hasAcq"), id("needDbgRetLoc")), [call("alloc_local", id("s3"), id("retW"))], [id("s3")])),
             let_("locDecls", TInt, call("encode_local_decls", acc(id("s4"), "varTypes"), lit(0), call("bytes_len", acc(id("s4"), "varTypes")), lit(0), lit(0), lit(0), call("bytes_new"))),
             let_("loopCode", TInt, if_(
                 id("useTco"),
@@ -9398,7 +9413,21 @@ const FN_COMPILE_USER_FN = fnDef("compile_user_fn", [
                     let_("w3", TInt, call("emit_tco_acquire_copies", id("w2"), lit(0), id("plen"), acc(id("s4"), "tcoAcquireMap"), acc(id("s4"), "tcoAcquireSlot"), acc(id("s4"), "tcoOwnedBase"), id("ctx"))),
                     call("emit_local_get", pushBytes(id("w3"), 0x0C, 0x00, 0x0B, 0x0B), id("resLoc")), // br 0; end loop; end block; local.get resLoc
                 ],
-                [id("loopCode")],
+                [if_(
+                    id("isDebugFn"),
+                    [
+                        let_("namePtr", TInt, call("map_get", acc(id("ctx"), "strOffsets"), id("fname"), lit(0))),
+                        let_("enterCode", TInt, call("emit_call_op", call("emit_i32_const", call("bytes_new"), id("namePtr")), acc(id("ctx"), "traceEnterFnIdx"))),
+                        let_("exitCode", TInt, call("emit_call_op", call("emit_i32_const", call("bytes_new"), id("namePtr")), acc(id("ctx"), "traceExitFnIdx"))),
+                        let_("withEnter", TInt, call("bytes_concat", id("enterCode"), id("loopCode"))),
+                        if_(
+                            id("needDbgRetLoc"),
+                            [call("emit_local_get", call("bytes_concat", call("emit_local_set", id("withEnter"), id("resLoc")), id("exitCode")), id("resLoc"))],
+                            [call("bytes_concat", id("withEnter"), id("exitCode"))],
+                        ),
+                    ],
+                    [id("loopCode")],
+                )],
             )),
             let_("fullBody", TInt, call("bytes_push", call("bytes_concat", id("locDecls"), id("fnCode")), lit(0x0B))),
             recExpr("CompileOut", { ok: lit(true), wasmBytes: call("wrap_func_body", id("fullBody")), err: lit("") }),
@@ -9852,6 +9881,14 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                     )),
                     let_("hasMaxMem", TBool, bin("and", bin(">=", id("nfaHostMod"), lit(0)), call("json_has", id("nfaHostMod"), lit("__maxMemoryPages")))),
                     let_("maxMemNode", TInt, if_(id("hasMaxMem"), [call("json_field", id("nfaHostMod"), lit("__maxMemoryPages"))], [lit(-1)])),
+                    let_("hasDebugKey", TBool, bin("and", bin(">=", id("nfaHostMod"), lit(0)), call("json_has", id("nfaHostMod"), lit("__debugMode")))),
+                    let_("debugNode", TInt, if_(id("hasDebugKey"), [call("json_field", id("nfaHostMod"), lit("__debugMode"))], [lit(-1)])),
+                    let_("debugKind", TStr, if_(bin(">=", id("debugNode"), lit(0)), [call("json_kind", id("debugNode"))], [lit("")])),
+                    let_("debugMode", TBool, if_(
+                        bin("==", id("debugKind"), lit("bool")),
+                        [call("json_bool", id("debugNode"))],
+                        [if_(bin("==", id("debugKind"), lit("number")), [bin("!=", call("json_int", id("debugNode")), lit(0))], [lit(false)])],
+                    )),
                     let_("scanBase", TScanRes, recExpr("ScanRes", {
                         bmeta: id("bmetaParsed"),
                         fnRetMap: id("fnRetMap0"),
@@ -9893,6 +9930,7 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                         cowRoMap: id("cowRoMap0"),
                         defNames: id("definedNames"),
                         checkIds: id("runChecks"),
+                        debugMode: id("debugMode"),
                         err: lit(""),
                     })),
                     let_("scan0", TScanRes, if_(id("isMulti"),
@@ -9956,6 +9994,9 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                         defNames: id("definedNames"),
                                         leafDefs: call("map_new"),
                                         strConcatShadowed: acc(id("scan2"), "strConcatShadowed"),
+                                        debugMode: id("debugMode"),
+                                        traceEnterFnIdx: lit(-1),
+                                        traceExitFnIdx: lit(-1),
                                         lamIdMap: acc(id("scan2"), "lamIdMap"),
                                         lamCapCount: acc(id("scan2"), "lamCapCount"),
                                         lamCapName: acc(id("scan2"), "lamCapName"),
@@ -9978,13 +10019,18 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                     })),
                                     let_("bCount", TInt, acc(id("scan2"), "builtinCount")),
                                     let_("extCount", TInt, acc(id("scan2"), "extImpCount")),
-                                    let_("totImports", TInt, bin("+", id("bCount"), id("extCount"))),
+                                    let_("dbgImpCnt", TInt, if_(id("debugMode"), [lit(2)], [lit(0)])),
+                                    let_("totImports", TInt, bin("+", bin("+", id("bCount"), id("extCount")), id("dbgImpCnt"))),
+                                    let_("traceEnterIdx", TInt, if_(id("debugMode"), [bin("+", id("bCount"), id("extCount"))], [lit(-1)])),
+                                    let_("traceExitIdx", TInt, if_(id("debugMode"), [bin("+", bin("+", id("bCount"), id("extCount")), lit(1))], [lit(-1)])),
                                     let_("ctx1", TModCtx, call("reg_builtins", id("ctx0"), id("scan2"), lit(0), id("bCount"))),
                                     let_("ctx2", TModCtx, call("reg_ext_imps", id("ctx1"), id("scan2"), lit(0), id("extCount"))),
                                     // Reserve 6 internal helpers: totImports+0=__alloc, +1=__string_eq, +2..5=heap exports
                                     let_("ctx3", TModCtx, updateModCtx("ctx2", {
                                         allocFnIdx: id("totImports"),
                                         strEqFnIdx: bin("+", id("totImports"), lit(1)),
+                                        traceEnterFnIdx: id("traceEnterIdx"),
+                                        traceExitFnIdx: id("traceExitIdx"),
                                         nextFnIdx: bin("+", id("totImports"), lit(6)),
                                     })),
                                     // Register any used WASM-native array, string, and HOF builtins right after helpers!
@@ -10111,7 +10157,11 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                     let_("pool5", TTypePool, call("pool_add_lambdas", id("pool4"), id("scan2"), id("ctx5"), lit(0), acc(id("scan2"), "lamCount"))),
                                     let_("pool6", TTypePool, call("pool_add_ind", id("pool5"), id("scan2"), lit(0), acc(id("scan2"), "indSigCount"))),
                                     let_("pool7", TTypePool, call("pool_add_export_tramps", id("pool6"), id("defMap"), id("ctx5"), lit(0), id("dlen"))),
-                                    let_("leafMap", TInt, call("collect_leaf_defs", call("map_new"), id("defMap"), lit(0), id("dlen"), id("ctx5"), id("definedNames"), acc(id("scan2"), "firstClassFns"), acc(id("scan2"), "extImps"), acc(id("scan2"), "bmeta"))),
+                                    let_("leafMap", TInt, if_(
+                                        id("debugMode"),
+                                        [call("map_new")],
+                                        [call("collect_leaf_defs", call("map_new"), id("defMap"), lit(0), id("dlen"), id("ctx5"), id("definedNames"), acc(id("scan2"), "firstClassFns"), acc(id("scan2"), "extImps"), acc(id("scan2"), "bmeta"))],
+                                    )),
                                     let_("ctx6", TModCtx, updateModCtx("ctx5", { typeSigMap: acc(id("pool7"), "sigMap"), leafDefs: id("leafMap") })),
 
                                     // Pass 6: Compile all reachable user functions + lifted lambdas
@@ -10132,14 +10182,23 @@ const FN_COMPILE_MODULE_EX = fnDef("compile_module_ex", [["jsonStr", TStr], ["ru
                                                     let_("secType", TInt, call("bytes_concat", call("encode_u32", call("bytes_new"), acc(id("pool7"), "count")), acc(id("pool7"), "entries"))),
                                                     let_("w1", TInt, call("encode_section", id("w0"), lit(1), id("secType"))),
 
-                                                    // Section 2: Import (host builtins + external module imports)
+                                                    // Section 2: Import (host builtins + external module imports + optional debug trace imports)
                                                     let_("w2", TInt, if_(
                                                         bin(">", id("totImports"), lit(0)),
                                                         [
                                                             let_("im0", TInt, call("encode_u32", call("bytes_new"), id("totImports"))),
                                                             let_("im1", TInt, call("build_host_imports", id("im0"), acc(id("scan2"), "builtinList"), call("map_new"), lit("host"), id("ctx6"), lit(0), id("bCount"))),
                                                             let_("im2", TInt, call("build_host_imports", id("im1"), acc(id("scan2"), "extImpList"), acc(id("scan2"), "extImpMod"), lit(""), id("ctx6"), lit(0), id("extCount"))),
-                                                            call("encode_section", id("w1"), lit(2), id("im2")),
+                                                            let_("im3", TInt, if_(
+                                                                id("debugMode"),
+                                                                [
+                                                                    let_("dbgTIdx", TInt, call("type_pool_get", acc(id("ctx6"), "typeSigMap"), lit("i"), lit(0x40))),
+                                                                    let_("d1", TInt, call("encode_u32", call("bytes_push", call("encode_str", call("encode_str", id("im2"), lit("debug")), lit("__trace_enter")), lit(0)), id("dbgTIdx"))),
+                                                                    call("encode_u32", call("bytes_push", call("encode_str", call("encode_str", id("d1"), lit("debug")), lit("__trace_exit")), lit(0)), id("dbgTIdx")),
+                                                                ],
+                                                                [id("im2")],
+                                                            )),
+                                                            call("encode_section", id("w1"), lit(2), id("im3")),
                                                         ],
                                                         [id("w1")],
                                                     )),
