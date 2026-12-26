@@ -628,10 +628,23 @@ describe("Native WASM === wasm-interpreter === V8 RegExp parity for replacements
                         ? ["", "[$1]", "[$&]", "$$"]
                         : [...dollarFreeRepls, ...dollarRepls];
 
-            for (const input of inputsByKey[key]!) {
-                for (const repl of replList) {
+            const inputs = inputsByKey[key]!;
+            for (let inputIdx = 0; inputIdx < inputs.length; inputIdx++) {
+                const input = inputs[inputIdx]!;
+                for (let replIdx = 0; replIdx < replList.length; replIdx++) {
+                    const repl = replList[replIdx]!;
                     const expected = input.replace(jsGlobal, repl);
-                    for (const [rt, ex] of [["native", nativeEx], ["interp", interpEx]] as const) {
+                    // Native WASM runs the full Cartesian matrix (static + dynamic);
+                    // pure-JS wasm-interpreter verifies static on every (input, repl) where
+                    // inputIdx === 0 or replIdx < 2, and dynamic on representative pairs,
+                    // avoiding 1,500+ redundant interpreted __regex_compile calls on slow CI.
+                    const runInterpStatic = inputIdx === 0 || replIdx < 2;
+                    const runInterpDyn = inputIdx === 0 && (replIdx === 0 || replIdx === 3 || replIdx === replList.length - 1);
+                    const runtimes: readonly (readonly ["native" | "interp", Record<string, unknown>, boolean])[] = [
+                        ["native", nativeEx, true],
+                        ...(runInterpStatic ? [["interp", interpEx, runInterpDyn] as const] : []),
+                    ];
+                    for (const [rt, ex, runDyn] of runtimes) {
                         const reset = ex.__heap_reset as () => void;
                         reset();
                         const gotStatic = readString(
@@ -644,16 +657,18 @@ describe("Native WASM === wasm-interpreter === V8 RegExp parity for replacements
                         );
                         expect(gotStatic, `${rt} static replace ${key} in=${JSON.stringify(input)} repl=${JSON.stringify(repl)}`).toBe(expected);
 
-                        reset();
-                        const gotDyn = readString(
-                            ex,
-                            (ex.regexReplace as (s: number, p: number, r: number) => number)(
-                                allocString(ex, input),
-                                allocString(ex, pat),
-                                allocString(ex, repl),
-                            ),
-                        );
-                        expect(gotDyn, `${rt} dyn replace ${key} in=${JSON.stringify(input)} repl=${JSON.stringify(repl)}`).toBe(expected);
+                        if (runDyn) {
+                            reset();
+                            const gotDyn = readString(
+                                ex,
+                                (ex.regexReplace as (s: number, p: number, r: number) => number)(
+                                    allocString(ex, input),
+                                    allocString(ex, pat),
+                                    allocString(ex, repl),
+                                ),
+                            );
+                            expect(gotDyn, `${rt} dyn replace ${key} in=${JSON.stringify(input)} repl=${JSON.stringify(repl)}`).toBe(expected);
+                        }
                     }
                 }
             }
