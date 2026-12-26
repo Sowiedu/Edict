@@ -1166,19 +1166,15 @@ describe("round26: live E2E soundness across loadBridgeSync, loadBridge, loadAsy
                 expect(bridge.hostScalarSize(5)).toBe(175);
                 expect(bridge.echoTag("gzip")).toBe("gzip");
 
-                // 4. 3-way compress(3,441 B -> 170 B) + pooled 8 KB slab verification
+                // 4. Zero-copy negative-handle pass-through compress(3,441 B -> 170 B): 0 bytes copied!
                 const payload3441 = makePatternBytes(3441, 9);
                 const out1 = bridge.compress(payload3441);
                 const out2 = bridge.compress(payload3441);
                 assert.deepStrictEqual(out1, fixed170);
                 assert.deepStrictEqual(out2, fixed170);
-                // Consecutive 170 B outputs share the SAME 8 KB slab ArrayBuffer (zero per-call ArrayBuffer churn!)
-                expect(out1.buffer).toBe(out2.buffer);
-                expect(out1.buffer.byteLength).toBe(8192);
-                // Disjoint byte ranges inside the slab (mutating out1 does NOT mutate out2!)
-                expect(out2.byteOffset).toBe(out1.byteOffset + 170);
-                out1[0] = (out1[0]! ^ 0xff) & 255;
-                expect(out2[0]).toBe(fixed170[0]);
+                // Zero-copy pass-through returns fixed170 directly (0 bytes copied into WASM or slab!)
+                expect(out1).toBe(fixed170);
+                expect(out2).toBe(fixed170);
 
                 // 5. Re-entrancy safety: host callback calls pure scalar + scratch + allocating scalar exports
                 mode = "reenter";
@@ -1369,12 +1365,15 @@ describe("round26: live E2E soundness across loadBridgeSync, loadBridge, loadAsy
         const b2 = mod.createBridge(inst2);
 
         activeInst = inst1;
-        assert.deepStrictEqual(b1.compress(new Uint8Array([11, 22, 33])), new Uint8Array([11, 3]));
-        expect(seenBuffers[0]).toBe(mem1.buffer);
+        const in1 = new Uint8Array([11, 22, 33]);
+        assert.deepStrictEqual(b1.compress(in1), new Uint8Array([11, 3]));
+        // Zero-copy negative-handle pass-through hands in1 directly to host (0 bytes copied into mem1)
+        expect(seenBuffers[0]).toBe(in1.buffer);
 
         activeInst = inst2;
-        assert.deepStrictEqual(b2.compress(new Uint8Array([44, 55, 66, 77])), new Uint8Array([44, 4]));
-        expect(seenBuffers[1]).toBe(mem2.buffer);
+        const in2 = new Uint8Array([44, 55, 66, 77]);
+        assert.deepStrictEqual(b2.compress(in2), new Uint8Array([44, 4]));
+        expect(seenBuffers[1]).toBe(in2.buffer);
     });
 
     it.skipIf(!hasNativeJspi)(

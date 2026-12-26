@@ -952,9 +952,9 @@ describe("p23-1: Live E2E host-import Bytes, memory.grow(), scratch, re-entrancy
                         codec: {
                             compressRaw(b: Uint8Array): Uint8Array {
                                 const mem = inst!.exports.memory as WebAssembly.Memory;
-                                // Verify borrowed zero-copy view over linear memory
+                                // Verify zero-copy pass-through (p25-3) or borrowed view over linear memory
                                 if (b.byteLength > 0) {
-                                    expect(b.buffer).toBe(mem.buffer);
+                                    expect(b.buffer === mem.buffer || b.byteLength === b.buffer.byteLength).toBe(true);
                                 }
                                 if (mode === "expand-grow") {
                                     // Return 80 KB payload to force memory.grow() INSIDE host __writeBytes!
@@ -1163,7 +1163,8 @@ describe("p23-1: Live E2E host-import Bytes, memory.grow(), scratch, re-entrancy
         const b1 = makePatternBytes(128, 1);
         const out1 = bridge1.echoBytes(b1);
         expect(out1[0]).toBe((b1[0]! ^ 0xff) & 255);
-        expect(observedBuffers[0]).toBe(mem1.buffer);
+        // Zero-copy negative-handle pass-through hands b1 directly to host (0 bytes copied into mem1)
+        expect(observedBuffers[0]).toBe(b1.buffer);
 
         // Switch getInstance() to inst2 -> __ensureInstance() MUST rebind __cachedMem, __cachedBuf, __allocFast!
         activeInst = inst2;
@@ -1171,7 +1172,7 @@ describe("p23-1: Live E2E host-import Bytes, memory.grow(), scratch, re-entrancy
         const b2 = makePatternBytes(128, 2);
         const out2 = bridge2.echoBytes(b2);
         expect(out2[0]).toBe((b2[0]! ^ 0xff) & 255);
-        expect(observedBuffers[1]).toBe(mem2.buffer);
+        expect(observedBuffers[1]).toBe(b2.buffer);
 
         // Switch back to inst1 -> still 100% sound!
         activeInst = inst1;

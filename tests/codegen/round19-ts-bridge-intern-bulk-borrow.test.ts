@@ -1252,14 +1252,16 @@ describe("p18-8b: borrowHostImportBytes zero-copy sync host views + async safety
                 };
             };
             let inst: WebAssembly.Instance | null = null;
-            const seenSameBuffer: boolean[] = [];
+            let activeInput: Uint8Array | null = null;
+            const seenZeroCopy: boolean[] = [];
             const imports = mod.createHostImports(
                 {
                     env: {
                         inspect(b: Uint8Array): Uint8Array {
                             const mem = inst!.exports.memory as WebAssembly.Memory;
-                            seenSameBuffer.push(b.byteLength === 0 ? true : b.buffer === mem.buffer);
-                            // Copy out inside sync handler before returning (since returning writes to WASM heap)
+                            // Either true 0-copy pass-through (p25-3: b === activeInput) or borrowed WASM view
+                            seenZeroCopy.push(b.byteLength === 0 ? true : (b === activeInput || b.buffer === mem.buffer));
+                            // Copy out inside sync handler before returning (since returning writes to WASM heap when non-pass-through)
                             return new Uint8Array(b);
                         },
                     },
@@ -1272,12 +1274,13 @@ describe("p18-8b: borrowHostImportBytes zero-copy sync host views + async safety
 
             for (const len of [0, 1, 32, 256, 4096, 8192]) {
                 const input = makePatternBytes(len, len & 255);
+                activeInput = input;
                 const out = bridge.roundTripViaHost(input);
                 assert.deepStrictEqual(out, input);
                 // Bridge return value MUST still be an independent copy, never aliased to WASM memory
                 expect(out.buffer).not.toBe(mem.buffer);
             }
-            expect(seenSameBuffer).toEqual([true, true, true, true, true, true]);
+            expect(seenZeroCopy).toEqual([true, true, true, true, true, true]);
         }
 
         // Test default (borrowHostImportBytes: false): host receives independent copy (arg.buffer !== memory.buffer)
