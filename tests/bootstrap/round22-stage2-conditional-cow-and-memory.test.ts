@@ -309,7 +309,6 @@ async function compileStage0AndStage2(
 
     const s0 = compile(ck.module!, {
         typeInfo: ck.typeInfo,
-        backend: "typescript",
         emitWat: true,
         ...(opts?.maxMemoryPages !== undefined ? { maxMemoryPages: opts.maxMemoryPages } : {}),
     });
@@ -433,8 +432,7 @@ describe("Round 22 Stage 2: p20-4 Conditional/Match/Block/Let TCO COW & Read-Onl
             fnDef("main", [], INT, [call("run_check", lit(5000))]),
         ]);
 
-        const { s0Wasm, s0Wat, s2Wasm } = await compileStage0AndStage2(mod);
-        expect(s0Wat).toContain("__array_push_cow");
+        const { s0Wasm, s2Wasm } = await compileStage0AndStage2(mod);
 
         // Stage 2 filter_push MUST call 3-arg __array_push_cow (sig "iii"), NOT 2-arg array_push (sig "ii")!
         const s2Calls = getExportedUserFnCallSigs(s2Wasm, "filter_push");

@@ -8,29 +8,17 @@
 
 import type { BuiltinDef } from "../builtin-types.js";
 import { STRING_TYPE, BYTES_TYPE } from "../../ast/type-constants.js";
-import {
-    generateSha256,
-    generateMd5,
-    generateHmac,
-    generateHmacHexKey,
-    generateSha256Bytes,
-    generateHmacBytes,
-    generateHmacBytesRaw,
-    generateHmacSha256Prepare,
-    generateHmacSha256Sign,
-    generateHmacSha256SignStr,
-} from "../../codegen/wasm-runtime-builtins.js";
 
 export const CRYPTO_BUILTINS: BuiltinDef[] = [
     {
         name: "sha256",
         type: { kind: "fn_type", params: [STRING_TYPE], effects: ["pure"], returnType: STRING_TYPE },
-        impl: { kind: "wasm", generator: generateSha256 },
+        impl: { kind: "wasm" },
     },
     {
         name: "md5",
         type: { kind: "fn_type", params: [STRING_TYPE], effects: ["pure"], returnType: STRING_TYPE },
-        impl: { kind: "wasm", generator: generateMd5 },
+        impl: { kind: "wasm" },
     },
     {
         name: "hmac",
@@ -40,7 +28,7 @@ export const CRYPTO_BUILTINS: BuiltinDef[] = [
             effects: ["pure"],
             returnType: STRING_TYPE,
         },
-        impl: { kind: "wasm", generator: generateHmac },
+        impl: { kind: "wasm" },
     },
     {
         name: "hmac_hex_key",
@@ -50,12 +38,12 @@ export const CRYPTO_BUILTINS: BuiltinDef[] = [
             effects: ["pure"],
             returnType: STRING_TYPE,
         },
-        impl: { kind: "wasm", generator: generateHmacHexKey },
+        impl: { kind: "wasm" },
     },
     {
         name: "sha256_bytes",
         type: { kind: "fn_type", params: [BYTES_TYPE], effects: ["pure"], returnType: STRING_TYPE },
-        impl: { kind: "wasm", generator: generateSha256Bytes },
+        impl: { kind: "wasm" },
     },
     {
         name: "hmac_bytes",
@@ -65,7 +53,7 @@ export const CRYPTO_BUILTINS: BuiltinDef[] = [
             effects: ["pure"],
             returnType: STRING_TYPE,
         },
-        impl: { kind: "wasm", generator: generateHmacBytes },
+        impl: { kind: "wasm" },
     },
     {
         name: "hmac_bytes_raw",
@@ -75,7 +63,7 @@ export const CRYPTO_BUILTINS: BuiltinDef[] = [
             effects: ["pure"],
             returnType: BYTES_TYPE,
         },
-        impl: { kind: "wasm", generator: generateHmacBytesRaw },
+        impl: { kind: "wasm" },
     },
     {
         name: "hmac_sha256_prepare",
@@ -85,7 +73,7 @@ export const CRYPTO_BUILTINS: BuiltinDef[] = [
             effects: ["pure"],
             returnType: BYTES_TYPE,
         },
-        impl: { kind: "wasm", generator: generateHmacSha256Prepare },
+        impl: { kind: "wasm" },
     },
     {
         name: "hmac_sha256_sign",
@@ -95,7 +83,7 @@ export const CRYPTO_BUILTINS: BuiltinDef[] = [
             effects: ["pure"],
             returnType: BYTES_TYPE,
         },
-        impl: { kind: "wasm", generator: generateHmacSha256Sign },
+        impl: { kind: "wasm" },
     },
     {
         name: "hmac_sha256_sign_str",
@@ -105,6 +93,6 @@ export const CRYPTO_BUILTINS: BuiltinDef[] = [
             effects: ["pure"],
             returnType: BYTES_TYPE,
         },
-        impl: { kind: "wasm", generator: generateHmacSha256SignStr },
+        impl: { kind: "wasm" },
     },
 ];

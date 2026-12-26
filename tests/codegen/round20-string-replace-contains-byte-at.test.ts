@@ -1,7 +1,7 @@
 // =============================================================================
 // Round 20 Pure-WASM SWAR String Builtins & O(1) string_byte_at (p19-2a, p19-3a)
 // =============================================================================
-// Verifies:
+// Verifies via Stage 2 self-hosted WASM (`compile()`):
 //   1. Exact 100% parity (native WASM === wasm-interpreter === JS String methods)
 //      for string_replace, string_contains, string_indexOf, and string_contains_ci
 //      across empty/1B/2B/3B/4B/7B/8B/9B/16B/39B/5KB strings, needle lengths 0..32,
@@ -9,89 +9,28 @@
 //      single-byte mismatch at every offset, and multi-byte UTF-8 / emoji strings.
 //   2. 0-match string_replace returns inputPtr directly with 0 B heap allocated.
 //   3. Zero-import O(1) string_byte_at on ASCII, UTF-8 multi-byte bytes, negative/OOB
-//      indices (-1), empty string (-1), zero allocations, Stage 2 sentinel extraction
-//      (0 calls), and full Edict check/compile/run pipeline.
-//   4. Stage 2 single-body sentinel extraction for all 5 generators.
-//   5. Microbenchmarks for 5 chained string_replace calls (39 B, 0-match & 2-match)
+//      indices (-1), empty string (-1), zero allocations, and full Edict
+//      check/compile/run pipeline.
+//   4. Microbenchmarks for 5 chained string_replace calls (39 B, 0-match & 2-match)
 //      and string_contains (30 B & 4 KB) with CI-safe ceilings.
 
 import { describe, it, expect } from "vitest";
-import * as binaryen from "../../src/codegen/wasm-encoder.js";
-import {
-    generateStringReplace,
-    generateStringContains,
-    generateStringIndexOf,
-    generateStringContainsCi,
-    generateStringByteAt,
-    WASM_NATIVE_STRING_GENERATORS,
-    WASM_NATIVE_ROUND20_STRING_GENERATORS,
-} from "../../src/codegen/wasm-runtime-builtins.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
 import { runDirect } from "../../src/codegen/runner.js";
-import type { EdictModule } from "../../src/ast/nodes.js";
+import type { EdictModule, FunctionDef } from "../../src/ast/nodes.js";
+import type { TypeExpr } from "../../src/ast/types.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-/** Emit the standard bump allocator `__alloc` used by Edict codegen. */
-function emitAllocHelper(mod: binaryen.Module): void {
-    const i32 = binaryen.i32;
-    const size = 0, ptr = 1, newPtr = 2, curPages = 3, pagesNeeded = 4, growPages = 5;
-    const body = mod.block(null, [
-        mod.local.set(ptr, mod.global.get("__heap_ptr", i32)),
-        mod.local.set(
-            newPtr,
-            mod.i32.add(
-                mod.local.get(ptr, i32),
-                mod.i32.and(mod.i32.add(mod.local.get(size, i32), mod.i32.const(7)), mod.i32.const(-8)),
-            ),
-        ),
-        mod.local.set(curPages, mod.mem.size()),
-        mod.if(
-            mod.i32.gt_s(
-                mod.local.get(newPtr, i32),
-                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-            ),
-            mod.block(null, [
-                mod.local.set(
-                    pagesNeeded,
-                    mod.i32.shr_u(
-                        mod.i32.add(
-                            mod.i32.sub(
-                                mod.local.get(newPtr, i32),
-                                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-                            ),
-                            mod.i32.const(65535),
-                        ),
-                        mod.i32.const(16),
-                    ),
-                ),
-                mod.local.set(
-                    growPages,
-                    mod.if(
-                        mod.i32.gt_s(mod.local.get(pagesNeeded, i32), mod.local.get(curPages, i32)),
-                        mod.local.get(pagesNeeded, i32),
-                        mod.local.get(curPages, i32),
-                    ),
-                ),
-                mod.if(
-                    mod.i32.eq(mod.mem.grow(mod.local.get(growPages, i32)), mod.i32.const(-1)),
-                    mod.if(
-                        mod.i32.eq(mod.mem.grow(mod.local.get(pagesNeeded, i32)), mod.i32.const(-1)),
-                        mod.unreachable(),
-                    ),
-                ),
-            ], binaryen.none),
-        ),
-        mod.global.set("__heap_ptr", mod.local.get(newPtr, i32)),
-        mod.local.get(ptr, i32),
-    ], i32);
-    mod.addFunction("__alloc", binaryen.createType([i32]), i32, [i32, i32, i32, i32, i32], body);
-}
+const STR: TypeExpr = { kind: "basic", name: "String" };
+const INT: TypeExpr = { kind: "basic", name: "Int" };
+const BOOL: TypeExpr = { kind: "basic", name: "Bool" };
 
 interface StringHarness {
+    wasmModule: WebAssembly.Module;
     nativeExports: Record<string, unknown>;
     interpExports: Record<string, unknown>;
     allocString: (ex: Record<string, unknown>, s: string) => number;
@@ -100,45 +39,59 @@ interface StringHarness {
     resetHeap: (ex: Record<string, unknown>, mark: number) => void;
 }
 
+function makeWrapperModule(): EdictModule {
+    let seq = 0;
+    const uid = (p: string) => `${p}_${seq++}`;
+    const mkWrap = (
+        builtinName: string,
+        params: [string, TypeExpr][],
+        returnType: TypeExpr,
+    ): FunctionDef => ({
+        kind: "fn",
+        id: uid("fn"),
+        name: `wrap_${builtinName}`,
+        export: true,
+        params: params.map(([name, type]) => ({ kind: "param", id: uid("p"), name, type })),
+        effects: ["pure"],
+        returnType,
+        contracts: [],
+        body: [
+            {
+                kind: "call",
+                id: uid("call"),
+                fn: { kind: "ident", id: uid("id"), name: builtinName },
+                args: params.map(([name]) => ({ kind: "ident", id: uid("arg"), name })),
+            },
+        ],
+    });
+
+    return {
+        kind: "module",
+        id: uid("mod"),
+        name: "round20_stage2_strings",
+        imports: [],
+        definitions: [
+            mkWrap("string_replace", [["s", STR], ["k", STR], ["r", STR]], STR),
+            mkWrap("string_contains", [["s", STR], ["k", STR]], BOOL),
+            mkWrap("string_indexOf", [["s", STR], ["k", STR]], INT),
+            mkWrap("string_contains_ci", [["s", STR], ["k", STR]], BOOL),
+            mkWrap("string_byte_at", [["s", STR], ["i", INT]], INT),
+        ],
+    };
+}
+
 async function buildStringHarness(): Promise<StringHarness> {
-    const mod = new binaryen.Module();
-    mod.setMemory(8, 1024, "memory", []);
-    mod.addGlobal("__heap_start", binaryen.i32, false, mod.i32.const(16));
-    mod.addGlobal("__heap_ptr", binaryen.i32, true, mod.i32.const(16));
+    const ast = makeWrapperModule();
+    const ck = await check(ast);
+    expect(ck.ok, JSON.stringify(ck.errors)).toBe(true);
+    const comp = compile(ck.module!, { typeInfo: ck.typeInfo, maxMemoryPages: 1024 });
+    expect(comp.ok, JSON.stringify(comp.ok ? [] : comp.errors)).toBe(true);
+    if (!comp.ok) throw new Error("Stage 2 compile failed");
 
-    emitAllocHelper(mod);
-    mod.addFunctionExport("__alloc", "__alloc");
-    mod.addFunction(
-        "__get_heap_ptr",
-        binaryen.none,
-        binaryen.i32,
-        [],
-        mod.global.get("__heap_ptr", binaryen.i32),
-    );
-    mod.addFunctionExport("__get_heap_ptr", "__get_heap_ptr");
-    mod.addFunction(
-        "__reset_heap",
-        binaryen.createType([binaryen.i32]),
-        binaryen.none,
-        [],
-        mod.global.set("__heap_ptr", mod.local.get(0, binaryen.i32)),
-    );
-    mod.addFunctionExport("__reset_heap", "__reset_heap");
-
-    const fns: [string, (m: binaryen.Module) => void][] = [
-        ["string_replace", generateStringReplace],
-        ["string_contains", generateStringContains],
-        ["string_indexOf", generateStringIndexOf],
-        ["string_contains_ci", generateStringContainsCi],
-        ["string_byte_at", generateStringByteAt],
-    ];
-    for (const [name, gen] of fns) {
-        gen(mod);
-        mod.addFunctionExport(name, name);
-    }
-
-    const wasmBytes = mod.emitBinary();
+    const wasmBytes = comp.wasm;
     const wasmModule = new WebAssembly.Module(wasmBytes as BufferSource);
+    expect(WebAssembly.Module.imports(wasmModule)).toEqual([]);
+
     const nativeInst = await WebAssembly.instantiate(wasmModule, {});
     const interpInst = wasmInstantiate(wasmBytes, {}, { maxSteps: 50_000_000 });
 
@@ -162,10 +115,11 @@ async function buildStringHarness(): Promise<StringHarness> {
         (ex.__get_heap_ptr as () => number)();
 
     const resetHeap = (ex: Record<string, unknown>, mark: number): void => {
-        (ex.__reset_heap as (m: number) => void)(mark);
+        (ex.__set_heap_ptr as (m: number) => void)(mark);
     };
 
     return {
+        wasmModule,
         nativeExports: nativeInst.exports as Record<string, unknown>,
         interpExports: interpInst.instance.exports,
         allocString,
@@ -180,114 +134,6 @@ function runBoth<T>(h: StringHarness, fn: (ex: Record<string, unknown>) => T): T
     const interpRes = fn(h.interpExports);
     expect(interpRes).toEqual(nativeRes);
     return nativeRes;
-}
-
-function extractCodeSectionBodies(wasm: Uint8Array): Uint8Array[] {
-    let pos = 8;
-    const readU32 = (): number => {
-        let result = 0;
-        let shift = 0;
-        while (true) {
-            const b = wasm[pos++]!;
-            result |= (b & 0x7f) << shift;
-            if ((b & 0x80) === 0) return result >>> 0;
-            shift += 7;
-        }
-    };
-    while (pos < wasm.length) {
-        const secId = wasm[pos++]!;
-        const secLen = readU32();
-        const secEnd = pos + secLen;
-        if (secId === 10) {
-            const count = readU32();
-            const bodies: Uint8Array[] = [];
-            for (let k = 0; k < count; k++) {
-                const bodyLen = readU32();
-                bodies.push(wasm.subarray(pos, pos + bodyLen));
-                pos += bodyLen;
-            }
-            return bodies;
-        }
-        pos = secEnd;
-    }
-    throw new Error("Code section not found");
-}
-
-function verifyLeafSentinelExtraction(
-    label: string,
-    gen: (mod: binaryen.Module) => void,
-): { bodyLength: number } {
-    const i32 = binaryen.i32;
-
-    const standalone = new binaryen.Module();
-    standalone.setMemory(1, 16, "memory");
-    gen(standalone);
-    const standaloneWasm = standalone.emitBinary();
-    const standaloneCompiled = new WebAssembly.Module(standaloneWasm as BufferSource);
-    expect(WebAssembly.Module.imports(standaloneCompiled), `${label} standalone imports`).toEqual([]);
-    const standaloneBodies = extractCodeSectionBodies(standaloneWasm);
-    expect(standaloneBodies.length, `${label} must emit exactly 1 function body`).toBe(1);
-
-    const compileWithOffset = (baseIdx: number): Uint8Array => {
-        const m = new binaryen.Module();
-        m.setMemory(1, 16, "memory");
-        m.addGlobal("__heap_start", i32, false, m.i32.const(1024));
-        m.addGlobal("__heap_ptr", i32, true, m.i32.const(1024));
-        for (let i = 0; i < baseIdx; i++) {
-            m.addFunctionImport(`__pad_${i}`, "p", `p${i}`, binaryen.none, binaryen.none);
-        }
-        m.addFunctionImport("__alloc", "p", "__alloc", binaryen.createType([i32]), i32);
-        gen(m);
-        const wasm = m.emitBinary();
-        new WebAssembly.Module(wasm as BufferSource);
-        const bodies = extractCodeSectionBodies(wasm);
-        expect(bodies.length, `${label} sentinel body count`).toBe(1);
-        return bodies[0]!;
-    };
-
-    const b1 = compileWithOffset(1);
-    const b2 = compileWithOffset(5);
-    expect(Buffer.from(b1).equals(Buffer.from(b2)), `${label} must have 0 call instructions`).toBe(true);
-    return { bodyLength: standaloneBodies[0]!.length };
-}
-
-function verifyAllocOnlySentinelExtraction(
-    label: string,
-    gen: (mod: binaryen.Module) => void,
-): { bodyLength: number; allocCallSites: number } {
-    const i32 = binaryen.i32;
-    const compileWithAllocIdx = (allocIdx: number): Uint8Array => {
-        const m = new binaryen.Module();
-        m.setMemory(1, 16, "memory");
-        m.addGlobal("__heap_start", i32, false, m.i32.const(1024));
-        m.addGlobal("__heap_ptr", i32, true, m.i32.const(1024));
-        for (let i = 0; i < allocIdx; i++) {
-            m.addFunctionImport(`__pad_${i}`, "p", `p${i}`, binaryen.none, binaryen.none);
-        }
-        m.addFunctionImport("__alloc", "p", "__alloc", binaryen.createType([i32]), i32);
-        gen(m);
-        const wasm = m.emitBinary();
-        new WebAssembly.Module(wasm as BufferSource);
-        const bodies = extractCodeSectionBodies(wasm);
-        expect(bodies.length, `${label} must emit exactly 1 function body`).toBe(1);
-        return bodies[0]!;
-    };
-
-    const bA = compileWithAllocIdx(3);
-    const bB = compileWithAllocIdx(11);
-    expect(bA.length, `${label} sentinel body length must match across single-byte LEB128 offsets`).toBe(bB.length);
-    const diffs: number[] = [];
-    for (let k = 0; k < bA.length; k++) {
-        if (bA[k] !== bB[k]) {
-            expect(bA[k]).toBe(3);
-            expect(bB[k]).toBe(11);
-            expect(k).toBeGreaterThan(0);
-            expect(bA[k - 1]).toBe(0x10); // WASM call opcode
-            diffs.push(k);
-        }
-    }
-    expect(diffs.length, `${label} must have at least 1 __alloc call site`).toBeGreaterThanOrEqual(1);
-    return { bodyLength: bA.length, allocCallSites: diffs.length };
 }
 
 function asciiLower(s: string): string {
@@ -305,41 +151,7 @@ function refContainsCi(haystack: string, needle: string): number {
 }
 
 // =============================================================================
-// 1. Exports & Stage 2 Single-Body Sentinel Extraction
-// =============================================================================
-
-describe("Round 20 exports and Stage 2 single-body sentinel extraction", () => {
-    it("exports generateStringByteAt and WASM_NATIVE_ROUND20_STRING_GENERATORS", () => {
-        expect(WASM_NATIVE_ROUND20_STRING_GENERATORS).toBeInstanceOf(Map);
-        expect([...WASM_NATIVE_ROUND20_STRING_GENERATORS.keys()]).toEqual(["string_byte_at"]);
-        expect(WASM_NATIVE_ROUND20_STRING_GENERATORS.get("string_byte_at")).toBe(generateStringByteAt);
-        expect(WASM_NATIVE_STRING_GENERATORS.string_byte_at).toBe(generateStringByteAt);
-    });
-
-    it("extracts all 5 generators via Stage 2 sentinels (0-call leaves + __alloc-only string_replace)", () => {
-        const sba = verifyLeafSentinelExtraction("string_byte_at", generateStringByteAt);
-        const sc = verifyLeafSentinelExtraction("string_contains", generateStringContains);
-        const sio = verifyLeafSentinelExtraction("string_indexOf", generateStringIndexOf);
-        const scci = verifyLeafSentinelExtraction("string_contains_ci", generateStringContainsCi);
-        const srep = verifyAllocOnlySentinelExtraction("string_replace", generateStringReplace);
-
-        expect(sba.bodyLength).toBeLessThanOrEqual(32);
-        expect(sc.bodyLength).toBeLessThan(700);
-        expect(sio.bodyLength).toBeLessThan(850);
-        expect(scci.bodyLength).toBeLessThan(700);
-        expect(srep.bodyLength).toBeLessThan(1500);
-        expect(srep.allocCallSites).toBe(1);
-
-        console.log(
-            `[R20 body sizes] string_byte_at=${sba.bodyLength}B, string_contains=${sc.bodyLength}B, ` +
-            `string_indexOf=${sio.bodyLength}B, string_contains_ci=${scci.bodyLength}B, ` +
-            `string_replace=${srep.bodyLength}B (allocSites=${srep.allocCallSites})`,
-        );
-    });
-});
-
-// =============================================================================
-// 2. string_replace: Dual-Runtime + JS Parity & 0-Match Zero-Alloc Fast Path
+// 1. string_replace: Dual-Runtime + JS Parity & 0-Match Zero-Alloc Fast Path
 // =============================================================================
 
 describe("p19-2a: fast SWAR + bulk memory.copy string_replace", () => {
@@ -407,7 +219,7 @@ describe("p19-2a: fast SWAR + bulk memory.copy string_replace", () => {
                     const sPtr = h.allocString(ex, str);
                     const kPtr = h.allocString(ex, search);
                     const rPtr = h.allocString(ex, repl);
-                    const outPtr = (ex.string_replace as (a: number, b: number, c: number) => number)(sPtr, kPtr, rPtr);
+                    const outPtr = (ex.wrap_string_replace as (a: number, b: number, c: number) => number)(sPtr, kPtr, rPtr);
                     return h.readString(ex, outPtr);
                 } finally {
                     h.resetHeap(ex, mark);
@@ -442,7 +254,7 @@ describe("p19-2a: fast SWAR + bulk memory.copy string_replace", () => {
                     const kPtr = h.allocString(ex, search);
                     const rPtr = h.allocString(ex, repl);
                     const heapBefore = h.getHeapPtr(ex);
-                    const outPtr = (ex.string_replace as (a: number, b: number, c: number) => number)(sPtr, kPtr, rPtr);
+                    const outPtr = (ex.wrap_string_replace as (a: number, b: number, c: number) => number)(sPtr, kPtr, rPtr);
                     const heapAfter = h.getHeapPtr(ex);
                     return {
                         samePtr: outPtr === sPtr,
@@ -474,7 +286,7 @@ describe("p19-2a: fast SWAR + bulk memory.copy string_replace", () => {
                         const actual = runBoth(h, (ex) => {
                             const mark = h.getHeapPtr(ex);
                             try {
-                                const outPtr = (ex.string_replace as (a: number, b: number, c: number) => number)(
+                                const outPtr = (ex.wrap_string_replace as (a: number, b: number, c: number) => number)(
                                     h.allocString(ex, input),
                                     h.allocString(ex, needle),
                                     h.allocString(ex, "[R]"),
@@ -493,7 +305,7 @@ describe("p19-2a: fast SWAR + bulk memory.copy string_replace", () => {
 });
 
 // =============================================================================
-// 3. string_contains, string_indexOf, string_contains_ci: SWAR Parity
+// 2. string_contains, string_indexOf, string_contains_ci: SWAR Parity
 // =============================================================================
 
 describe("p19-2a: fast 8-byte SWAR string_contains, string_indexOf, string_contains_ci", () => {
@@ -514,9 +326,9 @@ describe("p19-2a: fast 8-byte SWAR string_contains, string_indexOf, string_conta
                                 const hPtr = h.allocString(ex, hay);
                                 const nPtr = h.allocString(ex, needle);
                                 const heapBefore = h.getHeapPtr(ex);
-                                const c = (ex.string_contains as (a: number, b: number) => number)(hPtr, nPtr);
-                                const idx = (ex.string_indexOf as (a: number, b: number) => number)(hPtr, nPtr);
-                                const ci = (ex.string_contains_ci as (a: number, b: number) => number)(hPtr, nPtr);
+                                const c = (ex.wrap_string_contains as (a: number, b: number) => number)(hPtr, nPtr);
+                                const idx = (ex.wrap_string_indexOf as (a: number, b: number) => number)(hPtr, nPtr);
+                                const ci = (ex.wrap_string_contains_ci as (a: number, b: number) => number)(hPtr, nPtr);
                                 const heapAfter = h.getHeapPtr(ex);
                                 return { c, idx, ci, allocs: heapAfter - heapBefore };
                             } finally {
@@ -546,10 +358,10 @@ describe("p19-2a: fast 8-byte SWAR string_contains, string_indexOf, string_conta
                         const hPtr = h.allocString(ex, hay);
                         const nPtr = h.allocString(ex, needle);
                         return {
-                            c: (ex.string_contains as (a: number, b: number) => number)(hPtr, nPtr),
-                            idx: (ex.string_indexOf as (a: number, b: number) => number)(hPtr, nPtr),
-                            ci: (ex.string_contains_ci as (a: number, b: number) => number)(hPtr, nPtr),
-                            repSame: (ex.string_replace as (a: number, b: number, c: number) => number)(
+                            c: (ex.wrap_string_contains as (a: number, b: number) => number)(hPtr, nPtr),
+                            idx: (ex.wrap_string_indexOf as (a: number, b: number) => number)(hPtr, nPtr),
+                            ci: (ex.wrap_string_contains_ci as (a: number, b: number) => number)(hPtr, nPtr),
+                            repSame: (ex.wrap_string_replace as (a: number, b: number, c: number) => number)(
                                 hPtr,
                                 nPtr,
                                 h.allocString(ex, "Z"),
@@ -584,7 +396,7 @@ describe("p19-2a: fast 8-byte SWAR string_contains, string_indexOf, string_conta
             const actual = runBoth(h, (ex) => {
                 const mark = h.getHeapPtr(ex);
                 try {
-                    return (ex.string_indexOf as (a: number, b: number) => number)(
+                    return (ex.wrap_string_indexOf as (a: number, b: number) => number)(
                         h.allocString(ex, hay),
                         h.allocString(ex, needle),
                     );
@@ -633,7 +445,7 @@ describe("p19-2a: fast 8-byte SWAR string_contains, string_indexOf, string_conta
             const actual = runBoth(h, (ex) => {
                 const mark = h.getHeapPtr(ex);
                 try {
-                    return (ex.string_contains_ci as (a: number, b: number) => number)(
+                    return (ex.wrap_string_contains_ci as (a: number, b: number) => number)(
                         h.allocString(ex, hay),
                         h.allocString(ex, needle),
                     );
@@ -647,7 +459,7 @@ describe("p19-2a: fast 8-byte SWAR string_contains, string_indexOf, string_conta
 });
 
 // =============================================================================
-// 4. string_byte_at: O(1) Pure-WASM Leaf Builtin + E2E Pipeline
+// 3. string_byte_at: O(1) Pure-WASM Leaf Builtin + E2E Pipeline
 // =============================================================================
 
 describe("p19-3a: zero-import O(1) string_byte_at", () => {
@@ -683,7 +495,7 @@ describe("p19-3a: zero-import O(1) string_byte_at", () => {
                     try {
                         const sPtr = h.allocString(ex, s);
                         const heapBefore = h.getHeapPtr(ex);
-                        const val = (ex.string_byte_at as (p: number, i: number) => number)(sPtr, idx);
+                        const val = (ex.wrap_string_byte_at as (p: number, i: number) => number)(sPtr, idx);
                         const heapAfter = h.getHeapPtr(ex);
                         return { val, allocs: heapAfter - heapBefore };
                     } finally {
@@ -812,15 +624,15 @@ describe("p19-3a: zero-import O(1) string_byte_at", () => {
 });
 
 // =============================================================================
-// 5. Native WASM Benchmarks (CI-Safe Assertions)
+// 4. Native WASM Benchmarks (CI-Safe Assertions)
 // =============================================================================
 
 describe("Round 20 native WASM microbenchmarks", () => {
     it("benchmarks 5 chained string_replace calls (39 B, 0-match & 2-match) and string_contains (30 B & 4 KB)", async () => {
         const h = await buildStringHarness();
         const ex = h.nativeExports;
-        const srep = ex.string_replace as (s: number, k: number, r: number) => number;
-        const sc = ex.string_contains as (s: number, k: number) => number;
+        const srep = ex.wrap_string_replace as (s: number, k: number, r: number) => number;
+        const sc = ex.wrap_string_contains as (s: number, k: number) => number;
 
         const str39NoMatch = h.allocString(ex, "the quick brown fox jumps over lazy dog"); // 39 B
         const str39TwoMatch = h.allocString(ex, "alpha &amp; beta &lt; gamma delta epsil"); // 39 B

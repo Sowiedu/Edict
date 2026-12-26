@@ -1,13 +1,14 @@
 // =============================================================================
-// Build Browser Bundles — esbuild script for browser-compatible ESM
+// Build Browser Bundles - esbuild script for browser-compatible ESM
 // =============================================================================
 // Produces two bundles:
-//   1. dist/browser.bundle.js       — lightweight (phases 1-3, lint, patch, compose)
-//   2. dist/browser-full.bundle.js  — full pipeline (+ WASM codegen, Z3 contracts, WASM execution)
+//   1. dist/browser.bundle.js       - lightweight (phases 1-3, lint, patch, compose)
+//   2. dist/browser-full.bundle.js  - full pipeline (+ embedded Stage 2 compiler.wasm,
+//                                     wat-disassembler.wasm, Z3 contracts, WASM execution)
 //
 // Usage: tsx scripts/build-browser.ts [--full-only]
 
-import { build, type BuildResult } from "esbuild";
+import { build, type BuildResult, type Plugin } from "esbuild";
 import { readFileSync, copyFileSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
 
@@ -29,14 +30,8 @@ function reportSize(result: BuildResult): void {
 
 function verifyNoNodeImports(bundlePath: string): void {
     const content = readFileSync(bundlePath, "utf-8");
-    // Match real import/require statements, not string literals inside template code.
-    // Real imports start with `import ... from "node:..."` or `require("node:...")`.
-    // The inline worker script in verify.ts contains `from "node:worker_threads"`
-    // inside a string literal — that's not a real import.
     const lines = content.split("\n");
     const nodeImportLines = lines.filter(line => {
-        // Only flag column-0 statements — indented lines are inside template
-        // literals (e.g., verify.ts's inline worker script).
         if (line.length === 0 || line[0] === " " || line[0] === "\t") return false;
         const trimmed = line.trim();
         return (
@@ -45,7 +40,7 @@ function verifyNoNodeImports(bundlePath: string): void {
         );
     });
     if (nodeImportLines.length > 0) {
-        console.error(`✗ ${bundlePath} contains ${nodeImportLines.length} Node.js imports — this is a bug!`);
+        console.error(`✗ ${bundlePath} contains ${nodeImportLines.length} Node.js imports - this is a bug!`);
         for (const line of nodeImportLines) console.error(`  → ${line.trim()}`);
         process.exit(1);
     } else {
@@ -69,7 +64,7 @@ if (!fullOnly) {
         treeShaking: true,
         metafile: true,
         banner: {
-            js: `// edict-lang v${pkg.version} — browser bundle (phases 1-3, lint, patch, compose)\n// https://github.com/Sowiedu/Edict\n`,
+            js: `// edict-lang v${pkg.version} - browser bundle (phases 1-3, lint, patch, compose)\n// https://github.com/Sowiedu/Edict\n`,
         },
     });
     reportSize(lightResult);
@@ -77,45 +72,79 @@ if (!fullOnly) {
 }
 
 // ---------------------------------------------------------------------------
-// Bundle 2: Full browser (phases 1-5 + execution)
+// Bundle 2: Full browser (phases 1-5 + embedded Stage 2 WASM + execution)
 // ---------------------------------------------------------------------------
 console.log("\n--- Building full browser bundle ---");
 
+const compilerWasmPath = resolve("dist/compiler.wasm");
+const watDisasmWasmPath = resolve("dist/wat-disassembler.wasm");
+if (!existsSync(compilerWasmPath) || !existsSync(watDisasmWasmPath)) {
+    throw new Error(
+        "dist/compiler.wasm and dist/wat-disassembler.wasm must be built before build-browser.ts (run `npm run build:compiler`)",
+    );
+}
+const compilerWasmBase64 = readFileSync(compilerWasmPath).toString("base64");
+const watDisasmWasmBase64 = readFileSync(watDisasmWasmPath).toString("base64");
+
 // Node modules that appear on dead code paths in the browser bundle.
-// Instead of externalizing (which leaves unresolvable import stubs),
-// we shim them to empty modules. The shimmed exports are never called:
-//   - registry.ts → NodeHostAdapter default (browser passes BrowserHostAdapter)
-//   - verify.ts → node:worker_threads (browser uses useWorker: false)
-//   - hash.ts → node:crypto (cached results bypass hash computation)
-const nodeModuleShim: import("esbuild").Plugin = {
+const nodeModuleShim: Plugin = {
     name: "node-module-shim",
-    setup(build) {
+    setup(b) {
         const nodeModules = [
             "node:crypto",
             "node:child_process",
             "node:fs",
             "node:path",
             "node:worker_threads",
-            // Emscripten-generated code (e.g., z3-solver) may reference `module` for Node createRequire.
-            // Runtime Node-detection branch — dead code in browser context.
             "module",
         ];
         const filter = new RegExp(`^(${nodeModules.map(m => m.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})$`);
-        build.onResolve({ filter }, args => ({
+        b.onResolve({ filter }, args => ({
             path: args.path,
             namespace: "node-shim",
         }));
-        build.onLoad({ filter: /.*/, namespace: "node-shim" }, () => ({
-            // Export a Proxy that returns no-op functions for any property access.
-            // This ensures destructured imports like { Worker } don't throw.
+        b.onLoad({ filter: /.*/, namespace: "node-shim" }, () => ({
             contents: `export default new Proxy({}, { get: () => () => {} }); export const Worker = class {}; export const createHash = () => ({ update: () => ({ digest: () => "" }) }); export const createHmac = () => ({ update: () => ({ digest: () => "" }) }); export const readFileSync = () => ""; export const writeFileSync = () => {}; export const execFileSync = () => ""; export const resolve = (...args) => args[args.length - 1] || ""; export const relative = () => ""; export const isAbsolute = () => false; export const sep = "/"; export const register = () => {};`,
             loader: "js",
         }));
     },
 };
 
+// Virtual entry plugin that embeds Stage 2 `compiler.wasm` and pure-Edict
+// `wat-disassembler.wasm` as Uint8Array bytes and preloads them automatically
+// when WebAssembly is available in the host browser/worker runtime.
+const embeddedStage2Entry: Plugin = {
+    name: "embedded-stage2-wasm",
+    setup(b) {
+        b.onResolve({ filter: /^virtual:browser-full-entry$/ }, () => ({
+            path: "virtual:browser-full-entry",
+            namespace: "embedded-stage2",
+        }));
+        b.onLoad({ filter: /.*/, namespace: "embedded-stage2" }, () => ({
+            resolveDir: resolve("dist"),
+            loader: "js",
+            contents: `
+import { setCompilerWasmBytes, setWatDisassemblerWasmBytes } from "./browser-full.js";
+export * from "./browser-full.js";
+
+function __decodeBase64(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+}
+
+if (typeof WebAssembly !== "undefined" && typeof atob === "function") {
+    setCompilerWasmBytes(__decodeBase64(${JSON.stringify(compilerWasmBase64)}));
+    setWatDisassemblerWasmBytes(__decodeBase64(${JSON.stringify(watDisasmWasmBase64)}));
+}
+`,
+        }));
+    },
+};
+
 const fullResult = await build({
-    entryPoints: ["dist/browser-full.js"],
+    entryPoints: ["virtual:browser-full-entry"],
     bundle: true,
     format: "esm",
     target: "es2022",
@@ -124,18 +153,17 @@ const fullResult = await build({
     minify: false,
     treeShaking: true,
     metafile: true,
-    plugins: [nodeModuleShim],
-    // z3-solver's browser.js uses `global.initZ3` — map to globalThis for browsers
+    plugins: [embeddedStage2Entry, nodeModuleShim],
     define: { global: "globalThis" },
     banner: {
-        js: `// edict-lang v${pkg.version} — browser-full bundle (phases 1-5, compile, execute, Z3 contracts)\n// https://github.com/Sowiedu/Edict\n`,
+        js: `// edict-lang v${pkg.version} - browser-full bundle (phases 1-5, embedded Stage 2 WASM compiler + WAT disassembler, Z3 contracts)\n// https://github.com/Sowiedu/Edict\n`,
     },
 });
 reportSize(fullResult);
 verifyNoNodeImports("dist/browser-full.bundle.js");
 
 // ---------------------------------------------------------------------------
-// Copy Z3 WASM assets — required for contract verification in the browser
+// Copy Z3 WASM assets - required for contract verification in the browser
 // ---------------------------------------------------------------------------
 console.log("\n--- Copying Z3 assets ---");
 const z3Dir = resolve("node_modules/z3-solver/build");
@@ -150,6 +178,6 @@ for (const file of ["z3-built.js", "z3-built.wasm"]) {
             : `${(readFileSync(dst).length / 1024).toFixed(1)} KB`;
         console.log(`✓ dist/${file}: ${display}`);
     } else {
-        console.warn(`⚠ ${src} not found — Z3 contract verification will not work in browser`);
+        console.warn(`⚠ ${src} not found - Z3 contract verification will not work in browser`);
     }
 }

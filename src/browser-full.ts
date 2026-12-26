@@ -39,9 +39,15 @@ export { createBuiltinSolver, createSoundBuiltinSolver } from "./contracts/solve
 export type { SolverContext } from "./contracts/solver-context.js";
 
 // ---------------------------------------------------------------------------
-// Phase 5 — Code Generation: WASM compilation via pure-JS encoder
+// Phase 5 - Code Generation: self-hosted Stage 2 WASM compiler
 // ---------------------------------------------------------------------------
 export { compile } from "./codegen/codegen.js";
+export { setCompilerWasmBytes, isSelfHostedCompilerAvailable } from "./codegen/self-hosted-compiler.js";
+export {
+    disassembleWasmToWat,
+    setWatDisassemblerWasmBytes,
+    isPureWatDisassemblerAvailable,
+} from "./codegen/wasm-disassembler.js";
 export type {
     CompileResult,
     CompileSuccess,

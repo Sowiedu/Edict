@@ -1,11 +1,11 @@
 // =============================================================================
 // Round 14 Alternation PREFIX_BOS_CLASS & Static-NFA Lean Exec Code Pruning
 // =============================================================================
-// Verifies:
-//   1. `PREFIX_BOS_CLASS = 5` header metadata & `NFA_FEAT_EXTENDED` (bit 30 /
-//      byte 39 & 0x40) classification:
+// Verifies (against Stage 2 self-hosted WASM `compile()`):
+//   1. `PREFIX_BOS_CLASS = 5` header metadata & extended feature bits
+//      (bits 28..30 in `prefixMeta`) classification:
 //      - `(?i)(?:^|/)\.\.(?:/|$)|%2e%2e|%2f|%5c|%00|\\`, `^foo|bar|baz`,
-//        `(?i)^err|warn`, `^|a` -> `PREFIX_BOS_CLASS` with `NFA_FEAT_EXTENDED`.
+//        `(?i)^err|warn`, `^|a` -> `PREFIX_BOS_CLASS` with extended feature bit.
 //      - `^foo|^bar` (all branches ASSERT_BOS) -> `PREFIX_BOS` (lean).
 //      - `(?m)^a|b`, `^|$`, `^|.*`, `^|`, `^|[^a]`, `^|é` -> `PREFIX_NONE`.
 //   2. Native WASM === `wasm-interpreter` === JS `RegExp` parity across all 7
@@ -14,98 +14,27 @@
 //      `regexFindAllCaptures`, `regexReplace`) on `PREFIX_BOS_CLASS` patterns.
 //   3. Microbenchmarks proving massive speedup on 256 B & 5.6 KB 0-match paths
 //      for `(?i)(?:^|/)\.\.(?:/|$)|%2e%2e|%2f|%5c|%00|\\` vs `PREFIX_NONE`.
-//   4. Lean vs full `__regex_exec_compiled` static-NFA code pruning:
-//      - Stage 0 === Stage 2 byte-for-byte identical `__regex_exec_compiled`
-//        body on lean static-NFA, extended static-NFA, and dynamic modules.
-//      - Lean static-NFA module shrinks by >= 2,800 B vs full exec.
+//   4. Lean vs full `__regex_exec_compiled` static-NFA code pruning in Stage 2:
+//      - Lean static-NFA module shrinks `__regex_exec_compiled` by >= 2,800 B vs full exec.
 //      - Full JS `RegExp` + native WASM + `wasm-interpreter` parity for lean
 //        static-NFA modules across BOS, BOL, LIT (CS & CI), and single-range
 //        CLASS patterns.
 
 import { describe, it, expect, beforeAll } from "vitest";
-import * as binaryen from "../../src/codegen/wasm-encoder.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
-import { compileWithSelfHosted } from "../../src/codegen/self-hosted-compiler.js";
 import { runDirect } from "../../src/codegen/runner.js";
 import type { EdictModule } from "../../src/ast/nodes.js";
-import {
-    WASM_NATIVE_REGEX_GENERATORS,
-    WASM_NATIVE_REGEX_NFA_GENERATORS,
-    generateRegexExecCompiled,
-    generateRegexExecCompiledLean,
-    nfaBlobNeedsExtendedExec,
-    precompileRegexNfaBytes,
-} from "../../src/codegen/wasm-regex-builtins.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 const PREFIX_NONE = 0;
 const PREFIX_BOS = 1;
-const PREFIX_BOL = 2;
-const PREFIX_LIT = 3;
-const PREFIX_CLASS = 4;
 const PREFIX_BOS_CLASS = 5;
 
 const PATH_TRAV_PAT = "(?i)(?:^|/)\\.\\.(?:/|$)|%2e%2e|%2f|%5c|%00|\\\\";
-
-/** Emit Edict's standard 8-byte-aligned bump allocator `__alloc`. */
-function emitAllocHelper(mod: binaryen.Module): void {
-    const i32 = binaryen.i32;
-    const size = 0, ptr = 1, newPtr = 2, curPages = 3, pagesNeeded = 4, growPages = 5;
-    const body = mod.block(null, [
-        mod.local.set(ptr, mod.global.get("__heap_ptr", i32)),
-        mod.local.set(
-            newPtr,
-            mod.i32.add(
-                mod.local.get(ptr, i32),
-                mod.i32.and(mod.i32.add(mod.local.get(size, i32), mod.i32.const(7)), mod.i32.const(-8)),
-            ),
-        ),
-        mod.local.set(curPages, mod.mem.size()),
-        mod.if(
-            mod.i32.gt_s(
-                mod.local.get(newPtr, i32),
-                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-            ),
-            mod.block(null, [
-                mod.local.set(
-                    pagesNeeded,
-                    mod.i32.shr_u(
-                        mod.i32.add(
-                            mod.i32.sub(
-                                mod.local.get(newPtr, i32),
-                                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-                            ),
-                            mod.i32.const(65535),
-                        ),
-                        mod.i32.const(16),
-                    ),
-                ),
-                mod.local.set(
-                    growPages,
-                    mod.if(
-                        mod.i32.gt_s(mod.local.get(pagesNeeded, i32), mod.local.get(curPages, i32)),
-                        mod.local.get(pagesNeeded, i32),
-                        mod.local.get(curPages, i32),
-                    ),
-                ),
-                mod.if(
-                    mod.i32.eq(mod.mem.grow(mod.local.get(growPages, i32)), mod.i32.const(-1)),
-                    mod.if(
-                        mod.i32.eq(mod.mem.grow(mod.local.get(pagesNeeded, i32)), mod.i32.const(-1)),
-                        mod.unreachable(),
-                    ),
-                ),
-            ], binaryen.none),
-        ),
-        mod.global.set("__heap_ptr", mod.local.get(newPtr, i32)),
-        mod.local.get(ptr, i32),
-    ], i32);
-    mod.addFunction("__alloc", binaryen.createType([i32]), i32, [i32, i32, i32, i32, i32], body);
-}
 
 /** Decode all function bodies from a WASM binary's Code section (section 10). */
 function extractWasmCodeBodies(wasm: Uint8Array): Uint8Array[] {
@@ -138,73 +67,44 @@ function extractWasmCodeBodies(wasm: Uint8Array): Uint8Array[] {
     return [];
 }
 
-/**
- * Extract the `__regex_exec_compiled` WASM body (normalized by replacing its
- * single `call $__alloc` immediate index with `0` so Stage 0 and Stage 2
- * function-index numbering differences do not mask body-byte identity).
- */
-function findNormalizedRegexExecBody(wasm: Uint8Array): Uint8Array {
-    // Identify exact expected normalized bodies for lean and full from standalone sentinels
-    const buildNormalized = (gen: (m: binaryen.Module) => void): { body: Uint8Array; callPos: number } => {
-        const buildAt = (pad: number): Uint8Array => {
-            const m = new binaryen.Module();
-            m.setMemory(1, 256, "memory");
-            m.addGlobal("__heap_start", binaryen.i32, false, m.i32.const(1024));
-            m.addGlobal("__heap_ptr", binaryen.i32, true, m.i32.const(1024));
-            for (let i = 0; i < pad; i++) {
-                m.addFunctionImport(`__p${i}`, "p", `p${i}`, binaryen.none, binaryen.none);
-            }
-            m.addFunctionImport("__alloc", "p", "__alloc", binaryen.createType([binaryen.i32]), binaryen.i32);
-            gen(m);
-            const bs = extractWasmCodeBodies(m.emitBinary());
-            expect(bs.length).toBe(1);
-            return bs[0]!;
-        };
-        const bA = buildAt(200);
-        const bB = buildAt(300);
-        expect(bA.length).toBe(bB.length);
-        let callPos = -1;
-        for (let i = 0; i + 2 < bA.length; i++) {
-            if (
-                bA[i] === 0x10 && bA[i + 1] === 0xC8 && bA[i + 2] === 0x01
-                && bB[i] === 0x10 && bB[i + 1] === 0xAC && bB[i + 2] === 0x02
-            ) {
-                callPos = i;
-                break;
-            }
-        }
-        expect(callPos).toBeGreaterThan(0);
-        // Strip the 2-byte LEB128 callee index at callPos+1..callPos+2 -> canonical 0x00
-        const norm = new Uint8Array(bA.length - 1);
-        norm.set(bA.subarray(0, callPos + 1), 0);
-        norm[callPos + 1] = 0;
-        norm.set(bA.subarray(callPos + 3), callPos + 2);
-        return { body: norm, callPos };
+/** Compile a minimal 1-function Stage 2 module with a constant regex literal and extract its baked static NFA blob. */
+function extractStage2NfaBlob(pattern: string): Uint8Array {
+    const mod: EdictModule = {
+        kind: "module",
+        id: "m_r14_extract",
+        name: "r14_extract",
+        schemaVersion: "1.1",
+        imports: [],
+        definitions: [
+            {
+                kind: "fn",
+                id: "fn_rt",
+                name: "f",
+                export: true,
+                params: [{ kind: "param", id: "p_s", name: "s", type: { kind: "basic", name: "String" } }],
+                effects: ["pure"],
+                returnType: { kind: "basic", name: "Bool" },
+                contracts: [],
+                body: [
+                    {
+                        kind: "call",
+                        id: "c_rt",
+                        fn: { kind: "ident", id: "i_rt", name: "regexTest" },
+                        args: [
+                            { kind: "literal", id: "l_p", value: pattern },
+                            { kind: "ident", id: "i_s", name: "s" },
+                        ],
+                    },
+                ],
+            },
+        ],
     };
-
-    const fullRef = buildNormalized(generateRegexExecCompiled);
-    const leanRef = buildNormalized(generateRegexExecCompiledLean);
-
-    const normalizeCandidate = (body: Uint8Array, callPos: number): Uint8Array | null => {
-        if (callPos >= body.length || body[callPos] !== 0x10) return null;
-        let q = callPos + 1;
-        while (q < body.length && (body[q]! & 0x80) !== 0) q++;
-        if (q >= body.length) return null;
-        q++; // past final LEB byte
-        const out = new Uint8Array(callPos + 2 + (body.length - q));
-        out.set(body.subarray(0, callPos + 1), 0);
-        out[callPos + 1] = 0;
-        out.set(body.subarray(q), callPos + 2);
-        return out;
-    };
-
-    for (const body of extractWasmCodeBodies(wasm)) {
-        const nf = normalizeCandidate(body, fullRef.callPos);
-        if (nf && Buffer.compare(nf, fullRef.body) === 0) return nf;
-        const nl = normalizeCandidate(body, leanRef.callPos);
-        if (nl && Buffer.compare(nl, leanRef.body) === 0) return nl;
-    }
-    throw new Error("Could not locate __regex_exec_compiled (lean or full) body in WASM binary");
+    const res = compile(mod);
+    if (!res.ok) throw new Error(`Stage 2 compile failed for ${pattern}: ${JSON.stringify(res.errors)}`);
+    const inst = new WebAssembly.Instance(new WebAssembly.Module(res.wasm as BufferSource), {});
+    const mem = new Uint8Array((inst.exports.memory as WebAssembly.Memory).buffer);
+    const totalBytes = new DataView(mem.buffer).getInt32(8, true);
+    return mem.slice(8, 8 + totalBytes);
 }
 
 function allocRawBytesString(exports: Record<string, unknown>, bytes: Uint8Array): number {
@@ -296,7 +196,6 @@ function inspectNfa(blob: Uint8Array) {
         hasCls,
         hasGPlus,
         featExtended,
-        needsExtended: nfaBlobNeedsExtendedExec(blob),
         asciiChars,
     };
 }
@@ -314,52 +213,47 @@ function call(id: string, fn: string, args: unknown[]) {
 }
 
 // =============================================================================
-// 1. PREFIX_BOS_CLASS Header Metadata & NFA_FEAT_EXTENDED Classification
+// 1. PREFIX_BOS_CLASS Header Metadata & Extended Feature Bits (Stage 2)
 // =============================================================================
 
-describe("PREFIX_BOS_CLASS header metadata and NFA_FEAT_EXTENDED bit", () => {
-    it("emits PREFIX_BOS_CLASS (5) with NFA_FEAT_EXTENDED for BOS + ASCII alternations", () => {
-        const hTrav = inspectNfa(precompileRegexNfaBytes(PATH_TRAV_PAT)!);
+describe("PREFIX_BOS_CLASS header metadata and extended feature bits", () => {
+    it("emits PREFIX_BOS_CLASS (5) with extended feature bit for BOS + ASCII alternations", () => {
+        const hTrav = inspectNfa(extractStage2NfaBlob(PATH_TRAV_PAT));
         expect(hTrav.prefixKind).toBe(PREFIX_BOS_CLASS);
         expect(hTrav.hasCls).toBe(1);
         expect(hTrav.clsNeg).toBe(0);
         expect(hTrav.hasGPlus).toBe(0);
         expect(hTrav.featExtended).toBe(1);
-        expect(hTrav.needsExtended).toBe(true);
         expect(hTrav.asciiChars).toEqual(["%", "/", "\\"]);
 
-        const hFooBar = inspectNfa(precompileRegexNfaBytes("^foo|bar|baz")!);
+        const hFooBar = inspectNfa(extractStage2NfaBlob("^foo|bar|baz"));
         expect(hFooBar.prefixKind).toBe(PREFIX_BOS_CLASS);
         expect(hFooBar.hasCls).toBe(1);
         expect(hFooBar.featExtended).toBe(1);
-        expect(hFooBar.needsExtended).toBe(true);
         expect(hFooBar.asciiChars).toEqual(["b"]);
 
-        const hErrWarn = inspectNfa(precompileRegexNfaBytes("(?i)^err|warn")!);
+        const hErrWarn = inspectNfa(extractStage2NfaBlob("(?i)^err|warn"));
         expect(hErrWarn.prefixKind).toBe(PREFIX_BOS_CLASS);
         expect(hErrWarn.hasCls).toBe(1);
         expect(hErrWarn.featExtended).toBe(1);
-        expect(hErrWarn.needsExtended).toBe(true);
         expect(hErrWarn.asciiChars).toEqual(["W", "w"]);
 
-        const hBosOrA = inspectNfa(precompileRegexNfaBytes("^|a")!);
+        const hBosOrA = inspectNfa(extractStage2NfaBlob("^|a"));
         expect(hBosOrA.prefixKind).toBe(PREFIX_BOS_CLASS);
         expect(hBosOrA.hasCls).toBe(1);
         expect(hBosOrA.featExtended).toBe(1);
-        expect(hBosOrA.needsExtended).toBe(true);
         expect(hBosOrA.asciiChars).toEqual(["a"]);
 
         // Literal '\n' branch with BOS is sound ASCII PREFIX_BOS_CLASS {'\n', 'b'}
-        const hNlAlt = inspectNfa(precompileRegexNfaBytes("(?:^|\\n)a|b")!);
+        const hNlAlt = inspectNfa(extractStage2NfaBlob("(?:^|\\n)a|b"));
         expect(hNlAlt.prefixKind).toBe(PREFIX_BOS_CLASS);
         expect(hNlAlt.asciiChars).toEqual(["\n", "b"]);
 
         // All branches ASSERT_BOS -> PREFIX_BOS (lean!)
-        const hAllBos = inspectNfa(precompileRegexNfaBytes("^foo|^bar")!);
+        const hAllBos = inspectNfa(extractStage2NfaBlob("^foo|^bar"));
         expect(hAllBos.prefixKind).toBe(PREFIX_BOS);
         expect(hAllBos.hasCls).toBe(0);
         expect(hAllBos.featExtended).toBe(0);
-        expect(hAllBos.needsExtended).toBe(false);
     });
 
     it("keeps PREFIX_NONE for multiline BOL, EOS/EOL, OP_ANY, empty, negated-class, and non-ASCII BOS alternations", () => {
@@ -374,13 +268,13 @@ describe("PREFIX_BOS_CLASS header metadata and NFA_FEAT_EXTENDED bit", () => {
             "^|é",
             "^|🚀",
         ]) {
-            const h = inspectNfa(precompileRegexNfaBytes(pat)!);
+            const h = inspectNfa(extractStage2NfaBlob(pat));
             expect(h.prefixKind, `pattern ${pat}`).toBe(PREFIX_NONE);
         }
     });
 
-    it("sets NFA_FEAT_EXTENDED only when a static NFA actually uses an extended fast-path", () => {
-        // Lean patterns (NFA_FEAT_EXTENDED === 0)
+    it("sets extended feature bits only when a static NFA actually uses an extended fast-path", () => {
+        // Lean patterns (featExtended === 0)
         for (const pat of [
             "^[a-z0-9_-]+$",
             "(?i)bot[0-9]+:[A-Za-z0-9_-]+",
@@ -390,12 +284,11 @@ describe("PREFIX_BOS_CLASS header metadata and NFA_FEAT_EXTENDED bit", () => {
             "^foo|^bar",
             "https?://",
         ]) {
-            const blob = precompileRegexNfaBytes(pat)!;
-            expect(nfaBlobNeedsExtendedExec(blob), `lean pattern ${pat}`).toBe(false);
+            const blob = extractStage2NfaBlob(pat);
             expect(inspectNfa(blob).featExtended, `lean bit ${pat}`).toBe(0);
         }
 
-        // Extended patterns (NFA_FEAT_EXTENDED === 1)
+        // Extended patterns (featExtended === 1)
         for (const pat of [
             "(?s)<!--\\s*meta\\s+(.*?)\\s*-->", // verified ANY_FLAG_LOOP
             "(?i)(\\d+)\\s*(d|h|min|m|s)\\b",    // hasGPlus === 1
@@ -403,14 +296,9 @@ describe("PREFIX_BOS_CLASS header metadata and NFA_FEAT_EXTENDED bit", () => {
             "\\.\\./|\\.\\.\\\\|%2e|%2f",       // alternation PREFIX_CLASS
             "(?i)error|warn|fail",               // alternation PREFIX_CLASS
         ]) {
-            const blob = precompileRegexNfaBytes(pat)!;
-            expect(nfaBlobNeedsExtendedExec(blob), `extended pattern ${pat}`).toBe(true);
+            const blob = extractStage2NfaBlob(pat);
             expect(inspectNfa(blob).featExtended, `extended bit ${pat}`).toBe(1);
         }
-
-        // Short/empty blobs return false safely
-        expect(nfaBlobNeedsExtendedExec(new Uint8Array(0))).toBe(false);
-        expect(nfaBlobNeedsExtendedExec(new Uint8Array(39))).toBe(false);
     });
 });
 
@@ -423,22 +311,76 @@ describe("PREFIX_BOS_CLASS full 7-builtin parity (native WASM === interpreter ==
     let interpEx: Record<string, unknown>;
 
     beforeAll(async () => {
-        const mod = new binaryen.Module();
-        mod.setMemory(4, 256, "memory", []);
-        mod.addGlobal("__heap_start", binaryen.i32, false, mod.i32.const(16));
-        mod.addGlobal("__heap_ptr", binaryen.i32, true, mod.i32.const(16));
-        emitAllocHelper(mod);
-        mod.addFunctionExport("__alloc", "__alloc");
-        mod.addFunction(
-            "__heap_reset", binaryen.none, binaryen.none, [],
-            mod.global.set("__heap_ptr", mod.global.get("__heap_start", binaryen.i32)),
-        );
-        mod.addFunctionExport("__heap_reset", "__heap_reset");
-        for (const [name, gen] of WASM_NATIVE_REGEX_GENERATORS.entries()) {
-            gen(mod);
-            mod.addFunctionExport(name, name);
-        }
-        const bytes = mod.emitBinary();
+        const STR = { kind: "basic" as const, name: "String" as const };
+        const INT = { kind: "basic" as const, name: "Int" as const };
+        const BOOL = { kind: "basic" as const, name: "Bool" as const };
+        const ARR_STR = { kind: "array" as const, element: STR };
+        const ARR_ARR_STR = { kind: "array" as const, element: ARR_STR };
+
+        const mod: EdictModule = {
+            kind: "module",
+            id: "mod-r14-all7",
+            name: "r14_all7",
+            schemaVersion: "1.1",
+            imports: [],
+            definitions: [
+                {
+                    kind: "fn", id: "f_test", name: "w_regexTest", export: true,
+                    params: [{ kind: "param", id: "p1", name: "pat", type: STR }, { kind: "param", id: "p2", name: "s", type: STR }],
+                    effects: ["pure"], returnType: BOOL, contracts: [],
+                    body: [call("c1", "regexTest", [ident("a1", "pat"), ident("a2", "s")])],
+                },
+                {
+                    kind: "fn", id: "f_match", name: "w_regexMatch", export: true,
+                    params: [{ kind: "param", id: "p3", name: "pat", type: STR }, { kind: "param", id: "p4", name: "s", type: STR }],
+                    effects: ["pure"], returnType: STR, contracts: [],
+                    body: [call("c2", "regexMatch", [ident("a3", "pat"), ident("a4", "s")])],
+                },
+                {
+                    kind: "fn", id: "f_caps", name: "w_regexCaptures", export: true,
+                    params: [{ kind: "param", id: "p5", name: "pat", type: STR }, { kind: "param", id: "p6", name: "s", type: STR }],
+                    effects: ["pure"], returnType: ARR_STR, contracts: [],
+                    body: [call("c3", "regexCaptures", [ident("a5", "pat"), ident("a6", "s")])],
+                },
+                {
+                    kind: "fn", id: "f_caps_at", name: "w_regexCapturesAt", export: true,
+                    params: [
+                        { kind: "param", id: "p7", name: "pat", type: STR },
+                        { kind: "param", id: "p8", name: "s", type: STR },
+                        { kind: "param", id: "p9", name: "idx", type: INT },
+                    ],
+                    effects: ["pure"], returnType: ARR_STR, contracts: [],
+                    body: [call("c4", "regexCapturesAt", [ident("a7", "pat"), ident("a8", "s"), ident("a9", "idx")])],
+                },
+                {
+                    kind: "fn", id: "f_ma", name: "w_regexMatchAll", export: true,
+                    params: [{ kind: "param", id: "p10", name: "pat", type: STR }, { kind: "param", id: "p11", name: "s", type: STR }],
+                    effects: ["pure"], returnType: ARR_STR, contracts: [],
+                    body: [call("c5", "regexMatchAll", [ident("a10", "pat"), ident("a11", "s")])],
+                },
+                {
+                    kind: "fn", id: "f_fac", name: "w_regexFindAllCaptures", export: true,
+                    params: [{ kind: "param", id: "p12", name: "pat", type: STR }, { kind: "param", id: "p13", name: "s", type: STR }],
+                    effects: ["pure"], returnType: ARR_ARR_STR, contracts: [],
+                    body: [call("c6", "regexFindAllCaptures", [ident("a12", "pat"), ident("a13", "s")])],
+                },
+                {
+                    kind: "fn", id: "f_repl", name: "w_regexReplace", export: true,
+                    params: [
+                        { kind: "param", id: "p14", name: "s", type: STR },
+                        { kind: "param", id: "p15", name: "pat", type: STR },
+                        { kind: "param", id: "p16", name: "r", type: STR },
+                    ],
+                    effects: ["pure"], returnType: STR, contracts: [],
+                    body: [call("c7", "regexReplace", [ident("a14", "s"), ident("a15", "pat"), ident("a16", "r")])],
+                },
+            ],
+        };
+
+        const res = compile(mod);
+        expect(res.ok).toBe(true);
+        if (!res.ok) throw new Error(JSON.stringify(res.errors));
+        const bytes = res.wasm;
         const wasmMod = new WebAssembly.Module(bytes as BufferSource);
         expect(WebAssembly.Module.imports(wasmMod)).toEqual([]);
         nativeEx = (await WebAssembly.instantiate(wasmMod, {})).exports as Record<string, unknown>;
@@ -459,13 +401,13 @@ describe("PREFIX_BOS_CLASS full 7-builtin parity (native WASM === interpreter ==
 
         for (const [label, ex] of [["native", nativeEx], ["interp", interpEx]] as const) {
             const reset = ex.__heap_reset as () => void;
-            const rTest = ex.regexTest as (p: number, s: number) => number;
-            const rMatch = ex.regexMatch as (p: number, s: number) => number;
-            const rCaps = ex.regexCaptures as (p: number, s: number) => number;
-            const rCapsAt = ex.regexCapturesAt as (p: number, s: number, idx: number) => number;
-            const rMatchAll = ex.regexMatchAll as (p: number, s: number) => number;
-            const rFindAll = ex.regexFindAllCaptures as (p: number, s: number) => number;
-            const rReplace = ex.regexReplace as (s: number, p: number, r: number) => number;
+            const rTest = ex.w_regexTest as (p: number, s: number) => number;
+            const rMatch = ex.w_regexMatch as (p: number, s: number) => number;
+            const rCaps = ex.w_regexCaptures as (p: number, s: number) => number;
+            const rCapsAt = ex.w_regexCapturesAt as (p: number, s: number, idx: number) => number;
+            const rMatchAll = ex.w_regexMatchAll as (p: number, s: number) => number;
+            const rFindAll = ex.w_regexFindAllCaptures as (p: number, s: number) => number;
+            const rReplace = ex.w_regexReplace as (s: number, p: number, r: number) => number;
 
             reset();
             expect(rTest(allocString(ex, pat), allocString(ex, input)) !== 0, `${label} test (${pat}) on ${JSON.stringify(input)}`).toBe(expTest);
@@ -572,8 +514,8 @@ describe("PREFIX_BOS_CLASS full 7-builtin parity (native WASM === interpreter ==
         ]);
         const resetN = nativeEx.__heap_reset as () => void;
         const resetI = interpEx.__heap_reset as () => void;
-        const maN = nativeEx.regexMatchAll as (p: number, s: number) => number;
-        const maI = interpEx.regexMatchAll as (p: number, s: number) => number;
+        const maN = nativeEx.w_regexMatchAll as (p: number, s: number) => number;
+        const maI = interpEx.w_regexMatchAll as (p: number, s: number) => number;
         resetN();
         resetI();
         const rN = readStringArray(nativeEx, maN(allocString(nativeEx, PATH_TRAV_PAT), allocRawBytesString(nativeEx, malformed)));
@@ -596,54 +538,66 @@ describe("PREFIX_BOS_CLASS performance microbenchmarks", () => {
         expect(bytes256.byteLength).toBeGreaterThanOrEqual(250);
         expect(bytes56k.byteLength).toBeGreaterThanOrEqual(5600);
 
-        const fastBlob = precompileRegexNfaBytes(PATH_TRAV_PAT)!;
-        const naiveBlob = fastBlob.slice();
-        new DataView(naiveBlob.buffer, naiveBlob.byteOffset, naiveBlob.byteLength).setInt32(36, PREFIX_NONE, true);
+        const mod: EdictModule = {
+            kind: "module",
+            id: "m_r14_bench",
+            name: "r14_bench",
+            schemaVersion: "1.1",
+            imports: [],
+            definitions: [
+                {
+                    kind: "fn",
+                    id: "fn_trav",
+                    name: "test_trav",
+                    export: true,
+                    params: [{ kind: "param", id: "p_s", name: "s", type: { kind: "basic", name: "String" } }],
+                    effects: ["pure"],
+                    returnType: { kind: "basic", name: "Bool" },
+                    contracts: [],
+                    body: [call("c_trav", "regexTest", [lit("l_trav", PATH_TRAV_PAT), ident("i_s", "s")])],
+                },
+            ],
+        };
+        const res = compile(mod);
+        expect(res.ok).toBe(true);
+        if (!res.ok) return;
 
-        const mod = new binaryen.Module();
-        const offFast = 64;
-        const offNaive = (offFast + fastBlob.byteLength + 15) & ~15;
-        const heapStart = Math.max(4096, (offNaive + naiveBlob.byteLength + 4095) & ~4095);
-        mod.setMemory(4, 256, "memory", [
-            { offset: mod.i32.const(offFast), data: fastBlob },
-            { offset: mod.i32.const(offNaive), data: naiveBlob },
-        ]);
-        mod.addGlobal("__heap_start", binaryen.i32, false, mod.i32.const(heapStart));
-        mod.addGlobal("__heap_ptr", binaryen.i32, true, mod.i32.const(heapStart));
-        emitAllocHelper(mod);
-        mod.addFunctionExport("__alloc", "__alloc");
-        mod.addFunction(
-            "__heap_reset", binaryen.none, binaryen.none, [],
-            mod.global.set("__heap_ptr", mod.global.get("__heap_start", binaryen.i32)),
-        );
-        mod.addFunctionExport("__heap_reset", "__heap_reset");
-        WASM_NATIVE_REGEX_NFA_GENERATORS.get("__regex_test_nfa")!(mod);
-        mod.addFunctionExport("__regex_test_nfa", "__regex_test_nfa");
-
-        const ex = (await WebAssembly.instantiate(new WebAssembly.Module(mod.emitBinary() as BufferSource), {})).exports as Record<string, unknown>;
-        const testNfa = ex.__regex_test_nfa as (nfa: number, s: number) => number;
+        const ex = (await WebAssembly.instantiate(new WebAssembly.Module(res.wasm as BufferSource), {})).exports as Record<string, unknown>;
+        const testTrav = ex.test_trav as (s: number) => number;
         const reset = ex.__heap_reset as () => void;
+        const mem = ex.memory as WebAssembly.Memory;
 
-        reset();
-        expect(testNfa(offFast, allocRawBytesString(ex, bytes256))).toBe(0);
-        reset();
-        expect(testNfa(offNaive, allocRawBytesString(ex, bytes256))).toBe(0);
-        reset();
-        expect(testNfa(offFast, allocRawBytesString(ex, bytes56k))).toBe(0);
-        reset();
-        expect(testNfa(offNaive, allocRawBytesString(ex, bytes56k))).toBe(0);
+        // Static NFA blob starts at offset 8; prefixMeta is at offset 8 + 36 = 44
+        const origMeta = new DataView(mem.buffer).getInt32(44, true);
+        expect(origMeta & 0xF).toBe(PREFIX_BOS_CLASS);
 
-        const measureUs = (nfaAddr: number, bytes: Uint8Array, iters: number): number => {
+        const setMeta = (v: number) => new DataView(mem.buffer).setInt32(44, v, true);
+
+        setMeta(origMeta);
+        reset();
+        expect(testTrav(allocRawBytesString(ex, bytes256))).toBe(0);
+        setMeta(PREFIX_NONE);
+        reset();
+        expect(testTrav(allocRawBytesString(ex, bytes256))).toBe(0);
+        setMeta(origMeta);
+        reset();
+        expect(testTrav(allocRawBytesString(ex, bytes56k))).toBe(0);
+        setMeta(PREFIX_NONE);
+        reset();
+        expect(testTrav(allocRawBytesString(ex, bytes56k))).toBe(0);
+
+        const measureUs = (metaVal: number, bytes: Uint8Array, iters: number): number => {
+            setMeta(metaVal);
             for (let i = 0; i < 40; i++) {
                 reset();
-                testNfa(nfaAddr, allocRawBytesString(ex, bytes));
+                testTrav(allocRawBytesString(ex, bytes));
             }
             const samples: number[] = [];
             for (let b = 0; b < 5; b++) {
                 const t0 = performance.now();
                 for (let i = 0; i < iters; i++) {
                     reset();
-                    testNfa(nfaAddr, allocRawBytesString(ex, bytes));
+                    testTrav(allocRawBytesString(ex, bytes));
                 }
                 samples.push(((performance.now() - t0) * 1000) / iters);
             }
@@ -651,23 +605,23 @@ describe("PREFIX_BOS_CLASS performance microbenchmarks", () => {
             return samples[0]!;
         };
 
-        const fast256Us = measureUs(offFast, bytes256, 2000);
-        const naive256Us = measureUs(offNaive, bytes256, 400);
+        const fast256Us = measureUs(origMeta, bytes256, 2000);
+        const naive256Us = measureUs(PREFIX_NONE, bytes256, 400);
         expect(naive256Us / fast256Us, `256B speedup (${fast256Us.toFixed(2)} us vs ${naive256Us.toFixed(2)} us)`).toBeGreaterThanOrEqual(3);
         expect(fast256Us, "256B path traversal 0-match < 150 us").toBeLessThan(150);
 
-        const fast56kUs = measureUs(offFast, bytes56k, 400);
-        const naive56kUs = measureUs(offNaive, bytes56k, 60);
+        const fast56kUs = measureUs(origMeta, bytes56k, 400);
+        const naive56kUs = measureUs(PREFIX_NONE, bytes56k, 60);
         expect(naive56kUs / fast56kUs, `5.6KB speedup (${fast56kUs.toFixed(2)} us vs ${naive56kUs.toFixed(2)} us)`).toBeGreaterThanOrEqual(3);
         expect(fast56kUs, "5.6KB path traversal 0-match < 150 us").toBeLessThan(150);
     });
 });
 
 // =============================================================================
-// 4. Lean vs Full `__regex_exec_compiled` Static-NFA Code Pruning (Stage 0 === Stage 2)
+// 4. Lean vs Full `__regex_exec_compiled` Static-NFA Code Pruning (Stage 2)
 // =============================================================================
 
-describe("Static-NFA lean vs full __regex_exec_compiled pruning and Stage 0 === Stage 2 parity", () => {
+describe("Static-NFA lean vs full __regex_exec_compiled pruning", () => {
     const leanStaticModule: EdictModule = {
         kind: "module",
         id: "m_r14_lean",
@@ -884,81 +838,57 @@ describe("Static-NFA lean vs full __regex_exec_compiled pruning and Stage 0 === 
         ],
     };
 
-    it("emits byte-for-byte identical __regex_exec_compiled in Stage 0 and Stage 2 across lean, extended, and dynamic modules and shrinks lean by >= 2,800 B", async () => {
-        // Standalone lean vs full delta check
-        const buildStandalone = (gen: (m: binaryen.Module) => void): Uint8Array => {
-            const m = new binaryen.Module();
-            m.setMemory(1, 256, "memory");
-            m.addGlobal("__heap_start", binaryen.i32, false, m.i32.const(1024));
-            m.addGlobal("__heap_ptr", binaryen.i32, true, m.i32.const(1024));
-            m.addFunctionImport("__alloc", "p", "__alloc", binaryen.createType([binaryen.i32]), binaryen.i32);
-            gen(m);
-            const bytes = m.emitBinary();
-            expect(extractWasmCodeBodies(bytes).length).toBe(1);
-            expect(() => new WebAssembly.Module(bytes as BufferSource)).not.toThrow();
-            return bytes;
-        };
-        const fullSingle = buildStandalone(generateRegexExecCompiled);
-        const leanSingle = buildStandalone(generateRegexExecCompiledLean);
-        expect(fullSingle.byteLength - leanSingle.byteLength).toBeGreaterThanOrEqual(2800);
+    /** Find the `__regex_exec_compiled` body (5 KB..20 KB) in a compiled Stage 2 WASM binary. */
+    function findRegexExecBody(wasm: Uint8Array): Uint8Array {
+        const execBodies = extractWasmCodeBodies(wasm).filter(b => b.byteLength >= 5000 && b.byteLength <= 20000);
+        expect(execBodies.length).toBe(1);
+        return execBodies[0]!;
+    }
 
-        // Compile all 3 modules with Stage 0 and Stage 2
-        const checkAndCompileBoth = async (mod: EdictModule) => {
+    it("prunes __regex_exec_compiled on lean static-NFA modules by >= 2,800 B vs extended/dynamic and preserves runtime parity", async () => {
+        const checkAndCompile = async (mod: EdictModule) => {
             const chk = await check(mod);
             expect(chk.ok).toBe(true);
-            const s0 = compile(mod, { typeInfo: chk.typeInfo, backend: "typescript" });
-            expect(s0.ok).toBe(true);
-            const s2 = compileWithSelfHosted(mod);
-            expect(s2).not.toBeNull();
-            expect(s2!.ok).toBe(true);
-            if (!s0.ok || !s2 || !s2.ok) throw new Error("compile failed");
-            return { s0: s0.wasm, s2: s2.wasm };
+            const res = compile(mod, { typeInfo: chk.typeInfo });
+            expect(res.ok).toBe(true);
+            if (!res.ok) throw new Error("compile failed");
+            expect(WebAssembly.Module.imports(new WebAssembly.Module(res.wasm as BufferSource))).toEqual([]);
+            return res.wasm;
         };
 
-        const leanRes = await checkAndCompileBoth(leanStaticModule);
-        const extRes = await checkAndCompileBoth(extendedStaticModule);
-        const dynRes = await checkAndCompileBoth(dynamicModule);
+        const leanWasm = await checkAndCompile(leanStaticModule);
+        const extWasm = await checkAndCompile(extendedStaticModule);
+        const dynWasm = await checkAndCompile(dynamicModule);
 
-        // Extract normalized __regex_exec_compiled bodies and verify Stage 0 === Stage 2 BYTE-FOR-BYTE
-        const leanBodyS0 = findNormalizedRegexExecBody(leanRes.s0);
-        const leanBodyS2 = findNormalizedRegexExecBody(leanRes.s2);
-        const extBodyS0 = findNormalizedRegexExecBody(extRes.s0);
-        const extBodyS2 = findNormalizedRegexExecBody(extRes.s2);
-        const dynBodyS0 = findNormalizedRegexExecBody(dynRes.s0);
-        const dynBodyS2 = findNormalizedRegexExecBody(dynRes.s2);
-
-        expect(Buffer.compare(leanBodyS0, leanBodyS2), "lean Stage 0 === Stage 2").toBe(0);
-        expect(Buffer.compare(extBodyS0, extBodyS2), "extended Stage 0 === Stage 2").toBe(0);
-        expect(Buffer.compare(dynBodyS0, dynBodyS2), "dynamic Stage 0 === Stage 2").toBe(0);
+        const leanExec = findRegexExecBody(leanWasm);
+        const extExec = findRegexExecBody(extWasm);
+        const dynExec = findRegexExecBody(dynWasm);
 
         // Confirm lean selected the pruned body (>= 2,800 B smaller) and extended/dynamic selected full
-        expect(extBodyS0.byteLength - leanBodyS0.byteLength).toBeGreaterThanOrEqual(2800);
-        expect(Buffer.compare(extBodyS0, dynBodyS0)).toBe(0);
+        expect(extExec.byteLength - leanExec.byteLength).toBeGreaterThanOrEqual(2800);
+        expect(extExec.byteLength).toBe(dynExec.byteLength);
 
-        // Runtime parity on both Stage 0 and Stage 2 (native WASM + wasm-interpreter)
-        for (const [label, res, expected] of [
-            ["lean", leanRes, 77],
-            ["extended", extRes, 88],
-            ["dynamic", dynRes, 99],
+        // Runtime parity on native WASM + wasm-interpreter
+        for (const [label, wasm, expected] of [
+            ["lean", leanWasm, 77],
+            ["extended", extWasm, 88],
+            ["dynamic", dynWasm, 99],
         ] as const) {
-            expect((await runDirect(res.s0, "main")).returnValue, `${label} S0 native`).toBe(expected);
-            expect((await runDirect(res.s2, "main")).returnValue, `${label} S2 native`).toBe(expected);
-            const interpS0 = wasmInstantiate(res.s0, {}, { maxSteps: 50_000_000 }).instance.exports;
-            const interpS2 = wasmInstantiate(res.s2, {}, { maxSteps: 50_000_000 }).instance.exports;
-            expect((interpS0.main as () => number)(), `${label} S0 interp`).toBe(expected);
-            expect((interpS2.main as () => number)(), `${label} S2 interp`).toBe(expected);
+            expect((await runDirect(wasm, "main")).returnValue, `${label} native`).toBe(expected);
+            const interp = wasmInstantiate(wasm, {}, { maxSteps: 50_000_000 }).instance.exports;
+            expect((interp.main as () => number)(), `${label} interp`).toBe(expected);
         }
     });
 
     it("executes lean static-NFA module with 100% JS RegExp + wasm-interpreter parity across BOS, BOL, LIT, and CLASS patterns", async () => {
         const chk = await check(leanStaticModule);
         expect(chk.ok).toBe(true);
-        const s2 = compileWithSelfHosted(leanStaticModule);
-        expect(s2?.ok).toBe(true);
-        if (!s2 || !s2.ok) return;
+        const compiled = compile(leanStaticModule, { typeInfo: chk.typeInfo });
+        expect(compiled.ok).toBe(true);
+        if (!compiled.ok) return;
 
-        const nativeEx = (await WebAssembly.instantiate(new WebAssembly.Module(s2.wasm as BufferSource), {})).exports as Record<string, unknown>;
-        const interpEx = wasmInstantiate(s2.wasm, {}, { maxSteps: 50_000_000 }).instance.exports;
+        const nativeEx = (await WebAssembly.instantiate(new WebAssembly.Module(compiled.wasm as BufferSource), {})).exports as Record<string, unknown>;
+        const interpEx = wasmInstantiate(compiled.wasm, {}, { maxSteps: 50_000_000 }).instance.exports;
 
         for (const [label, ex] of [["native", nativeEx], ["interp", interpEx]] as const) {
             const reset = ex.__heap_reset as () => void;

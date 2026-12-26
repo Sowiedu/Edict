@@ -109,7 +109,6 @@ async function compileModuleForBackend(
     if (backend === "stage0") {
         const res = compile(checked.module!, {
             typeInfo: checked.typeInfo,
-            backend: "typescript",
         });
         if (!res.ok) {
             throw new Error(`Stage 0 compile failed: ${JSON.stringify(res.errors)}`);
@@ -349,7 +348,6 @@ describe("Stage 0 tree-shaking of __string_cmp", () => {
         expect(checked.ok).toBe(true);
         const res = compile(checked.module!, {
             typeInfo: checked.typeInfo,
-            backend: "typescript",
             emitWat: true,
         });
         expect(res.ok).toBe(true);

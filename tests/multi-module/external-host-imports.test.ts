@@ -241,7 +241,7 @@ describe("p7-3: Preserve typed external host imports in checkMultiModule & compi
             returnType: { kind: "basic", name: "Void" },
         });
 
-        for (const opts of [undefined, { backend: "typescript" as const }]) {
+        for (const opts of [undefined, {}]) {
             const compiled = await compileMultiModule([serviceModule, kvAccessModule, typesModule], opts);
             expect(compiled.errors).toEqual([]);
             expect(compiled.ok).toBe(true);
@@ -389,7 +389,7 @@ describe("p7-3: Preserve typed external host imports in checkMultiModule & compi
             ],
         };
 
-        for (const opts of [{ backend: "self-hosted" as const }, { backend: "typescript" as const }]) {
+        for (const opts of [{}, {}]) {
             const res = await compileMultiModule([modB, modA], opts);
             expect(res.errors).toEqual([]);
             expect(res.ok).toBe(true);
@@ -583,7 +583,7 @@ describe("p7-3: Preserve typed external host imports in checkMultiModule & compi
             ],
         };
 
-        const res = await compileMultiModule([modA, modB], { backend: "typescript" });
+        const res = await compileMultiModule([modA, modB], {});
         expect(res.errors).toEqual([]);
         expect(res.ok).toBe(true);
 
@@ -699,7 +699,6 @@ describe("p7-3: Preserve typed external host imports in checkMultiModule & compi
 
         const withOpt = await compileMultiModule([mod], {
             externalModules: ["legacy_host"],
-            backend: "typescript",
         });
         expect(withOpt.errors).toEqual([]);
         expect(withOpt.ok).toBe(true);

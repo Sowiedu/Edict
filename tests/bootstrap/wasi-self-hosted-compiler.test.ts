@@ -519,7 +519,7 @@ describe("Stage 2 p21-3b: Pure scalar leaf-inliner cap raised 15 -> 32", () => {
         if (!ck.ok) return;
         const proven = collectProvenSafeNodes(analyzeProvenSafeChecks(ck.module));
 
-        const s0 = compile(ck.module, { typeInfo: ck.typeInfo, backend: "typescript", provenSafeNodes: proven });
+        const s0 = compile(ck.module, { typeInfo: ck.typeInfo, provenSafeNodes: proven });
         expect(s0.ok).toBe(true);
         if (!s0.ok) return;
 

@@ -122,7 +122,7 @@ async function compileAndInstantiateEdictModule(
     expect(checked.ok).toBe(true);
     const mod = checked.module!;
 
-    const compiled = compile(mod, { backend: "typescript", typeInfo: checked.typeInfo });
+    const compiled = compile(mod, { typeInfo: checked.typeInfo });
     expect(compiled.ok).toBe(true);
     if (!compiled.ok) {
         throw new Error("compile failed: " + JSON.stringify(compiled.errors));

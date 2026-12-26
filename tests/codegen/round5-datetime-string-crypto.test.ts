@@ -1,9 +1,9 @@
 // =============================================================================
 // WASM-Native Round 5 Builtins (p5-3 & p5-7) — DateTime ISO, String & Crypto
 // =============================================================================
-// Verifies 0-import WASM compilation, Stage 2 standalone extraction compatibility,
-// native WebAssembly + pure-JS wasm-interpreter parity, and full edge-case/RFC
-// vector coverage for all 6 Round 5 WASM-native generators:
+// Verifies 0-import Stage 2 WASM compilation, native WebAssembly + pure-JS
+// wasm-interpreter parity, and full edge-case/RFC vector coverage for all 6
+// Round 5 WASM-native builtins:
 //   - datetime_parse_iso (RFC 3339 / ISO-8601 -> Option<Int64>)
 //   - string_split       (delimiter & UTF-8 code-point split -> Array<String>)
 //   - uri_encode         (RFC 3986 percent-encoding -> String)
@@ -13,80 +13,81 @@
 
 import { describe, it, expect } from "vitest";
 import { createHash, createHmac } from "node:crypto";
-import * as binaryen from "../../src/codegen/wasm-encoder.js";
-import {
-    ARRAY_MAGIC,
-    WASM_NATIVE_ROUND5_GENERATORS,
-    WASM_NATIVE_STRING_GENERATORS,
-    generateDatetimeParseIso,
-    generateStringSplit,
-    generateUriEncode,
-    generateSha256,
-    generateMd5,
-    generateHmac,
-} from "../../src/codegen/wasm-runtime-builtins.js";
+import { ARRAY_MAGIC } from "../../src/codegen/wasm-constants.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
 import { runDirect } from "../../src/codegen/runner.js";
+import type { EdictModule, FunctionDef, TypeExpr } from "../../src/ast/nodes.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-/** Emit the standard bump allocator `__alloc` used by Edict codegen. */
-function emitAllocHelper(mod: binaryen.Module): void {
-    const i32 = binaryen.i32;
-    const size = 0, ptr = 1, newPtr = 2, curPages = 3, pagesNeeded = 4, growPages = 5;
-    const body = mod.block(null, [
-        mod.local.set(ptr, mod.global.get("__heap_ptr", i32)),
-        mod.local.set(
-            newPtr,
-            mod.i32.add(
-                mod.local.get(ptr, i32),
-                mod.i32.and(mod.i32.add(mod.local.get(size, i32), mod.i32.const(7)), mod.i32.const(-8)),
-            ),
-        ),
-        mod.local.set(curPages, mod.mem.size()),
-        mod.if(
-            mod.i32.gt_s(
-                mod.local.get(newPtr, i32),
-                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-            ),
-            mod.block(null, [
-                mod.local.set(
-                    pagesNeeded,
-                    mod.i32.shr_u(
-                        mod.i32.add(
-                            mod.i32.sub(
-                                mod.local.get(newPtr, i32),
-                                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-                            ),
-                            mod.i32.const(65535),
-                        ),
-                        mod.i32.const(16),
-                    ),
-                ),
-                mod.local.set(
-                    growPages,
-                    mod.if(
-                        mod.i32.gt_s(mod.local.get(pagesNeeded, i32), mod.local.get(curPages, i32)),
-                        mod.local.get(pagesNeeded, i32),
-                        mod.local.get(curPages, i32),
-                    ),
-                ),
-                mod.if(
-                    mod.i32.eq(mod.mem.grow(mod.local.get(growPages, i32)), mod.i32.const(-1)),
-                    mod.if(
-                        mod.i32.eq(mod.mem.grow(mod.local.get(pagesNeeded, i32)), mod.i32.const(-1)),
-                        mod.unreachable(),
-                    ),
-                ),
-            ], binaryen.none),
-        ),
-        mod.global.set("__heap_ptr", mod.local.get(newPtr, i32)),
-        mod.local.get(ptr, i32),
-    ], i32);
-    mod.addFunction("__alloc", binaryen.createType([i32]), i32, [i32, i32, i32, i32, i32], body);
+const T_INT64: TypeExpr = { kind: "basic", name: "Int64" };
+const T_STRING: TypeExpr = { kind: "basic", name: "String" };
+const T_ARR_STR: TypeExpr = { kind: "array", element: T_STRING };
+
+const ROUND5_BUILTIN_SIGNATURES: ReadonlyArray<readonly [string, TypeExpr[], TypeExpr]> = [
+    ["datetime_parse_iso", [T_STRING], { kind: "option", inner: T_INT64 }],
+    ["string_split", [T_STRING, T_STRING], T_ARR_STR],
+    ["uri_encode", [T_STRING], T_STRING],
+    ["sha256", [T_STRING], T_STRING],
+    ["md5", [T_STRING], T_STRING],
+    ["hmac", [T_STRING, T_STRING, T_STRING], T_STRING],
+];
+
+let cachedRound5Wasm: Uint8Array | null = null;
+
+function compileRound5HarnessWasm(): Uint8Array {
+    if (cachedRound5Wasm) return cachedRound5Wasm;
+    const definitions: FunctionDef[] = ROUND5_BUILTIN_SIGNATURES.map(([name, paramTypes, returnType]) => ({
+        kind: "fn",
+        id: `fn_w_${name}`,
+        name: `w_${name}`,
+        export: true,
+        params: paramTypes.map((type, idx) => ({
+            kind: "param",
+            id: `p_${name}_${idx}`,
+            name: `p${idx}`,
+            type,
+        })),
+        effects: ["pure"],
+        returnType,
+        contracts: [],
+        body: [
+            {
+                kind: "call",
+                id: `c_${name}`,
+                fn: { kind: "ident", id: `id_${name}`, name },
+                args: paramTypes.map((_, idx) => ({
+                    kind: "ident",
+                    id: `a_${name}_${idx}`,
+                    name: `p${idx}`,
+                })),
+            },
+        ],
+    }));
+    const mod: EdictModule = {
+        kind: "module",
+        id: "mod_round5_harness",
+        name: "round5_harness",
+        imports: [],
+        definitions,
+    };
+    const res = compile(mod);
+    if (!res.ok) {
+        throw new Error(`Stage 2 compile failed for round5 harness: ${JSON.stringify(res.errors)}`);
+    }
+    cachedRound5Wasm = res.wasm;
+    return res.wasm;
+}
+
+function mapWrapperExports(raw: Record<string, unknown>): Record<string, unknown> {
+    const mapped: Record<string, unknown> = { ...raw };
+    for (const [name] of ROUND5_BUILTIN_SIGNATURES) {
+        mapped[name] = raw[`w_${name}`];
+    }
+    return mapped;
 }
 
 interface Round5Harness {
@@ -101,20 +102,7 @@ interface Round5Harness {
 }
 
 async function buildRound5Harness(): Promise<Round5Harness> {
-    const mod = new binaryen.Module();
-    mod.setMemory(4, 128, "memory", []);
-    mod.addGlobal("__heap_start", binaryen.i32, false, mod.i32.const(16));
-    mod.addGlobal("__heap_ptr", binaryen.i32, true, mod.i32.const(16));
-
-    emitAllocHelper(mod);
-    mod.addFunctionExport("__alloc", "__alloc");
-
-    for (const [name, gen] of Object.entries(WASM_NATIVE_ROUND5_GENERATORS)) {
-        gen(mod);
-        mod.addFunctionExport(name, name);
-    }
-
-    const wasmBytes = mod.emitBinary();
+    const wasmBytes = compileRound5HarnessWasm();
     const wasmModule = new WebAssembly.Module(wasmBytes as BufferSource);
     const nativeInst = await WebAssembly.instantiate(wasmModule, {});
     const interpInst = wasmInstantiate(wasmBytes, {}, { maxSteps: 50_000_000 });
@@ -161,8 +149,8 @@ async function buildRound5Harness(): Promise<Round5Harness> {
     return {
         wasmBytes,
         wasmModule,
-        nativeExports: nativeInst.exports as Record<string, unknown>,
-        interpExports: interpInst.instance.exports,
+        nativeExports: mapWrapperExports(nativeInst.exports as Record<string, unknown>),
+        interpExports: mapWrapperExports(interpInst.instance.exports),
         allocString,
         readString,
         readStringArray,
@@ -171,31 +159,11 @@ async function buildRound5Harness(): Promise<Round5Harness> {
 }
 
 // =============================================================================
-// 1. Registry Exports, Zero Imports, and Stage 2 Standalone Extractability
+// 1. Zero Imports in Stage 2 Harness & Full Edict Module
 // =============================================================================
 
-describe("Round 5 WASM-native registry, zero imports, and Stage 2 extractability", () => {
-    it("exports all 6 generators individually and in WASM_NATIVE_ROUND5_GENERATORS", () => {
-        expect(Object.keys(WASM_NATIVE_ROUND5_GENERATORS).sort()).toEqual([
-            "datetime_parse_iso",
-            "hmac",
-            "md5",
-            "sha256",
-            "string_split",
-            "uri_encode",
-        ]);
-        expect(WASM_NATIVE_ROUND5_GENERATORS.datetime_parse_iso).toBe(generateDatetimeParseIso);
-        expect(WASM_NATIVE_ROUND5_GENERATORS.string_split).toBe(generateStringSplit);
-        expect(WASM_NATIVE_ROUND5_GENERATORS.uri_encode).toBe(generateUriEncode);
-        expect(WASM_NATIVE_ROUND5_GENERATORS.sha256).toBe(generateSha256);
-        expect(WASM_NATIVE_ROUND5_GENERATORS.md5).toBe(generateMd5);
-        expect(WASM_NATIVE_ROUND5_GENERATORS.hmac).toBe(generateHmac);
-
-        expect(WASM_NATIVE_STRING_GENERATORS.string_split).toBe(generateStringSplit);
-        expect(WASM_NATIVE_STRING_GENERATORS.uri_encode).toBe(generateUriEncode);
-    });
-
-    it("standalone harness containing all 6 Round 5 generators has 0 WASM imports", async () => {
+describe("Round 5 WASM-native zero-import Stage 2 compilation", () => {
+    it("Stage 2 harness containing all 6 Round 5 builtins has 0 WASM imports", async () => {
         const h = await buildRound5Harness();
         expect(WebAssembly.Module.imports(h.wasmModule)).toEqual([]);
         expect(WebAssembly.Module.imports(h.wasmModule).length).toBe(0);
@@ -354,23 +322,6 @@ describe("Round 5 WASM-native registry, zero imports, and Stage 2 extractability
         expect(res.exitCode).toBe(0);
         // 3 parts + 64 hex chars + 1 (isSome) = 68
         expect(res.returnValue).toBe(68);
-    });
-
-    it("every Round 5 generator compiles standalone with only __alloc (Stage 2 extraction contract)", () => {
-        for (const [name, gen] of Object.entries(WASM_NATIVE_ROUND5_GENERATORS)) {
-            const m = new binaryen.Module();
-            m.setMemory(1, 256, "memory");
-            m.addGlobal("__heap_start", binaryen.i32, false, m.i32.const(1024));
-            m.addGlobal("__heap_ptr", binaryen.i32, true, m.i32.const(1024));
-            m.addFunctionImport("__alloc", "p", "__alloc", binaryen.createType([binaryen.i32]), binaryen.i32);
-            gen(m);
-            const bytes = m.emitBinary();
-            const compiled = new WebAssembly.Module(bytes as BufferSource);
-            const imports = WebAssembly.Module.imports(compiled);
-            expect(imports, `Stage 2 __alloc-only check for ${name}`).toEqual([
-                { module: "p", name: "__alloc", kind: "function" },
-            ]);
-        }
     });
 });
 

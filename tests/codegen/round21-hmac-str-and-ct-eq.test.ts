@@ -1,7 +1,7 @@
 // =============================================================================
 // WASM-Native Round 21 (Zero-Copy hmac_sha256_sign_str & Constant-Time bytes_ct_eq)
 // =============================================================================
-// Verifies:
+// Verifies via Stage 2 self-hosted WASM (`compile()`):
 //   1. hmac_sha256_sign_str(preparedKey, msg: String) -> Bytes:
 //      - RFC 4231 test vectors, empty string, ASCII 64 B / 434 B / 4 KB,
 //        multi-byte UTF-8 & emoji, boundary byte lengths, and invalid preparedKey
@@ -11,224 +11,86 @@
 //        and Node crypto.createHmac("sha256", key).update(msg, "utf8").digest().
 //      - Zero intermediate string_to_bytes allocation (exact 40 B aligned heap delta
 //        regardless of message length up to 4 KB).
-//      - Stage 2 sentinel extraction (1 body calling only __alloc + __sha256_compress,
-//        byte-identical body to hmac_sha256_sign).
 //   2. bytes_ct_eq(a: Bytes, b: Bytes) -> Bool:
 //      - Parity on equal, differing-first-byte, differing-middle-byte,
 //        differing-last-byte, differing-length, empty, aliasing, and all lengths
 //        1..128 B on BOTH native WebAssembly AND pure-JS wasm-interpreter.
-//      - Zero allocations and Stage 2 sentinel extraction (0 calls, 0 imports).
-//      - WASM bytecode audit confirming zero early-exit br/br_if/return on byte
-//        mismatch inside the equal-length comparison loops.
-//   3. Registry exports (WASM_NATIVE_ROUND21_CRYPTO_GENERATORS, WASM_NATIVE_CRYPTO_DEPS).
-//   4. End-to-end pure Edict JSON AST compilation (0 host imports) + 434 B
+//      - Zero allocations and Stage 2 WASM bytecode audit confirming zero
+//        early-exit br/br_if/return on byte mismatch inside the equal-length
+//        comparison loops.
+//   3. End-to-end pure Edict JSON AST compilation (0 host imports) + 434 B
 //      sign+verify benchmark.
 
 import { describe, it, expect } from "vitest";
 import { createHmac, timingSafeEqual } from "node:crypto";
-import * as binaryen from "../../src/codegen/wasm-encoder.js";
-import {
-    generateHmacSha256Prepare,
-    generateHmacSha256Sign,
-    generateHmacSha256SignStr,
-    generateBytesCtEq,
-    generateStringToBytes,
-    WASM_NATIVE_CRYPTO_DEPS,
-    WASM_NATIVE_ROUND21_CRYPTO_GENERATORS,
-} from "../../src/codegen/wasm-runtime-builtins.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
 import { runDirect } from "../../src/codegen/runner.js";
+import type { EdictModule, FunctionDef } from "../../src/ast/nodes.js";
+import type { TypeExpr } from "../../src/ast/types.js";
 
 const encoder = new TextEncoder();
 
-/** Emit the standard bump allocator `__alloc` used by Edict codegen. */
-function emitAllocHelper(mod: binaryen.Module): void {
-    const i32 = binaryen.i32;
-    const size = 0, ptr = 1, newPtr = 2, curPages = 3, pagesNeeded = 4, growPages = 5;
-    const body = mod.block(null, [
-        mod.local.set(ptr, mod.global.get("__heap_ptr", i32)),
-        mod.local.set(
-            newPtr,
-            mod.i32.add(
-                mod.local.get(ptr, i32),
-                mod.i32.and(mod.i32.add(mod.local.get(size, i32), mod.i32.const(7)), mod.i32.const(-8)),
-            ),
-        ),
-        mod.local.set(curPages, mod.mem.size()),
-        mod.if(
-            mod.i32.gt_s(
-                mod.local.get(newPtr, i32),
-                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-            ),
-            mod.block(null, [
-                mod.local.set(
-                    pagesNeeded,
-                    mod.i32.shr_u(
-                        mod.i32.add(
-                            mod.i32.sub(
-                                mod.local.get(newPtr, i32),
-                                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-                            ),
-                            mod.i32.const(65535),
-                        ),
-                        mod.i32.const(16),
-                    ),
-                ),
-                mod.local.set(
-                    growPages,
-                    mod.if(
-                        mod.i32.gt_s(mod.local.get(pagesNeeded, i32), mod.local.get(curPages, i32)),
-                        mod.local.get(pagesNeeded, i32),
-                        mod.local.get(curPages, i32),
-                    ),
-                ),
-                mod.if(
-                    mod.i32.eq(mod.mem.grow(mod.local.get(growPages, i32)), mod.i32.const(-1)),
-                    mod.if(
-                        mod.i32.eq(mod.mem.grow(mod.local.get(pagesNeeded, i32)), mod.i32.const(-1)),
-                        mod.unreachable(),
-                    ),
-                ),
-            ], binaryen.none),
-        ),
-        mod.global.set("__heap_ptr", mod.local.get(newPtr, i32)),
-        mod.local.get(ptr, i32),
-    ], i32);
-    mod.addFunction("__alloc", binaryen.createType([i32]), i32, [i32, i32, i32, i32, i32], body);
-}
+const BYTES: TypeExpr = { kind: "basic", name: "Bytes" };
+const STR: TypeExpr = { kind: "basic", name: "String" };
+const BOOL: TypeExpr = { kind: "basic", name: "Bool" };
 
-/** Extract WASM code-section function bodies (mirrors Stage 2 extraction). */
-function extractCodeSectionBodies(wasm: Uint8Array): Uint8Array[] {
-    let pos = 8; // skip magic + version
-    const readU32 = (): number => {
-        let result = 0;
-        let shift = 0;
-        while (true) {
-            const b = wasm[pos++]!;
-            result |= (b & 0x7f) << shift;
-            if ((b & 0x80) === 0) return result >>> 0;
-            shift += 7;
-        }
+type Round21Export =
+    | "hmac_sha256_prepare"
+    | "hmac_sha256_sign"
+    | "hmac_sha256_sign_str"
+    | "bytes_ct_eq"
+    | "string_to_bytes";
+
+const WRAPPER_SPECS: Record<Round21Export, { params: [string, TypeExpr][]; ret: TypeExpr }> = {
+    hmac_sha256_prepare: { params: [["key", BYTES]], ret: BYTES },
+    hmac_sha256_sign: { params: [["prep", BYTES], ["msg", BYTES]], ret: BYTES },
+    hmac_sha256_sign_str: { params: [["prep", BYTES], ["msg", STR]], ret: BYTES },
+    bytes_ct_eq: { params: [["a", BYTES], ["b", BYTES]], ret: BOOL },
+    string_to_bytes: { params: [["s", STR]], ret: BYTES },
+};
+
+function makeWrapperModule(names: readonly Round21Export[]): EdictModule {
+    let seq = 0;
+    const uid = (p: string) => `${p}_${seq++}`;
+    const definitions: FunctionDef[] = names.map((builtinName) => {
+        const spec = WRAPPER_SPECS[builtinName];
+        return {
+            kind: "fn",
+            id: uid("fn"),
+            name: `wrap_${builtinName}`,
+            export: true,
+            params: spec.params.map(([pname, type]) => ({
+                kind: "param",
+                id: uid("p"),
+                name: pname,
+                type,
+            })),
+            effects: ["pure"],
+            returnType: spec.ret,
+            contracts: [],
+            body: [
+                {
+                    kind: "call",
+                    id: uid("call"),
+                    fn: { kind: "ident", id: uid("id"), name: builtinName },
+                    args: spec.params.map(([pname]) => ({
+                        kind: "ident",
+                        id: uid("arg"),
+                        name: pname,
+                    })),
+                },
+            ],
+        };
+    });
+    return {
+        kind: "module",
+        id: uid("mod"),
+        name: "round21_stage2_harness",
+        imports: [],
+        definitions,
     };
-    while (pos < wasm.length) {
-        const secId = wasm[pos++]!;
-        const secLen = readU32();
-        const secEnd = pos + secLen;
-        if (secId === 10) {
-            const count = readU32();
-            const bodies: Uint8Array[] = [];
-            for (let k = 0; k < count; k++) {
-                const bodyLen = readU32();
-                bodies.push(wasm.subarray(pos, pos + bodyLen));
-                pos += bodyLen;
-            }
-            return bodies;
-        }
-        pos = secEnd;
-    }
-    throw new Error("Code section not found");
-}
-
-function encodeU32Leb(val: number): number[] {
-    const out: number[] = [];
-    let v = val >>> 0;
-    do {
-        let b = v & 0x7f;
-        v >>>= 7;
-        if (v !== 0) b |= 0x80;
-        out.push(b);
-    } while (v !== 0);
-    return out;
-}
-
-/**
- * Verify Stage 2 multi-import sentinel extractability:
- * Compiles `gen(mod)` twice with declared imports at distinct 2-byte LEB128
- * sentinel indices (200+k vs 300+k), verifies exactly 1 emitted function body,
- * and asserts that the two binaries differ ONLY at `0x10 <sentinelIdx>` call sites.
- */
-function verifyStage2SentinelExtraction(
-    label: string,
-    imports: ReadonlyArray<{ name: string; params: binaryen.Type[]; result: binaryen.Type }>,
-    gen: (mod: binaryen.Module) => void,
-    expectedMinCalls: Readonly<Record<string, number>>,
-): { body: Uint8Array; bodyLength: number; callCounts: Record<string, number> } {
-    const compileWithOffset = (baseIdx: number): Uint8Array => {
-        const m = new binaryen.Module();
-        m.setMemory(1, 256, "memory");
-        m.addGlobal("__heap_start", binaryen.i32, false, m.i32.const(1024));
-        m.addGlobal("__heap_ptr", binaryen.i32, true, m.i32.const(1024));
-        for (let i = 0; i < baseIdx; i++) {
-            m.addFunctionImport(`__pad_${i}`, "p", `p${i}`, binaryen.none, binaryen.none);
-        }
-        for (const imp of imports) {
-            m.addFunctionImport(
-                imp.name,
-                "p",
-                imp.name,
-                imp.params.length === 0 ? binaryen.none : binaryen.createType([...imp.params]),
-                imp.result,
-            );
-        }
-        gen(m);
-        const wasm = m.emitBinary();
-        const compiled = new WebAssembly.Module(wasm as BufferSource);
-        if (baseIdx === 0) {
-            expect(
-                WebAssembly.Module.imports(compiled).map(i => i.name),
-                `${label} declared imports`,
-            ).toEqual(imports.map(i => i.name));
-        }
-        const bodies = extractCodeSectionBodies(wasm);
-        expect(bodies.length, `${label} must emit exactly 1 function body`).toBe(1);
-        return bodies[0]!;
-    };
-
-    const body0 = compileWithOffset(0);
-    const bA = compileWithOffset(200);
-    const bB = compileWithOffset(300);
-    expect(bA.length, `${label} sentinel body length`).toBe(bB.length);
-
-    const sentinels = imports.map((imp, idx) => ({
-        name: imp.name,
-        seqA: [0x10, ...encodeU32Leb(200 + idx)],
-        seqB: [0x10, ...encodeU32Leb(300 + idx)],
-    }));
-
-    const callCounts: Record<string, number> = {};
-    for (const imp of imports) callCounts[imp.name] = 0;
-
-    for (let i = 0; i < bA.length;) {
-        let matched = false;
-        for (const s of sentinels) {
-            if (
-                i + s.seqA.length <= bA.length &&
-                s.seqA.every((byte, k) => bA[i + k] === byte) &&
-                s.seqB.every((byte, k) => bB[i + k] === byte)
-            ) {
-                callCounts[s.name]!++;
-                i += s.seqA.length;
-                matched = true;
-                break;
-            }
-        }
-        if (!matched) {
-            expect(bA[i], `${label} unexpected non-sentinel diff at byte ${i}`).toBe(bB[i]);
-            i++;
-        }
-    }
-
-    for (const [impName, minCount] of Object.entries(expectedMinCalls)) {
-        if (minCount === 0) {
-            expect(callCounts[impName] ?? 0, `${label} calls to ${impName}`).toBe(0);
-        } else {
-            expect(callCounts[impName] ?? 0, `${label} calls to ${impName}`).toBeGreaterThanOrEqual(minCount);
-        }
-    }
-
-    return { body: body0, bodyLength: bA.length, callCounts };
 }
 
 interface DualRuntimeHarness {
@@ -244,37 +106,20 @@ interface DualRuntimeHarness {
 }
 
 async function buildHarness(
-    emitFns: (mod: binaryen.Module) => void,
+    fns: readonly Round21Export[],
     maxPages = 512,
 ): Promise<DualRuntimeHarness> {
-    const mod = new binaryen.Module();
-    mod.setMemory(2, maxPages, "memory");
-    mod.addGlobal("__heap_start", binaryen.i32, false, mod.i32.const(1024));
-    mod.addGlobal("__heap_ptr", binaryen.i32, true, mod.i32.const(1024));
-    emitAllocHelper(mod);
-    mod.addFunctionExport("__alloc", "__alloc");
-    mod.addFunction(
-        "__get_heap_ptr",
-        binaryen.none,
-        binaryen.i32,
-        [],
-        mod.global.get("__heap_ptr", binaryen.i32),
-    );
-    mod.addFunctionExport("__get_heap_ptr", "__get_heap_ptr");
-    mod.addFunction(
-        "__set_heap_ptr",
-        binaryen.createType([binaryen.i32]),
-        binaryen.none,
-        [],
-        mod.global.set("__heap_ptr", mod.local.get(0, binaryen.i32)),
-    );
-    mod.addFunctionExport("__set_heap_ptr", "__set_heap_ptr");
-    emitFns(mod);
+    const ast = makeWrapperModule(fns);
+    const ck = await check(ast);
+    expect(ck.ok, JSON.stringify(ck.errors)).toBe(true);
+    const comp = compile(ck.module!, { typeInfo: ck.typeInfo, maxMemoryPages: maxPages });
+    expect(comp.ok, JSON.stringify(comp.ok ? [] : comp.errors)).toBe(true);
+    if (!comp.ok) throw new Error("Stage 2 compile failed");
 
-    const wasmBytes = mod.emitBinary();
+    const wasmBytes = comp.wasm;
     const wasmModule = new WebAssembly.Module(wasmBytes as BufferSource);
     const nativeInst = await WebAssembly.instantiate(wasmModule, {});
-    const interpInst = await wasmInstantiate(wasmBytes, {});
+    const interpInst = wasmInstantiate(wasmBytes, {});
 
     const allocBytes = (exports: Record<string, unknown>, data: Uint8Array): number => {
         const alloc = exports.__alloc as (size: number) => number;
@@ -324,6 +169,53 @@ function fillByte(val: number, len: number): Uint8Array {
 
 function nodeHmacSha256Str(key: Uint8Array, msg: string): Uint8Array {
     return new Uint8Array(createHmac("sha256", key).update(msg, "utf8").digest());
+}
+
+/** Extract WASM function exports and code-section bodies for bytecode auditing. */
+function parseWasmExportsAndBodies(wasm: Uint8Array): {
+    exportFuncIndices: Map<string, number>;
+    bodies: Uint8Array[];
+} {
+    let pos = 8; // skip magic + version
+    const decoder = new TextDecoder();
+    const readU32 = (): number => {
+        let result = 0;
+        let shift = 0;
+        while (true) {
+            const b = wasm[pos++]!;
+            result |= (b & 0x7f) << shift;
+            if ((b & 0x80) === 0) return result >>> 0;
+            shift += 7;
+        }
+    };
+    const exportFuncIndices = new Map<string, number>();
+    let bodies: Uint8Array[] = [];
+    while (pos < wasm.length) {
+        const secId = wasm[pos++]!;
+        const secLen = readU32();
+        const secEnd = pos + secLen;
+        if (secId === 7) {
+            const count = readU32();
+            for (let k = 0; k < count; k++) {
+                const nameLen = readU32();
+                const name = decoder.decode(wasm.subarray(pos, pos + nameLen));
+                pos += nameLen;
+                const kind = wasm[pos++]!;
+                const idx = readU32();
+                if (kind === 0) exportFuncIndices.set(name, idx);
+            }
+        } else if (secId === 10) {
+            const count = readU32();
+            bodies = [];
+            for (let k = 0; k < count; k++) {
+                const bodyLen = readU32();
+                bodies.push(wasm.subarray(pos, pos + bodyLen));
+                pos += bodyLen;
+            }
+        }
+        pos = secEnd;
+    }
+    return { exportFuncIndices, bodies };
 }
 
 /**
@@ -442,6 +334,28 @@ function decodeWasmFunctionBody(body: Uint8Array): DecodedInsn[] {
     return insns;
 }
 
+/**
+ * Resolve the leaf `bytes_ct_eq` function body inside a zero-import Stage 2
+ * module by walking the call chain from the `wrap_bytes_ct_eq` export
+ * (`$__export_wrap_bytes_ct_eq` -> `$wrap_bytes_ct_eq` -> `$bytes_ct_eq`).
+ */
+function resolveLeafBodyForExport(wasm: Uint8Array, exportName: string): Uint8Array {
+    const { exportFuncIndices, bodies } = parseWasmExportsAndBodies(wasm);
+    let idx = exportFuncIndices.get(exportName);
+    if (idx === undefined) {
+        throw new Error(`Export ${exportName} not found`);
+    }
+    for (let depth = 0; depth < 4; depth++) {
+        const body = bodies[idx]!;
+        const insns = decodeWasmFunctionBody(body);
+        const calls = insns.filter(x => x.op === 0x10);
+        if (calls.length === 0) return body;
+        expect(calls.length, `wrapper at depth ${depth} should delegate via a single call`).toBe(1);
+        idx = calls[0]!.imm!;
+    }
+    return bodies[idx]!;
+}
+
 // =============================================================================
 // 1. hmac_sha256_sign_str Parity, UTF-8, Zero-Copy, and Invalid Key Handling
 // =============================================================================
@@ -488,24 +402,20 @@ describe("Round 21 hmac_sha256_sign_str: RFC 4231, UTF-8, zero-copy & parity", (
     ];
 
     it("matches RFC 4231 vectors, hmac_sha256_sign(prep, string_to_bytes(msg)), and Node crypto on both runtimes", async () => {
-        const h = await buildHarness(mod => {
-            generateHmacSha256Prepare(mod);
-            generateHmacSha256Sign(mod);
-            generateHmacSha256SignStr(mod);
-            generateStringToBytes(mod);
-            mod.addFunctionExport("hmac_sha256_prepare", "hmac_sha256_prepare");
-            mod.addFunctionExport("hmac_sha256_sign", "hmac_sha256_sign");
-            mod.addFunctionExport("hmac_sha256_sign_str", "hmac_sha256_sign_str");
-            mod.addFunctionExport("string_to_bytes", "string_to_bytes");
-        });
+        const h = await buildHarness([
+            "hmac_sha256_prepare",
+            "hmac_sha256_sign",
+            "hmac_sha256_sign_str",
+            "string_to_bytes",
+        ]);
 
         expect(WebAssembly.Module.imports(h.wasmModule)).toEqual([]);
 
         for (const [label, exports] of [["native", h.nativeExports], ["interpreter", h.interpExports]] as const) {
-            const prepare = exports.hmac_sha256_prepare as (keyPtr: number) => number;
-            const sign = exports.hmac_sha256_sign as (prepPtr: number, msgPtr: number) => number;
-            const signStr = exports.hmac_sha256_sign_str as (prepPtr: number, strPtr: number) => number;
-            const strToBytes = exports.string_to_bytes as (strPtr: number) => number;
+            const prepare = exports.wrap_hmac_sha256_prepare as (keyPtr: number) => number;
+            const sign = exports.wrap_hmac_sha256_sign as (prepPtr: number, msgPtr: number) => number;
+            const signStr = exports.wrap_hmac_sha256_sign_str as (prepPtr: number, strPtr: number) => number;
+            const strToBytes = exports.wrap_string_to_bytes as (strPtr: number) => number;
 
             for (const vec of rfc4231StrVectors) {
                 const keyPtr = h.allocBytes(exports, vec.key);
@@ -525,16 +435,12 @@ describe("Round 21 hmac_sha256_sign_str: RFC 4231, UTF-8, zero-copy & parity", (
     });
 
     it("matches Node crypto on empty, 64 B, 434 B, 4 KB ASCII, and multi-byte UTF-8 / emoji strings with zero copy", async () => {
-        const h = await buildHarness(mod => {
-            generateHmacSha256Prepare(mod);
-            generateHmacSha256Sign(mod);
-            generateHmacSha256SignStr(mod);
-            generateStringToBytes(mod);
-            mod.addFunctionExport("hmac_sha256_prepare", "hmac_sha256_prepare");
-            mod.addFunctionExport("hmac_sha256_sign", "hmac_sha256_sign");
-            mod.addFunctionExport("hmac_sha256_sign_str", "hmac_sha256_sign_str");
-            mod.addFunctionExport("string_to_bytes", "string_to_bytes");
-        });
+        const h = await buildHarness([
+            "hmac_sha256_prepare",
+            "hmac_sha256_sign",
+            "hmac_sha256_sign_str",
+            "string_to_bytes",
+        ]);
 
         const asciiOfLen = (n: number): string => {
             const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~";
@@ -566,10 +472,10 @@ describe("Round 21 hmac_sha256_sign_str: RFC 4231, UTF-8, zero-copy & parity", (
         for (let i = 0; i < 32; i++) key[i] = (i * 23 + 11) & 0xff;
 
         for (const [runtimeLabel, exports] of [["native", h.nativeExports], ["interpreter", h.interpExports]] as const) {
-            const prepare = exports.hmac_sha256_prepare as (keyPtr: number) => number;
-            const sign = exports.hmac_sha256_sign as (prepPtr: number, msgPtr: number) => number;
-            const signStr = exports.hmac_sha256_sign_str as (prepPtr: number, strPtr: number) => number;
-            const strToBytes = exports.string_to_bytes as (strPtr: number) => number;
+            const prepare = exports.wrap_hmac_sha256_prepare as (keyPtr: number) => number;
+            const sign = exports.wrap_hmac_sha256_sign as (prepPtr: number, msgPtr: number) => number;
+            const signStr = exports.wrap_hmac_sha256_sign_str as (prepPtr: number, strPtr: number) => number;
+            const strToBytes = exports.wrap_string_to_bytes as (strPtr: number) => number;
 
             const keyPtr = h.allocBytes(exports, key);
             const prepPtr = prepare(keyPtr);
@@ -581,7 +487,7 @@ describe("Round 21 hmac_sha256_sign_str: RFC 4231, UTF-8, zero-copy & parity", (
                 const heapAfter = h.getHeapPtr(exports);
 
                 // Zero-copy guarantee: only the 36-byte output Bytes (40 B with 8-byte alignment)
-                // remains allocated — never an intermediate string_to_bytes copy!
+                // remains allocated, never an intermediate string_to_bytes copy!
                 expect(heapAfter - heapBefore, `${runtimeLabel} ${tc.label} zero-copy heap delta`).toBe(40);
 
                 const got = h.readBytes(exports, sigPtr);
@@ -595,13 +501,10 @@ describe("Round 21 hmac_sha256_sign_str: RFC 4231, UTF-8, zero-copy & parity", (
     });
 
     it("returns empty 0-byte Bytes without trapping on invalid preparedKey lengths (0, 1, 32, 63, 65, 128)", async () => {
-        const h = await buildHarness(mod => {
-            generateHmacSha256SignStr(mod);
-            mod.addFunctionExport("hmac_sha256_sign_str", "hmac_sha256_sign_str");
-        });
+        const h = await buildHarness(["hmac_sha256_sign_str"]);
 
         for (const [label, exports] of [["native", h.nativeExports], ["interpreter", h.interpExports]] as const) {
-            const signStr = exports.hmac_sha256_sign_str as (prepPtr: number, strPtr: number) => number;
+            const signStr = exports.wrap_hmac_sha256_sign_str as (prepPtr: number, strPtr: number) => number;
             const strPtr = h.allocString(exports, "test-message-utf8-🔐");
             for (const badLen of [0, 1, 32, 63, 65, 128]) {
                 const badKeyPtr = h.allocBytes(exports, fillByte(0x55, badLen));
@@ -618,10 +521,7 @@ describe("Round 21 hmac_sha256_sign_str: RFC 4231, UTF-8, zero-copy & parity", (
 
 describe("Round 21 bytes_ct_eq: parity, zero-alloc & constant-time bytecode audit", () => {
     it("matches exact byte equality across empty, aliasing, differing lengths, and all lengths 1..128 B on both runtimes", async () => {
-        const h = await buildHarness(mod => {
-            generateBytesCtEq(mod);
-            mod.addFunctionExport("bytes_ct_eq", "bytes_ct_eq");
-        });
+        const h = await buildHarness(["bytes_ct_eq"]);
 
         expect(WebAssembly.Module.imports(h.wasmModule)).toEqual([]);
 
@@ -632,7 +532,7 @@ describe("Round 21 bytes_ct_eq: parity, zero-alloc & constant-time bytecode audi
         };
 
         for (const [label, exports] of [["native", h.nativeExports], ["interpreter", h.interpExports]] as const) {
-            const ctEq = exports.bytes_ct_eq as (aPtr: number, bPtr: number) => number;
+            const ctEq = exports.wrap_bytes_ct_eq as (aPtr: number, bPtr: number) => number;
 
             // Empty vs empty
             const e1 = h.allocBytes(exports, new Uint8Array(0));
@@ -699,15 +599,14 @@ describe("Round 21 bytes_ct_eq: parity, zero-alloc & constant-time bytecode audi
         }
     });
 
-    it("verifies WASM binary of bytes_ct_eq has ZERO calls and ZERO early-exit br/br_if/return on byte mismatch", () => {
-        const ctEqRes = verifyStage2SentinelExtraction(
-            "bytes_ct_eq",
-            [],
-            mod => generateBytesCtEq(mod),
-            {},
-        );
+    it("verifies Stage 2 WASM binary of bytes_ct_eq has ZERO calls and ZERO early-exit br/br_if/return on byte mismatch", async () => {
+        const h = await buildHarness(["bytes_ct_eq"]);
+        expect(WebAssembly.Module.imports(h.wasmModule)).toEqual([]);
 
-        const insns = decodeWasmFunctionBody(ctEqRes.body);
+        const ctEqBody = resolveLeafBodyForExport(h.wasmBytes, "wrap_bytes_ct_eq");
+        expect(ctEqBody.length).toBeLessThan(240);
+
+        const insns = decodeWasmFunctionBody(ctEqBody);
 
         // 1. Pure leaf: zero call / call_indirect / return opcodes
         expect(insns.filter(x => x.op === 0x10 || x.op === 0x11), "0 calls").toEqual([]);
@@ -716,7 +615,7 @@ describe("Round 21 bytes_ct_eq: parity, zero-alloc & constant-time bytecode audi
         // 2. Zero unconditional br or br_table anywhere
         expect(insns.filter(x => x.op === 0x0c || x.op === 0x0e), "0 br/br_table").toEqual([]);
 
-        // 3. Every br_if must be a loop back-edge (targeting depth 0 inside a loop,
+        // 3. Every br_if must be a loop back-edge (targeting enclosing loop,
         //    conditioned on loop index bound i32.le_s (0x4C) or i32.lt_s (0x48),
         //    NEVER exiting early on a byte/word mismatch!)
         const brIfs = insns.filter(x => x.op === 0x0d);
@@ -748,64 +647,7 @@ describe("Round 21 bytes_ct_eq: parity, zero-alloc & constant-time bytecode audi
 });
 
 // =============================================================================
-// 3. Registry Exports & Stage 2 Sentinel Extractability
-// =============================================================================
-
-describe("Round 21 registry exports & Stage 2 sentinel extractability", () => {
-    it("exports WASM_NATIVE_ROUND21_CRYPTO_GENERATORS and registers hmac_sha256_sign_str in WASM_NATIVE_CRYPTO_DEPS", () => {
-        expect(WASM_NATIVE_ROUND21_CRYPTO_GENERATORS).toBeInstanceOf(Map);
-        expect([...WASM_NATIVE_ROUND21_CRYPTO_GENERATORS.keys()]).toEqual([
-            "hmac_sha256_sign_str",
-            "bytes_ct_eq",
-        ]);
-        expect(WASM_NATIVE_ROUND21_CRYPTO_GENERATORS.get("hmac_sha256_sign_str")).toBe(generateHmacSha256SignStr);
-        expect(WASM_NATIVE_ROUND21_CRYPTO_GENERATORS.get("bytes_ct_eq")).toBe(generateBytesCtEq);
-        expect(WASM_NATIVE_CRYPTO_DEPS.get("hmac_sha256_sign_str")).toEqual(["__sha256_compress"]);
-    });
-
-    it("verifies Stage 2 sentinel extractability for hmac_sha256_sign_str and bytes_ct_eq", () => {
-        const i32 = binaryen.i32;
-
-        const signBytes = verifyStage2SentinelExtraction(
-            "hmac_sha256_sign",
-            [
-                { name: "__alloc", params: [i32], result: i32 },
-                { name: "__sha256_compress", params: [i32, i32], result: i32 },
-            ],
-            mod => generateHmacSha256Sign(mod),
-            { __alloc: 3, __sha256_compress: 4 },
-        );
-
-        const signStr = verifyStage2SentinelExtraction(
-            "hmac_sha256_sign_str",
-            [
-                { name: "__alloc", params: [i32], result: i32 },
-                { name: "__sha256_compress", params: [i32, i32], result: i32 },
-            ],
-            mod => generateHmacSha256SignStr(mod),
-            { __alloc: 3, __sha256_compress: 4 },
-        );
-
-        // Shared generator produces byte-for-byte identical WASM body
-        expect(signStr.body).toEqual(signBytes.body);
-
-        const ctEq = verifyStage2SentinelExtraction(
-            "bytes_ct_eq",
-            [{ name: "__alloc", params: [i32], result: i32 }],
-            mod => generateBytesCtEq(mod),
-            { __alloc: 0 },
-        );
-        expect(ctEq.bodyLength).toBeLessThan(240);
-
-        console.log(
-            `[R21 WASM body sizes] hmac_sha256_sign_str=${signStr.bodyLength}B, ` +
-            `bytes_ct_eq=${ctEq.bodyLength}B`,
-        );
-    });
-});
-
-// =============================================================================
-// 4. End-to-End Pure Edict Compilation (Zero Host Imports)
+// 3. End-to-End Pure Edict Compilation (Zero Host Imports)
 // =============================================================================
 
 describe("Round 21 end-to-end pure Edict JSON AST compilation", () => {
@@ -944,10 +786,7 @@ describe("Round 21 end-to-end pure Edict JSON AST compilation", () => {
         expect(checked.ok, JSON.stringify(checked.errors)).toBe(true);
         if (!checked.ok || !checked.module) return;
 
-        const compiled = compile(checked.module, {
-            typeInfo: checked.typeInfo,
-            backend: "typescript",
-        });
+        const compiled = compile(checked.module, { typeInfo: checked.typeInfo });
         expect(compiled.ok).toBe(true);
         if (!compiled.ok) return;
 
@@ -961,30 +800,25 @@ describe("Round 21 end-to-end pure Edict JSON AST compilation", () => {
 });
 
 // =============================================================================
-// 5. 434 B Sign + Constant-Time Verify Benchmark
+// 4. 434 B Sign + Constant-Time Verify Benchmark
 // =============================================================================
 
 describe("Round 21 434 B zero-copy sign + constant-time verify benchmark", () => {
     it("measures 434 B hmac_sha256_sign_str + bytes_ct_eq vs string_to_bytes copy path and Node crypto", async () => {
-        const h = await buildHarness(mod => {
-            generateHmacSha256Prepare(mod);
-            generateHmacSha256Sign(mod);
-            generateHmacSha256SignStr(mod);
-            generateBytesCtEq(mod);
-            generateStringToBytes(mod);
-            mod.addFunctionExport("hmac_sha256_prepare", "hmac_sha256_prepare");
-            mod.addFunctionExport("hmac_sha256_sign", "hmac_sha256_sign");
-            mod.addFunctionExport("hmac_sha256_sign_str", "hmac_sha256_sign_str");
-            mod.addFunctionExport("bytes_ct_eq", "bytes_ct_eq");
-            mod.addFunctionExport("string_to_bytes", "string_to_bytes");
-        });
+        const h = await buildHarness([
+            "hmac_sha256_prepare",
+            "hmac_sha256_sign",
+            "hmac_sha256_sign_str",
+            "bytes_ct_eq",
+            "string_to_bytes",
+        ]);
 
         const exports = h.nativeExports;
-        const prepare = exports.hmac_sha256_prepare as (keyPtr: number) => number;
-        const sign = exports.hmac_sha256_sign as (prepPtr: number, msgPtr: number) => number;
-        const signStr = exports.hmac_sha256_sign_str as (prepPtr: number, strPtr: number) => number;
-        const ctEq = exports.bytes_ct_eq as (aPtr: number, bPtr: number) => number;
-        const strToBytes = exports.string_to_bytes as (strPtr: number) => number;
+        const prepare = exports.wrap_hmac_sha256_prepare as (keyPtr: number) => number;
+        const sign = exports.wrap_hmac_sha256_sign as (prepPtr: number, msgPtr: number) => number;
+        const signStr = exports.wrap_hmac_sha256_sign_str as (prepPtr: number, strPtr: number) => number;
+        const ctEq = exports.wrap_bytes_ct_eq as (aPtr: number, bPtr: number) => number;
+        const strToBytes = exports.wrap_string_to_bytes as (strPtr: number) => number;
 
         const key = new Uint8Array(32);
         for (let i = 0; i < 32; i++) key[i] = (i * 19 + 7) & 0xff;

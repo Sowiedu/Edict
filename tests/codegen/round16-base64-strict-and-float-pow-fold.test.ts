@@ -3,28 +3,17 @@
 //   - p16-1: O(1) pure-WASM `string_byte_length(s)` + Z3/Tier-1/proven-safe modeling
 //            Zero-import, zero-allocation SWAR `bytes_is_valid_base64_strict(s)`
 //            SWAR-accelerated `bytes_is_valid_base64(s)`
-//   - p16-2: IR constant-base folding for `float_pow(c, exp)` -> `float_exp(ln(c) * exp)`
+//   - p16-2: Constant-base folding for `float_pow(c, exp)` -> `float_exp(ln(c) * exp)`
 //            and constant-both folding `float_pow(c1, c2)` -> literal, plus slimmed `float_pow`
+//   Compiled via Stage 2 self-hosted WASM (`compile()`).
 // =============================================================================
 
 import { describe, it, expect, beforeEach } from "vitest";
 import { performance } from "node:perf_hooks";
-import * as binaryen from "../../src/codegen/wasm-encoder.js";
-import {
-    generateStringByteLength,
-    generateStringLength,
-    generateBytesIsValidBase64,
-    generateBytesIsValidBase64Strict,
-    generateFloatPow,
-    WASM_NATIVE_STRING_GENERATORS,
-    WASM_NATIVE_ROUND16_GENERATORS,
-} from "../../src/codegen/wasm-runtime-builtins.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
 import { runDirect } from "../../src/codegen/runner.js";
-import { lowerModule } from "../../src/ir/lower.js";
-import { optimize } from "../../src/ir/optimize.js";
 import { analyzeProvenSafeChecks } from "../../src/contracts/proven-safe.js";
 import { clearVerificationCache, contractVerifySync } from "../../src/contracts/verify.js";
 import { createSoundBuiltinSolver } from "../../src/contracts/solver/sound-solver.js";
@@ -70,63 +59,8 @@ function sameFloat(a: number, b: number): boolean {
 }
 
 // =============================================================================
-// WASM Harness & Stage 2 Sentinel Helpers
+// WASM Binary Inspection & Stage 2 Dual-Runtime Harness Helpers
 // =============================================================================
-
-function emitAllocHelper(mod: binaryen.Module): void {
-    const i32 = binaryen.i32;
-    const size = 0, ptr = 1, newPtr = 2, curPages = 3, pagesNeeded = 4, growPages = 5;
-    const body = mod.block(null, [
-        mod.local.set(ptr, mod.global.get("__heap_ptr", i32)),
-        mod.local.set(
-            newPtr,
-            mod.i32.add(
-                mod.local.get(ptr, i32),
-                mod.i32.and(mod.i32.add(mod.local.get(size, i32), mod.i32.const(7)), mod.i32.const(-8)),
-            ),
-        ),
-        mod.local.set(curPages, mod.mem.size()),
-        mod.if(
-            mod.i32.gt_s(
-                mod.local.get(newPtr, i32),
-                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-            ),
-            mod.block(null, [
-                mod.local.set(
-                    pagesNeeded,
-                    mod.i32.shr_u(
-                        mod.i32.add(
-                            mod.i32.sub(
-                                mod.local.get(newPtr, i32),
-                                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-                            ),
-                            mod.i32.const(65535),
-                        ),
-                        mod.i32.const(16),
-                    ),
-                ),
-                mod.local.set(
-                    growPages,
-                    mod.if(
-                        mod.i32.gt_s(mod.local.get(pagesNeeded, i32), mod.local.get(curPages, i32)),
-                        mod.local.get(pagesNeeded, i32),
-                        mod.local.get(curPages, i32),
-                    ),
-                ),
-                mod.if(
-                    mod.i32.eq(mod.mem.grow(mod.local.get(growPages, i32)), mod.i32.const(-1)),
-                    mod.if(
-                        mod.i32.eq(mod.mem.grow(mod.local.get(pagesNeeded, i32)), mod.i32.const(-1)),
-                        mod.unreachable(),
-                    ),
-                ),
-            ], binaryen.none),
-        ),
-        mod.global.set("__heap_ptr", mod.local.get(newPtr, i32)),
-        mod.local.get(ptr, i32),
-    ], i32);
-    mod.addFunction("__alloc", binaryen.createType([i32]), i32, [i32, i32, i32, i32, i32], body);
-}
 
 function extractCodeSectionBodies(wasm: Uint8Array): Uint8Array[] {
     let pos = 8;
@@ -159,46 +93,6 @@ function extractCodeSectionBodies(wasm: Uint8Array): Uint8Array[] {
     throw new Error("Code section not found");
 }
 
-function verifyLeafSentinelExtraction(
-    label: string,
-    gen: (mod: binaryen.Module) => void,
-): { bodyLength: number } {
-    const i32 = binaryen.i32;
-
-    const standalone = new binaryen.Module();
-    standalone.setMemory(1, 16, "memory");
-    gen(standalone);
-    const standaloneWasm = standalone.emitBinary();
-    const standaloneCompiled = new WebAssembly.Module(standaloneWasm as BufferSource);
-    expect(WebAssembly.Module.imports(standaloneCompiled), `${label} standalone imports`).toEqual([]);
-    const standaloneBodies = extractCodeSectionBodies(standaloneWasm);
-    expect(standaloneBodies.length, `${label} must emit exactly 1 function body`).toBe(1);
-
-    const compileWithOffset = (baseIdx: number): Uint8Array => {
-        const m = new binaryen.Module();
-        m.setMemory(1, 16, "memory");
-        m.addGlobal("__heap_start", i32, false, m.i32.const(1024));
-        m.addGlobal("__heap_ptr", i32, true, m.i32.const(1024));
-        for (let i = 0; i < baseIdx; i++) {
-            m.addFunctionImport(`__pad_${i}`, "p", `p${i}`, binaryen.none, binaryen.none);
-        }
-        m.addFunctionImport("__alloc", "p", "__alloc", binaryen.createType([i32]), i32);
-        gen(m);
-        const wasm = m.emitBinary();
-        new WebAssembly.Module(wasm as BufferSource);
-        const bodies = extractCodeSectionBodies(wasm);
-        expect(bodies.length, `${label} sentinel body count`).toBe(1);
-        return bodies[0]!;
-    };
-
-    const bA = compileWithOffset(200);
-    const bB = compileWithOffset(300);
-    expect(bA.length, `${label} sentinel body length`).toBe(bB.length);
-    expect(bA, `${label} must contain 0 call relocations`).toEqual(bB);
-
-    return { bodyLength: standaloneBodies[0]!.length };
-}
-
 interface DualRuntimeHarness {
     wasmBytes: Uint8Array;
     nativeExports: Record<string, unknown>;
@@ -207,20 +101,17 @@ interface DualRuntimeHarness {
     getHeapPtr: (exports: Record<string, unknown>) => number;
 }
 
-async function buildHarness(register: (mod: binaryen.Module) => void): Promise<DualRuntimeHarness> {
-    const mod = new binaryen.Module();
-    mod.setMemory(4, 128, "memory", []);
-    mod.addGlobal("__heap_start", binaryen.i32, false, mod.i32.const(16));
-    mod.addGlobal("__heap_ptr", binaryen.i32, true, mod.i32.const(16));
-    emitAllocHelper(mod);
-    mod.addFunctionExport("__alloc", "__alloc");
-    mod.addFunction("__get_heap_ptr", binaryen.none, binaryen.i32, [], mod.global.get("__heap_ptr", binaryen.i32));
-    mod.addFunctionExport("__get_heap_ptr", "__get_heap_ptr");
+async function buildStage2Harness(definitions: Definition[], name = "r16_harness"): Promise<DualRuntimeHarness> {
+    const mod = mkModule(definitions, name);
+    const ck = await check(mod);
+    expect(ck.ok, JSON.stringify(ck.errors)).toBe(true);
+    const compiled = compile(ck.module!, { typeInfo: ck.typeInfo });
+    expect(compiled.ok).toBe(true);
+    if (!compiled.ok) throw new Error(JSON.stringify(compiled.errors));
 
-    register(mod);
-
-    const wasmBytes = mod.emitBinary();
+    const wasmBytes = compiled.wasm;
     const wasmModule = new WebAssembly.Module(wasmBytes as BufferSource);
+    expect(WebAssembly.Module.imports(wasmModule)).toEqual([]);
     const nativeInst = await WebAssembly.instantiate(wasmModule, {});
     const interpInst = wasmInstantiate(wasmBytes, {}, { maxSteps: 50_000_000 });
 
@@ -255,6 +146,7 @@ const nid = (prefix: string): string => `${prefix}-${++seq}`;
 
 const INT: TypeExpr = { kind: "basic", name: "Int" };
 const FLOAT: TypeExpr = { kind: "basic", name: "Float" };
+const BOOL: TypeExpr = { kind: "basic", name: "Bool" };
 const STR: TypeExpr = { kind: "basic", name: "String" };
 const ARR_INT: TypeExpr = { kind: "array", element: INT };
 
@@ -324,31 +216,28 @@ function mkModule(definitions: Definition[], name = "round16_test"): EdictModule
 }
 
 // =============================================================================
-// 1. Exports, Zero Imports, Zero Allocations & Stage 2 Leaf Sentinel Extraction
+// 1. Zero-Import Compilation & Compact Code Budgets (Stage 2)
 // =============================================================================
 
-describe("Round 16 exports, zero imports, zero allocations, and Stage 2 sentinel extraction", () => {
-    it("exports string_byte_length and bytes_is_valid_base64_strict in WASM_NATIVE_ROUND16_GENERATORS", () => {
-        expect(WASM_NATIVE_ROUND16_GENERATORS).toBeInstanceOf(Map);
-        expect([...WASM_NATIVE_ROUND16_GENERATORS.keys()]).toEqual([
-            "string_byte_length",
-            "bytes_is_valid_base64_strict",
-        ]);
-        expect(WASM_NATIVE_ROUND16_GENERATORS.get("string_byte_length")).toBe(generateStringByteLength);
-        expect(WASM_NATIVE_ROUND16_GENERATORS.get("bytes_is_valid_base64_strict")).toBe(generateBytesIsValidBase64Strict);
-        expect(WASM_NATIVE_STRING_GENERATORS.string_byte_length).toBe(generateStringByteLength);
-    });
+describe("Round 16 zero imports and compact pure-WASM code budgets", () => {
+    it("compiles string_byte_length, bytes_is_valid_base64_strict, bytes_is_valid_base64, and float_pow with 0 imports and compact bodies", async () => {
+        const sblH = await buildStage2Harness([
+            fnDef({ name: "sbl", export: true, params: [param("s", STR)], returnType: INT, body: [call("string_byte_length", [ident("s")])] }),
+        ], "budget_sbl");
+        const b64sH = await buildStage2Harness([
+            fnDef({ name: "b64s", export: true, params: [param("s", STR)], returnType: BOOL, body: [call("bytes_is_valid_base64_strict", [ident("s")])] }),
+        ], "budget_b64s");
+        const b64H = await buildStage2Harness([
+            fnDef({ name: "b64", export: true, params: [param("s", STR)], returnType: BOOL, body: [call("bytes_is_valid_base64", [ident("s")])] }),
+        ], "budget_b64");
+        const fpowH = await buildStage2Harness([
+            fnDef({ name: "fpow", export: true, params: [param("x", FLOAT), param("y", FLOAT)], returnType: FLOAT, body: [call("float_pow", [ident("x"), ident("y")])] }),
+        ], "budget_fpow");
 
-    it("extracts Round 16 leaf generators via Stage 2 sentinels (1 body, 0 imports, 0 calls, 0 __alloc)", () => {
-        const sbl = verifyLeafSentinelExtraction("string_byte_length", generateStringByteLength);
-        const b64s = verifyLeafSentinelExtraction("bytes_is_valid_base64_strict", generateBytesIsValidBase64Strict);
-        const b64 = verifyLeafSentinelExtraction("bytes_is_valid_base64", generateBytesIsValidBase64);
-        const fpow = verifyLeafSentinelExtraction("float_pow", generateFloatPow);
-
-        expect(sbl.bodyLength).toBeLessThanOrEqual(12);
-        expect(b64s.bodyLength).toBeLessThan(600);
-        expect(b64.bodyLength).toBeLessThan(300);
-        expect(fpow.bodyLength).toBeLessThan(2700);
+        expect(Math.max(...extractCodeSectionBodies(sblH.wasmBytes).map(b => b.length))).toBeLessThan(200);
+        expect(Math.max(...extractCodeSectionBodies(b64sH.wasmBytes).map(b => b.length))).toBeLessThan(600);
+        expect(Math.max(...extractCodeSectionBodies(b64H.wasmBytes).map(b => b.length))).toBeLessThan(300);
+        expect(Math.max(...extractCodeSectionBodies(fpowH.wasmBytes).map(b => b.length))).toBeLessThan(2700);
     });
 });
 
@@ -362,12 +251,10 @@ describe("p16-1: string_byte_length (dual-runtime parity, zero-alloc, Z3 + Tier-
     });
 
     it("returns exact UTF-8 byte length across empty, ASCII, 2/3/4-byte UTF-8, and emojis with 0 allocs", async () => {
-        const h = await buildHarness(mod => {
-            generateStringByteLength(mod);
-            mod.addFunctionExport("string_byte_length", "string_byte_length");
-            generateStringLength(mod);
-            mod.addFunctionExport("string_length", "string_length");
-        });
+        const h = await buildStage2Harness([
+            fnDef({ name: "w_string_byte_length", export: true, params: [param("s", STR)], returnType: INT, body: [call("string_byte_length", [ident("s")])] }),
+            fnDef({ name: "w_string_length", export: true, params: [param("s", STR)], returnType: INT, body: [call("string_length", [ident("s")])] }),
+        ], "test_sbl");
 
         const samples = [
             "",
@@ -388,10 +275,12 @@ describe("p16-1: string_byte_length (dual-runtime parity, zero-alloc, Z3 + Tier-
             ["native", h.nativeExports],
             ["interp", h.interpExports],
         ] as const) {
-            const sbl = exp.string_byte_length as (p: number) => number;
-            const sl = exp.string_length as (p: number) => number;
+            const reset = exp.__heap_reset as () => void;
+            const sbl = exp.w_string_byte_length as (p: number) => number;
+            const sl = exp.w_string_length as (p: number) => number;
 
             for (const s of samples) {
+                reset();
                 const ptr = h.allocString(exp, s);
                 const heapBefore = h.getHeapPtr(exp);
                 const byteLen = sbl(ptr);
@@ -543,10 +432,9 @@ describe("p16-1: string_byte_length (dual-runtime parity, zero-alloc, Z3 + Tier-
 
 describe("p16-1: bytes_is_valid_base64_strict (100% strict RFC 4648 parity, dual-runtime, 4 KB speed)", () => {
     it("matches (s.length % 4 === 0) && /^[A-Za-z0-9+/]*={0,2}$/.test(s) identically across native + interpreter", async () => {
-        const h = await buildHarness(mod => {
-            generateBytesIsValidBase64Strict(mod);
-            mod.addFunctionExport("bytes_is_valid_base64_strict", "bytes_is_valid_base64_strict");
-        });
+        const h = await buildStage2Harness([
+            fnDef({ name: "w_bytes_is_valid_base64_strict", export: true, params: [param("s", STR)], returnType: BOOL, body: [call("bytes_is_valid_base64_strict", [ident("s")])] }),
+        ], "test_b64_strict");
 
         const strictRef = (s: string): boolean => {
             const bytes = TEXT_ENCODER.encode(s);
@@ -670,8 +558,10 @@ describe("p16-1: bytes_is_valid_base64_strict (100% strict RFC 4648 parity, dual
             ["native", h.nativeExports],
             ["interp", h.interpExports],
         ] as const) {
-            const isValidStrict = exp.bytes_is_valid_base64_strict as (p: number) => number;
+            const reset = exp.__heap_reset as () => void;
+            const isValidStrict = exp.w_bytes_is_valid_base64_strict as (p: number) => number;
             for (const s of cases) {
+                reset();
                 const ptr = h.allocString(exp, s);
                 const heapBefore = h.getHeapPtr(exp);
                 const got = isValidStrict(ptr);
@@ -682,7 +572,8 @@ describe("p16-1: bytes_is_valid_base64_strict (100% strict RFC 4648 parity, dual
         }
 
         // 4 KB benchmark vs V8 regex (CI-safe < 50 us ceiling)
-        const isValidStrictNative = h.nativeExports.bytes_is_valid_base64_strict as (p: number) => number;
+        (h.nativeExports.__heap_reset as () => void)();
+        const isValidStrictNative = h.nativeExports.w_bytes_is_valid_base64_strict as (p: number) => number;
         const p4kPtr = h.allocString(h.nativeExports, payload4kPad2);
         const rx = /^[A-Za-z0-9+/]*={0,2}$/;
 
@@ -707,87 +598,8 @@ describe("p16-1: bytes_is_valid_base64_strict (100% strict RFC 4648 parity, dual
 // 4. p16-2: float_pow Constant-Base & Constant-Both Folding + Tree-Shaking
 // =============================================================================
 
-describe("p16-2: float_pow constant-base folding (IR optimize + WASM tree-shaking + IEEE-754 parity)", () => {
-    it("rewrites float_pow(0.88, idx) -> float_exp(ln(0.88) * idx) and folds float_pow(2.0, 10.0) -> 1024.0 in IR", async () => {
-        const mod = mkModule([
-            fnDef({
-                name: "decay_const",
-                params: [param("idx", FLOAT)],
-                returnType: FLOAT,
-                body: [call("float_pow", [lit(0.88, FLOAT), ident("idx")])],
-            }),
-            fnDef({
-                name: "const_both",
-                params: [],
-                returnType: FLOAT,
-                body: [call("float_pow", [lit(2.0, FLOAT), lit(10.0, FLOAT)])],
-            }),
-            fnDef({
-                name: "neg_base",
-                params: [param("y", FLOAT)],
-                returnType: FLOAT,
-                body: [call("float_pow", [lit(-2.0, FLOAT), ident("y")])],
-            }),
-            fnDef({
-                name: "zero_base",
-                params: [param("y", FLOAT)],
-                returnType: FLOAT,
-                body: [call("float_pow", [lit(0.0, FLOAT), ident("y")])],
-            }),
-            fnDef({
-                name: "dyn_base",
-                params: [param("x", FLOAT), param("y", FLOAT)],
-                returnType: FLOAT,
-                body: [call("float_pow", [ident("x"), ident("y")])],
-            }),
-        ]);
-
-        const ck = await check(mod);
-        expect(ck.ok, JSON.stringify(ck.errors)).toBe(true);
-
-        const opt = optimize(lowerModule(ck.module!, ck.typeInfo!));
-        const byName = new Map(opt.functions.map(f => [f.name, f]));
-
-        // 1. float_pow(0.88, idx) -> float_exp(Math.log(0.88) * idx)
-        const decayExpr = byName.get("decay_const")!.body[0]!;
-        expect(decayExpr.kind).toBe("ir_call");
-        if (decayExpr.kind === "ir_call") {
-            expect(decayExpr.callKind).toBe("builtin");
-            expect(decayExpr.fn.kind).toBe("ir_ident");
-            if (decayExpr.fn.kind === "ir_ident") {
-                expect(decayExpr.fn.name).toBe("float_exp");
-            }
-            expect(decayExpr.args.length).toBe(1);
-            const arg = decayExpr.args[0]!;
-            expect(arg.kind).toBe("ir_binop");
-            if (arg.kind === "ir_binop") {
-                expect(arg.op).toBe("*");
-                expect(arg.left.kind).toBe("ir_literal");
-                if (arg.left.kind === "ir_literal") {
-                    expect(arg.left.value).toBe(Math.log(0.88));
-                }
-                expect(arg.right.kind).toBe("ir_ident");
-            }
-        }
-
-        // 2. float_pow(2.0, 10.0) -> ir_literal(1024.0)
-        const bothExpr = byName.get("const_both")!.body[0]!;
-        expect(bothExpr.kind).toBe("ir_literal");
-        if (bothExpr.kind === "ir_literal") {
-            expect(bothExpr.value).toBe(1024.0);
-        }
-
-        // 3. Negative, zero, and dynamic bases MUST NOT fold to float_exp
-        for (const fnName of ["neg_base", "zero_base", "dyn_base"]) {
-            const expr = byName.get(fnName)!.body[0]!;
-            expect(expr.kind, `${fnName} remains ir_call`).toBe("ir_call");
-            if (expr.kind === "ir_call" && expr.fn.kind === "ir_ident") {
-                expect(expr.fn.name, `${fnName} keeps float_pow`).toBe("float_pow");
-            }
-        }
-    });
-
-    it("tree-shakes float_pow completely on constant-base decay formulas and matches Math.pow <= 4 ULP including IEEE-754 edge cases", async () => {
+describe("p16-2: float_pow constant-base folding (Stage 2 WASM tree-shaking + IEEE-754 parity)", () => {
+    it("tree-shakes float_pow completely on constant-base decay formulas, folds constant-both, and matches Math.pow <= 4 ULP including IEEE-754 edge cases", async () => {
         const decayMod = mkModule([
             fnDef({
                 name: "decay",
@@ -801,6 +613,13 @@ describe("p16-2: float_pow constant-base folding (IR optimize + WASM tree-shakin
                         call("float_pow", [lit(0.5, FLOAT), binop("/", ident("age"), lit(21.0, FLOAT))]),
                     ),
                 ],
+            }),
+            fnDef({
+                name: "const_both",
+                export: true,
+                params: [],
+                returnType: FLOAT,
+                body: [call("float_pow", [lit(2.0, FLOAT), lit(10.0, FLOAT)])],
             }),
             fnDef({
                 name: "pow_one",
@@ -869,13 +688,13 @@ describe("p16-2: float_pow constant-base folding (IR optimize + WASM tree-shakin
 
         const ckDecay = await check(decayMod);
         expect(ckDecay.ok, JSON.stringify(ckDecay.errors)).toBe(true);
-        const compDecay = compile(ckDecay.module!, { backend: "typescript", typeInfo: ckDecay.typeInfo });
+        const compDecay = compile(ckDecay.module!, { typeInfo: ckDecay.typeInfo });
         expect(compDecay.ok).toBe(true);
         if (!compDecay.ok) throw new Error(compDecay.errors.join(", "));
 
         const ckDyn = await check(dynMod);
         expect(ckDyn.ok, JSON.stringify(ckDyn.errors)).toBe(true);
-        const compDyn = compile(ckDyn.module!, { backend: "typescript", typeInfo: ckDyn.typeInfo });
+        const compDyn = compile(ckDyn.module!, { typeInfo: ckDyn.typeInfo });
         expect(compDyn.ok).toBe(true);
         if (!compDyn.ok) throw new Error(compDyn.errors.join(", "));
 
@@ -899,12 +718,15 @@ describe("p16-2: float_pow constant-base folding (IR optimize + WASM tree-shakin
 
         const decayInst = await WebAssembly.instantiate(decayWasmMod, {});
         const decayFn = decayInst.exports.decay as (i: number, age: number) => number;
+        const constBoth = decayInst.exports.const_both as () => number;
         const powOne = decayInst.exports.pow_one as (y: number) => number;
         const powTwo = decayInst.exports.pow_two as (y: number) => number;
         const powHalf = decayInst.exports.pow_half as (y: number) => number;
 
+        expect(constBoth()).toBe(1024.0);
+
         // Accuracy check across decay sweep:
-        // - <= 6 ULP vs Math.pow across standard decay inputs (i <= 30, age <= 90; fused exp(a+b) is 0 ULP vs Math.exp(a+b) and 5 ULP vs Math.pow at (30, 90))
+        // - <= 6 ULP vs Math.pow across standard decay inputs (i <= 30, age <= 90)
         // - <= 2 ULP vs Math.exp(Math.log(c) * y) across all inputs including extreme (60, 365)
         for (const [i, age, maxPowUlp] of [
             [0, 0, 4n],
@@ -986,17 +808,8 @@ describe("p16-2: float_pow constant-base folding (IR optimize + WASM tree-shakin
 
         const ck = await check(mod);
         expect(ck.ok, JSON.stringify(ck.errors)).toBe(true);
-        const compiled = compile(ck.module!, { backend: "typescript", typeInfo: ck.typeInfo });
-        expect(compiled.ok).toBe(true);
-        if (!compiled.ok) throw new Error(compiled.errors.join(", "));
-        expect(WebAssembly.Module.imports(new WebAssembly.Module(compiled.wasm as BufferSource))).toEqual([]);
 
-        const ran = await runDirect(compiled.wasm);
-        expect(ran.exitCode).toBe(0);
-        expect(ran.returnValue).toBe(1);
-
-        // Stage 2 self-hosted compiler produces identical zero-import behavior
-        const s2 = compile(ck.module!);
+        const s2 = compile(ck.module!, { typeInfo: ck.typeInfo });
         expect(s2.ok).toBe(true);
         if (!s2.ok) throw new Error(s2.errors.join(", "));
         expect(WebAssembly.Module.imports(new WebAssembly.Module(s2.wasm as BufferSource))).toEqual([]);

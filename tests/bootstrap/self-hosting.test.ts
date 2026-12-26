@@ -8,6 +8,7 @@ import { runDirect } from "../../src/codegen/runner.js";
 import { buildCorpus } from "../../benchmarks/error-recovery/corpus.js";
 
 const COMPILER_PATH = resolve(process.cwd(), "bootstrap/compiler.edict.json");
+const SEED_PATH = resolve(process.cwd(), "bootstrap/compiler.wasm");
 
 async function runCompilerWasm(
     compilerWasm: Uint8Array,
@@ -38,12 +39,11 @@ describe("True Self-Hosting Bootstrap (Edict compiling Edict)", () => {
 
     beforeAll(async () => {
         compilerJson = readFileSync(COMPILER_PATH, "utf8");
-        const checkRes = await check(JSON.parse(compilerJson));
-        expect(checkRes.ok).toBe(true);
-        const compRes = compile(checkRes.module!, { typeInfo: checkRes.typeInfo, backend: "typescript", maxMemoryPages: 4096 });
-        if (!compRes.ok) throw new Error(`Stage 0 compile failed: ${JSON.stringify(compRes.errors)}`);
-        expect(compRes.ok).toBe(true);
-        stage1 = compRes.wasm;
+        const seedWasm = new Uint8Array(readFileSync(SEED_PATH));
+        const s1Res = await runCompilerWasm(seedWasm, compilerJson);
+        expect(s1Res.exitCode).toBe(0);
+        expect(s1Res.returnValue).toBe(0);
+        stage1 = new Uint8Array(Buffer.from(s1Res.output, "base64"));
 
         const s2Res = await runCompilerWasm(stage1, compilerJson);
         expect(s2Res.exitCode).toBe(0);
@@ -51,13 +51,13 @@ describe("True Self-Hosting Bootstrap (Edict compiling Edict)", () => {
         stage2 = new Uint8Array(Buffer.from(s2Res.output, "base64"));
     }, 30_000);
 
-    it("reaches a bit-for-bit fixed point (Stage 2 === Stage 3) and shrinks binary vs Stage 0", async () => {
+    it("reaches a bit-for-bit fixed point (Seed -> Stage 1 === Stage 2 === Stage 3)", async () => {
         const s3Res = await runCompilerWasm(stage2, compilerJson);
         expect(s3Res.exitCode).toBe(0);
         expect(s3Res.returnValue).toBe(0);
         const stage3 = new Uint8Array(Buffer.from(s3Res.output, "base64"));
         expect(stage2.length).toBeGreaterThan(20_000);
-        expect(stage2.length).toBeLessThan(stage1.length);
+        expect(Buffer.compare(stage1, stage2)).toBe(0);
         expect(Buffer.compare(stage2, stage3)).toBe(0);
     }, 30_000);
 
@@ -132,10 +132,10 @@ describe("True Self-Hosting Bootstrap (Edict compiling Edict)", () => {
             if (c.out !== undefined) expect(exec2.output, c.file).toBe(c.out);
             if (c.ret !== undefined) expect(exec2.returnValue, c.file).toBe(c.ret);
 
-            // Cross-check parity directly against Stage 0 TypeScript compiler
+            // Cross-check parity directly against default compile() driver
             const ck0 = await check(JSON.parse(src));
             expect(ck0.ok, c.file).toBe(true);
-            const c0 = compile(ck0.module!, { typeInfo: ck0.typeInfo, backend: "typescript" });
+            const c0 = compile(ck0.module!, { typeInfo: ck0.typeInfo });
             expect(c0.ok, c.file).toBe(true);
             if (c0.ok) {
                 const exec0 = await runDirect(c0.wasm, "main");

@@ -174,7 +174,6 @@ async function compileBothStages(mod: EdictModule, opts?: { proven?: boolean }) 
 
     const s0 = compile(ck.module, {
         typeInfo: ck.typeInfo,
-        backend: "typescript",
         emitWat: true,
         ...(provenNodes ? { provenSafeNodes: provenNodes } : {}),
     });

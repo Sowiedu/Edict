@@ -3,98 +3,101 @@
 // =============================================================================
 // Verifies:
 //   1. Zero WASM imports (WebAssembly.Module.imports(mod).length === 0) for a
-//      full Edict module exercising all 15 JSON builtins.
-//   2. Stage 2 bytecode-extraction compatibility: every generator emits a
-//      single self-contained WASM function that ONLY calls `__alloc`.
-//   3. Native WebAssembly AND pure-JS wasm-interpreter parity across all 15
+//      full Edict module exercising all 15 JSON builtins via Stage 2 codegen.
+//   2. Native WebAssembly AND pure-JS wasm-interpreter parity across all 15
 //      builtins, RFC 8259 edge cases, escapes, UTF-16 surrogate pairs, numbers,
 //      duplicate keys, invalid handles, malformed inputs, and jsonStringify.
-//   4. Performance: parsing a ~200KB JSON document (1,000 objects) in pure WASM
-//      well under 50ms.
+//   3. Performance: parsing a ~200KB JSON document (1,000 objects) in pure WASM
+//      well under 250ms.
 
 import { describe, it, expect } from "vitest";
-import * as binaryen from "../../src/codegen/wasm-encoder.js";
-import { ARRAY_MAGIC } from "../../src/codegen/wasm-runtime-builtins.js";
-import {
-    WASM_NATIVE_JSON_GENERATORS,
-    generateJsonParse,
-    generateJsonStringify,
-    generateJsonDomParse,
-    generateJsonKind,
-    generateJsonBool,
-    generateJsonInt,
-    generateJsonFloat,
-    generateJsonIsInt,
-    generateJsonStr,
-    generateJsonLen,
-    generateJsonAt,
-    generateJsonHas,
-    generateJsonField,
-    generateJsonFieldStr,
-    generateJsonKeys,
-} from "../../src/codegen/wasm-json-builtins.js";
+import { ARRAY_MAGIC } from "../../src/codegen/wasm-constants.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { compile } from "../../src/codegen/codegen.js";
 import { runDirect } from "../../src/codegen/runner.js";
-import type { EdictModule, Expression, FunctionDef } from "../../src/ast/nodes.js";
+import type { EdictModule, Expression, FunctionDef, TypeExpr } from "../../src/ast/nodes.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-/** Emit the standard bump allocator `__alloc` used by Edict codegen. */
-function emitAllocHelper(mod: binaryen.Module): void {
-    const i32 = binaryen.i32;
-    const size = 0, ptr = 1, newPtr = 2, curPages = 3, pagesNeeded = 4, growPages = 5;
-    const body = mod.block(null, [
-        mod.local.set(ptr, mod.global.get("__heap_ptr", i32)),
-        mod.local.set(
-            newPtr,
-            mod.i32.add(
-                mod.local.get(ptr, i32),
-                mod.i32.and(mod.i32.add(mod.local.get(size, i32), mod.i32.const(7)), mod.i32.const(-8)),
-            ),
-        ),
-        mod.local.set(curPages, mod.mem.size()),
-        mod.if(
-            mod.i32.gt_s(
-                mod.local.get(newPtr, i32),
-                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-            ),
-            mod.block(null, [
-                mod.local.set(
-                    pagesNeeded,
-                    mod.i32.shr_u(
-                        mod.i32.add(
-                            mod.i32.sub(
-                                mod.local.get(newPtr, i32),
-                                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-                            ),
-                            mod.i32.const(65535),
-                        ),
-                        mod.i32.const(16),
-                    ),
-                ),
-                mod.local.set(
-                    growPages,
-                    mod.if(
-                        mod.i32.gt_s(mod.local.get(pagesNeeded, i32), mod.local.get(curPages, i32)),
-                        mod.local.get(pagesNeeded, i32),
-                        mod.local.get(curPages, i32),
-                    ),
-                ),
-                mod.if(
-                    mod.i32.eq(mod.mem.grow(mod.local.get(growPages, i32)), mod.i32.const(-1)),
-                    mod.if(
-                        mod.i32.eq(mod.mem.grow(mod.local.get(pagesNeeded, i32)), mod.i32.const(-1)),
-                        mod.unreachable(),
-                    ),
-                ),
-            ], binaryen.none),
-        ),
-        mod.global.set("__heap_ptr", mod.local.get(newPtr, i32)),
-        mod.local.get(ptr, i32),
-    ], i32);
-    mod.addFunction("__alloc", binaryen.createType([i32]), i32, [i32, i32, i32, i32, i32], body);
+const T_INT: TypeExpr = { kind: "basic", name: "Int" };
+const T_FLOAT: TypeExpr = { kind: "basic", name: "Float" };
+const T_BOOL: TypeExpr = { kind: "basic", name: "Bool" };
+const T_STRING: TypeExpr = { kind: "basic", name: "String" };
+const T_ARR_STR: TypeExpr = { kind: "array", element: T_STRING };
+const T_RES_STR: TypeExpr = { kind: "result", ok: T_STRING, err: T_STRING };
+const T_RES_INT: TypeExpr = { kind: "result", ok: T_INT, err: T_STRING };
+
+const JSON_BUILTIN_SIGNATURES: ReadonlyArray<readonly [string, TypeExpr[], TypeExpr]> = [
+    ["jsonParse", [T_STRING], T_RES_STR],
+    ["jsonStringify", [T_STRING], T_STRING],
+    ["json_parse", [T_STRING], T_RES_INT],
+    ["json_kind", [T_INT], T_STRING],
+    ["json_bool", [T_INT], T_BOOL],
+    ["json_int", [T_INT], T_INT],
+    ["json_float", [T_INT], T_FLOAT],
+    ["json_is_int", [T_INT], T_BOOL],
+    ["json_str", [T_INT], T_STRING],
+    ["json_len", [T_INT], T_INT],
+    ["json_at", [T_INT, T_INT], T_INT],
+    ["json_has", [T_INT, T_STRING], T_BOOL],
+    ["json_field", [T_INT, T_STRING], T_INT],
+    ["json_field_str", [T_INT, T_STRING], T_STRING],
+    ["json_keys", [T_INT], T_ARR_STR],
+];
+
+let cachedJsonWasm: Uint8Array | null = null;
+
+function compileJsonHarnessWasm(): Uint8Array {
+    if (cachedJsonWasm) return cachedJsonWasm;
+    const definitions: FunctionDef[] = JSON_BUILTIN_SIGNATURES.map(([name, paramTypes, returnType]) => ({
+        kind: "fn",
+        id: `fn_w_${name}`,
+        name: `w_${name}`,
+        export: true,
+        params: paramTypes.map((type, idx) => ({
+            kind: "param",
+            id: `p_${name}_${idx}`,
+            name: `p${idx}`,
+            type,
+        })),
+        effects: ["pure"],
+        returnType,
+        contracts: [],
+        body: [
+            {
+                kind: "call",
+                id: `c_${name}`,
+                fn: { kind: "ident", id: `id_${name}`, name },
+                args: paramTypes.map((_, idx) => ({
+                    kind: "ident",
+                    id: `a_${name}_${idx}`,
+                    name: `p${idx}`,
+                })),
+            },
+        ],
+    }));
+    const mod: EdictModule = {
+        kind: "module",
+        id: "mod_json_harness",
+        name: "json_harness",
+        imports: [],
+        definitions,
+    };
+    const res = compile(mod);
+    if (!res.ok) {
+        throw new Error(`Stage 2 compile failed for json harness: ${JSON.stringify(res.errors)}`);
+    }
+    cachedJsonWasm = res.wasm;
+    return res.wasm;
+}
+
+function mapWrapperExports(raw: Record<string, unknown>): Record<string, unknown> {
+    const mapped: Record<string, unknown> = { ...raw };
+    for (const [name] of JSON_BUILTIN_SIGNATURES) {
+        mapped[name] = raw[`w_${name}`];
+    }
+    return mapped;
 }
 
 interface JsonHarness {
@@ -113,20 +116,7 @@ interface JsonHarness {
 }
 
 async function buildJsonHarness(): Promise<JsonHarness> {
-    const mod = new binaryen.Module();
-    mod.setMemory(4, 256, "memory", []);
-    mod.addGlobal("__heap_start", binaryen.i32, false, mod.i32.const(16));
-    mod.addGlobal("__heap_ptr", binaryen.i32, true, mod.i32.const(16));
-
-    emitAllocHelper(mod);
-    mod.addFunctionExport("__alloc", "__alloc");
-
-    for (const [name, gen] of Object.entries(WASM_NATIVE_JSON_GENERATORS)) {
-        gen(mod);
-        mod.addFunctionExport(name, name);
-    }
-
-    const wasmBytes = mod.emitBinary();
+    const wasmBytes = compileJsonHarnessWasm();
     const wasmModule = new WebAssembly.Module(wasmBytes as BufferSource);
     const nativeInst = await WebAssembly.instantiate(wasmModule, {});
     const interpInst = wasmInstantiate(wasmBytes, {}, { maxSteps: 50_000_000 });
@@ -170,8 +160,8 @@ async function buildJsonHarness(): Promise<JsonHarness> {
     return {
         wasmBytes,
         wasmModule,
-        nativeExports: nativeInst.exports as Record<string, unknown>,
-        interpExports: interpInst.instance.exports,
+        nativeExports: mapWrapperExports(nativeInst.exports as Record<string, unknown>),
+        interpExports: mapWrapperExports(interpInst.instance.exports),
         allocString,
         readString,
         readResult,
@@ -187,100 +177,14 @@ function runBoth<T>(h: JsonHarness, fn: (ex: Record<string, unknown>) => T): T {
     return nativeRes;
 }
 
-function extractSingleBodyBytes(wasm: Uint8Array): Uint8Array {
-    let p = 8;
-    const readU32 = (): number => {
-        let res = 0, shift = 0;
-        while (true) {
-            const b = wasm[p++]!;
-            res |= (b & 0x7F) << shift;
-            if ((b & 0x80) === 0) return res >>> 0;
-            shift += 7;
-        }
-    };
-    while (p < wasm.length) {
-        const secId = wasm[p++]!;
-        const secLen = readU32();
-        const secEnd = p + secLen;
-        if (secId === 10) {
-            const fnCount = readU32();
-            expect(fnCount).toBe(1);
-            const bodyLen = readU32();
-            return wasm.subarray(p, p + bodyLen);
-        }
-        p = secEnd;
-    }
-    throw new Error("Code section not found");
-}
-
 // ---------------------------------------------------------------------------
-// 1. Exports, Zero-Import Invariant & Stage 2 Extraction Compatibility
+// 1. Zero-Import Invariant
 // ---------------------------------------------------------------------------
 
-describe("WASM-native JSON builtins - exports & Stage 2 extraction", () => {
-    it("exports all 15 generators individually and in WASM_NATIVE_JSON_GENERATORS", () => {
-        const expected = {
-            jsonParse: generateJsonParse,
-            jsonStringify: generateJsonStringify,
-            json_parse: generateJsonDomParse,
-            json_kind: generateJsonKind,
-            json_bool: generateJsonBool,
-            json_int: generateJsonInt,
-            json_float: generateJsonFloat,
-            json_is_int: generateJsonIsInt,
-            json_str: generateJsonStr,
-            json_len: generateJsonLen,
-            json_at: generateJsonAt,
-            json_has: generateJsonHas,
-            json_field: generateJsonField,
-            json_field_str: generateJsonFieldStr,
-            json_keys: generateJsonKeys,
-        };
-        expect(Object.keys(WASM_NATIVE_JSON_GENERATORS).sort()).toEqual(Object.keys(expected).sort());
-        for (const [name, fn] of Object.entries(expected)) {
-            expect(WASM_NATIVE_JSON_GENERATORS[name]).toBe(fn);
-        }
-    });
-
-    it("standalone harness module has zero WASM imports", async () => {
+describe("WASM-native JSON builtins - Stage 2 zero-import harness", () => {
+    it("Stage 2 JSON harness module has zero WASM imports", async () => {
         const h = await buildJsonHarness();
         expect(WebAssembly.Module.imports(h.wasmModule)).toEqual([]);
-    });
-
-    it("every generator passes Stage 2 buildWasmHelperEmitterCore sentinel extraction (ONLY calls __alloc)", () => {
-        for (const [name, genFn] of Object.entries(WASM_NATIVE_JSON_GENERATORS)) {
-            const compileWithAllocAt = (allocIdx: number): Uint8Array => {
-                const m = new binaryen.Module();
-                m.setMemory(1, 256, "memory");
-                m.addGlobal("__heap_start", binaryen.i32, false, m.i32.const(1024));
-                m.addGlobal("__heap_ptr", binaryen.i32, true, m.i32.const(1024));
-                for (let i = 0; i < allocIdx; i++) {
-                    m.addFunctionImport(`__pad_${i}`, "p", `p${i}`, binaryen.none, binaryen.none);
-                }
-                m.addFunctionImport("__alloc", "p", "__alloc", binaryen.createType([binaryen.i32]), binaryen.i32);
-                genFn(m);
-                const bin = m.emitBinary();
-                // Must validate in native V8 WebAssembly engine with only __alloc imported
-                new WebAssembly.Module(bin as BufferSource);
-                return extractSingleBodyBytes(bin);
-            };
-            const bA = compileWithAllocAt(200);
-            const bB = compileWithAllocAt(300);
-            expect(bA.length, `${name}: sentinel body length mismatch`).toBe(bB.length);
-            let i = 0;
-            while (i < bA.length) {
-                if (
-                    i + 2 < bA.length
-                    && bA[i] === 0x10 && bA[i + 1] === 0xC8 && bA[i + 2] === 0x01
-                    && bB[i] === 0x10 && bB[i + 1] === 0xAC && bB[i + 2] === 0x02
-                ) {
-                    i += 3;
-                } else {
-                    expect(bA[i], `${name}: unexpected diff at byte ${i}`).toBe(bB[i]);
-                    i++;
-                }
-            }
-        }
     });
 });
 

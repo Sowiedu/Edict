@@ -253,7 +253,6 @@ describe("Round 20: Stage 2 parity for TCO loop inlining, unchanged-param skippi
         const s0 = compile(ck.module, {
             typeInfo: ck.typeInfo,
             provenSafeNodes: provenNodes,
-            backend: "typescript",
             emitWat: true,
         });
         expect(s0.ok, !s0.ok ? JSON.stringify(s0.errors) : "").toBe(true);
@@ -429,7 +428,7 @@ describe("Round 20: Stage 2 parity for TCO loop inlining, unchanged-param skippi
         const ck = await check(mod);
         expect(ck.ok).toBe(true);
         if (!ck.ok) return;
-        const s0 = compile(ck.module, { typeInfo: ck.typeInfo, backend: "typescript" });
+        const s0 = compile(ck.module, { typeInfo: ck.typeInfo });
         const s2 = checkAndCompileWithSelfHosted(mod, { emitWat: true });
         expect(s0.ok && s2?.ok).toBe(true);
         if (!s0.ok || !s2?.ok) return;

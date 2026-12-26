@@ -1,9 +1,8 @@
 // =============================================================================
-// Builtin Registry — runtime concerns (host imports + WASM generators)
+// Builtin Registry - runtime host imports + metadata re-exports
 // =============================================================================
-// Re-exports type metadata from builtin-meta.ts (Node-free) and adds
-// runtime-specific code: createHostImports (needs NodeHostAdapter) and
-// generateWasmBuiltins (needs binaryen). Only codegen should import this.
+// Re-exports type metadata from builtin-meta.ts (Node-free) and provides
+// `createHostImports` (with NodeHostAdapter default and record/replay wrapping).
 //
 // For type metadata only (resolver, checker, effects), import from
 // builtin-meta.ts or builtins.ts instead.
@@ -11,16 +10,8 @@
 import type { EdictHostAdapter } from "../codegen/host-adapter.js";
 import { NodeHostAdapter } from "../codegen/node-host-adapter.js";
 import { readString, writeStringResult, type RuntimeState, type HostContext } from "./host-helpers.js";
-import type * as binaryen from "../codegen/wasm-encoder.js";
 import type { BuiltinDef } from "./builtin-types.js";
-
 import type { ReplayEntry } from "../codegen/replay-types.js";
-import {
-    generateArrayPushCowHelper,
-    generateArraySetCowHelper,
-    generateArrayPopCowHelper,
-    generateStringConcatCowHelper,
-} from "../codegen/wasm-runtime-builtins.js";
 
 // Re-export types so consumers can import from registry or builtin-types
 export type { BuiltinDef, BuiltinImpl } from "./builtin-types.js";
@@ -29,11 +20,11 @@ export type { BuiltinDef, BuiltinImpl } from "./builtin-types.js";
 export { ALL_BUILTINS, BUILTIN_FUNCTIONS, isBuiltin, getBuiltin } from "./builtin-meta.js";
 export type { BuiltinFunction } from "./builtin-meta.js";
 
-// Import ALL_BUILTINS locally for use in createHostImports/generateWasmBuiltins
+// Import ALL_BUILTINS locally for use in createHostImports
 import { ALL_BUILTINS } from "./builtin-meta.js";
 
 // =============================================================================
-// Replay log mode — controls record/replay behavior for nondeterministic builtins
+// Replay log mode - controls record/replay behavior for nondeterministic builtins
 // =============================================================================
 
 /** Record mode: log nondeterministic host calls. */
@@ -119,7 +110,7 @@ function wrapForReplay(
 }
 
 // =============================================================================
-// Host import factory — derives host imports from registry
+// Host import factory - derives host imports from registry
 // =============================================================================
 
 /**
@@ -130,11 +121,11 @@ function wrapForReplay(
  * When a replayLog is provided, builtins tagged `nondeterministic: true`
  * are automatically wrapped to record or replay their calls.
  *
- * @param state — mutable runtime state shared across all host functions.
+ * @param state - mutable runtime state shared across all host functions.
  *                `state.instance` must be set after `WebAssembly.instantiate()`
  *                but before calling any exported WASM function.
- * @param adapter — optional platform-specific adapter. Defaults to NodeHostAdapter.
- * @param replayLog — optional record/replay log for nondeterministic builtins.
+ * @param adapter - optional platform-specific adapter. Defaults to NodeHostAdapter.
+ * @param replayLog - optional record/replay log for nondeterministic builtins.
  */
 export function createHostImports(
     state: RuntimeState,
@@ -163,28 +154,4 @@ export function createHostImports(
     }
 
     return { host: hostFunctions };
-}
-
-// =============================================================================
-// WASM builtin generator — runs all WASM-native generators from registry
-// =============================================================================
-
-/**
- * Generate WASM-native builtin functions (arrays, strings, HOFs) from the registry.
- * When `usedBuiltins` is provided, only referenced builtins and their COW helpers
- * are emitted to keep compiled WASM modules compact.
- */
-export function generateWasmBuiltins(mod: binaryen.Module, usedBuiltins?: ReadonlySet<string>): void {
-    const need = (name: string): boolean => !usedBuiltins || usedBuiltins.has(name);
-
-    if (need("array_push") || need("__array_push_cow")) generateArrayPushCowHelper(mod);
-    if (need("array_set") || need("__array_set_cow")) generateArraySetCowHelper(mod);
-    if (need("array_pop") || need("__array_pop_cow")) generateArrayPopCowHelper(mod);
-    if (need("string_concat") || need("__string_concat_cow")) generateStringConcatCowHelper(mod);
-
-    for (const def of ALL_BUILTINS) {
-        if (def.impl.kind === "wasm" && need(def.name)) {
-            def.impl.generator(mod);
-        }
-    }
 }

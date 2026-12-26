@@ -290,7 +290,7 @@ describe("p8-1: Stage 2 self-hosted Void & Bytes parity (no Stage 0 fallback)", 
 
         const expectedManifest = buildAbiManifest(mod);
 
-        const st0 = compile(checked.module!, { backend: "typescript", typeInfo: checked.typeInfo });
+        const st0 = compile(checked.module!, { typeInfo: checked.typeInfo });
         const stDefault = compile(checked.module!, { typeInfo: checked.typeInfo });
         const st2Compiled = compileWithSelfHosted(checked.module!);
         const st2Full = checkAndCompileWithSelfHosted(mod);
@@ -715,7 +715,7 @@ describe("p8-1: Stage 2 self-hosted Void & Bytes parity (no Stage 0 fallback)", 
 
         const expectedManifest = buildAbiManifest(mod);
 
-        const st0 = compile(checked.module!, { backend: "typescript", typeInfo: checked.typeInfo });
+        const st0 = compile(checked.module!, { typeInfo: checked.typeInfo });
         const stDefault = compile(checked.module!, { typeInfo: checked.typeInfo });
         const st2Compiled = compileWithSelfHosted(checked.module!);
         const st2Full = checkAndCompileWithSelfHosted(mod);

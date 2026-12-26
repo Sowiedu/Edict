@@ -1,192 +1,150 @@
 // =============================================================================
-// WASM-Native String Builtins — Parity & Zero-Import Verification
+// WASM-Native String Builtins - Parity & Zero-Import Verification
 // =============================================================================
-// Tests generateSubstring, generateIntToString, and generateStringCharCodeAt
-// against exact JS host semantics across all edge cases (INT32_MIN/MAX, empty
-// strings, negative/swapped/out-of-bounds indices, multi-byte UTF-8 & emoji
-// surrogate pairs, static & growable COW strings) on both native WebAssembly
-// and the pure-JS wasm-interpreter, verifying 0 host imports.
+// Tests substring, intToString, string_charCodeAt, string_length, and
+// string_concat compiled natively via Stage 2 (`compile()`) against exact JS
+// host semantics across all edge cases (INT32_MIN/MAX, empty strings,
+// negative/swapped/out-of-bounds indices, multi-byte UTF-8 & emoji surrogate
+// pairs, static & growable COW strings) on both native WebAssembly and the
+// pure-JS wasm-interpreter, verifying 0 host imports.
 
 import { describe, it, expect } from "vitest";
-import * as binaryen from "../../src/codegen/wasm-encoder.js";
-import { StringTable } from "../../src/codegen/string-table.js";
-import {
-    generateStringLength,
-    generateStringConcat,
-    generateStringConcatCowHelper,
-    generateSubstring,
-    generateIntToString,
-    generateStringCharCodeAt,
-    WASM_NATIVE_STRING_GENERATORS,
-} from "../../src/codegen/wasm-runtime-builtins.js";
+import { STRING_MAGIC } from "../../src/codegen/wasm-constants.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
 import { runDirect } from "../../src/codegen/runner.js";
+import type { EdictModule, Expression, FunctionDef } from "../../src/ast/nodes.js";
+import type { TypeExpr } from "../../src/ast/types.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-/** Emit the standard bump allocator `__alloc` used by Edict codegen. */
-function emitAllocHelper(mod: binaryen.Module): void {
-    const i32 = binaryen.i32;
-    const size = 0, ptr = 1, newPtr = 2, curPages = 3, pagesNeeded = 4, growPages = 5;
-    const body = mod.block(null, [
-        mod.local.set(ptr, mod.global.get("__heap_ptr", i32)),
-        mod.local.set(
-            newPtr,
-            mod.i32.add(
-                mod.local.get(ptr, i32),
-                mod.i32.and(mod.i32.add(mod.local.get(size, i32), mod.i32.const(7)), mod.i32.const(-8)),
-            ),
-        ),
-        mod.local.set(curPages, mod.mem.size()),
-        mod.if(
-            mod.i32.gt_s(
-                mod.local.get(newPtr, i32),
-                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-            ),
-            mod.block(null, [
-                mod.local.set(
-                    pagesNeeded,
-                    mod.i32.shr_u(
-                        mod.i32.add(
-                            mod.i32.sub(
-                                mod.local.get(newPtr, i32),
-                                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-                            ),
-                            mod.i32.const(65535),
-                        ),
-                        mod.i32.const(16),
-                    ),
-                ),
-                mod.local.set(
-                    growPages,
-                    mod.if(
-                        mod.i32.gt_s(mod.local.get(pagesNeeded, i32), mod.local.get(curPages, i32)),
-                        mod.local.get(pagesNeeded, i32),
-                        mod.local.get(curPages, i32),
-                    ),
-                ),
-                mod.if(
-                    mod.i32.eq(mod.mem.grow(mod.local.get(growPages, i32)), mod.i32.const(-1)),
-                    mod.if(
-                        mod.i32.eq(mod.mem.grow(mod.local.get(pagesNeeded, i32)), mod.i32.const(-1)),
-                        mod.unreachable(),
-                    ),
-                ),
-            ], binaryen.none),
-        ),
-        mod.global.set("__heap_ptr", mod.local.get(newPtr, i32)),
-        mod.local.get(ptr, i32),
-    ], i32);
-    mod.addFunction("__alloc", binaryen.createType([i32]), i32, [i32, i32, i32, i32, i32], body);
-}
+const I: TypeExpr = { kind: "basic", name: "Int" };
+const S: TypeExpr = { kind: "basic", name: "String" };
 
 interface StringHarness {
     wasmBytes: Uint8Array;
     wasmModule: WebAssembly.Module;
     nativeExports: Record<string, unknown>;
     interpExports: Record<string, unknown>;
-    staticOffsets: Map<string, number>;
+    getStaticPtr: (exports: Record<string, unknown>, s: string) => number;
     allocString: (exports: Record<string, unknown>, s: string) => number;
+    allocCowString: (exports: Record<string, unknown>, s: string) => number;
     readString: (exports: Record<string, unknown>, ptr: number) => string;
     readBytes: (exports: Record<string, unknown>, ptr: number) => Uint8Array;
 }
 
 /**
- * Build a 100% zero-import WASM module containing all WASM-native string
- * builtins plus a composed pure function (`compose_pipeline`) exercising
- * substring, intToString, string_charCodeAt, string_length, and string_concat.
+ * Build a 100% zero-import Stage 2 WASM module containing exported wrappers for
+ * all WASM-native string builtins plus a composed pure function
+ * (`compose_pipeline`) exercising substring, intToString, string_charCodeAt,
+ * string_length, and string_concat, and static-string accessors baked into the
+ * WASM data segment.
  */
 async function buildZeroImportHarness(staticStrings: string[]): Promise<StringHarness> {
-    const mod = new binaryen.Module();
-    const strings = new StringTable();
-    const staticOffsets = new Map<string, number>();
+    let seq = 0;
+    const uid = (p: string) => `${p}_${seq++}`;
+    const id = (name: string): Expression => ({ kind: "ident", id: uid("id"), name });
+    const lit = (value: string | number): Expression => ({ kind: "literal", id: uid("lit"), value });
+    const call = (name: string, ...args: Expression[]): Expression => ({
+        kind: "call",
+        id: uid("call"),
+        fn: id(name),
+        args,
+    });
+    const let_ = (name: string, type: TypeExpr, value: Expression): Expression => ({
+        kind: "let",
+        id: uid("let"),
+        name,
+        type,
+        value,
+    });
+    const mkFn = (
+        name: string,
+        params: [string, TypeExpr][],
+        returnType: TypeExpr,
+        body: Expression[],
+    ): FunctionDef => ({
+        kind: "fn",
+        id: uid("fn"),
+        name,
+        export: true,
+        params: params.map(([pname, type]) => ({ kind: "param", id: uid("p"), name: pname, type })),
+        effects: ["pure"],
+        returnType,
+        contracts: [],
+        body,
+    });
 
-    for (const s of staticStrings) {
-        const entry = strings.intern(s);
-        staticOffsets.set(s, entry.offset);
+    const mkWrap = (name: string, params: [string, TypeExpr][], ret: TypeExpr): FunctionDef =>
+        mkFn(`wrap_${name}`, params, ret, [call(name, ...params.map(([p]) => id(p)))]);
+
+    const staticNameMap = new Map<string, string>();
+    const staticDefs: FunctionDef[] = [];
+    for (let i = 0; i < staticStrings.length; i++) {
+        const s = staticStrings[i]!;
+        if (staticNameMap.has(s)) continue;
+        const fnName = `static_str_${staticDefs.length}`;
+        staticNameMap.set(s, fnName);
+        staticDefs.push(mkFn(fnName, [], S, [lit(s)]));
     }
-    const colonEntry = strings.intern(":");
-    const sepEntry = strings.intern("|");
 
-    const segments = strings.toMemorySegments(mod);
-    const pages = Math.max(1, Math.ceil(strings.totalBytes / 65536));
-    mod.setMemory(pages, 64, "memory", segments);
-
-    const heapStart = Math.max(8, Math.ceil(strings.totalBytes / 8) * 8);
-    mod.addGlobal("__heap_start", binaryen.i32, false, mod.i32.const(heapStart));
-    mod.addGlobal("__heap_ptr", binaryen.i32, true, mod.i32.const(heapStart));
-
-    emitAllocHelper(mod);
-    generateStringConcatCowHelper(mod);
-    generateStringLength(mod);
-    generateStringConcat(mod);
-    generateSubstring(mod);
-    generateIntToString(mod);
-    generateStringCharCodeAt(mod);
-
-    // Pure composed pipeline:
-    // compose_pipeline(sPtr, start, end, n) ->
-    //   let sub = substring(sPtr, start, end)
-    //   let code = string_charCodeAt(sub, 0)
-    //   let len = string_length(sub)
-    //   string_concat(string_concat(sub, ":"), string_concat(intToString(n), string_concat("|", string_concat(intToString(code), string_concat("|", intToString(len))))))
-    const i32 = binaryen.i32;
-    const sPtr = 0, start = 1, end = 2, n = 3;
-    const sub = 4, code = 5, len = 6;
-    const concat = (a: binaryen.ExpressionRef, b: binaryen.ExpressionRef) =>
-        mod.call("string_concat", [a, b], i32);
-
-    mod.addFunction(
-        "compose_pipeline",
-        binaryen.createType([i32, i32, i32, i32]),
-        i32,
-        [i32, i32, i32],
-        mod.block(null, [
-            mod.local.set(sub, mod.call("substring", [
-                mod.local.get(sPtr, i32),
-                mod.local.get(start, i32),
-                mod.local.get(end, i32),
-            ], i32)),
-            mod.local.set(code, mod.call("string_charCodeAt", [
-                mod.local.get(sub, i32),
-                mod.i32.const(0),
-            ], i32)),
-            mod.local.set(len, mod.call("string_length", [mod.local.get(sub, i32)], i32)),
-            concat(
-                concat(mod.local.get(sub, i32), mod.i32.const(colonEntry.offset)),
-                concat(
-                    mod.call("intToString", [mod.local.get(n, i32)], i32),
-                    concat(
-                        mod.i32.const(sepEntry.offset),
-                        concat(
-                            mod.call("intToString", [mod.local.get(code, i32)], i32),
-                            concat(
-                                mod.i32.const(sepEntry.offset),
-                                mod.call("intToString", [mod.local.get(len, i32)], i32),
-                            ),
-                        ),
+    const composePipeline = mkFn("compose_pipeline", [["s", S], ["start", I], ["end", I], ["n", I]], S, [
+        let_("sub", S, call("substring", id("s"), id("start"), id("end"))),
+        let_("code", I, call("string_charCodeAt", id("sub"), lit(0))),
+        let_("len", I, call("string_length", id("sub"))),
+        call(
+            "string_concat",
+            call("string_concat", id("sub"), lit(":")),
+            call(
+                "string_concat",
+                call("intToString", id("n")),
+                call(
+                    "string_concat",
+                    lit("|"),
+                    call(
+                        "string_concat",
+                        call("intToString", id("code")),
+                        call("string_concat", lit("|"), call("intToString", id("len"))),
                     ),
                 ),
             ),
-        ], i32),
-    );
+        ),
+    ]);
 
-    mod.addFunctionExport("__alloc", "__alloc");
-    mod.addFunctionExport("string_length", "string_length");
-    mod.addFunctionExport("string_concat", "string_concat");
-    mod.addFunctionExport("__string_concat_cow", "__string_concat_cow");
-    mod.addFunctionExport("substring", "substring");
-    mod.addFunctionExport("intToString", "intToString");
-    mod.addFunctionExport("string_charCodeAt", "string_charCodeAt");
-    mod.addFunctionExport("compose_pipeline", "compose_pipeline");
+    const ast: EdictModule = {
+        kind: "module",
+        id: uid("mod"),
+        name: "wasm_native_strings_stage2",
+        imports: [],
+        definitions: [
+            mkWrap("string_length", [["s", S]], I),
+            mkWrap("string_concat", [["a", S], ["b", S]], S),
+            mkWrap("substring", [["s", S], ["start", I], ["end", I]], S),
+            mkWrap("intToString", [["n", I]], S),
+            mkWrap("string_charCodeAt", [["s", S], ["idx", I]], I),
+            composePipeline,
+            ...staticDefs,
+        ],
+    };
 
-    const wasmBytes = mod.emitBinary();
+    const ck = await check(ast);
+    expect(ck.ok, JSON.stringify(ck.errors)).toBe(true);
+    const comp = compile(ck.module!, { typeInfo: ck.typeInfo, maxMemoryPages: 64 });
+    expect(comp.ok, JSON.stringify(comp.ok ? [] : comp.errors)).toBe(true);
+    if (!comp.ok) throw new Error("Stage 2 compile failed");
+
+    const wasmBytes = comp.wasm;
     const wasmModule = new WebAssembly.Module(wasmBytes as BufferSource);
     const nativeInst = await WebAssembly.instantiate(wasmModule, {});
     const interpInst = wasmInstantiate(wasmBytes, {});
+
+    const getStaticPtr = (exports: Record<string, unknown>, s: string): number => {
+        const fnName = staticNameMap.get(s);
+        if (!fnName) throw new Error(`Static string not registered: ${JSON.stringify(s)}`);
+        return (exports[fnName] as () => number)();
+    };
 
     const allocString = (exports: Record<string, unknown>, s: string): number => {
         const bytes = encoder.encode(s);
@@ -194,6 +152,21 @@ async function buildZeroImportHarness(staticStrings: string[]): Promise<StringHa
         const ptr = alloc(4 + bytes.length);
         const mem = exports.memory as { buffer: ArrayBuffer };
         new DataView(mem.buffer).setInt32(ptr, bytes.length, true);
+        new Uint8Array(mem.buffer).set(bytes, ptr + 4);
+        return ptr;
+    };
+
+    const allocCowString = (exports: Record<string, unknown>, s: string): number => {
+        const bytes = encoder.encode(s);
+        const cap = Math.max(16, bytes.length * 2);
+        const alloc = exports.__alloc as (size: number) => number;
+        const raw = alloc(8 + 4 + cap);
+        const mem = exports.memory as { buffer: ArrayBuffer };
+        const dv = new DataView(mem.buffer);
+        dv.setInt32(raw, STRING_MAGIC, true);
+        dv.setInt32(raw + 4, cap, true);
+        const ptr = raw + 8;
+        dv.setInt32(ptr, bytes.length, true);
         new Uint8Array(mem.buffer).set(bytes, ptr + 4);
         return ptr;
     };
@@ -213,25 +186,15 @@ async function buildZeroImportHarness(staticStrings: string[]): Promise<StringHa
         wasmModule,
         nativeExports: nativeInst.exports as Record<string, unknown>,
         interpExports: interpInst.instance.exports,
-        staticOffsets,
+        getStaticPtr,
         allocString,
+        allocCowString,
         readString,
         readBytes,
     };
 }
 
 describe("WASM-Native String Builtins (substring, intToString, string_charCodeAt)", () => {
-    it("exports all individual generator functions and registry map", () => {
-        expect(typeof generateSubstring).toBe("function");
-        expect(typeof generateIntToString).toBe("function");
-        expect(typeof generateStringCharCodeAt).toBe("function");
-        expect(WASM_NATIVE_STRING_GENERATORS.substring).toBe(generateSubstring);
-        expect(WASM_NATIVE_STRING_GENERATORS.intToString).toBe(generateIntToString);
-        expect(WASM_NATIVE_STRING_GENERATORS.string_charCodeAt).toBe(generateStringCharCodeAt);
-        expect(WASM_NATIVE_STRING_GENERATORS.string_length).toBe(generateStringLength);
-        expect(WASM_NATIVE_STRING_GENERATORS.string_concat).toBe(generateStringConcat);
-    });
-
     it("compiles a pure string-processing WASM module with 0 host imports", async () => {
         const h = await buildZeroImportHarness(["hello world", "café🚀"]);
         expect(WebAssembly.Module.imports(h.wasmModule)).toEqual([]);
@@ -239,18 +202,18 @@ describe("WASM-Native String Builtins (substring, intToString, string_charCodeAt
 
         for (const exports of [h.nativeExports, h.interpExports]) {
             const run = exports.compose_pipeline as (s: number, a: number, b: number, n: number) => number;
-            const p1 = run(h.staticOffsets.get("hello world")!, 6, 11, -2147483648);
+            const p1 = run(h.getStaticPtr(exports, "hello world"), 6, 11, -2147483648);
             expect(h.readString(exports, p1)).toBe("world:-2147483648|119|5");
 
-            const p2 = run(h.staticOffsets.get("café🚀")!, 3, 6, 2147483647);
+            const p2 = run(h.getStaticPtr(exports, "café🚀"), 3, 6, 2147483647);
             expect(h.readString(exports, p2)).toBe("é🚀:2147483647|233|3");
 
-            const p3 = run(h.staticOffsets.get("hello world")!, 5, 5, 0);
+            const p3 = run(h.getStaticPtr(exports, "hello world"), 5, 5, 0);
             expect(h.readString(exports, p3)).toBe(":0|-1|0");
         }
     });
 
-    describe("intToString WASM generator", () => {
+    describe("intToString WASM builtin", () => {
         const cases = [
             0,
             1,
@@ -280,8 +243,8 @@ describe("WASM-Native String Builtins (substring, intToString, string_charCodeAt
         it("matches JS String(n) on all i32 edge cases including INT32_MIN and INT32_MAX (native + interpreter)", async () => {
             const h = await buildZeroImportHarness([]);
             for (const exports of [h.nativeExports, h.interpExports]) {
-                const fn = exports.intToString as (n: number) => number;
-                const strLen = exports.string_length as (p: number) => number;
+                const fn = exports.wrap_intToString as (n: number) => number;
+                const strLen = exports.wrap_string_length as (p: number) => number;
                 for (const n of cases) {
                     const ptr = fn(n);
                     const actual = h.readString(exports, ptr);
@@ -293,7 +256,7 @@ describe("WASM-Native String Builtins (substring, intToString, string_charCodeAt
         });
     });
 
-    describe("substring WASM generator", () => {
+    describe("substring WASM builtin", () => {
         const testStrings = [
             "",
             "a",
@@ -343,9 +306,9 @@ describe("WASM-Native String Builtins (substring, intToString, string_charCodeAt
         it("matches JS str.substring(start, end) byte-for-byte on static strings (native + interpreter)", async () => {
             const h = await buildZeroImportHarness(testStrings);
             for (const exports of [h.nativeExports, h.interpExports]) {
-                const subFn = exports.substring as (p: number, s: number, e: number) => number;
+                const subFn = exports.wrap_substring as (p: number, s: number, e: number) => number;
                 for (const s of testStrings) {
-                    const sPtr = h.staticOffsets.get(s)!;
+                    const sPtr = h.getStaticPtr(exports, s);
                     for (const [start, end] of indexPairs) {
                         const outPtr = subFn(sPtr, start, end);
                         const actualBytes = h.readBytes(exports, outPtr);
@@ -359,16 +322,14 @@ describe("WASM-Native String Builtins (substring, intToString, string_charCodeAt
         });
 
         it("handles growable COW strings ([STRING_MAGIC][cap] prefix) identically to static strings", async () => {
-            const h = await buildZeroImportHarness(["hello ", "café🚀!"]);
+            const h = await buildZeroImportHarness([]);
             for (const exports of [h.nativeExports, h.interpExports]) {
-                const concatCow = exports.__string_concat_cow as (a: number, b: number, owned: number) => number;
-                const subFn = exports.substring as (p: number, s: number, e: number) => number;
-                const cowPtr = concatCow(
-                    h.staticOffsets.get("hello ")!,
-                    h.staticOffsets.get("café🚀!")!,
-                    0,
-                );
+                const subFn = exports.wrap_substring as (p: number, s: number, e: number) => number;
                 const full = "hello café🚀!";
+                const cowPtr = h.allocCowString(exports, full);
+                const mem = exports.memory as { buffer: ArrayBuffer };
+                expect(new DataView(mem.buffer).getInt32(cowPtr - 8, true)).toBe(STRING_MAGIC);
+
                 for (const [start, end] of [[0, 5], [6, 10], [10, 12], [12, 13], [13, 6], [-3, 7], [2, 99]]) {
                     const outPtr = subFn(cowPtr, start!, end!);
                     expect(h.readBytes(exports, outPtr)).toEqual(encoder.encode(full.substring(start!, end!)));
@@ -377,7 +338,7 @@ describe("WASM-Native String Builtins (substring, intToString, string_charCodeAt
         });
     });
 
-    describe("string_charCodeAt WASM generator", () => {
+    describe("string_charCodeAt WASM builtin", () => {
         const testStrings = [
             "",
             "A",
@@ -393,9 +354,9 @@ describe("WASM-Native String Builtins (substring, intToString, string_charCodeAt
         it("matches JS charCodeAt (returning -1 out of bounds) on ASCII, UTF-8, and surrogate pairs (native + interpreter)", async () => {
             const h = await buildZeroImportHarness(testStrings);
             for (const exports of [h.nativeExports, h.interpExports]) {
-                const cca = exports.string_charCodeAt as (p: number, idx: number) => number;
+                const cca = exports.wrap_string_charCodeAt as (p: number, idx: number) => number;
                 for (const s of testStrings) {
-                    const sPtr = h.staticOffsets.get(s)!;
+                    const sPtr = h.getStaticPtr(exports, s);
                     const indices = [-2147483648, -100, -1, s.length, s.length + 1, 1000, 2147483647];
                     for (let k = 0; k < s.length; k++) indices.push(k);
                     for (const idx of indices) {
@@ -407,12 +368,14 @@ describe("WASM-Native String Builtins (substring, intToString, string_charCodeAt
         });
 
         it("handles growable COW strings ([STRING_MAGIC][cap] prefix) identically", async () => {
-            const h = await buildZeroImportHarness(["ab", "🚀z"]);
+            const h = await buildZeroImportHarness([]);
             for (const exports of [h.nativeExports, h.interpExports]) {
-                const concatCow = exports.__string_concat_cow as (a: number, b: number, owned: number) => number;
-                const cca = exports.string_charCodeAt as (p: number, idx: number) => number;
-                const cowPtr = concatCow(h.staticOffsets.get("ab")!, h.staticOffsets.get("🚀z")!, 0);
+                const cca = exports.wrap_string_charCodeAt as (p: number, idx: number) => number;
                 const full = "ab🚀z";
+                const cowPtr = h.allocCowString(exports, full);
+                const mem = exports.memory as { buffer: ArrayBuffer };
+                expect(new DataView(mem.buffer).getInt32(cowPtr - 8, true)).toBe(STRING_MAGIC);
+
                 for (let idx = -1; idx <= full.length + 1; idx++) {
                     const expected = idx < 0 || idx >= full.length ? -1 : full.charCodeAt(idx);
                     expect(cca(cowPtr, idx)).toBe(expected);
@@ -421,10 +384,7 @@ describe("WASM-Native String Builtins (substring, intToString, string_charCodeAt
         });
     });
 
-    describe("TypeScript backend E2E parity with WASM-native generators", () => {
-        const I = { kind: "basic", name: "Int" } as const;
-        const S = { kind: "basic", name: "String" } as const;
-
+    describe("Stage 2 E2E parity with standalone exported WASM-native wrappers", () => {
         function makeHelpers() {
             let n = 0;
             const nid = () => `n${n++}`;
@@ -453,10 +413,10 @@ describe("WASM-Native String Builtins (substring, intToString, string_charCodeAt
             return { id, lit, bin, call, let_, fn, mod };
         }
 
-        async function compileAndRunTs(ast: unknown) {
+        async function compileAndRun(ast: unknown) {
             const ck = await check(ast);
             expect(ck.ok, JSON.stringify(ck.errors)).toBe(true);
-            const comp = compile(ck.module!, { typeInfo: ck.typeInfo, backend: "typescript" });
+            const comp = compile(ck.module!, { typeInfo: ck.typeInfo });
             expect(comp.ok, JSON.stringify(comp.ok ? [] : comp.errors)).toBe(true);
             if (!comp.ok) throw new Error("compile failed");
             const res = await runDirect(comp.wasm, "main");
@@ -464,7 +424,7 @@ describe("WASM-Native String Builtins (substring, intToString, string_charCodeAt
             return { wasm: comp.wasm, res };
         }
 
-        it("matches Edict compile(..., { backend: 'typescript' }) on substring, intToString, string_charCodeAt, string_length, string_concat", async () => {
+        it("matches Edict compile() on substring, intToString, string_charCodeAt, string_length, string_concat", async () => {
             const h = makeHelpers();
             const ast = h.mod(
                 h.fn("main", [], I, [
@@ -499,7 +459,7 @@ describe("WASM-Native String Builtins (substring, intToString, string_charCodeAt
                 ], ["io"]),
             );
 
-            const { res } = await compileAndRunTs(ast);
+            const { res } = await compileAndRun(ast);
             const expectedJoined = "worldé🚀-214748364821474836470";
             expect(res.output).toBe(expectedJoined);
             const expectedRet =
@@ -510,17 +470,17 @@ describe("WASM-Native String Builtins (substring, intToString, string_charCodeAt
                 + (-1);
             expect(res.returnValue).toBe(expectedRet);
 
-            // Also verify identical result from the standalone zero-import WASM generators
+            // Also verify identical result from the standalone zero-import Stage 2 wrapper module
             const harness = await buildZeroImportHarness(["hello world", "café🚀"]);
             const ex = harness.nativeExports;
-            const subFn = ex.substring as (p: number, a: number, b: number) => number;
-            const itsFn = ex.intToString as (n: number) => number;
-            const catFn = ex.string_concat as (a: number, b: number) => number;
-            const lenFn = ex.string_length as (p: number) => number;
-            const ccaFn = ex.string_charCodeAt as (p: number, i: number) => number;
+            const subFn = ex.wrap_substring as (p: number, a: number, b: number) => number;
+            const itsFn = ex.wrap_intToString as (n: number) => number;
+            const catFn = ex.wrap_string_concat as (a: number, b: number) => number;
+            const lenFn = ex.wrap_string_length as (p: number) => number;
+            const ccaFn = ex.wrap_string_charCodeAt as (p: number, i: number) => number;
 
-            const ws1 = subFn(harness.staticOffsets.get("hello world")!, 6, 11);
-            const ws2 = subFn(harness.staticOffsets.get("café🚀")!, 3, 6);
+            const ws1 = subFn(harness.getStaticPtr(ex, "hello world"), 6, 11);
+            const ws2 = subFn(harness.getStaticPtr(ex, "café🚀"), 3, 6);
             const ws3 = itsFn(-2147483648);
             const ws4 = itsFn(2147483647);
             const ws5 = itsFn(0);

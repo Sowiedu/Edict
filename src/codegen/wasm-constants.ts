@@ -2,8 +2,7 @@
 // Shared WASM Runtime Constants (Zero Stage 0 Dependencies)
 // =============================================================================
 // Standalone constants shared across the type checker, host runtime helpers,
-// TS bridge generator, and WASM targets without importing Stage 0 codegen
-// files (`wasm-runtime-builtins.ts`, `wasm-regex-builtins.ts`).
+// TS bridge generator, and WASM targets with zero Stage 0 dependencies.
 
 /** Magic header tag marking a growable heap array at `[ptr - 8]` (`"EDAR"`). */
 export const ARRAY_MAGIC = 0x45444152; // "EDAR"

@@ -1,9 +1,9 @@
 // =============================================================================
 // WASM-Native Round 3 Builtins (p3-5 & p3-8 b/c/d) — Comprehensive Parity Suite
 // =============================================================================
-// Verifies 0-import WASM compilation, native WebAssembly + pure-JS
+// Verifies 0-import Stage 2 WASM compilation, native WebAssembly + pure-JS
 // wasm-interpreter parity, verdict.status === "verified", and exact semantics
-// for all 34 Round 3 WASM-native generators:
+// for all 34 Round 3 WASM-native builtins:
 //   - Numeric casts (5): intToFloat, floatToInt, intToInt64, int64ToInt, int64ToFloat
 //   - Math & Bitwise (9): sqrt, pow, bit_and, bit_or, bit_xor, bit_not, bit_shl, bit_shr, bit_ushr
 //   - String & Formatting (7): int64ToString, boolToString, floatToString,
@@ -15,107 +15,114 @@
 
 import { describe, it, expect } from "vitest";
 import * as binaryen from "../../src/codegen/wasm-encoder.js";
-import {
-    ARRAY_MAGIC,
-    WASM_NATIVE_ROUND3_GENERATORS,
-    generateIntToFloat,
-    generateFloatToInt,
-    generateIntToInt64,
-    generateInt64ToInt,
-    generateInt64ToFloat,
-    generateMathSqrt,
-    generateMathPow,
-    generateBitAnd,
-    generateBitOr,
-    generateBitXor,
-    generateBitNot,
-    generateBitShl,
-    generateBitShr,
-    generateBitUshr,
-    generateInt64ToString,
-    generateBoolToString,
-    generateFloatToString,
-    generateStringFromCharCode,
-    generateStringReplace,
-    generateStringCompareLocale,
-    generateFormatCurrency,
-    generateDiffMs,
-    generateDatetimeWeekStart,
-    generateDatetimeUtcDate,
-    generateDatetimeFormatShort,
-    generateDatetimeFormatTz,
-    generateMapNew,
-    generateMapSet,
-    generateMapGet,
-    generateMapHas,
-    generateMapSize,
-    generateMapKeys,
-    generateMapDelete,
-    generateMapValues,
-} from "../../src/codegen/wasm-runtime-builtins.js";
+import { ARRAY_MAGIC } from "../../src/codegen/wasm-constants.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
 import { runDirect } from "../../src/codegen/runner.js";
 import { buildVerificationVerdict } from "../../src/contracts/verdict.js";
+import type { EdictModule, FunctionDef, TypeExpr } from "../../src/ast/nodes.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-/** Emit the standard bump allocator `__alloc` used by Edict codegen. */
-function emitAllocHelper(mod: binaryen.Module): void {
-    const i32 = binaryen.i32;
-    const size = 0, ptr = 1, newPtr = 2, curPages = 3, pagesNeeded = 4, growPages = 5;
-    const body = mod.block(null, [
-        mod.local.set(ptr, mod.global.get("__heap_ptr", i32)),
-        mod.local.set(
-            newPtr,
-            mod.i32.add(
-                mod.local.get(ptr, i32),
-                mod.i32.and(mod.i32.add(mod.local.get(size, i32), mod.i32.const(7)), mod.i32.const(-8)),
-            ),
-        ),
-        mod.local.set(curPages, mod.mem.size()),
-        mod.if(
-            mod.i32.gt_s(
-                mod.local.get(newPtr, i32),
-                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-            ),
-            mod.block(null, [
-                mod.local.set(
-                    pagesNeeded,
-                    mod.i32.shr_u(
-                        mod.i32.add(
-                            mod.i32.sub(
-                                mod.local.get(newPtr, i32),
-                                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-                            ),
-                            mod.i32.const(65535),
-                        ),
-                        mod.i32.const(16),
-                    ),
-                ),
-                mod.local.set(
-                    growPages,
-                    mod.if(
-                        mod.i32.gt_s(mod.local.get(pagesNeeded, i32), mod.local.get(curPages, i32)),
-                        mod.local.get(pagesNeeded, i32),
-                        mod.local.get(curPages, i32),
-                    ),
-                ),
-                mod.if(
-                    mod.i32.eq(mod.mem.grow(mod.local.get(growPages, i32)), mod.i32.const(-1)),
-                    mod.if(
-                        mod.i32.eq(mod.mem.grow(mod.local.get(pagesNeeded, i32)), mod.i32.const(-1)),
-                        mod.unreachable(),
-                    ),
-                ),
-            ], binaryen.none),
-        ),
-        mod.global.set("__heap_ptr", mod.local.get(newPtr, i32)),
-        mod.local.get(ptr, i32),
-    ], i32);
-    mod.addFunction("__alloc", binaryen.createType([i32]), i32, [i32, i32, i32, i32, i32], body);
+const T_INT: TypeExpr = { kind: "basic", name: "Int" };
+const T_INT64: TypeExpr = { kind: "basic", name: "Int64" };
+const T_FLOAT: TypeExpr = { kind: "basic", name: "Float" };
+const T_BOOL: TypeExpr = { kind: "basic", name: "Bool" };
+const T_STRING: TypeExpr = { kind: "basic", name: "String" };
+const T_ARR_INT: TypeExpr = { kind: "array", element: T_INT };
+const T_ARR_STR: TypeExpr = { kind: "array", element: T_STRING };
+
+const ROUND3_BUILTIN_SIGNATURES: ReadonlyArray<readonly [string, TypeExpr[], TypeExpr]> = [
+    ["intToFloat", [T_INT], T_FLOAT],
+    ["floatToInt", [T_FLOAT], T_INT],
+    ["intToInt64", [T_INT], T_INT64],
+    ["int64ToInt", [T_INT64], T_INT],
+    ["int64ToFloat", [T_INT64], T_FLOAT],
+    ["sqrt", [T_FLOAT], T_FLOAT],
+    ["pow", [T_INT, T_INT], T_INT],
+    ["bit_and", [T_INT, T_INT], T_INT],
+    ["bit_or", [T_INT, T_INT], T_INT],
+    ["bit_xor", [T_INT, T_INT], T_INT],
+    ["bit_not", [T_INT], T_INT],
+    ["bit_shl", [T_INT, T_INT], T_INT],
+    ["bit_shr", [T_INT, T_INT], T_INT],
+    ["bit_ushr", [T_INT, T_INT], T_INT],
+    ["int64ToString", [T_INT64], T_STRING],
+    ["boolToString", [T_BOOL], T_STRING],
+    ["floatToString", [T_FLOAT], T_STRING],
+    ["string_fromCharCode", [T_INT], T_STRING],
+    ["string_replace", [T_STRING, T_STRING, T_STRING], T_STRING],
+    ["string_compare_locale", [T_STRING, T_STRING], T_INT],
+    ["format_currency", [T_INT64, T_STRING], T_STRING],
+    ["diffMs", [T_INT64, T_INT64], T_INT64],
+    ["datetime_week_start", [T_INT64], T_INT64],
+    ["datetime_utc_date", [T_INT64], T_STRING],
+    ["datetime_format_short", [T_INT64], T_STRING],
+    ["datetime_format_tz", [T_INT64, T_STRING, T_STRING], T_STRING],
+    ["map_new", [], T_INT],
+    ["map_set", [T_INT, T_STRING, T_INT], T_INT],
+    ["map_get", [T_INT, T_STRING, T_INT], T_INT],
+    ["map_has", [T_INT, T_STRING], T_BOOL],
+    ["map_size", [T_INT], T_INT],
+    ["map_keys", [T_INT], T_ARR_STR],
+    ["map_delete", [T_INT, T_STRING], T_INT],
+    ["map_values", [T_INT], T_ARR_INT],
+];
+
+let cachedRound3Wasm: Uint8Array | null = null;
+
+function compileRound3HarnessWasm(): Uint8Array {
+    if (cachedRound3Wasm) return cachedRound3Wasm;
+    const definitions: FunctionDef[] = ROUND3_BUILTIN_SIGNATURES.map(([name, paramTypes, returnType]) => ({
+        kind: "fn",
+        id: `fn_w_${name}`,
+        name: `w_${name}`,
+        export: true,
+        params: paramTypes.map((type, idx) => ({
+            kind: "param",
+            id: `p_${name}_${idx}`,
+            name: `p${idx}`,
+            type,
+        })),
+        effects: ["pure"],
+        returnType,
+        contracts: [],
+        body: [
+            {
+                kind: "call",
+                id: `c_${name}`,
+                fn: { kind: "ident", id: `id_${name}`, name },
+                args: paramTypes.map((_, idx) => ({
+                    kind: "ident",
+                    id: `a_${name}_${idx}`,
+                    name: `p${idx}`,
+                })),
+            },
+        ],
+    }));
+    const mod: EdictModule = {
+        kind: "module",
+        id: "mod_round3_harness",
+        name: "round3_harness",
+        imports: [],
+        definitions,
+    };
+    const res = compile(mod);
+    if (!res.ok) {
+        throw new Error(`Stage 2 compile failed for round3 harness: ${JSON.stringify(res.errors)}`);
+    }
+    cachedRound3Wasm = res.wasm;
+    return res.wasm;
+}
+
+function mapWrapperExports(raw: Record<string, unknown>): Record<string, unknown> {
+    const mapped: Record<string, unknown> = { ...raw };
+    for (const [name] of ROUND3_BUILTIN_SIGNATURES) {
+        mapped[name] = raw[`w_${name}`];
+    }
+    return mapped;
 }
 
 interface Harness {
@@ -130,20 +137,7 @@ interface Harness {
 }
 
 async function buildRound3Harness(): Promise<Harness> {
-    const mod = new binaryen.Module();
-    mod.setMemory(2, 64, "memory", []);
-    mod.addGlobal("__heap_start", binaryen.i32, false, mod.i32.const(16));
-    mod.addGlobal("__heap_ptr", binaryen.i32, true, mod.i32.const(16));
-
-    emitAllocHelper(mod);
-    mod.addFunctionExport("__alloc", "__alloc");
-
-    for (const [name, gen] of Object.entries(WASM_NATIVE_ROUND3_GENERATORS)) {
-        gen(mod);
-        mod.addFunctionExport(name, name);
-    }
-
-    const wasmBytes = mod.emitBinary();
+    const wasmBytes = compileRound3HarnessWasm();
     const wasmModule = new WebAssembly.Module(wasmBytes as BufferSource);
     const nativeInst = await WebAssembly.instantiate(wasmModule, {});
     const interpInst = wasmInstantiate(wasmBytes, {}, { maxSteps: 20_000_000 });
@@ -181,8 +175,8 @@ async function buildRound3Harness(): Promise<Harness> {
     return {
         wasmBytes,
         wasmModule,
-        nativeExports: nativeInst.exports as Record<string, unknown>,
-        interpExports: interpInst.instance.exports,
+        nativeExports: mapWrapperExports(nativeInst.exports as Record<string, unknown>),
+        interpExports: mapWrapperExports(interpInst.instance.exports),
         allocString,
         readString,
         readI32Array,
@@ -326,55 +320,11 @@ describe("WASM Encoder & Interpreter — Round 3 Opcodes (Binary + WAT + Native/
 });
 
 // =============================================================================
-// 2. Exports & Zero-Import Standalone Harness
+// 2. Zero-Import Stage 2 Harness
 // =============================================================================
 
-describe("WASM-Native Round 3 Generators — Registry & Zero-Import Harness", () => {
-    it("exports all 34 generators individually and in WASM_NATIVE_ROUND3_GENERATORS", () => {
-        const expected: Record<string, unknown> = {
-            intToFloat: generateIntToFloat,
-            floatToInt: generateFloatToInt,
-            intToInt64: generateIntToInt64,
-            int64ToInt: generateInt64ToInt,
-            int64ToFloat: generateInt64ToFloat,
-            sqrt: generateMathSqrt,
-            pow: generateMathPow,
-            bit_and: generateBitAnd,
-            bit_or: generateBitOr,
-            bit_xor: generateBitXor,
-            bit_not: generateBitNot,
-            bit_shl: generateBitShl,
-            bit_shr: generateBitShr,
-            bit_ushr: generateBitUshr,
-            int64ToString: generateInt64ToString,
-            boolToString: generateBoolToString,
-            floatToString: generateFloatToString,
-            string_fromCharCode: generateStringFromCharCode,
-            string_replace: generateStringReplace,
-            string_compare_locale: generateStringCompareLocale,
-            format_currency: generateFormatCurrency,
-            diffMs: generateDiffMs,
-            datetime_week_start: generateDatetimeWeekStart,
-            datetime_utc_date: generateDatetimeUtcDate,
-            datetime_format_short: generateDatetimeFormatShort,
-            datetime_format_tz: generateDatetimeFormatTz,
-            map_new: generateMapNew,
-            map_set: generateMapSet,
-            map_get: generateMapGet,
-            map_has: generateMapHas,
-            map_size: generateMapSize,
-            map_keys: generateMapKeys,
-            map_delete: generateMapDelete,
-            map_values: generateMapValues,
-        };
-
-        expect(Object.keys(WASM_NATIVE_ROUND3_GENERATORS).sort()).toEqual(Object.keys(expected).sort());
-        for (const [k, v] of Object.entries(expected)) {
-            expect(WASM_NATIVE_ROUND3_GENERATORS[k]).toBe(v);
-        }
-    });
-
-    it("standalone module containing all 34 Round 3 generators has 0 WASM imports", async () => {
+describe("WASM-Native Round 3 Builtins — Zero-Import Stage 2 Harness", () => {
+    it("Stage 2 module containing all 34 Round 3 builtins has 0 WASM imports", async () => {
         const h = await buildRound3Harness();
         expect(WebAssembly.Module.imports(h.wasmModule)).toEqual([]);
         expect(WebAssembly.Module.imports(h.wasmModule).length).toBe(0);

@@ -53,16 +53,22 @@ All errors are structured JSON with `nodeId`, expected/actual values, candidate 
 ## Architecture
 
 ```
+bootstrap/         # Pure-Edict self-hosted compiler sources + canonical seed binary
+├── compiler.wasm               # Frozen self-hosting seed (558 KB) -> builds dist/compiler.wasm
+├── compiler.edict.json         # Self-hosted Stage 2 compiler AST (compiles to dist/compiler.wasm)
+├── wat-disassembler.edict.json # 0-import WASM-to-WAT disassembler (dist/wat-disassembler.wasm)
+├── edict-tools.edict.json      # 0-import lint, patch, compose module
+└── edict-bridge-gen.edict.json # 0-import TS/Workers bridge generator
+
 src/
 ├── ast/           # AST node interfaces
 ├── validator/     # Phase 1: Schema validation
 ├── resolver/      # Phase 2a: Name resolution (Levenshtein suggestions)
 ├── checker/       # Phase 2b: Type checking (bidirectional)
 ├── effects/       # Phase 3: Effect checking (call-graph propagation)
-├── contracts/     # Phase 4: Contract verification (Z3/SMT)
-├── codegen/       # Phase 5: WASM generation (pure-JS encoder) + execution
-├── ir/            # Mid-level IR (lowering, optimization)
-├── builtins/      # Builtin registry
+├── contracts/     # Phase 4: Contract verification (Z3/SMT + Tier-1 solver)
+├── codegen/       # Phase 5: Stage 2 WASM compiler driver, pure-Edict WAT disassembler, WASI/AOT linker, host adapters, runner
+├── builtins/      # Builtin type metadata & host import factories
 ├── compact/       # Token-efficient compact AST format
 ├── compose/       # Composable program fragments
 ├── deploy/        # Edge deployment scaffolding (Cloudflare Workers)
@@ -74,8 +80,9 @@ src/
 ├── mcp/           # MCP server (tools + resources + prompts)
 └── errors/        # Structured error types
 
-tests/             # 3545 tests across 273 files
-examples/          # 41 example programs (⭐→⭐⭐⭐ difficulty in README)
+dist/              # Built artifacts: compiler.wasm, wat-disassembler.wasm, edict.wasm, edict.cwasm
+tests/             # Vitest suite covering all compiler phases, bootstrap chain, and WASI/AOT
+examples/          # 41 example programs
 schema/            # Auto-generated JSON Schema
 ```
 

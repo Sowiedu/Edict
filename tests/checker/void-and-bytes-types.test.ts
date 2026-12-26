@@ -268,7 +268,7 @@ describe("p7-4b & p7-5: Void and Bytes basic types + FunctionType.paramNames", (
         // Compile with both default backend (auto-fallback for Void) and explicit TS backend
         for (const opts of [
             { typeInfo: checked.typeInfo },
-            { backend: "typescript" as const, typeInfo: checked.typeInfo, emitWat: true },
+            { typeInfo: checked.typeInfo, emitWat: true },
         ]) {
             const compiled = compile(checked.module!, opts);
             expect(compiled.ok).toBe(true);
@@ -689,7 +689,7 @@ describe("p7-4b & p7-5: Void and Bytes basic types + FunctionType.paramNames", (
 
         for (const opts of [
             { typeInfo: checked.typeInfo },
-            { backend: "typescript" as const, typeInfo: checked.typeInfo },
+            { typeInfo: checked.typeInfo },
         ]) {
             const compiled = compile(checked.module!, opts);
             if (!compiled.ok) {

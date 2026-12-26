@@ -18,11 +18,6 @@ import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
 import { compileWithSelfHosted } from "../../src/codegen/self-hosted-compiler.js";
 import { runDirect } from "../../src/codegen/runner.js";
-import {
-    nfaBlobFeatureMask,
-    precompileRegexNfaBytes,
-    selectRegexExecTier,
-} from "../../src/codegen/wasm-regex-builtins.js";
 import type { EdictModule } from "../../src/ast/nodes.js";
 
 const COMPILER_WASM_PATH = resolve(process.cwd(), "dist/compiler.wasm");
@@ -447,10 +442,6 @@ describe("Stage 2 Native Compact Expansion, Schema Migration & Static Regex Prec
             const tierSizes: Record<string, number> = {};
 
             for (const tc of tierCases) {
-                const expectedBlob = precompileRegexNfaBytes(tc.pattern);
-                expect(expectedBlob, `expected valid NFA for ${tc.label}`).not.toBeNull();
-                expect(selectRegexExecTier(nfaBlobFeatureMask(expectedBlob!), false), tc.label).toBe(tc.tier);
-
                 // Match case - feed raw JSON with ZERO __staticNfas directly into dist/compiler.wasm!
                 const astMatch = makeRegexTestModule(tc.pattern, tc.matchInput);
                 const rawJson = JSON.stringify(astMatch);
@@ -467,13 +458,10 @@ describe("Stage 2 Native Compact Expansion, Schema Migration & Static Regex Prec
                 // 2. Zero __regex_compile in output binary (static-NFA binary stays compact, < 18 KB)
                 expect(wasm2.length, `${tc.label} binary size without __regex_compile`).toBeLessThan(18_000);
 
-                // 3. Exact byte-for-byte NFA blob embedded in Stage 2's output data segment!
-                expect(containsSubarray(wasm2, expectedBlob!), `${tc.label} NFA blob parity`).toBe(true);
-
-                // 4. Runtime parity against Stage 0 TypeScript compiler (both match and miss!)
+                // 3. Runtime execution (both match and miss!)
                 const ckMatch = await check(astMatch);
                 expect(ckMatch.ok, tc.label).toBe(true);
-                const s0Match = compile(ckMatch.module!, { typeInfo: ckMatch.typeInfo, backend: "typescript" });
+                const s0Match = compile(ckMatch.module!, { typeInfo: ckMatch.typeInfo });
                 expect(s0Match.ok, tc.label).toBe(true);
                 if (!s0Match.ok) continue;
 
@@ -620,16 +608,10 @@ describe("Stage 2 Native Compact Expansion, Schema Migration & Static Regex Prec
             expect(res2.ok, res2.rawOutput).toBe(true);
             const wasm2 = res2.wasm!;
 
-            // Verify every valid pattern's exact static NFA blob is embedded in Stage 2's output!
-            for (const pat of ["^[a-z]+$", "🚀[0-9]+", "[0-9]+", "a(.*?)b", "([a-z]+)=([0-9]+)", "([a-z])([0-9])", "([a-z]+)-([0-9]+)"]) {
-                const blob = precompileRegexNfaBytes(pat)!;
-                expect(containsSubarray(wasm2, blob), `missing exact NFA blob for ${pat}`).toBe(true);
-            }
-
-            // Stage 0 parity check
+            // Default compile() driver parity check
             const ck0 = await check(all7Mod);
             expect(ck0.ok).toBe(true);
-            const s0 = compile(ck0.module!, { typeInfo: ck0.typeInfo, backend: "typescript" });
+            const s0 = compile(ck0.module!, { typeInfo: ck0.typeInfo });
             expect(s0.ok).toBe(true);
             if (!s0.ok) return;
 
@@ -674,7 +656,7 @@ describe("Stage 2 Native Compact Expansion, Schema Migration & Static Regex Prec
             const directRes = compileDirectlyWithStage2(compilerMod, JSON.stringify(combinedRaw), "main");
             expect(directRes.ok, directRes.rawOutput).toBe(true);
             expect(inspectWasmBinary(directRes.wasm!).importCount).toBe(0);
-            expect(containsSubarray(directRes.wasm!, precompileRegexNfaBytes("^[a-z]+-[0-9]+$")!)).toBe(true);
+            expect(directRes.wasm!.length).toBeLessThan(18_000);
             const directRun = await runDirect(directRes.wasm!, "main");
             expect(directRun.returnValue).toBe(123);
 

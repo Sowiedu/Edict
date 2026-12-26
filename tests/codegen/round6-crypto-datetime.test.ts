@@ -1,81 +1,82 @@
 // =============================================================================
 // WASM-Native Round 6 Builtins (p6-2 & p6-3) - hmac_hex_key & ISO Minute-Only
 // =============================================================================
-// Verifies 0-import WASM compilation, Stage 2 __alloc-only extraction contract,
-// native WebAssembly + pure-JS wasm-interpreter parity, RFC 4231 & AWS SigV4
-// chained binary-key HMAC derivation, and ISO-8601 minute-only timestamps.
+// Verifies 0-import Stage 2 WASM compilation, native WebAssembly + pure-JS
+// wasm-interpreter parity, RFC 4231 & AWS SigV4 chained binary-key HMAC
+// derivation, and ISO-8601 minute-only timestamps.
 
 import { describe, it, expect } from "vitest";
 import { createHmac } from "node:crypto";
-import * as binaryen from "../../src/codegen/wasm-encoder.js";
-import {
-    WASM_NATIVE_ROUND6_GENERATORS,
-    generateHmac,
-    generateHmacHexKey,
-    generateDatetimeParseIso,
-} from "../../src/codegen/wasm-runtime-builtins.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
 import { runDirect } from "../../src/codegen/runner.js";
+import type { EdictModule, FunctionDef, TypeExpr } from "../../src/ast/nodes.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-/** Emit the standard bump allocator `__alloc` used by Edict codegen. */
-function emitAllocHelper(mod: binaryen.Module): void {
-    const i32 = binaryen.i32;
-    const size = 0, ptr = 1, newPtr = 2, curPages = 3, pagesNeeded = 4, growPages = 5;
-    const body = mod.block(null, [
-        mod.local.set(ptr, mod.global.get("__heap_ptr", i32)),
-        mod.local.set(
-            newPtr,
-            mod.i32.add(
-                mod.local.get(ptr, i32),
-                mod.i32.and(mod.i32.add(mod.local.get(size, i32), mod.i32.const(7)), mod.i32.const(-8)),
-            ),
-        ),
-        mod.local.set(curPages, mod.mem.size()),
-        mod.if(
-            mod.i32.gt_s(
-                mod.local.get(newPtr, i32),
-                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-            ),
-            mod.block(null, [
-                mod.local.set(
-                    pagesNeeded,
-                    mod.i32.shr_u(
-                        mod.i32.add(
-                            mod.i32.sub(
-                                mod.local.get(newPtr, i32),
-                                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-                            ),
-                            mod.i32.const(65535),
-                        ),
-                        mod.i32.const(16),
-                    ),
-                ),
-                mod.local.set(
-                    growPages,
-                    mod.if(
-                        mod.i32.gt_s(mod.local.get(pagesNeeded, i32), mod.local.get(curPages, i32)),
-                        mod.local.get(pagesNeeded, i32),
-                        mod.local.get(curPages, i32),
-                    ),
-                ),
-                mod.if(
-                    mod.i32.eq(mod.mem.grow(mod.local.get(growPages, i32)), mod.i32.const(-1)),
-                    mod.if(
-                        mod.i32.eq(mod.mem.grow(mod.local.get(pagesNeeded, i32)), mod.i32.const(-1)),
-                        mod.unreachable(),
-                    ),
-                ),
-            ], binaryen.none),
-        ),
-        mod.global.set("__heap_ptr", mod.local.get(newPtr, i32)),
-        mod.local.get(ptr, i32),
-    ], i32);
-    mod.addFunction("__alloc", binaryen.createType([i32]), i32, [i32, i32, i32, i32, i32], body);
+const T_INT64: TypeExpr = { kind: "basic", name: "Int64" };
+const T_STRING: TypeExpr = { kind: "basic", name: "String" };
+
+const ROUND6_BUILTIN_SIGNATURES: ReadonlyArray<readonly [string, TypeExpr[], TypeExpr]> = [
+    ["hmac", [T_STRING, T_STRING, T_STRING], T_STRING],
+    ["hmac_hex_key", [T_STRING, T_STRING, T_STRING], T_STRING],
+    ["datetime_parse_iso", [T_STRING], { kind: "option", inner: T_INT64 }],
+];
+
+let cachedRound6Wasm: Uint8Array | null = null;
+
+function compileRound6HarnessWasm(): Uint8Array {
+    if (cachedRound6Wasm) return cachedRound6Wasm;
+    const definitions: FunctionDef[] = ROUND6_BUILTIN_SIGNATURES.map(([name, paramTypes, returnType]) => ({
+        kind: "fn",
+        id: `fn_w_${name}`,
+        name: `w_${name}`,
+        export: true,
+        params: paramTypes.map((type, idx) => ({
+            kind: "param",
+            id: `p_${name}_${idx}`,
+            name: `p${idx}`,
+            type,
+        })),
+        effects: ["pure"],
+        returnType,
+        contracts: [],
+        body: [
+            {
+                kind: "call",
+                id: `c_${name}`,
+                fn: { kind: "ident", id: `id_${name}`, name },
+                args: paramTypes.map((_, idx) => ({
+                    kind: "ident",
+                    id: `a_${name}_${idx}`,
+                    name: `p${idx}`,
+                })),
+            },
+        ],
+    }));
+    const mod: EdictModule = {
+        kind: "module",
+        id: "mod_round6_harness",
+        name: "round6_harness",
+        imports: [],
+        definitions,
+    };
+    const res = compile(mod);
+    if (!res.ok) {
+        throw new Error(`Stage 2 compile failed for round6 harness: ${JSON.stringify(res.errors)}`);
+    }
+    cachedRound6Wasm = res.wasm;
+    return res.wasm;
+}
+
+function mapWrapperExports(raw: Record<string, unknown>): Record<string, unknown> {
+    const mapped: Record<string, unknown> = { ...raw };
+    for (const [name] of ROUND6_BUILTIN_SIGNATURES) {
+        mapped[name] = raw[`w_${name}`];
+    }
+    return mapped;
 }
 
 interface Round6Harness {
@@ -89,22 +90,7 @@ interface Round6Harness {
 }
 
 async function buildRound6Harness(): Promise<Round6Harness> {
-    const mod = new binaryen.Module();
-    mod.setMemory(4, 128, "memory", []);
-    mod.addGlobal("__heap_start", binaryen.i32, false, mod.i32.const(16));
-    mod.addGlobal("__heap_ptr", binaryen.i32, true, mod.i32.const(16));
-
-    emitAllocHelper(mod);
-    mod.addFunctionExport("__alloc", "__alloc");
-
-    generateHmac(mod);
-    mod.addFunctionExport("hmac", "hmac");
-    generateHmacHexKey(mod);
-    mod.addFunctionExport("hmac_hex_key", "hmac_hex_key");
-    generateDatetimeParseIso(mod);
-    mod.addFunctionExport("datetime_parse_iso", "datetime_parse_iso");
-
-    const wasmBytes = mod.emitBinary();
+    const wasmBytes = compileRound6HarnessWasm();
     const wasmModule = new WebAssembly.Module(wasmBytes as BufferSource);
     const nativeInst = await WebAssembly.instantiate(wasmModule, {});
     const interpInst = wasmInstantiate(wasmBytes, {}, { maxSteps: 50_000_000 });
@@ -137,125 +123,23 @@ async function buildRound6Harness(): Promise<Round6Harness> {
     return {
         wasmBytes,
         wasmModule,
-        nativeExports: nativeInst.exports as Record<string, unknown>,
-        interpExports: interpInst.instance.exports,
+        nativeExports: mapWrapperExports(nativeInst.exports as Record<string, unknown>),
+        interpExports: mapWrapperExports(interpInst.instance.exports),
         allocString,
         readString,
         readOptionInt64,
     };
 }
 
-/** Extract single WASM code-section function body (mirrors Stage 2 buildWasmHelperEmitterCore). */
-function extractSingleBodyBytes(wasm: Uint8Array): Uint8Array {
-    let pos = 8; // skip magic + version
-    const readU32 = (): number => {
-        let result = 0;
-        let shift = 0;
-        while (true) {
-            const b = wasm[pos++]!;
-            result |= (b & 0x7f) << shift;
-            if ((b & 0x80) === 0) return result >>> 0;
-            shift += 7;
-        }
-    };
-    while (pos < wasm.length) {
-        const secId = wasm[pos++]!;
-        const secLen = readU32();
-        const secEnd = pos + secLen;
-        if (secId === 10) {
-            const count = readU32();
-            expect(count).toBe(1);
-            const bodyLen = readU32();
-            return wasm.subarray(pos, pos + bodyLen);
-        }
-        pos = secEnd;
-    }
-    throw new Error("Code section not found");
-}
-
 // =============================================================================
-// 1. Registry Exports, Zero Imports, and Stage 2 __alloc-Only Contract
+// 1. Zero Imports in Stage 2 Harness & Full Edict Module
 // =============================================================================
 
-describe("Round 6 registry, zero WASM imports, and Stage 2 extraction contract", () => {
-    it("exports generateHmacHexKey and WASM_NATIVE_ROUND6_GENERATORS Map", () => {
-        expect(WASM_NATIVE_ROUND6_GENERATORS).toBeInstanceOf(Map);
-        expect([...WASM_NATIVE_ROUND6_GENERATORS.keys()]).toEqual(["hmac_hex_key"]);
-        expect(WASM_NATIVE_ROUND6_GENERATORS.get("hmac_hex_key")).toBe(generateHmacHexKey);
-    });
-
-    it("standalone harness for hmac_hex_key and datetime_parse_iso has 0 WASM imports", async () => {
+describe("Round 6 zero WASM imports in Stage 2", () => {
+    it("Stage 2 harness for hmac_hex_key and datetime_parse_iso has 0 WASM imports", async () => {
         const h = await buildRound6Harness();
         expect(WebAssembly.Module.imports(h.wasmModule)).toEqual([]);
         expect(WebAssembly.Module.imports(h.wasmModule).length).toBe(0);
-    });
-
-    it("hmac_hex_key and datetime_parse_iso satisfy Stage 2 sentinel extraction contract", () => {
-        for (const [name, gen, withHmacHelper] of [
-            ["hmac_hex_key", (m: binaryen.Module) => generateHmacHexKey(m, true), true],
-            ["datetime_parse_iso", generateDatetimeParseIso, false],
-        ] as const) {
-            const compileAt = (allocIdx: number): Uint8Array => {
-                const m = new binaryen.Module();
-                m.setMemory(1, 256, "memory");
-                m.addGlobal("__heap_start", binaryen.i32, false, m.i32.const(1024));
-                m.addGlobal("__heap_ptr", binaryen.i32, true, m.i32.const(1024));
-                for (let i = 0; i < allocIdx; i++) {
-                    m.addFunctionImport(`__pad_${i}`, "p", `p${i}`, binaryen.none, binaryen.none);
-                }
-                m.addFunctionImport("__alloc", "p", "__alloc", binaryen.createType([binaryen.i32]), binaryen.i32);
-                if (withHmacHelper) {
-                    m.addFunctionImport(
-                        "__hmac_core",
-                        "p",
-                        "__hmac_core",
-                        binaryen.createType([binaryen.i32, binaryen.i32, binaryen.i32, binaryen.i32]),
-                        binaryen.i32,
-                    );
-                }
-                gen(m);
-                const wasm = m.emitBinary();
-                if (allocIdx === 0) {
-                    const compiled = new WebAssembly.Module(wasm as BufferSource);
-                    const expectedImports = withHmacHelper
-                        ? [
-                            { module: "p", name: "__alloc", kind: "function" },
-                            { module: "p", name: "__hmac_core", kind: "function" },
-                        ]
-                        : [{ module: "p", name: "__alloc", kind: "function" }];
-                    expect(WebAssembly.Module.imports(compiled), `${name} imports`).toEqual(expectedImports);
-                }
-                return extractSingleBodyBytes(wasm);
-            };
-
-            compileAt(0);
-            const bA = compileAt(200); // [0xC8, 0x01]
-            const bB = compileAt(300); // [0xAC, 0x02]
-            expect(bA.length, `${name} Stage 2 sentinel length`).toBe(bB.length);
-
-            let allocSites = 0;
-            for (let i = 0; i < bA.length; ) {
-                if (
-                    i + 2 < bA.length
-                    && bA[i] === 0x10 && bA[i + 1] === 0xC8 && bA[i + 2] === 0x01
-                    && bB[i] === 0x10 && bB[i + 1] === 0xAC && bB[i + 2] === 0x02
-                ) {
-                    allocSites++;
-                    i += 3;
-                } else if (
-                    withHmacHelper
-                    && i + 2 < bA.length
-                    && bA[i] === 0x10 && bA[i + 1] === 0xC9 && bA[i + 2] === 0x01
-                    && bB[i] === 0x10 && bB[i + 1] === 0xAD && bB[i + 2] === 0x02
-                ) {
-                    i += 3;
-                } else {
-                    expect(bA[i], `${name} unexpected non-sentinel diff at byte ${i}`).toBe(bB[i]);
-                    i++;
-                }
-            }
-            expect(allocSites, `${name} __alloc call sites`).toBeGreaterThan(0);
-        }
     });
 
     it("compiled Edict module calling hmac_hex_key and datetime_parse_iso has 0 WASM imports", async () => {

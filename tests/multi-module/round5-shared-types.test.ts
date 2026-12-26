@@ -269,7 +269,7 @@ describe("p5-6 (b) [P2]: importing & sharing RecordDef, EnumDef, and TypeDef acr
     it("links modules importing SharedRec, SharedEnum, SharedScore (TypeDef), and helper returning Option<SharedRec> into ONE zero-import verified WASM binary with TS bridge parity", async () => {
         const { modA, modB } = buildSharedDomainModules();
 
-        for (const opts of [undefined, { backend: "typescript" as const }]) {
+        for (const opts of [undefined, {}]) {
             const res = await compileMultiModule([modB, modA], opts);
             expect(res.errors).toEqual([]);
             expect(res.ok).toBe(true);

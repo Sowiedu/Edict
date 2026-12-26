@@ -4,19 +4,6 @@
 
 import type { BuiltinDef } from "../builtin-types.js";
 import { INT_TYPE, BOOL_TYPE, T_TYPE, U_TYPE, ARRAY_T_TYPE, OPTION_T_TYPE } from "../../ast/type-constants.js";
-import {
-    generateArrayLength,
-    generateArrayGet,
-    generateArraySet,
-    generateArrayPush,
-    generateArrayPop,
-    generateArrayConcat,
-    generateArraySlice,
-    generateArrayIsEmpty,
-    generateArrayContains,
-    generateArrayReverse,
-} from "../../codegen/wasm-runtime-builtins.js";
-import { generateArrayMap, generateArrayFilter, generateArrayReduce, generateArrayFind, generateArraySort, generateArraySortBy } from "../../codegen/hof-generators.js";
 
 // ── WASM-native core array builtins (zero JS boundary crossings) ────────────
 
@@ -24,52 +11,52 @@ const CORE_WASM_ARRAY_BUILTINS: BuiltinDef[] = [
     {
         name: "array_length",
         type: { kind: "fn_type", params: [ARRAY_T_TYPE], effects: ["pure"], returnType: INT_TYPE },
-        impl: { kind: "wasm", generator: generateArrayLength },
+        impl: { kind: "wasm" },
     },
     {
         name: "array_get",
         type: { kind: "fn_type", params: [ARRAY_T_TYPE, INT_TYPE], effects: ["pure"], returnType: T_TYPE },
-        impl: { kind: "wasm", generator: generateArrayGet },
+        impl: { kind: "wasm" },
     },
     {
         name: "array_set",
         type: { kind: "fn_type", params: [ARRAY_T_TYPE, INT_TYPE, T_TYPE], effects: ["pure"], returnType: ARRAY_T_TYPE },
-        impl: { kind: "wasm", generator: generateArraySet },
+        impl: { kind: "wasm" },
     },
     {
         name: "array_push",
         type: { kind: "fn_type", params: [ARRAY_T_TYPE, T_TYPE], effects: ["pure"], returnType: ARRAY_T_TYPE },
-        impl: { kind: "wasm", generator: generateArrayPush },
+        impl: { kind: "wasm" },
     },
     {
         name: "array_pop",
         type: { kind: "fn_type", params: [ARRAY_T_TYPE], effects: ["pure"], returnType: ARRAY_T_TYPE },
-        impl: { kind: "wasm", generator: generateArrayPop },
+        impl: { kind: "wasm" },
     },
     {
         name: "array_concat",
         type: { kind: "fn_type", params: [ARRAY_T_TYPE, ARRAY_T_TYPE], effects: ["pure"], returnType: ARRAY_T_TYPE },
-        impl: { kind: "wasm", generator: generateArrayConcat },
+        impl: { kind: "wasm" },
     },
     {
         name: "array_slice",
         type: { kind: "fn_type", params: [ARRAY_T_TYPE, INT_TYPE, INT_TYPE], effects: ["pure"], returnType: ARRAY_T_TYPE },
-        impl: { kind: "wasm", generator: generateArraySlice },
+        impl: { kind: "wasm" },
     },
     {
         name: "array_isEmpty",
         type: { kind: "fn_type", params: [ARRAY_T_TYPE], effects: ["pure"], returnType: BOOL_TYPE },
-        impl: { kind: "wasm", generator: generateArrayIsEmpty },
+        impl: { kind: "wasm" },
     },
     {
         name: "array_contains",
         type: { kind: "fn_type", params: [ARRAY_T_TYPE, T_TYPE], effects: ["pure"], returnType: BOOL_TYPE },
-        impl: { kind: "wasm", generator: generateArrayContains },
+        impl: { kind: "wasm" },
     },
     {
         name: "array_reverse",
         type: { kind: "fn_type", params: [ARRAY_T_TYPE], effects: ["pure"], returnType: ARRAY_T_TYPE },
-        impl: { kind: "wasm", generator: generateArrayReverse },
+        impl: { kind: "wasm" },
     },
 ];
 
@@ -87,7 +74,7 @@ const HOF_WASM_ARRAY_BUILTINS: BuiltinDef[] = [
             effects: ["pure"],
             returnType: { kind: "array", element: U_TYPE },
         },
-        impl: { kind: "wasm", generator: generateArrayMap },
+        impl: { kind: "wasm" },
     },
     {
         name: "array_filter",
@@ -100,7 +87,7 @@ const HOF_WASM_ARRAY_BUILTINS: BuiltinDef[] = [
             effects: ["pure"],
             returnType: ARRAY_T_TYPE,
         },
-        impl: { kind: "wasm", generator: generateArrayFilter },
+        impl: { kind: "wasm" },
     },
     {
         name: "array_reduce",
@@ -114,7 +101,7 @@ const HOF_WASM_ARRAY_BUILTINS: BuiltinDef[] = [
             effects: ["pure"],
             returnType: U_TYPE,
         },
-        impl: { kind: "wasm", generator: generateArrayReduce },
+        impl: { kind: "wasm" },
     },
     {
         name: "array_find",
@@ -127,7 +114,7 @@ const HOF_WASM_ARRAY_BUILTINS: BuiltinDef[] = [
             effects: ["pure"],
             returnType: OPTION_T_TYPE,
         },
-        impl: { kind: "wasm", generator: generateArrayFind },
+        impl: { kind: "wasm" },
     },
     {
         name: "array_sort",
@@ -140,7 +127,7 @@ const HOF_WASM_ARRAY_BUILTINS: BuiltinDef[] = [
             effects: ["pure"],
             returnType: ARRAY_T_TYPE,
         },
-        impl: { kind: "wasm", generator: generateArraySort },
+        impl: { kind: "wasm" },
     },
     {
         name: "array_sortBy",
@@ -153,7 +140,7 @@ const HOF_WASM_ARRAY_BUILTINS: BuiltinDef[] = [
             effects: ["pure"],
             returnType: ARRAY_T_TYPE,
         },
-        impl: { kind: "wasm", generator: generateArraySortBy },
+        impl: { kind: "wasm" },
     },
 ];
 

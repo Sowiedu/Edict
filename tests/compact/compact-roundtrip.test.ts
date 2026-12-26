@@ -181,11 +181,9 @@ describe("compactAst — E2E round-trip through check() and compile()", () => {
             expect(rtCheck.ok).toBe(true);
 
             const origComp = compile(origCheck.module!, {
-                backend: "typescript",
                 typeInfo: origCheck.typeInfo,
             });
             const rtComp = compile(rtCheck.module!, {
-                backend: "typescript",
                 typeInfo: rtCheck.typeInfo,
             });
             expect(origComp.ok).toBe(true);

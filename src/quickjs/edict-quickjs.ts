@@ -6,15 +6,14 @@
 // type checking, effect checking, and WASM compilation in sandboxed/edge
 // environments.
 //
-// Two bundles are available:
-//   - dist/edict-quickjs-check.js  — phases 1-3 (check only, 365 KB)
-//   - dist/edict-quickjs-full.js   — phases 1-5 (check + compile, 860 KB)
+// Two modes:
+//   - dist/edict-quickjs-check.js  - phases 1-3 pure-JS checking (supported)
+//   - dist/edict-quickjs-full.js   - retired in v2.0.0 with Stage 0 TS codegen
+//     (QuickJS has no WebAssembly engine; use dist/compiler.wasm or dist/edict.wasm)
 //
 // Usage:
-//   const edict = await EdictQuickJS.create();          // check-only
-//   const edict = await EdictQuickJS.createFull();       // check + compile
+//   const edict = await EdictQuickJS.create();          // check-only (phases 1-3)
 //   const checkResult = edict.check(ast);
-//   const compileResult = edict.compile(ast);            // requires full bundle
 //   edict.dispose();
 
 import type { QuickJSWASMModule, QuickJSRuntime, QuickJSContext } from "quickjs-emscripten";
@@ -25,15 +24,10 @@ import type { CheckBrowserResult } from "../browser.js";
 import type { StructuredError } from "../errors/structured-errors.js";
 import { quickjsRuntimeError } from "../errors/structured-errors.js";
 
-// Path to the IIFE bundles — built by scripts/build-quickjs-bundle.ts
+// Path to the IIFE check bundle - built by scripts/build-quickjs-bundle.ts
 const DEFAULT_CHECK_BUNDLE_PATH = resolve(
     import.meta.dirname ?? new URL(".", import.meta.url).pathname,
     "../../dist/edict-quickjs-check.js",
-);
-
-const DEFAULT_FULL_BUNDLE_PATH = resolve(
-    import.meta.dirname ?? new URL(".", import.meta.url).pathname,
-    "../../dist/edict-quickjs-full.js",
 );
 
 // Minimal polyfills for Web APIs missing in QuickJS
@@ -110,13 +104,11 @@ export interface QuickJSCompileResult {
 export class EdictQuickJS {
     private readonly rt: QuickJSRuntime;
     private readonly vm: QuickJSContext;
-    private readonly hasCompile: boolean;
     private disposed = false;
 
-    private constructor(rt: QuickJSRuntime, vm: QuickJSContext, hasCompile: boolean) {
+    private constructor(rt: QuickJSRuntime, vm: QuickJSContext) {
         this.rt = rt;
         this.vm = vm;
-        this.hasCompile = hasCompile;
     }
 
     /**
@@ -124,22 +116,24 @@ export class EdictQuickJS {
      * Uses the lightweight check bundle.
      */
     static async create(options?: EdictQuickJSOptions): Promise<EdictQuickJS> {
-        return EdictQuickJS._create(options, false);
+        return EdictQuickJS._create(options);
     }
 
     /**
-     * Create a new EdictQuickJS instance with full compile capability (phases 1-5).
-     * Uses the full bundle with WASM codegen.
+     * Retired in v2.0.0 along with the Stage 0 TypeScript compiler backend.
+     * QuickJS has no WebAssembly engine to execute the self-hosted Stage 2
+     * compiler (`dist/compiler.wasm`).
+     *
+     * Use `EdictQuickJS.create()` for phases 1-3 pure-JS checking inside QuickJS,
+     * or run `dist/compiler.wasm` / `dist/edict.wasm` for WASM compilation.
      */
-    static async createFull(options?: EdictQuickJSOptions): Promise<EdictQuickJS> {
-        const fullOptions = { ...options };
-        if (!fullOptions.bundlePath && !fullOptions.bundleSource) {
-            fullOptions.bundlePath = DEFAULT_FULL_BUNDLE_PATH;
-        }
-        return EdictQuickJS._create(fullOptions, true);
+    static async createFull(_options?: EdictQuickJSOptions): Promise<EdictQuickJS> {
+        throw new Error(
+            "EdictQuickJS.createFull() and dist/edict-quickjs-full.js were retired in v2.0.0 with the Stage 0 TypeScript compiler backend. QuickJS has no WebAssembly engine; use dist/compiler.wasm or dist/edict.wasm for compilation, or EdictQuickJS.create() for phases 1-3 checking.",
+        );
     }
 
-    private static async _create(options: EdictQuickJSOptions | undefined, hasCompile: boolean): Promise<EdictQuickJS> {
+    private static async _create(options: EdictQuickJSOptions | undefined): Promise<EdictQuickJS> {
         const bundlePath = options?.bundlePath ?? DEFAULT_CHECK_BUNDLE_PATH;
         const memoryLimit = options?.memoryLimit ?? 256 * 1024 * 1024;
         const maxStackSize = options?.maxStackSize ?? 1024 * 1024;
@@ -174,7 +168,7 @@ export class EdictQuickJS {
         }
         loadResult.value.dispose();
 
-        return new EdictQuickJS(rt, vm, hasCompile);
+        return new EdictQuickJS(rt, vm);
     }
 
     /**
@@ -217,141 +211,49 @@ export class EdictQuickJS {
     }
 
     /**
-     * Run the full compile pipeline (phases 1–5) on an Edict AST.
-     * Returns WASM bytes on success, structured errors on failure.
-     * Requires the full bundle — create with `EdictQuickJS.createFull()`.
+     * Retired in v2.0.0: QuickJS has no WebAssembly engine to run the
+     * self-hosted Stage 2 compiler (`dist/compiler.wasm`).
      */
-    compile(ast: unknown): QuickJSCompileResult {
+    compile(_ast: unknown): QuickJSCompileResult {
         if (this.disposed) {
             throw new Error("EdictQuickJS instance has been disposed");
         }
-
-        if (!this.hasCompile) {
-            return {
-                ok: false,
-                errors: [quickjsRuntimeError(
-                    "compile() requires the full bundle. Use EdictQuickJS.createFull() instead of EdictQuickJS.create().",
-                )],
-            };
-        }
-
-        const astJson = JSON.stringify(ast);
-        // compileBrowser() returns { ok, wasm?: Uint8Array, errors, ... }.
-        // Uint8Array doesn't serialize cleanly via JSON.stringify (becomes {"0":0,"1":97,...}).
-        // Convert wasm to a regular Array inside QuickJS for clean serialization.
-        const code = `(function() {
-            var r = Edict.compileBrowser(${astJson});
-            if (r.wasm) r.wasm = Array.from(r.wasm);
-            return JSON.stringify({ ok: r.ok, wasm: r.wasm || null, errors: r.errors });
-        })()`;
-        const result = this.vm.evalCode(code, "compile.js");
-
-        if (result.error) {
-            const err = this.vm.dump(result.error);
-            result.error.dispose();
-            const message = typeof err === "object" && err !== null && "message" in err
-                ? (err as { message: string }).message
-                : JSON.stringify(err);
-            return {
-                ok: false,
-                errors: [quickjsRuntimeError(message)],
-            };
-        }
-
-        const json = this.vm.getString(result.value);
-        result.value.dispose();
-        const parsed = JSON.parse(json) as { ok: boolean; wasm: number[] | null; errors: StructuredError[] };
-
         return {
-            ok: parsed.ok,
-            wasm: parsed.wasm ? new Uint8Array(parsed.wasm) : undefined,
-            errors: parsed.errors,
+            ok: false,
+            errors: [quickjsRuntimeError(
+                "compile() in QuickJS was retired in v2.0.0 with Stage 0 TypeScript codegen; use dist/compiler.wasm or dist/edict.wasm for compilation.",
+            )],
         };
     }
 
     /**
-     * Execute WASM bytes using the pure-JS interpreter inside QuickJS.
-     * Requires the full bundle — create with `EdictQuickJS.createFull()`.
-     *
-     * @param wasm - WASM binary bytes
-     * @param options - Entry function name and step limit
+     * Retired in v2.0.0 alongside `EdictQuickJS.createFull()`.
      */
-    run(wasm: Uint8Array, options?: QuickJSRunOptions): QuickJSRunResult {
+    run(_wasm: Uint8Array, _options?: QuickJSRunOptions): QuickJSRunResult {
         if (this.disposed) {
             throw new Error("EdictQuickJS instance has been disposed");
         }
-
-        if (!this.hasCompile) {
-            return {
-                ok: false,
-                output: "",
-                exitCode: 1,
-                errors: [quickjsRuntimeError(
-                    "run() requires the full bundle. Use EdictQuickJS.createFull() instead of EdictQuickJS.create().",
-                )],
-            };
-        }
-
-        const entryFn = options?.entryFn ?? "main";
-        const maxSteps = options?.maxSteps ?? 10_000_000;
-        const wasmArray = JSON.stringify(Array.from(wasm));
-
-        const code = `(function() {
-            var r = Edict.runInterpreted(${wasmArray}, ${JSON.stringify(entryFn)}, ${maxSteps});
-            return JSON.stringify(r);
-        })()`;
-        const result = this.vm.evalCode(code, "run.js");
-
-        if (result.error) {
-            const err = this.vm.dump(result.error);
-            result.error.dispose();
-            const message = typeof err === "object" && err !== null && "message" in err
-                ? (err as { message: string }).message
-                : JSON.stringify(err);
-            return {
-                ok: false,
-                output: "",
-                exitCode: 1,
-                errors: [quickjsRuntimeError(message)],
-            };
-        }
-
-        const json = this.vm.getString(result.value);
-        result.value.dispose();
-        const parsed = JSON.parse(json) as {
-            output: string;
-            exitCode: number;
-            returnValue?: number;
-            error?: string;
-        };
-
         return {
-            ok: parsed.exitCode === 0 && !parsed.error,
-            output: parsed.output,
-            exitCode: parsed.exitCode,
-            returnValue: parsed.returnValue,
-            errors: parsed.error ? [quickjsRuntimeError(parsed.error)] : [],
+            ok: false,
+            output: "",
+            exitCode: 1,
+            errors: [quickjsRuntimeError(
+                "run() in QuickJS was retired in v2.0.0 with Stage 0 TypeScript codegen; use Node/browser WebAssembly or dist/edict.wasm.",
+            )],
         };
     }
 
     /**
-     * Compile an Edict AST and immediately execute the resulting WASM,
-     * all within the QuickJS sandbox.
-     *
-     * This is the full self-hosted loop: JSON AST → check → compile → execute.
-     * Requires the full bundle — create with `EdictQuickJS.createFull()`.
+     * Retired in v2.0.0 alongside `EdictQuickJS.createFull()`.
      */
-    compileAndRun(ast: unknown, options?: QuickJSRunOptions): QuickJSRunResult {
+    compileAndRun(ast: unknown, _options?: QuickJSRunOptions): QuickJSRunResult {
         const compiled = this.compile(ast);
-        if (!compiled.ok || !compiled.wasm) {
-            return {
-                ok: false,
-                output: "",
-                exitCode: 1,
-                errors: compiled.errors,
-            };
-        }
-        return this.run(compiled.wasm, options);
+        return {
+            ok: false,
+            output: "",
+            exitCode: 1,
+            errors: compiled.errors,
+        };
     }
 
     /**

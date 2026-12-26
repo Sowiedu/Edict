@@ -82,22 +82,8 @@ export default defineConfig({
                 "src/contracts/verify.ts",
                 // Z3 expression translator — tested via 42 contract e2e tests (corpus.test.ts + verify.test.ts)
                 "src/contracts/translate.ts",
-                // Worker-based runner — error/exit/OOM handlers require process-level failures
+                // Worker-based runner - error/exit/OOM handlers require process-level failures
                 "src/codegen/runner.ts",
-                // Codegen WASM builders — construct binaryen IR, tested via 27 e2e
-                // codegen test files that compile and run real Edict programs.
-                // Unit-testing individual binaryen calls isn't practical.
-                "src/codegen/closures.ts",
-                "src/codegen/imports.ts",
-                "src/codegen/hof-generators.ts",
-                "src/codegen/compile-calls.ts",
-                "src/codegen/compile-data.ts",
-                "src/codegen/compile-expr.ts",
-                "src/codegen/compile-match.ts",
-                "src/codegen/compile-scalars.ts",
-                // IR codegen — parallel IR-based codegen modules, tested via e2e codegen tests
-                "src/codegen/compile-ir-expr.ts",
-                "src/codegen/compile-ir-scalars.ts",
                 "src/codegen/node-host-adapter.ts",
                 // Pure type definitions — no runtime code
                 "src/codegen/replay-types.ts",
@@ -134,20 +120,12 @@ export default defineConfig({
                 // Incremental check — tested via 8 incremental check tests,
                 // remaining branches are fallback-to-full-check paths and complexity propagation
                 "src/incremental/check.ts",
-                // Pure type definitions and re-exports — no runtime code
+                // Pure type definitions and re-exports - no runtime code
                 "src/skills/types.ts",
-                // IR types — countIRNodes utility has branches for all 15 node types,
-                // tested through optimizer tests. Remaining uncovered branches are
-                // rare node types only hit in lowering e2e tests.
-                "src/ir/types.ts",
-                // Skill WASM invoker — requires live WASM binary + runner, tested via e2e skill pipeline
+                // Skill WASM invoker - requires live WASM binary + runner, tested via e2e skill pipeline
                 "src/skills/invoke.ts",
-                // MCP invoke_skill tool — thin MCP wrapper, delegates to handleImportSkill handler
+                // MCP invoke_skill tool - thin MCP wrapper, delegates to handleImportSkill handler
                 "src/mcp/tools/invoke_skill.ts",
-                // IR lowering — tested via 27 codegen e2e test files that compile
-                // and run real Edict programs through the full pipeline.
-                // Remaining uncovered branches are rare lowering paths (closures, HOFs).
-                "src/ir/lower.ts",
                 "src/check-browser-full.ts",
                 "src/mcp/handlers/index.ts",
             ],

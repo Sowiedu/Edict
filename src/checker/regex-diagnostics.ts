@@ -8,10 +8,10 @@
 //      which prevent compile-time static NFA baking and force `__regex_compile`.
 //
 // Builtin names and `patternArgIndex` are derived directly from
-// `REGEX_STATIC_NFA_MAP` in `wasm-regex-builtins.ts` (single source of truth).
+// `REGEX_STATIC_NFA_MAP` in `wasm-constants.ts` (single source of truth).
 
 import type { EdictModule, Expression, Pattern } from "../ast/nodes.js";
-import { REGEX_STATIC_NFA_MAP } from "../codegen/wasm-regex-builtins.js";
+import { REGEX_STATIC_NFA_MAP } from "../codegen/wasm-constants.js";
 import {
     analysisDiagnostic,
     type AnalysisDiagnostic,

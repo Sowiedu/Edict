@@ -1,40 +1,42 @@
 // =============================================================================
-// Build Self-Hosted Compiler WASM Artifact (dist/compiler.wasm)
+// Build Self-Hosted Compiler & Disassembler WASM Artifacts (Zero Stage 0 TS)
 // =============================================================================
-// Runs the full bootstrap fixed-point chain:
-//   Stage 0 (TypeScript) -> Stage 1 -> Stage 2 -> Stage 3
-// Asserts Stage 2 === Stage 3 bit-for-bit, then writes dist/compiler.wasm.
+// Pure self-hosting bootstrap chain using ONLY the canonical seed binary
+// (`bootstrap/compiler.wasm`) and pure-Edict AST sources (`bootstrap/*.edict.json`):
+//   1. Seed (`bootstrap/compiler.wasm`) -> compile `bootstrap/compiler.edict.json` -> Stage 1
+//   2. Stage 1 -> compile `bootstrap/compiler.edict.json` -> Stage 2
+//   3. Assert Stage 1 === Stage 2 bit-for-bit (exact self-hosting fixed point)
+//   4. Write `dist/compiler.wasm`
+//   5. Stage 2 -> compile `bootstrap/wat-disassembler.edict.json` -> `dist/wat-disassembler.wasm`
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
-import { check } from "../src/check.js";
-import { compile } from "../src/codegen/codegen.js";
 import { createHostImports } from "../src/builtins/registry.js";
 import type { EdictHostAdapter } from "../src/codegen/host-adapter.js";
 import type { RuntimeState } from "../src/builtins/host-helpers.js";
 
-function computeInputsHash(rootDir: string, astJson: string): string {
+function sha256Hex(data: Uint8Array | string): string {
+    return createHash("sha256").update(data).digest("hex");
+}
+
+function computeInputsHash(
+    seedBytes: Uint8Array,
+    compilerAstJson: string,
+    watAstJson: string,
+): string {
     const hash = createHash("sha256");
-    hash.update(astJson);
-    const dirs = [
-        resolve(rootDir, "src/codegen"),
-        resolve(rootDir, "src/ir"),
-        resolve(rootDir, "src/builtins"),
-        resolve(rootDir, "src/builtins/domains"),
-    ];
-    for (const dir of dirs) {
-        if (!existsSync(dir)) continue;
-        const files = readdirSync(dir).filter((f) => f.endsWith(".ts")).sort();
-        for (const f of files) {
-            hash.update(f);
-            hash.update(readFileSync(resolve(dir, f)));
-        }
-    }
+    hash.update(seedBytes);
+    hash.update(compilerAstJson);
+    hash.update(watAstJson);
     return hash.digest("hex");
 }
 
-function runStageSync(mod: WebAssembly.Module, astJson: string): Uint8Array {
+function runStageSync(
+    mod: WebAssembly.Module,
+    astJson: string,
+    exportName: "main" | "compile_checked" = "main",
+): Uint8Array {
     const state: RuntimeState = {
         outputParts: [],
         instance: null,
@@ -46,7 +48,8 @@ function runStageSync(mod: WebAssembly.Module, astJson: string): Uint8Array {
     const imports = createHostImports(state, memAdapter);
     const instance = new WebAssembly.Instance(mod, imports);
     state.instance = instance;
-    const rc = (instance.exports.main as () => number)();
+    const fn = (instance.exports[exportName] ?? instance.exports.main) as () => number;
+    const rc = fn();
     if (rc !== 0 || !state.outputBytes) {
         throw new Error(`Self-hosted compiler failed (rc=${rc}): ${state.outputParts.join("")}`);
     }
@@ -55,21 +58,36 @@ function runStageSync(mod: WebAssembly.Module, astJson: string): Uint8Array {
 
 async function main(): Promise<void> {
     const rootDir = process.cwd();
-    const srcPath = resolve(rootDir, "bootstrap/compiler.edict.json");
-    const outPath = resolve(rootDir, "dist/compiler.wasm");
+    const seedPath = resolve(rootDir, "bootstrap/compiler.wasm");
+    const compilerSrcPath = resolve(rootDir, "bootstrap/compiler.edict.json");
+    const watSrcPath = resolve(rootDir, "bootstrap/wat-disassembler.edict.json");
+    const compilerOutPath = resolve(rootDir, "dist/compiler.wasm");
+    const watOutPath = resolve(rootDir, "dist/wat-disassembler.wasm");
     const stampPath = resolve(rootDir, "dist/.compiler-wasm.sha256");
     const force = process.argv.includes("--force") || Boolean(process.env.CI);
-    const astJson = readFileSync(srcPath, "utf8");
 
-    const inputsHash = computeInputsHash(rootDir, astJson);
-    if (!force && existsSync(outPath) && existsSync(stampPath)) {
+    const seedBytes = readFileSync(seedPath);
+    const compilerAstJson = readFileSync(compilerSrcPath, "utf8");
+    const watAstJson = readFileSync(watSrcPath, "utf8");
+
+    const inputsHash = computeInputsHash(seedBytes, compilerAstJson, watAstJson);
+    if (!force && existsSync(compilerOutPath) && existsSync(watOutPath) && existsSync(stampPath)) {
         try {
-            const cached = JSON.parse(readFileSync(stampPath, "utf8")) as { inputsHash?: string; outHash?: string };
+            const cached = JSON.parse(readFileSync(stampPath, "utf8")) as {
+                inputsHash?: string;
+                compilerHash?: string;
+                watHash?: string;
+            };
             if (cached.inputsHash === inputsHash) {
-                const outBytes = readFileSync(outPath);
-                const outHash = createHash("sha256").update(outBytes).digest("hex");
-                if (cached.outHash === outHash) {
-                    console.log(`✓ dist/compiler.wasm: ${outBytes.length} bytes (cached Stage 2 === Stage 3 fixed point)`);
+                const compilerBytes = readFileSync(compilerOutPath);
+                const watBytes = readFileSync(watOutPath);
+                if (
+                    cached.compilerHash === sha256Hex(compilerBytes)
+                    && cached.watHash === sha256Hex(watBytes)
+                ) {
+                    console.log(
+                        `✓ dist/compiler.wasm: ${compilerBytes.length} bytes, dist/wat-disassembler.wasm: ${watBytes.length} bytes (cached Stage 1 === Stage 2 fixed point)`,
+                    );
                     return;
                 }
             }
@@ -78,34 +96,43 @@ async function main(): Promise<void> {
         }
     }
 
-    const ast = JSON.parse(astJson);
+    // 1. Seed -> Stage 1 -> Stage 2 bit-for-bit fixed point
+    const seedMod = new WebAssembly.Module(seedBytes);
+    const stage1 = runStageSync(seedMod, compilerAstJson, "main");
+    const mod1 = new WebAssembly.Module(stage1);
+    const stage2 = runStageSync(mod1, compilerAstJson, "main");
 
-    // Stage 0 -> Stage 1 (explicitly using TypeScript backend)
-    const ck = await check(ast);
-    if (!ck.ok || !ck.module) {
-        throw new Error(`Stage 0 check failed: ${JSON.stringify(ck.errors.slice(0, 5))}`);
-    }
-    const st1 = compile(ck.module, { typeInfo: ck.typeInfo, backend: "typescript", maxMemoryPages: 4096 });
-    if (!st1.ok) {
-        throw new Error(`Stage 0 compile failed: ${JSON.stringify(st1.errors)}`);
-    }
-
-    // Stage 1 -> Stage 2 -> Stage 3 fixed point
-    const mod1 = new WebAssembly.Module(st1.wasm);
-    const st2 = runStageSync(mod1, astJson);
-    const mod2 = new WebAssembly.Module(st2);
-    const st3 = runStageSync(mod2, astJson);
-
-    if (Buffer.compare(st2, st3) !== 0) {
-        throw new Error(`Bootstrap fixed-point failed: Stage 2 (${st2.length}B) !== Stage 3 (${st3.length}B)`);
+    if (Buffer.compare(stage1, stage2) !== 0) {
+        throw new Error(
+            `Bootstrap fixed-point failed: Stage 1 (${stage1.length}B) !== Stage 2 (${stage2.length}B)`,
+        );
     }
 
-    mkdirSync(dirname(outPath), { recursive: true });
-    writeFileSync(outPath, st2);
-    const outHash = createHash("sha256").update(st2).digest("hex");
-    writeFileSync(stampPath, JSON.stringify({ inputsHash, outHash }) + "\n");
-    const pct = ((1 - st2.length / st1.wasm.length) * 100).toFixed(1);
-    console.log(`✓ dist/compiler.wasm: ${st2.length} bytes (Stage 2 === Stage 3 fixed point, ${pct}% smaller than Stage 0)`);
+    mkdirSync(dirname(compilerOutPath), { recursive: true });
+    writeFileSync(compilerOutPath, stage2);
+
+    // 2. Stage 2 -> dist/wat-disassembler.wasm (0-import pure-Edict WAT disassembler)
+    const mod2 = new WebAssembly.Module(stage2);
+    const watWasm = runStageSync(mod2, watAstJson, "main");
+    const watMod = new WebAssembly.Module(watWasm);
+    const watImports = WebAssembly.Module.imports(watMod);
+    if (watImports.length !== 0) {
+        throw new Error(
+            `Expected 0 host imports in dist/wat-disassembler.wasm, got ${watImports.length}`,
+        );
+    }
+    writeFileSync(watOutPath, watWasm);
+
+    const compilerHash = sha256Hex(stage2);
+    const watHash = sha256Hex(watWasm);
+    writeFileSync(stampPath, JSON.stringify({ inputsHash, compilerHash, watHash }) + "\n");
+
+    console.log(
+        `✓ dist/compiler.wasm: ${stage2.length} bytes (pure self-hosted Stage 1 === Stage 2 fixed point, sha256=${compilerHash.slice(0, 16)}…)`,
+    );
+    console.log(
+        `✓ dist/wat-disassembler.wasm: ${watWasm.length} bytes (0 host imports, pure-Edict Stage 2)`,
+    );
 }
 
 main().catch((err) => {

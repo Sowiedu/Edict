@@ -34,7 +34,7 @@ import type {
 } from "../ast/nodes.js";
 import type { FunctionType, TypeExpr } from "../ast/types.js";
 import { BUILTIN_FUNCTIONS } from "../builtins/builtin-meta.js";
-import { ARRAY_MAGIC } from "./wasm-runtime-builtins.js";
+import { ARRAY_MAGIC } from "./wasm-constants.js";
 
 // =============================================================================
 // Public Options & Types
@@ -635,7 +635,7 @@ function isVoidType(type: TypeExpr | undefined, index: ModuleTypeIndex): boolean
  * body without explicit returnType, or returnType resolving to Void).
  */
 function isVoidReturn(fn: FunctionDef, index: ModuleTypeIndex): boolean {
-    if (fn.body.length === 0 && !fn.returnType) return true;
+    if (fn.body.length === 0) return true;
     return isVoidType(fn.returnType, index);
 }
 
@@ -651,8 +651,8 @@ function getHostImportParamName(fnType: FunctionType, index: number): string {
 /**
  * Verified zero-allocation WASM leaf builtins.
  *
- * Every entry in this allowlist has been verified against `wasm-runtime-builtins.ts`,
- * `wasm-array64-builtins.ts`, and `compile-ir-calls.ts` to emit zero calls to `__alloc`,
+ * Every entry in this allowlist has been verified in Stage 2 WASM codegen
+ * to emit zero calls to `__alloc`,
  * zero reads/writes of `__heap_ptr`, zero `memory.grow`, and zero `call_indirect`.
  * Builtins returning heap values (`String`, `Bytes`, `Array`, `Option`, `Result`,
  * records, JSON/Map builders, regex, crypto) or performing host calls are intentionally

@@ -748,7 +748,7 @@ describe("p18-1: Fast byteLength === 0 view-detach check & 0-initial-page memory
 
         const checked = await check(hostAst);
         expect(checked.ok).toBe(true);
-        const compiled = compile(checked.module!, { backend: "typescript", typeInfo: checked.typeInfo });
+        const compiled = compile(checked.module!, { typeInfo: checked.typeInfo });
         expect(compiled.ok).toBe(true);
         if (!compiled.ok) throw new Error("compile failed");
 

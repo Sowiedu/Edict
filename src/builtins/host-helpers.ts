@@ -6,7 +6,7 @@
 // Result values, allocate heap space).
 
 import type { EdictHostAdapter } from "../codegen/host-adapter.js";
-import { ARRAY_MAGIC, STRING_MAGIC } from "../codegen/wasm-runtime-builtins.js";
+import { ARRAY_MAGIC, STRING_MAGIC } from "../codegen/wasm-constants.js";
 
 // =============================================================================
 // Shared runtime state — passed between host functions via closure

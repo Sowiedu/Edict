@@ -163,7 +163,6 @@ describe("p4-6 [P2]: self-contained embedded-WASM TypeScript bridge", () => {
         expect(checked.ok).toBe(true);
 
         const compiled = compile(checked.module!, {
-            backend: "typescript",
             typeInfo: checked.typeInfo,
         });
         expect(compiled.ok).toBe(true);
@@ -225,7 +224,6 @@ describe("p4-6 [P2]: self-contained embedded-WASM TypeScript bridge", () => {
         const checked = await check(sampleModuleAst);
         expect(checked.ok).toBe(true);
         const compiled = compile(checked.module!, {
-            backend: "typescript",
             typeInfo: checked.typeInfo,
         });
         expect(compiled.ok).toBe(true);

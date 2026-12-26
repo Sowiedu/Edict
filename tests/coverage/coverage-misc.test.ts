@@ -6,8 +6,6 @@
 
 import { describe, it, expect } from "vitest";
 import { walkExpression } from "../../src/ast/walk.js";
-import { collectStrings } from "../../src/codegen/collect-strings.js";
-import { StringTable } from "../../src/codegen/string-table.js";
 import { validateFragment, validateExpression, validateTypeExpr } from "../../src/validator/schema-walker.js";
 import { IdTracker } from "../../src/validator/id-tracker.js";
 import {
@@ -89,44 +87,6 @@ describe("walkExpression — leave visitor", () => {
 
         walkExpression(expr, (node) => { ids.push(node.id); });
         expect(ids).toEqual(["q1", "f1", "t1", "b1"]);
-    });
-});
-
-// =============================================================================
-// collect-strings.ts — forall/exists branches (lines 77-80)
-// =============================================================================
-
-describe("collectStrings — quantifier expressions", () => {
-    it("collects strings from forall range and body", () => {
-        const strings = new StringTable();
-        const exprs: Expression[] = [
-            {
-                kind: "forall", id: "q1", variable: "i",
-                range: {
-                    from: { kind: "literal", id: "f1", value: "start" } as any,
-                    to: { kind: "literal", id: "t1", value: "end" } as any,
-                },
-                body: { kind: "literal", id: "b1", value: "body_str" } as any,
-            } as any,
-        ];
-        collectStrings(exprs, strings);
-        // All three string literals should be interned
-        expect(strings.totalBytes).toBeGreaterThan(0);
-    });
-
-    it("handles array expressions", () => {
-        const strings = new StringTable();
-        const exprs: Expression[] = [
-            {
-                kind: "array", id: "a1",
-                elements: [
-                    { kind: "literal", id: "l1", value: "hello" } as any,
-                ],
-            } as any,
-        ];
-        collectStrings(exprs, strings);
-        // Array elements are walked so string literals inside array literals are interned
-        expect(strings.totalBytes).toBeGreaterThan(0);
     });
 });
 

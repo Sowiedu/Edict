@@ -4,9 +4,8 @@
 // Synchronous, zero-disk, zero-JSON.parse bridge into the fixed-point Stage 2
 // Edict compiler binary (`dist/compiler.wasm`).
 //
-// Browser / QuickJS safe: if `node:fs` or `WebAssembly` is unavailable or
-// `dist/compiler.wasm` has not been built yet, returns `null` so `compile()`
-// transparently falls back to the TypeScript encoder.
+// Browser safe: if `node:fs` is unavailable (e.g. browser bundle), callers
+// preload the compiler binary via `setCompilerWasmBytes(bytes)`.
 
 import { readFileSync } from "node:fs";
 import type { EdictModule } from "../ast/nodes.js";
@@ -18,7 +17,6 @@ import type {
 import type { EdictHostAdapter } from "./host-adapter.js";
 import type { RuntimeState } from "../builtins/host-helpers.js";
 import { createHostImports } from "../builtins/registry.js";
-import { isBuiltin } from "../builtins/builtin-meta.js";
 import { expandCompact } from "../compact/expand.js";
 import { migrateToLatest } from "../migration/migrate.js";
 import { validateNormalized } from "../validator/validate.js";
@@ -312,10 +310,8 @@ function attachPostCompileOutputs(
  * Compile a checked Edict module (or multi-module array) using the self-hosted
  * Stage 2 WASM compiler synchronously in-process with zero disk I/O (Phase 5 codegen).
  *
- * Returns `null` if the self-hosted compiler binary is not available in the
- * current environment (e.g., browser or QuickJS sandbox), or if the prebuilt
- * Stage 2 binary predates a newly registered builtin so `compile()` can fall
- * back cleanly to the TypeScript encoder.
+ * Returns `null` if the self-hosted compiler binary has not been loaded yet
+ * (for example, in an fs-free runtime before `setCompilerWasmBytes()` is called).
  *
  * @param ast - Validated Edict module AST or multi-module array
  * @param options - Optional compilation settings (e.g., `provenSafeNodes`, `maxMemoryPages`, `emitWat`, `debugMode`)
@@ -338,12 +334,6 @@ export function compileWithSelfHosted(
         options?.maxMemoryPages,
         options?.debugMode,
     );
-    if (
-        !res.ok &&
-        res.errors.some(e => e.error === "undefined_reference" && isBuiltin(e.name))
-    ) {
-        return null;
-    }
     return attachPostCompileOutputs(res, ast, options);
 }
 

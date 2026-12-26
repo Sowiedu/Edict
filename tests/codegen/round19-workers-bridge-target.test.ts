@@ -251,7 +251,6 @@ async function checkAndCompile(ast: unknown): Promise<{ module: EdictModule; was
         throw new Error(`check() failed: ${JSON.stringify(checked.errors, null, 2)}`);
     }
     const compiled = compile(checked.module, {
-        backend: "typescript",
         typeInfo: checked.typeInfo,
     });
     if (!compiled.ok) {

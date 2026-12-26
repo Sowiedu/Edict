@@ -11,7 +11,6 @@ import { check } from "../../src/check.js";
 import { typeCheck } from "../../src/checker/check.js";
 import { compile } from "../../src/codegen/codegen.js";
 import { runDirect } from "../../src/codegen/runner.js";
-import { lowerModule } from "../../src/ir/lower.js";
 import type { EdictModule } from "../../src/ast/nodes.js";
 
 function mkBinopModule(
@@ -73,19 +72,8 @@ describe("bidirectional whole-number Float literal coercion", () => {
             expect(checked.errors, `op ${op} should type-check`).toEqual([]);
             expect(checked.ok).toBe(true);
 
-            // Verify IR lowering emits Float resolvedType for the literal
-            const ir = lowerModule(checked.module!, checked.typeInfo!);
-            const computeFn = ir.functions.find((f) => f.name === "compute")!;
-            const binop = computeFn.body[0]!;
-            expect(binop.kind).toBe("ir_binop");
-            if (binop.kind === "ir_binop") {
-                expect(binop.right.resolvedType).toEqual({ kind: "basic", name: "Float" });
-                expect(binop.resolvedOperandType).toEqual({ kind: "basic", name: "Float" });
-            }
-
             // Compile to WASM and verify runtime execution
             const compiled = compile(checked.module!, {
-                backend: "typescript",
                 typeInfo: checked.typeInfo,
             });
             expect(compiled.ok).toBe(true);
@@ -120,7 +108,6 @@ describe("bidirectional whole-number Float literal coercion", () => {
             expect(checked.ok).toBe(true);
 
             const compiled = compile(checked.module!, {
-                backend: "typescript",
                 typeInfo: checked.typeInfo,
             });
             expect(compiled.ok).toBe(true);
@@ -215,7 +202,6 @@ describe("bidirectional whole-number Float literal coercion", () => {
         expect(checked.ok).toBe(true);
 
         const compiled = compile(checked.module!, {
-            backend: "typescript",
             typeInfo: checked.typeInfo,
         });
         expect(compiled.ok).toBe(true);

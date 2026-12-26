@@ -638,7 +638,7 @@ describe("Stage 0 unchecked inlining for proven-safe bytes_u{16,32}_{le,be}_at",
         expect(wat).not.toContain(";; unknown op");
 
         // Compare runtime execution with baseline un-inlined Stage 0
-        const baseline = compile(guardedAllReadersMod, { backend: "typescript" });
+        const baseline = compile(guardedAllReadersMod, {});
         expect(baseline.ok).toBe(true);
         if (!baseline.ok) return;
 

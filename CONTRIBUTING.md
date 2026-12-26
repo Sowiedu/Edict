@@ -8,7 +8,7 @@ Edict is a programming language designed for AI agents — and contributions fro
 git clone https://github.com/Sowiedu/Edict.git
 cd Edict
 npm install
-npm test          # 3545 tests across 273 files
+npm test          # 3157 tests across 257 files
 ```
 
 **Requirements**: Node.js ≥ 26.0.0
@@ -16,6 +16,7 @@ npm test          # 3545 tests across 273 files
 ## Project Structure
 
 ```
+bootstrap/         # Pure-Edict self-hosted compiler ASTs + canonical compiler.wasm seed
 src/
 ├── ast/           # TypeScript interfaces for every AST node
 ├── validator/     # Schema validation (structural correctness)
@@ -23,9 +24,8 @@ src/
 ├── checker/       # Type checking (bidirectional, unit types)
 ├── effects/       # Effect checking (call-graph propagation)
 ├── contracts/     # Contract verification (Z3/SMT integration)
-├── codegen/       # WASM code generation (pure-JS encoder)
-├── ir/            # Mid-level IR (lowering, optimization)
-├── builtins/      # Builtin registry and domain-specific builtins
+├── codegen/       # Stage 2 WASM compiler driver, pure-Edict WAT disassembler, WASI/AOT linker, runner
+├── builtins/      # Builtin metadata registry and host-import factories
 ├── compact/       # Compact AST format (token-efficient for agents)
 ├── compose/       # Composable program fragments
 ├── deploy/        # Edge deployment scaffolding (Cloudflare Workers)
@@ -37,7 +37,8 @@ src/
 ├── mcp/           # MCP server (tools + resources + prompts)
 └── errors/        # Structured error types
 
-tests/             # 3545 tests across 273 files
+dist/              # Self-hosted compiler.wasm, wat-disassembler.wasm, standalone edict.wasm / edict.cwasm
+tests/             # Vitest test suite
 examples/          # 41 example programs as JSON ASTs
 schema/            # Auto-generated JSON Schema
 ```

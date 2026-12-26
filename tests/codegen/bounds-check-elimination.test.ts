@@ -543,7 +543,6 @@ describe("Proof-Guided Bounds-Check & Div-Zero Elimination", () => {
         // Compile WITHOUT bounds-check elimination for parity comparison
         const checkedComp = compile(ck.module!, {
             typeInfo: ck.typeInfo,
-            backend: "typescript",
         });
         expect(checkedComp.ok).toBe(true);
         if (!checkedComp.ok) throw new Error("checked compile failed");

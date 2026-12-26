@@ -42,7 +42,7 @@ describe("builtin registry sync", () => {
             if (def.impl.kind === "host") {
                 expect(typeof def.impl.factory).toBe("function");
             } else {
-                expect(typeof def.impl.generator).toBe("function");
+                expect(def.impl.kind).toBe("wasm");
             }
         }
     });

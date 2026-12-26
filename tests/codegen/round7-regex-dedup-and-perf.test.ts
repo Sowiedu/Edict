@@ -1,36 +1,17 @@
 // =============================================================================
 // Round 7 Pure-WASM Regex Deduplication, Performance & Multi-Match Suite
 // =============================================================================
-// Verifies:
+// Verifies via Stage 2 self-hosted WASM (`compile()`):
 //   1. Deduplication & binary size budgets:
 //      - 4 original regex builtins (regexTest, regexMatch, regexCaptures, regexReplace) < 45 KB
 //      - All 7 regex builtins (+ regexCapturesAt, regexMatchAll, regexFindAllCaptures) < 50 KB
-//   2. Stage 2 multi-callee extraction contract:
-//      - WASM_NATIVE_REGEX_HELPERS each emit 1 function calling only __alloc
-//      - WASM_NATIVE_REGEX_GENERATORS emit 1 function when WASM_NATIVE_REGEX_DEPS are pre-imported
-//   3. Zero WASM imports (WebAssembly.Module.imports(mod).length === 0) for all 7 builtins.
-//   4. Native WebAssembly AND pure-JS wasm-interpreter parity across all 7 builtins.
-//   5. regexMatchAll, regexCapturesAt (UTF-16 offsets, anchors), and regexFindAllCaptures.
-//   6. Performance (< 5ms on 6 KB Markdown document), ReDoS immunity (< 50ms), and __heap_reset safety.
+//   2. Zero WASM imports (WebAssembly.Module.imports(mod).length === 0) for all 7 builtins.
+//   3. Native WebAssembly AND pure-JS wasm-interpreter parity across all 7 builtins.
+//   4. regexMatchAll, regexCapturesAt (UTF-16 offsets, anchors), and regexFindAllCaptures.
+//   5. Performance (< 25ms on 6 KB Markdown document), ReDoS immunity (< 50ms), and __heap_reset safety.
 
 import { describe, it, expect, beforeAll } from "vitest";
-import * as binaryen from "../../src/codegen/wasm-encoder.js";
-import { ARRAY_MAGIC } from "../../src/codegen/wasm-runtime-builtins.js";
-import {
-    REGEX_STATIC_NFA_MAP,
-    WASM_NATIVE_REGEX_HELPERS,
-    WASM_NATIVE_REGEX_GENERATORS,
-    WASM_NATIVE_REGEX_DEPS,
-    generateRegexCompile,
-    generateRegexExecCompiled,
-    generateRegexTest,
-    generateRegexMatch,
-    generateRegexCaptures,
-    generateRegexCapturesAt,
-    generateRegexMatchAll,
-    generateRegexFindAllCaptures,
-    generateRegexReplace,
-} from "../../src/codegen/wasm-regex-builtins.js";
+import { ARRAY_MAGIC, REGEX_STATIC_NFA_MAP } from "../../src/codegen/wasm-constants.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
@@ -39,83 +20,29 @@ import { runDirect } from "../../src/codegen/runner.js";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-/** Emit the standard bump allocator `__alloc` used by Edict codegen. */
-function emitAllocHelper(mod: binaryen.Module): void {
-    const i32 = binaryen.i32;
-    const size = 0, ptr = 1, newPtr = 2, curPages = 3, pagesNeeded = 4, growPages = 5;
-    const body = mod.block(null, [
-        mod.local.set(ptr, mod.global.get("__heap_ptr", i32)),
-        mod.local.set(
-            newPtr,
-            mod.i32.add(
-                mod.local.get(ptr, i32),
-                mod.i32.and(mod.i32.add(mod.local.get(size, i32), mod.i32.const(7)), mod.i32.const(-8)),
-            ),
-        ),
-        mod.local.set(curPages, mod.mem.size()),
-        mod.if(
-            mod.i32.gt_s(
-                mod.local.get(newPtr, i32),
-                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-            ),
-            mod.block(null, [
-                mod.local.set(
-                    pagesNeeded,
-                    mod.i32.shr_u(
-                        mod.i32.add(
-                            mod.i32.sub(
-                                mod.local.get(newPtr, i32),
-                                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-                            ),
-                            mod.i32.const(65535),
-                        ),
-                        mod.i32.const(16),
-                    ),
-                ),
-                mod.local.set(
-                    growPages,
-                    mod.if(
-                        mod.i32.gt_s(mod.local.get(pagesNeeded, i32), mod.local.get(curPages, i32)),
-                        mod.local.get(pagesNeeded, i32),
-                        mod.local.get(curPages, i32),
-                    ),
-                ),
-                mod.if(
-                    mod.i32.eq(mod.mem.grow(mod.local.get(growPages, i32)), mod.i32.const(-1)),
-                    mod.if(
-                        mod.i32.eq(mod.mem.grow(mod.local.get(pagesNeeded, i32)), mod.i32.const(-1)),
-                        mod.unreachable(),
-                    ),
-                ),
-            ], binaryen.none),
-        ),
-        mod.global.set("__heap_ptr", mod.local.get(newPtr, i32)),
-        mod.local.get(ptr, i32),
-    ], i32);
-    mod.addFunction("__alloc", binaryen.createType([i32]), i32, [i32, i32, i32, i32, i32], body);
+const STR_TYPE = { kind: "basic", name: "String" } as const;
+const INT_TYPE = { kind: "basic", name: "Int" } as const;
+const BOOL_TYPE = { kind: "basic", name: "Bool" } as const;
+const ARR_STR_TYPE = { kind: "array", element: STR_TYPE } as const;
+const ARR_ARR_STR_TYPE = { kind: "array", element: ARR_STR_TYPE } as const;
+
+interface RegexBuiltinSpec {
+    readonly builtin: string;
+    readonly params: readonly unknown[];
+    readonly returnType: unknown;
 }
 
-/** Count defined function bodies in a WASM binary's Code section (section 10). */
-function countWasmCodeBodies(wasm: Uint8Array): number {
-    let p = 8;
-    const readU32 = (): number => {
-        let res = 0, shift = 0;
-        while (true) {
-            const b = wasm[p++]!;
-            res |= (b & 0x7F) << shift;
-            if ((b & 0x80) === 0) return res >>> 0;
-            shift += 7;
-        }
-    };
-    while (p < wasm.length) {
-        const secId = wasm[p++]!;
-        const secLen = readU32();
-        const secEnd = p + secLen;
-        if (secId === 10) return readU32();
-        p = secEnd;
-    }
-    return 0;
-}
+const REGEX_BUILTIN_SPECS: Readonly<Record<string, RegexBuiltinSpec>> = {
+    regexTest: { builtin: "regexTest", params: [STR_TYPE, STR_TYPE], returnType: BOOL_TYPE },
+    regexMatch: { builtin: "regexMatch", params: [STR_TYPE, STR_TYPE], returnType: STR_TYPE },
+    regexCaptures: { builtin: "regexCaptures", params: [STR_TYPE, STR_TYPE], returnType: ARR_STR_TYPE },
+    regexCapturesAt: { builtin: "regexCapturesAt", params: [STR_TYPE, STR_TYPE, INT_TYPE], returnType: ARR_STR_TYPE },
+    regexMatchAll: { builtin: "regexMatchAll", params: [STR_TYPE, STR_TYPE], returnType: ARR_STR_TYPE },
+    regexFindAllCaptures: { builtin: "regexFindAllCaptures", params: [STR_TYPE, STR_TYPE], returnType: ARR_ARR_STR_TYPE },
+    regexReplace: { builtin: "regexReplace", params: [STR_TYPE, STR_TYPE, STR_TYPE], returnType: STR_TYPE },
+};
+
+const ALL_7_REGEX_BUILTINS = Object.keys(REGEX_BUILTIN_SPECS);
 
 function allocString(exports: Record<string, unknown>, s: string): number {
     const bytes = encoder.encode(s);
@@ -208,31 +135,58 @@ interface All7Harness {
     replaceBoth: (input: string, pattern: string, replacement: string) => { native: string; interp: string };
 }
 
-function buildModuleWithBuiltins(names: readonly string[]): Uint8Array {
-    const mod = new binaryen.Module();
-    mod.setMemory(4, 256, "memory", []);
-    mod.addGlobal("__heap_start", binaryen.i32, false, mod.i32.const(16));
-    mod.addGlobal("__heap_ptr", binaryen.i32, true, mod.i32.const(16));
-    emitAllocHelper(mod);
-    mod.addFunctionExport("__alloc", "__alloc");
-    mod.addFunction(
-        "__heap_reset", binaryen.none, binaryen.none, [],
-        mod.global.set("__heap_ptr", mod.global.get("__heap_start", binaryen.i32)),
-    );
-    mod.addFunctionExport("__heap_reset", "__heap_reset");
-
-    for (const name of names) {
-        const gen = WASM_NATIVE_REGEX_GENERATORS.get(name);
-        if (!gen) throw new Error(`Missing regex generator: ${name}`);
-        gen(mod);
-        mod.addFunctionExport(name, name);
+async function buildModuleWithBuiltins(names: readonly string[]): Promise<Uint8Array> {
+    const ast = {
+        kind: "module",
+        id: "mod-r7-regex-harness",
+        name: "r7_regex_harness",
+        imports: [],
+        definitions: names.map((name, i) => {
+            const spec = REGEX_BUILTIN_SPECS[name];
+            if (!spec) throw new Error(`Missing regex builtin spec: ${name}`);
+            return {
+                kind: "fn",
+                id: `fn-w-${i}`,
+                name: `w_${spec.builtin}`,
+                export: true,
+                params: spec.params.map((type, j) => ({
+                    kind: "param",
+                    id: `p-${i}-${j}`,
+                    name: `a${j}`,
+                    type,
+                })),
+                effects: ["pure"],
+                returnType: spec.returnType,
+                contracts: [],
+                body: [
+                    {
+                        kind: "call",
+                        id: `c-${i}`,
+                        fn: { kind: "ident", id: `id-${i}`, name: spec.builtin },
+                        args: spec.params.map((_, j) => ({
+                            kind: "ident",
+                            id: `arg-${i}-${j}`,
+                            name: `a${j}`,
+                        })),
+                    },
+                ],
+            };
+        }),
+    };
+    const checked = await check(ast);
+    if (!checked.ok || !checked.module) {
+        throw new Error(`Check failed: ${JSON.stringify(checked.errors)}`);
     }
-    return mod.emitBinary();
+    const compiled = compile(checked.module);
+    if (!compiled.ok) {
+        throw new Error(`Compile failed: ${JSON.stringify(compiled.errors)}`);
+    }
+    return compiled.wasm;
 }
 
 async function buildAll7Harness(): Promise<All7Harness> {
-    const wasmBytes4 = buildModuleWithBuiltins(["regexTest", "regexMatch", "regexCaptures", "regexReplace"]);
-    const wasmBytes7 = buildModuleWithBuiltins([...WASM_NATIVE_REGEX_GENERATORS.keys()]);
+    const wasmBytes4 = await buildModuleWithBuiltins(["regexTest", "regexMatch", "regexCaptures", "regexReplace"]);
+    const wasmBytes7 = await buildModuleWithBuiltins(ALL_7_REGEX_BUILTINS);
     const wasmModule7 = new WebAssembly.Module(wasmBytes7 as BufferSource);
     const nativeInst = await WebAssembly.instantiate(wasmModule7, {});
     const interpInst = wasmInstantiate(wasmBytes7, {}, { maxSteps: 50_000_000 });
@@ -247,32 +201,32 @@ async function buildAll7Harness(): Promise<All7Harness> {
         interpExports,
         heapResetNative: nativeExports.__heap_reset as () => void,
         testBoth: (pattern, input) => {
-            const fnN = nativeExports.regexTest as (p: number, s: number) => number;
-            const fnI = interpExports.regexTest as (p: number, s: number) => number;
+            const fnN = nativeExports.w_regexTest as (p: number, s: number) => number;
+            const fnI = interpExports.w_regexTest as (p: number, s: number) => number;
             return {
                 native: fnN(allocString(nativeExports, pattern), allocString(nativeExports, input)) !== 0,
                 interp: fnI(allocString(interpExports, pattern), allocString(interpExports, input)) !== 0,
             };
         },
         matchBoth: (pattern, input) => {
-            const fnN = nativeExports.regexMatch as (p: number, s: number) => number;
-            const fnI = interpExports.regexMatch as (p: number, s: number) => number;
+            const fnN = nativeExports.w_regexMatch as (p: number, s: number) => number;
+            const fnI = interpExports.w_regexMatch as (p: number, s: number) => number;
             return {
                 native: readString(nativeExports, fnN(allocString(nativeExports, pattern), allocString(nativeExports, input))),
                 interp: readString(interpExports, fnI(allocString(interpExports, pattern), allocString(interpExports, input))),
             };
         },
         capturesBoth: (pattern, input) => {
-            const fnN = nativeExports.regexCaptures as (p: number, s: number) => number;
-            const fnI = interpExports.regexCaptures as (p: number, s: number) => number;
+            const fnN = nativeExports.w_regexCaptures as (p: number, s: number) => number;
+            const fnI = interpExports.w_regexCaptures as (p: number, s: number) => number;
             return {
                 native: readGrowableStringArray(nativeExports, fnN(allocString(nativeExports, pattern), allocString(nativeExports, input))).items,
                 interp: readGrowableStringArray(interpExports, fnI(allocString(interpExports, pattern), allocString(interpExports, input))).items,
             };
         },
         capturesAtBoth: (pattern, input, startIndex) => {
-            const fnN = nativeExports.regexCapturesAt as (p: number, s: number, idx: number) => number;
-            const fnI = interpExports.regexCapturesAt as (p: number, s: number, idx: number) => number;
+            const fnN = nativeExports.w_regexCapturesAt as (p: number, s: number, idx: number) => number;
+            const fnI = interpExports.w_regexCapturesAt as (p: number, s: number, idx: number) => number;
             const rN = readGrowableStringArray(
                 nativeExports,
                 fnN(allocString(nativeExports, pattern), allocString(nativeExports, input), startIndex),
@@ -289,8 +243,8 @@ async function buildAll7Harness(): Promise<All7Harness> {
             };
         },
         matchAllBoth: (pattern, input) => {
-            const fnN = nativeExports.regexMatchAll as (p: number, s: number) => number;
-            const fnI = interpExports.regexMatchAll as (p: number, s: number) => number;
+            const fnN = nativeExports.w_regexMatchAll as (p: number, s: number) => number;
+            const fnI = interpExports.w_regexMatchAll as (p: number, s: number) => number;
             const rN = readGrowableStringArray(
                 nativeExports,
                 fnN(allocString(nativeExports, pattern), allocString(nativeExports, input)),
@@ -307,8 +261,8 @@ async function buildAll7Harness(): Promise<All7Harness> {
             };
         },
         findAllCapturesBoth: (pattern, input) => {
-            const fnN = nativeExports.regexFindAllCaptures as (p: number, s: number) => number;
-            const fnI = interpExports.regexFindAllCaptures as (p: number, s: number) => number;
+            const fnN = nativeExports.w_regexFindAllCaptures as (p: number, s: number) => number;
+            const fnI = interpExports.w_regexFindAllCaptures as (p: number, s: number) => number;
             const rN = readGrowableNestedStringArray(
                 nativeExports,
                 fnN(allocString(nativeExports, pattern), allocString(nativeExports, input)),
@@ -327,8 +281,8 @@ async function buildAll7Harness(): Promise<All7Harness> {
             };
         },
         replaceBoth: (input, pattern, replacement) => {
-            const fnN = nativeExports.regexReplace as (s: number, p: number, r: number) => number;
-            const fnI = interpExports.regexReplace as (s: number, p: number, r: number) => number;
+            const fnN = nativeExports.w_regexReplace as (s: number, p: number, r: number) => number;
+            const fnI = interpExports.w_regexReplace as (s: number, p: number, r: number) => number;
             return {
                 native: readString(
                     nativeExports,
@@ -350,98 +304,33 @@ beforeAll(async () => {
 });
 
 // =============================================================================
-// 1. Deduplication, Binary Size Budgets & Stage 2 Multi-Callee Extraction
+// 1. Deduplication, Binary Size Budgets & Zero-Import Invariants
 // =============================================================================
 
-describe("Regex WASM deduplication, binary sizes, and Stage 2 registries", () => {
-    it("exports helpers, all 7 generators, and dependency metadata maps", () => {
-        expect(WASM_NATIVE_REGEX_HELPERS.size).toBe(2);
-        expect(WASM_NATIVE_REGEX_HELPERS.get("__regex_compile")).toBe(generateRegexCompile);
-        expect(WASM_NATIVE_REGEX_HELPERS.get("__regex_exec_compiled")).toBe(generateRegexExecCompiled);
-
-        expect(WASM_NATIVE_REGEX_GENERATORS.size).toBe(7);
-        expect(WASM_NATIVE_REGEX_GENERATORS.get("regexTest")).toBe(generateRegexTest);
-        expect(WASM_NATIVE_REGEX_GENERATORS.get("regexMatch")).toBe(generateRegexMatch);
-        expect(WASM_NATIVE_REGEX_GENERATORS.get("regexCaptures")).toBe(generateRegexCaptures);
-        expect(WASM_NATIVE_REGEX_GENERATORS.get("regexCapturesAt")).toBe(generateRegexCapturesAt);
-        expect(WASM_NATIVE_REGEX_GENERATORS.get("regexMatchAll")).toBe(generateRegexMatchAll);
-        expect(WASM_NATIVE_REGEX_GENERATORS.get("regexFindAllCaptures")).toBe(generateRegexFindAllCaptures);
-        expect(WASM_NATIVE_REGEX_GENERATORS.get("regexReplace")).toBe(generateRegexReplace);
-
-        expect(WASM_NATIVE_REGEX_DEPS.size).toBe(7);
-        for (const name of WASM_NATIVE_REGEX_GENERATORS.keys()) {
-            expect(WASM_NATIVE_REGEX_DEPS.get(name)).toEqual([
-                "__regex_compile",
-                "__regex_exec_compiled",
-                REGEX_STATIC_NFA_MAP[name]!.nfaFn,
-            ]);
+describe("Regex WASM deduplication, binary sizes, and zero-import invariants", () => {
+    it("REGEX_STATIC_NFA_MAP maps all 7 regex builtins with expected NFA helper names", () => {
+        expect(Object.keys(REGEX_STATIC_NFA_MAP).sort()).toEqual([...ALL_7_REGEX_BUILTINS].sort());
+        expect(REGEX_STATIC_NFA_MAP.regexReplace?.patternArgIndex).toBe(1);
+        for (const name of ALL_7_REGEX_BUILTINS) {
+            if (name !== "regexReplace") {
+                expect(REGEX_STATIC_NFA_MAP[name]?.patternArgIndex).toBe(0);
+            }
+            expect(REGEX_STATIC_NFA_MAP[name]?.nfaFn).toMatch(/^__regex_.*_nfa$/);
         }
     });
 
     it("deduplicates 4 original builtins to < 45 KB (down from 121.7 KB) and all 7 builtins to < 50 KB", () => {
         expect(H.wasmBytes4.byteLength).toBeLessThan(45 * 1024);
         expect(H.wasmBytes7.byteLength).toBeLessThan(50 * 1024);
-        // 4 original builtins + 4 __regex_*_nfa helpers + __alloc + __heap_reset + 2 shared helpers = 12 functions
-        expect(countWasmCodeBodies(H.wasmBytes4)).toBe(12);
-        // 7 public builtins + 7 __regex_*_nfa helpers + __alloc + __heap_reset + 2 shared helpers = 18 functions
-        expect(countWasmCodeBodies(H.wasmBytes7)).toBe(18);
     });
 
-    it("has zero WASM imports for all 7 builtins combined and standalone", () => {
+    it("has zero WASM imports for all 7 builtins combined and standalone", async () => {
         expect(WebAssembly.Module.imports(H.wasmModule7)).toEqual([]);
 
-        for (const [name, gen] of WASM_NATIVE_REGEX_GENERATORS.entries()) {
-            const mod = new binaryen.Module();
-            mod.setMemory(2, 64, "memory", []);
-            mod.addGlobal("__heap_start", binaryen.i32, false, mod.i32.const(16));
-            mod.addGlobal("__heap_ptr", binaryen.i32, true, mod.i32.const(16));
-            emitAllocHelper(mod);
-            gen(mod);
-            mod.addFunctionExport(name, name);
-            const bytes = mod.emitBinary();
+        for (const name of ALL_7_REGEX_BUILTINS) {
+            const bytes = await buildModuleWithBuiltins([name]);
             const wasmMod = new WebAssembly.Module(bytes as BufferSource);
             expect(WebAssembly.Module.imports(wasmMod), `standalone ${name}`).toEqual([]);
-        }
-    });
-
-    it("supports Stage 2 single-body sentinel extraction for both helpers and all 7 thin wrappers", () => {
-        // Helpers: each emits exactly 1 code body calling only __alloc
-        for (const [helperName, genHelper] of WASM_NATIVE_REGEX_HELPERS.entries()) {
-            const m = new binaryen.Module();
-            m.setMemory(1, 256, "memory");
-            m.addGlobal("__heap_start", binaryen.i32, false, m.i32.const(1024));
-            m.addGlobal("__heap_ptr", binaryen.i32, true, m.i32.const(1024));
-            m.addFunctionImport("__alloc", "p", "__alloc", binaryen.createType([binaryen.i32]), binaryen.i32);
-            genHelper(m);
-            const bytes = m.emitBinary();
-            expect(countWasmCodeBodies(bytes), `helper ${helperName}`).toBe(1);
-            // Valid WASM module!
-            expect(() => new WebAssembly.Module(bytes as BufferSource)).not.toThrow();
-        }
-
-        // Public wrappers: when __regex_compile, __regex_exec_compiled, and each
-        // builtin's __regex_*_nfa helper are pre-imported, each wrapper emits
-        // exactly 1 code body (no duplicate helper emission).
-        for (const [name, gen] of WASM_NATIVE_REGEX_GENERATORS.entries()) {
-            const m = new binaryen.Module();
-            m.setMemory(1, 256, "memory");
-            m.addGlobal("__heap_start", binaryen.i32, false, m.i32.const(1024));
-            m.addGlobal("__heap_ptr", binaryen.i32, true, m.i32.const(1024));
-            m.addFunctionImport("__alloc", "p", "__alloc", binaryen.createType([binaryen.i32]), binaryen.i32);
-            m.addFunctionImport("__regex_compile", "p", "__regex_compile", binaryen.createType([binaryen.i32]), binaryen.i32);
-            m.addFunctionImport(
-                "__regex_exec_compiled", "p", "__regex_exec_compiled",
-                binaryen.createType([binaryen.i32, binaryen.i32, binaryen.i32]), binaryen.i32,
-            );
-            const nfaFn = REGEX_STATIC_NFA_MAP[name]!.nfaFn;
-            const nfaParams = (name === "regexCapturesAt" || name === "regexReplace")
-                ? [binaryen.i32, binaryen.i32, binaryen.i32]
-                : [binaryen.i32, binaryen.i32];
-            m.addFunctionImport(nfaFn, "p", nfaFn, binaryen.createType(nfaParams), binaryen.i32);
-            gen(m);
-            const bytes = m.emitBinary();
-            expect(countWasmCodeBodies(bytes), `wrapper ${name}`).toBe(1);
-            expect(() => new WebAssembly.Module(bytes as BufferSource)).not.toThrow();
         }
     });
 });
@@ -971,7 +860,7 @@ describe("Performance, ReDoS immunity, and __heap_reset safety", () => {
         const doc = sections.join("");
         expect(doc.length).toBeGreaterThan(6000);
 
-        const fnN = H.nativeExports.regexFindAllCaptures as (p: number, s: number) => number;
+        const fnN = H.nativeExports.w_regexFindAllCaptures as (p: number, s: number) => number;
         const pPtr = allocString(H.nativeExports, "(?m)^##\\s+(.+)$");
         const sPtr = allocString(H.nativeExports, doc);
 
@@ -997,8 +886,8 @@ describe("Performance, ReDoS immunity, and __heap_reset safety", () => {
         const doc = lines.join("\n");
         expect(doc.length).toBeGreaterThan(4500);
 
-        const matchAllN = H.nativeExports.regexMatchAll as (p: number, s: number) => number;
-        const testN = H.nativeExports.regexTest as (p: number, s: number) => number;
+        const matchAllN = H.nativeExports.w_regexMatchAll as (p: number, s: number) => number;
+        const testN = H.nativeExports.w_regexTest as (p: number, s: number) => number;
         const pErr = allocString(H.nativeExports, "ERROR:\\s+\\w+");
         const pBos = allocString(H.nativeExports, "^NOMATCH");
         const sPtr = allocString(H.nativeExports, doc);
@@ -1015,7 +904,7 @@ describe("Performance, ReDoS immunity, and __heap_reset safety", () => {
     });
 
     it("retains linear-time ReDoS immunity (< 50ms) on pathological inputs", () => {
-        const testN = H.nativeExports.regexTest as (p: number, s: number) => number;
+        const testN = H.nativeExports.w_regexTest as (p: number, s: number) => number;
 
         const p1 = allocString(H.nativeExports, "(a+)+b");
         const s1 = allocString(H.nativeExports, "a".repeat(30) + "c");
@@ -1033,13 +922,13 @@ describe("Performance, ReDoS immunity, and __heap_reset safety", () => {
 
     it("is 100% safe across __heap_reset() calls with zero stale state", () => {
         const runChecks = () => {
-            const testN = H.nativeExports.regexTest as (p: number, s: number) => number;
-            const matchN = H.nativeExports.regexMatch as (p: number, s: number) => number;
-            const capsN = H.nativeExports.regexCaptures as (p: number, s: number) => number;
-            const capsAtN = H.nativeExports.regexCapturesAt as (p: number, s: number, idx: number) => number;
-            const matchAllN = H.nativeExports.regexMatchAll as (p: number, s: number) => number;
-            const findAllN = H.nativeExports.regexFindAllCaptures as (p: number, s: number) => number;
-            const replN = H.nativeExports.regexReplace as (s: number, p: number, r: number) => number;
+            const testN = H.nativeExports.w_regexTest as (p: number, s: number) => number;
+            const matchN = H.nativeExports.w_regexMatch as (p: number, s: number) => number;
+            const capsN = H.nativeExports.w_regexCaptures as (p: number, s: number) => number;
+            const capsAtN = H.nativeExports.w_regexCapturesAt as (p: number, s: number, idx: number) => number;
+            const matchAllN = H.nativeExports.w_regexMatchAll as (p: number, s: number) => number;
+            const findAllN = H.nativeExports.w_regexFindAllCaptures as (p: number, s: number) => number;
+            const replN = H.nativeExports.w_regexReplace as (s: number, p: number, r: number) => number;
 
             expect(testN(allocString(H.nativeExports, "^\\w+"), allocString(H.nativeExports, "hello"))).toBe(1);
             expect(readString(H.nativeExports, matchN(allocString(H.nativeExports, "\\d+"), allocString(H.nativeExports, "x99y")))).toBe("99");

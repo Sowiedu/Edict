@@ -213,7 +213,7 @@ describe("p8-5: Multi-module moduleName option", () => {
         expect(checked.ok).toBe(true);
         expect(checked.mergedModule?.name).toBe("merged");
 
-        const compiled = await compileMultiModule([mathMod, appMod], { backend: "typescript" });
+        const compiled = await compileMultiModule([mathMod, appMod], {});
         expect(compiled.ok).toBe(true);
         expect(compiled.mergedModule?.name).toBe("merged");
     });
@@ -226,7 +226,6 @@ describe("p8-5: Multi-module moduleName option", () => {
         expect(checked.mergedModule?.name).toBe("custom_bundle");
 
         const compiled = await compileMultiModule([mathMod, appMod], {
-            backend: "typescript",
             moduleName: "custom_bundle",
         });
         expect(compiled.ok).toBe(true);

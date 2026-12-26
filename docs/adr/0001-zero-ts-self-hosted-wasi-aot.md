@@ -1,6 +1,6 @@
 # ADR 0001: Zero-TypeScript Self-Hosted Edict + WASI Preview 2 + Native AOT Binaries
 
-- **Status:** Accepted (Milestones 1, 2, 3, 4a, and 4b shipped; Milestone 4c cutover pending Patrick's approval)
+- **Status:** Implemented (Milestones 1-4c complete - Stage 0 TypeScript compiler backend retired in v2.0.0)
 - **Date:** 2026-12-26
 - **Deciders:** Patrick Probst
 
@@ -56,13 +56,13 @@ Move Edict to a **zero-TypeScript self-hosted compiler + WASI Preview 2 target +
   6. `edict.cwasm lint` (~3.8 ms) + `edict.cwasm bridge --target workers` (~4.1 ms, strict Workers compliance) on `examples/fibonacci.edict.json`.
   7. `edict.cwasm mcp` live JSON-RPC 2.0 session exercising all 8 tools including `edict_emit_bridge` (~6.8 ms).
 
-### Remaining Decision - Milestone 4c: Stage 0 TypeScript Compiler Retirement (Pending Patrick's Approval)
+### Milestone 4c - Hard Zero-TypeScript Compiler Cutover (`v2.0.0`, Shipped)
 
-Milestone 4c is intentionally held behind an explicit cutover decision from Patrick:
-
-- **Scope of cutover:** Freeze the canonical `.edict.json` bootstrap sources (`bootstrap/compiler.edict.json`, `bootstrap/wat-disassembler.edict.json`, `bootstrap/edict-tools.edict.json`, `bootstrap/edict-bridge-gen.edict.json`) as the sole compiler source tree bootstrapped by the prior `edict.wasm` release, and delete the retired Stage 0 TypeScript compiler backend and builder scripts (~70k LOC).
-- **Preconditions already met:** Exact Stage 2 === Stage 3 fixed point, native QF-IDL SMT verification, 0-import pure-Edict tooling + bridge generator, unified 8-tool WASI/AOT binary, and CI-enforced 7-step Zero-TS Bootstrap Chain.
-- **Open call before deleting Stage 0:** Confirm whether to keep a thin optional Z3 host oracle for nonlinear/quantified contracts and whether to split `bootstrap/compiler.edict.json` into modular source files before retiring `scripts/build-self-hosted-compiler.ts`.
+- **Canonical Self-Hosting Seed Frozen (`bootstrap/compiler.wasm`, `558,162 B`, `sha256=ee0124d7b4bb2c9e…`):** Tracked directly in git alongside the canonical pure-Edict AST sources (`bootstrap/compiler.edict.json`, `bootstrap/wat-disassembler.edict.json`, `bootstrap/edict-tools.edict.json`, `bootstrap/edict-bridge-gen.edict.json`).
+- **Pure Self-Hosting Build (`scripts/build-compiler-wasm.ts`):** Bootstraps `bootstrap/compiler.wasm` -> Stage 1 -> Stage 2 (asserting bit-for-bit fixed point `Stage 1 === Stage 2`, `558,162 B`), writes `dist/compiler.wasm`, and compiles `bootstrap/wat-disassembler.edict.json` via Stage 2 to 0-import `dist/wat-disassembler.wasm` (`52,068 B`) with zero Stage 0 TypeScript imports.
+- **100% Pure-Edict `compile()` and `disassembleWasmToWat()`:** `src/codegen/codegen.ts` delegates directly to `compileWithSelfHosted` (`dist/compiler.wasm`) with native `debugMode`, `emitWat`, `provenSafeNodes`, `maxMemoryPages`, and `abiManifest`; `src/codegen/wasm-disassembler.ts` delegates 100% to `dist/wat-disassembler.wasm`.
+- **Stage 0 TypeScript Compiler Backend Deleted (~60,000+ LOC removed):** Completely deleted `src/ir/`, Stage 0 `src/codegen/*` (`compile-ir-*`, `ownership.ts`, `string-table.ts`, `collect-strings.ts`, `closures.ts`, `hof-generators.ts`, `imports.ts`, `loop-inlining.ts`, `wasm-runtime-builtins.ts`, `wasm-json-builtins.ts`, `wasm-regex-builtins.ts`, `wasm-array64-builtins.ts`), TS `wasm-disassembler.ts`, all TS AST builder scripts (`build-self-hosted-compiler.ts`, `self-hosted-checker.ts`, `build-wat-disassembler.ts`, `build-edict-tools.ts`, `build-edict-bridge-gen.ts`, `verify-bootstrap.ts`), `backend: "typescript"`, and `dist/edict-quickjs-full.js`.
+- **Self-Contained Browser Full Bundle:** `dist/browser-full.bundle.js` embeds `dist/compiler.wasm` and `dist/wat-disassembler.wasm` directly and preloads them via `setCompilerWasmBytes` / `setWatDisassemblerWasmBytes` with zero `node:` imports.
 
 ## Consequences
 

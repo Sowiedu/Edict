@@ -40,7 +40,7 @@ import { performance } from "node:perf_hooks";
 import { generateTsBridge } from "../../src/codegen/ts-bridge.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
-import { ARRAY_MAGIC } from "../../src/codegen/wasm-runtime-builtins.js";
+import { ARRAY_MAGIC } from "../../src/codegen/wasm-constants.js";
 import type { EdictModule } from "../../src/ast/nodes.js";
 
 // =============================================================================
@@ -213,7 +213,6 @@ async function checkAndCompile(
         throw new Error(`check() failed: ${JSON.stringify(checked.errors, null, 2)}`);
     }
     const compiled = compile(checked.module, {
-        backend: "typescript",
         typeInfo: checked.typeInfo,
         ...(compileOpts?.maxMemoryPages !== undefined ? { maxMemoryPages: compileOpts.maxMemoryPages } : {}),
     });

@@ -1,13 +1,13 @@
 // =============================================================================
 // Round 10 Compact Static Regex NFAs, Dead Pattern Pruning & SWAR Prefix Skip
 // =============================================================================
-// Verifies:
-//   1. Dead constant regex pattern strings are pruned from `collectStrings` and
-//      absent from compiled WASM data segments across all 7 regex builtins
-//      (including `regexReplace` where `patternArgIndex === 1`), while non-pattern
-//      args, shared literals, and dynamic patterns remain intact.
+// Verifies (against Stage 2 self-hosted WASM `compile()`):
+//   1. Dead constant regex pattern strings are absent from compiled WASM data
+//      segments across all 7 regex builtins (including `regexReplace` where
+//      `patternArgIndex === 1`), while non-pattern args, shared literals, and
+//      dynamic patterns remain intact.
 //   2. Compact 4-byte/insn NFA encoding + 40B header + character-class pool
-//      deduplication + jump threading / no-op JMP pruning:
+//      deduplication + jump threading / no-op JMP pruning in Stage 2 baked NFAs:
 //      - `{0,63}` patterns shrink to <= 1,100 B (down from 2,200 B, >= 50% smaller)
 //      - 21-pattern suite shrinks >= 45% vs 16B/insn baseline
 //      - Identical ASCII & non-ASCII char classes share a single `clsPool` entry
@@ -19,27 +19,14 @@
 //        prefixes, multi-byte UTF-8 / emoji, empty matches, and invalid UTF-8
 //   4. 10 KB+ unanchored scan microbenchmark proving BOL+literal, LIT SWAR, and
 //      CLASS prefix skipping significantly outperform naive scanning.
-//   5. Stage 2 single-body sentinel extractability and < 16 KB static-NFA-only
-//      binary budget preserved across all helpers, `*_nfa` wrappers, and public
-//      builtins.
+//   5. < 16 KB static-NFA-only 7-op WASM binary budget with zero imports.
 
 import { describe, it, expect, beforeAll } from "vitest";
-import * as binaryen from "../../src/codegen/wasm-encoder.js";
-import { StringTable } from "../../src/codegen/string-table.js";
-import { collectStrings } from "../../src/codegen/collect-strings.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
 import { runDirect } from "../../src/codegen/runner.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
-import type { Expression } from "../../src/ast/nodes.js";
-import {
-    REGEX_STATIC_NFA_MAP,
-    WASM_NATIVE_REGEX_HELPERS,
-    WASM_NATIVE_REGEX_NFA_GENERATORS,
-    WASM_NATIVE_REGEX_GENERATORS,
-    generateRegexPrecompileStatic,
-    precompileRegexNfaBytes,
-} from "../../src/codegen/wasm-regex-builtins.js";
+import type { EdictModule } from "../../src/ast/nodes.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -53,84 +40,6 @@ const PREFIX_BOS = 1;
 const PREFIX_BOL = 2;
 const PREFIX_LIT = 3;
 const PREFIX_CLASS = 4;
-
-/** Emit Edict's standard 8-byte-aligned bump allocator `__alloc`. */
-function emitAllocHelper(mod: binaryen.Module): void {
-    const i32 = binaryen.i32;
-    const size = 0, ptr = 1, newPtr = 2, curPages = 3, pagesNeeded = 4, growPages = 5;
-    const body = mod.block(null, [
-        mod.local.set(ptr, mod.global.get("__heap_ptr", i32)),
-        mod.local.set(
-            newPtr,
-            mod.i32.add(
-                mod.local.get(ptr, i32),
-                mod.i32.and(mod.i32.add(mod.local.get(size, i32), mod.i32.const(7)), mod.i32.const(-8)),
-            ),
-        ),
-        mod.local.set(curPages, mod.mem.size()),
-        mod.if(
-            mod.i32.gt_s(
-                mod.local.get(newPtr, i32),
-                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-            ),
-            mod.block(null, [
-                mod.local.set(
-                    pagesNeeded,
-                    mod.i32.shr_u(
-                        mod.i32.add(
-                            mod.i32.sub(
-                                mod.local.get(newPtr, i32),
-                                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-                            ),
-                            mod.i32.const(65535),
-                        ),
-                        mod.i32.const(16),
-                    ),
-                ),
-                mod.local.set(
-                    growPages,
-                    mod.if(
-                        mod.i32.gt_s(mod.local.get(pagesNeeded, i32), mod.local.get(curPages, i32)),
-                        mod.local.get(pagesNeeded, i32),
-                        mod.local.get(curPages, i32),
-                    ),
-                ),
-                mod.if(
-                    mod.i32.eq(mod.mem.grow(mod.local.get(growPages, i32)), mod.i32.const(-1)),
-                    mod.if(
-                        mod.i32.eq(mod.mem.grow(mod.local.get(pagesNeeded, i32)), mod.i32.const(-1)),
-                        mod.unreachable(),
-                    ),
-                ),
-            ], binaryen.none),
-        ),
-        mod.global.set("__heap_ptr", mod.local.get(newPtr, i32)),
-        mod.local.get(ptr, i32),
-    ], i32);
-    mod.addFunction("__alloc", binaryen.createType([i32]), i32, [i32, i32, i32, i32, i32], body);
-}
-
-/** Count defined function bodies in a WASM binary's Code section (section 10). */
-function countWasmCodeBodies(wasm: Uint8Array): number {
-    let p = 8;
-    const readU32 = (): number => {
-        let res = 0, shift = 0;
-        while (true) {
-            const b = wasm[p++]!;
-            res |= (b & 0x7F) << shift;
-            if ((b & 0x80) === 0) return res >>> 0;
-            shift += 7;
-        }
-    };
-    while (p < wasm.length) {
-        const secId = wasm[p++]!;
-        const secLen = readU32();
-        const secEnd = p + secLen;
-        if (secId === 10) return readU32();
-        p = secEnd;
-    }
-    return 0;
-}
 
 /** Check whether `needle` appears as a contiguous byte sequence anywhere in `haystack`. */
 function bytesContains(haystack: Uint8Array, needle: Uint8Array): boolean {
@@ -184,6 +93,47 @@ function readNestedStringArray(exports: Record<string, unknown>, ptr: number): s
     return items;
 }
 
+/** Compile a minimal 1-function Stage 2 module with a constant regex literal and extract its baked static NFA blob. */
+function extractStage2StaticNfa(pattern: string): Uint8Array {
+    const mod: EdictModule = {
+        kind: "module",
+        id: "m_extract_nfa",
+        name: "extract_nfa",
+        schemaVersion: "1.1",
+        imports: [],
+        definitions: [
+            {
+                kind: "fn",
+                id: "fn_test",
+                name: "f",
+                export: true,
+                params: [{ kind: "param", id: "p_s", name: "s", type: { kind: "basic", name: "String" } }],
+                effects: ["pure"],
+                returnType: { kind: "basic", name: "Bool" },
+                contracts: [],
+                body: [
+                    {
+                        kind: "call",
+                        id: "c_rt",
+                        fn: { kind: "ident", id: "i_rt", name: "regexTest" },
+                        args: [
+                            { kind: "literal", id: "l_pat", value: pattern },
+                            { kind: "ident", id: "i_s", name: "s" },
+                        ],
+                    },
+                ],
+            },
+        ],
+    };
+    const res = compile(mod);
+    if (!res.ok) throw new Error(`Stage 2 compile failed for ${pattern}: ${JSON.stringify(res.errors)}`);
+    const inst = new WebAssembly.Instance(new WebAssembly.Module(res.wasm as BufferSource), {});
+    const mem = new Uint8Array((inst.exports.memory as WebAssembly.Memory).buffer);
+    const dv = new DataView(mem.buffer);
+    const totalBytes = dv.getInt32(8, true);
+    return mem.slice(8, 8 + totalBytes);
+}
+
 /** Build a Unicode-aware JS RegExp from a pattern with optional leading `(?ims)` flags. */
 function toJsRegExp(pattern: string, extraFlags = ""): RegExp {
     let flags = extraFlags.includes("u") ? extraFlags : extraFlags + "u";
@@ -227,105 +177,131 @@ function inspectNfaHeader(blob: Uint8Array) {
 }
 
 // =============================================================================
-// 1. Dead Constant Regex Pattern String Pruning (`collectStrings` + `compile`)
+// 1. Dead Constant Regex Pattern String Pruning (Stage 2 `compile`)
 // =============================================================================
 
 describe("Dead constant regex pattern string pruning", () => {
-    it("skips interning constant pattern literals in collectStrings for all 7 regex builtins while preserving other args", () => {
-        const exprs: Expression[] = [
-            {
-                kind: "call",
-                id: "c1",
-                fn: { kind: "ident", id: "i1", name: "regexTest" },
-                args: [
-                    { kind: "literal", id: "p1", value: "__DEAD_PAT_TEST__\\d+" },
-                    { kind: "literal", id: "s1", value: "__KEEP_INPUT_TEST__" },
-                ],
-            },
-            {
-                kind: "call",
-                id: "c2",
-                fn: { kind: "ident", id: "i2", name: "regexMatch" },
-                args: [
-                    { kind: "literal", id: "p2", value: "__DEAD_PAT_MATCH__\\w+" },
-                    { kind: "literal", id: "s2", value: "__KEEP_INPUT_MATCH__" },
-                ],
-            },
-            {
-                kind: "call",
-                id: "c3",
-                fn: { kind: "ident", id: "i3", name: "regexCaptures" },
-                args: [
-                    { kind: "literal", id: "p3", value: "__DEAD_PAT_CAPS__(\\d+)" },
-                    { kind: "literal", id: "s3", value: "__KEEP_INPUT_CAPS__" },
-                ],
-            },
-            {
-                kind: "call",
-                id: "c4",
-                fn: { kind: "ident", id: "i4", name: "regexCapturesAt" },
-                args: [
-                    { kind: "literal", id: "p4", value: "__DEAD_PAT_CAPSAT__(\\d+)" },
-                    { kind: "literal", id: "s4", value: "__KEEP_INPUT_CAPSAT__" },
-                    { kind: "literal", id: "idx4", value: 0 },
-                ],
-            },
-            {
-                kind: "call",
-                id: "c5",
-                fn: { kind: "ident", id: "i5", name: "regexMatchAll" },
-                args: [
-                    { kind: "literal", id: "p5", value: "__DEAD_PAT_MALL__\\d+" },
-                    { kind: "literal", id: "s5", value: "__KEEP_INPUT_MALL__" },
-                ],
-            },
-            {
-                kind: "call",
-                id: "c6",
-                fn: { kind: "ident", id: "i6", name: "regexFindAllCaptures" },
-                args: [
-                    { kind: "literal", id: "p6", value: "__DEAD_PAT_FAC__(\\w+)" },
-                    { kind: "literal", id: "s6", value: "__KEEP_INPUT_FAC__" },
-                ],
-            },
-            // regexReplace has patternArgIndex === 1 (input is arg 0, replacement is arg 2)
-            {
-                kind: "call",
-                id: "c7",
-                fn: { kind: "ident", id: "i7", name: "regexReplace" },
-                args: [
-                    { kind: "literal", id: "s7", value: "__KEEP_INPUT_REPL__" },
-                    { kind: "literal", id: "p7", value: "__DEAD_PAT_REPL__\\d+" },
-                    { kind: "literal", id: "r7", value: "__KEEP_REPLACEMENT__" },
-                ],
-            },
-            // Dynamic pattern variable in a let binding IS still interned
-            {
-                kind: "let",
-                id: "l8",
-                name: "dynPat",
-                value: { kind: "literal", id: "p8", value: "__KEEP_DYNAMIC_PAT__" },
-            },
-            {
-                kind: "call",
-                id: "c8",
-                fn: { kind: "ident", id: "i8", name: "regexTest" },
-                args: [
-                    { kind: "ident", id: "id8", name: "dynPat" },
-                    { kind: "literal", id: "s8", value: "__KEEP_DYN_INPUT__" },
-                ],
-            },
-        ];
+    it("omits constant pattern literals from compiled WASM across all 7 regex builtins while keeping inputs, replacements, and dynamic patterns", async () => {
+        const ast: EdictModule = {
+            kind: "module",
+            id: "mod-r10-all7-dead",
+            name: "dead_pattern_all7",
+            schemaVersion: "1.1",
+            imports: [],
+            definitions: [
+                {
+                    kind: "fn",
+                    id: "fn-all7",
+                    name: "main",
+                    export: true,
+                    params: [],
+                    effects: ["pure"],
+                    returnType: { kind: "basic", name: "Int" },
+                    contracts: [],
+                    body: [
+                        {
+                            kind: "let", id: "l1", name: "r1",
+                            value: {
+                                kind: "call", id: "c1", fn: { kind: "ident", id: "i1", name: "regexTest" },
+                                args: [
+                                    { kind: "literal", id: "p1", value: "__DEAD_PAT_TEST__\\d+" },
+                                    { kind: "literal", id: "s1", value: "__KEEP_INPUT_TEST__" },
+                                ],
+                            },
+                        },
+                        {
+                            kind: "let", id: "l2", name: "r2",
+                            value: {
+                                kind: "call", id: "c2", fn: { kind: "ident", id: "i2", name: "regexMatch" },
+                                args: [
+                                    { kind: "literal", id: "p2", value: "__DEAD_PAT_MATCH__\\w+" },
+                                    { kind: "literal", id: "s2", value: "__KEEP_INPUT_MATCH__" },
+                                ],
+                            },
+                        },
+                        {
+                            kind: "let", id: "l3", name: "r3",
+                            value: {
+                                kind: "call", id: "c3", fn: { kind: "ident", id: "i3", name: "regexCaptures" },
+                                args: [
+                                    { kind: "literal", id: "p3", value: "__DEAD_PAT_CAPS__(\\d+)" },
+                                    { kind: "literal", id: "s3", value: "__KEEP_INPUT_CAPS__" },
+                                ],
+                            },
+                        },
+                        {
+                            kind: "let", id: "l4", name: "r4",
+                            value: {
+                                kind: "call", id: "c4", fn: { kind: "ident", id: "i4", name: "regexCapturesAt" },
+                                args: [
+                                    { kind: "literal", id: "p4", value: "__DEAD_PAT_CAPSAT__(\\d+)" },
+                                    { kind: "literal", id: "s4", value: "__KEEP_INPUT_CAPSAT__" },
+                                    { kind: "literal", id: "idx4", value: 0 },
+                                ],
+                            },
+                        },
+                        {
+                            kind: "let", id: "l5", name: "r5",
+                            value: {
+                                kind: "call", id: "c5", fn: { kind: "ident", id: "i5", name: "regexMatchAll" },
+                                args: [
+                                    { kind: "literal", id: "p5", value: "__DEAD_PAT_MALL__\\d+" },
+                                    { kind: "literal", id: "s5", value: "__KEEP_INPUT_MALL__" },
+                                ],
+                            },
+                        },
+                        {
+                            kind: "let", id: "l6", name: "r6",
+                            value: {
+                                kind: "call", id: "c6", fn: { kind: "ident", id: "i6", name: "regexFindAllCaptures" },
+                                args: [
+                                    { kind: "literal", id: "p6", value: "__DEAD_PAT_FAC__(\\w+)" },
+                                    { kind: "literal", id: "s6", value: "__KEEP_INPUT_FAC__" },
+                                ],
+                            },
+                        },
+                        // regexReplace has patternArgIndex === 1 (input is arg 0, replacement is arg 2)
+                        {
+                            kind: "let", id: "l7", name: "r7",
+                            value: {
+                                kind: "call", id: "c7", fn: { kind: "ident", id: "i7", name: "regexReplace" },
+                                args: [
+                                    { kind: "literal", id: "s7", value: "__KEEP_INPUT_REPL__" },
+                                    { kind: "literal", id: "p7", value: "__DEAD_PAT_REPL__\\d+" },
+                                    { kind: "literal", id: "rep7", value: "__KEEP_REPLACEMENT__" },
+                                ],
+                            },
+                        },
+                        // Dynamic pattern variable in a let binding IS still interned
+                        {
+                            kind: "let", id: "l8", name: "dynPat",
+                            value: { kind: "literal", id: "p8", value: "__KEEP_DYNAMIC_PAT__" },
+                        },
+                        {
+                            kind: "let", id: "l9", name: "r8",
+                            value: {
+                                kind: "call", id: "c8", fn: { kind: "ident", id: "i8", name: "regexTest" },
+                                args: [
+                                    { kind: "ident", id: "id8", name: "dynPat" },
+                                    { kind: "literal", id: "s8", value: "__KEEP_DYN_INPUT__" },
+                                ],
+                            },
+                        },
+                        { kind: "literal", id: "ret", value: 1 },
+                    ],
+                },
+            ],
+        };
 
-        const strings = new StringTable();
-        collectStrings(exprs, strings);
+        const checked = await check(ast);
+        expect(checked.ok).toBe(true);
+        if (!checked.ok) return;
 
-        // Extract all interned segment payloads cleanly via public API
-        const dummyMod = new binaryen.Module();
-        const segs = strings.toMemorySegments(dummyMod);
-        const internedSet = new Set(segs.map(s => decoder.decode(s.data.slice(4))));
+        const compiled = compile(checked.module, { typeInfo: checked.typeInfo });
+        expect(compiled.ok).toBe(true);
+        if (!compiled.ok) return;
 
-        // None of the 7 constant regex pattern literals should be interned
+        // None of the 7 constant regex pattern literals should appear in compiled WASM
         for (const dead of [
             "__DEAD_PAT_TEST__\\d+",
             "__DEAD_PAT_MATCH__\\w+",
@@ -335,11 +311,11 @@ describe("Dead constant regex pattern string pruning", () => {
             "__DEAD_PAT_FAC__(\\w+)",
             "__DEAD_PAT_REPL__\\d+",
         ]) {
-            expect(internedSet.has(dead), `dead pattern should not be interned: ${dead}`).toBe(false);
+            expect(bytesContains(compiled.wasm, encoder.encode(dead)), `dead pattern should not be in WASM: ${dead}`).toBe(false);
         }
 
-        // All input strings, replacement string, and dynamic pattern MUST be interned
-        const expectedKept = [
+        // All input strings, replacement string, and dynamic pattern MUST appear in compiled WASM
+        for (const kept of [
             "__KEEP_INPUT_TEST__",
             "__KEEP_INPUT_MATCH__",
             "__KEEP_INPUT_CAPS__",
@@ -350,11 +326,14 @@ describe("Dead constant regex pattern string pruning", () => {
             "__KEEP_REPLACEMENT__",
             "__KEEP_DYNAMIC_PAT__",
             "__KEEP_DYN_INPUT__",
-        ];
-        for (const kept of expectedKept) {
-            expect(internedSet.has(kept), `live string must be interned: ${kept}`).toBe(true);
+        ]) {
+            expect(bytesContains(compiled.wasm, encoder.encode(kept)), `live string must be in WASM: ${kept}`).toBe(true);
         }
-        expect(strings.size).toBe(expectedKept.length);
+
+        const mod = new WebAssembly.Module(compiled.wasm as BufferSource);
+        expect(WebAssembly.Module.imports(mod)).toEqual([]);
+        const res = await runDirect(compiled.wasm, "main");
+        expect(res.returnValue).toBe(1);
     });
 
     it("omits dead constant regex pattern strings from compiled WASM data segments end-to-end", async () => {
@@ -457,15 +436,13 @@ describe("Dead constant regex pattern string pruning", () => {
 });
 
 // =============================================================================
-// 2. Compact NFA Blob Sizes, Class Deduplication & Jump Threading
+// 2. Compact NFA Blob Sizes, Class Deduplication & Jump Threading (Stage 2)
 // =============================================================================
 
 describe("Compact 4B/insn static NFA blob sizes, class dedup, and jump threading", () => {
     it("shrinks {0,63} static NFA blobs to <= 1,100 B (>= 50% smaller than 2,200 B baseline)", () => {
-        const anchored63 = precompileRegexNfaBytes("^[a-z0-9][a-z0-9-]{0,63}$")!;
-        const unanchored63 = precompileRegexNfaBytes("[a-zA-Z0-9-]{0,63}")!;
-        expect(anchored63).not.toBeNull();
-        expect(unanchored63).not.toBeNull();
+        const anchored63 = extractStage2StaticNfa("^[a-z0-9][a-z0-9-]{0,63}$");
+        const unanchored63 = extractStage2StaticNfa("[a-zA-Z0-9-]{0,63}");
 
         // Previously: 48 + 132*16 + 40 = 2,200 B and 48 + 129*16 + 20 = 2,132 B
         expect(anchored63.byteLength).toBeLessThanOrEqual(1100);
@@ -502,15 +479,14 @@ describe("Compact 4B/insn static NFA blob sizes, class dedup, and jump threading
         let totalCompact = 0;
         let totalBaseline16B = 0;
         for (const pat of suite) {
-            const blob = precompileRegexNfaBytes(pat);
-            expect(blob, `precompile(${pat})`).not.toBeNull();
-            const hdr = inspectNfaHeader(blob!);
+            const blob = extractStage2StaticNfa(pat);
+            const hdr = inspectNfaHeader(blob);
             expect(hdr.progOff).toBe(NFA_HEADER_BYTES);
             expect(hdr.clsOff).toBe(NFA_HEADER_BYTES + hdr.progLen * 4);
             expect(hdr.scratchOff).toBe(0);
-            expect(hdr.totalBytes).toBe(blob!.byteLength);
+            expect(hdr.totalBytes).toBe(blob.byteLength);
 
-            totalCompact += blob!.byteLength;
+            totalCompact += blob.byteLength;
             // Conservative 16B/insn baseline (48B header + 16B/insn + same clsBytes)
             totalBaseline16B += 48 + hdr.progLen * 16 + hdr.clsBytes;
         }
@@ -522,26 +498,26 @@ describe("Compact 4B/insn static NFA blob sizes, class dedup, and jump threading
     it("deduplicates identical ASCII and non-ASCII character classes in clsPool", () => {
         // 5 identical hex classes in UUID -> 1 x 20B entry (not 100B)
         const uuidHdr = inspectNfaHeader(
-            precompileRegexNfaBytes("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")!,
+            extractStage2StaticNfa("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"),
         );
         expect(uuidHdr.clsBytes).toBe(20);
 
         // 6 repeated `\d` shorthands in ISO timestamp -> 1 x 20B entry (not 120B)
         const isoHdr = inspectNfaHeader(
-            precompileRegexNfaBytes("(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2}):(\\d{2})Z?")!,
+            extractStage2StaticNfa("(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2}):(\\d{2})Z?"),
         );
         expect(isoHdr.clsBytes).toBe(20);
 
         // `\d`/`\D`, `\w`/`\W`, `\s`/`\S` share underlying bitsets -> 3 x 20B = 60B (not 120B)
-        const pairsHdr = inspectNfaHeader(precompileRegexNfaBytes("\\d+\\D+\\w+\\W+\\s+\\S+")!);
+        const pairsHdr = inspectNfaHeader(extractStage2StaticNfa("\\d+\\D+\\w+\\W+\\s+\\S+"));
         expect(pairsHdr.clsBytes).toBe(60);
 
         // `\d` and `[0-9]` produce identical bitsets -> 1 x 20B entry
-        const eqClassHdr = inspectNfaHeader(precompileRegexNfaBytes("\\d+[0-9]+")!);
+        const eqClassHdr = inspectNfaHeader(extractStage2StaticNfa("\\d+[0-9]+"));
         expect(eqClassHdr.clsBytes).toBe(20);
 
         // Non-ASCII range class `[α-ω]` repeated twice -> 1 x 28B entry (not 56B)
-        const nonAsciiHdr = inspectNfaHeader(precompileRegexNfaBytes("[α-ω]+-[α-ω]+")!);
+        const nonAsciiHdr = inspectNfaHeader(extractStage2StaticNfa("[α-ω]+-[α-ω]+"));
         expect(nonAsciiHdr.clsBytes).toBe(28);
     });
 
@@ -555,8 +531,7 @@ describe("Compact 4B/insn static NFA blob sizes, class dedup, and jump threading
         ];
 
         for (const pat of altPatterns) {
-            const blob = precompileRegexNfaBytes(pat)!;
-            expect(blob).not.toBeNull();
+            const blob = extractStage2StaticNfa(pat);
             const hdr = inspectNfaHeader(blob);
             const view = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
 
@@ -584,48 +559,48 @@ describe("Compact 4B/insn static NFA blob sizes, class dedup, and jump threading
     });
 
     it("extracts exact prefix kinds (BOS, BOL+lit, BOL+class, LIT 1..4B, PREFIX_CLASS) in header metadata", () => {
-        const hBol2 = inspectNfaHeader(precompileRegexNfaBytes("(?m)^##\\s+(.+)$")!);
+        const hBol2 = inspectNfaHeader(extractStage2StaticNfa("(?m)^##\\s+(.+)$"));
         expect(hBol2.prefixKind).toBe(PREFIX_BOL);
         expect(hBol2.litLen).toBe(2);
         expect(hBol2.ciMask).toBe(0);
 
-        const hBol3 = inspectNfaHeader(precompileRegexNfaBytes("(?m)^- \\[[ x]\\] (.+)$")!);
+        const hBol3 = inspectNfaHeader(extractStage2StaticNfa("(?m)^- \\[[ x]\\] (.+)$"));
         expect(hBol3.prefixKind).toBe(PREFIX_BOL);
         expect(hBol3.litLen).toBe(3);
 
-        const hBolCi4 = inspectNfaHeader(precompileRegexNfaBytes("(?im)^err:\\s*(.+)$")!);
+        const hBolCi4 = inspectNfaHeader(extractStage2StaticNfa("(?im)^err:\\s*(.+)$"));
         expect(hBolCi4.prefixKind).toBe(PREFIX_BOL);
         expect(hBolCi4.litLen).toBe(4);
         expect(hBolCi4.ciMask).toBe(0b0111); // e, r, r CI; ':' case-sensitive!
 
-        const hBolCls = inspectNfaHeader(precompileRegexNfaBytes("(?m)^\\d+\\s+(.+)$")!);
+        const hBolCls = inspectNfaHeader(extractStage2StaticNfa("(?m)^\\d+\\s+(.+)$"));
         expect(hBolCls.prefixKind).toBe(PREFIX_BOL);
         expect(hBolCls.litLen).toBe(0);
         expect(hBolCls.hasCls).toBe(1);
 
-        const hLitHttp = inspectNfaHeader(precompileRegexNfaBytes("https?://[^\\s]+")!);
+        const hLitHttp = inspectNfaHeader(extractStage2StaticNfa("https?://[^\\s]+"));
         expect(hLitHttp.prefixKind).toBe(PREFIX_LIT);
         expect(hLitHttp.litLen).toBe(4); // "http"
 
-        const hLitErr = inspectNfaHeader(precompileRegexNfaBytes("error_code=([A-Z0-9_]+)")!);
+        const hLitErr = inspectNfaHeader(extractStage2StaticNfa("error_code=([A-Z0-9_]+)"));
         expect(hLitErr.prefixKind).toBe(PREFIX_LIT);
         expect(hLitErr.litLen).toBe(4); // "erro"
 
-        const hCls = inspectNfaHeader(precompileRegexNfaBytes("\\d+\\.\\d+")!);
+        const hCls = inspectNfaHeader(extractStage2StaticNfa("\\d+\\.\\d+"));
         expect(hCls.prefixKind).toBe(PREFIX_CLASS);
         expect(hCls.hasCls).toBe(1);
         expect(hCls.clsNeg).toBe(0);
 
-        const hNegCls = inspectNfaHeader(precompileRegexNfaBytes("[^x]+")!);
+        const hNegCls = inspectNfaHeader(extractStage2StaticNfa("[^x]+"));
         expect(hNegCls.prefixKind).toBe(PREFIX_CLASS);
         expect(hNegCls.hasCls).toBe(1);
         expect(hNegCls.clsNeg).toBe(1);
 
-        const hBos = inspectNfaHeader(precompileRegexNfaBytes("^alpha")!);
+        const hBos = inspectNfaHeader(extractStage2StaticNfa("^alpha"));
         expect(hBos.prefixKind).toBe(PREFIX_BOS);
         expect(hBos.litLen).toBe(4);
 
-        const hNone = inspectNfaHeader(precompileRegexNfaBytes("a*")!);
+        const hNone = inspectNfaHeader(extractStage2StaticNfa("a*"));
         expect(hNone.prefixKind).toBe(PREFIX_NONE);
     });
 });
@@ -639,26 +614,87 @@ describe("Upgraded BOL, LIT SWAR, BOS, and CLASS prefix skip parity (native WASM
     let interpEx: Record<string, unknown>;
 
     beforeAll(async () => {
-        const mod = new binaryen.Module();
-        mod.setMemory(4, 256, "memory", []);
-        mod.addGlobal("__heap_start", binaryen.i32, false, mod.i32.const(16));
-        mod.addGlobal("__heap_ptr", binaryen.i32, true, mod.i32.const(16));
-        emitAllocHelper(mod);
-        mod.addFunctionExport("__alloc", "__alloc");
-        mod.addFunction(
-            "__heap_reset", binaryen.none, binaryen.none, [],
-            mod.global.set("__heap_ptr", mod.global.get("__heap_start", binaryen.i32)),
-        );
-        mod.addFunctionExport("__heap_reset", "__heap_reset");
-        for (const [name, gen] of WASM_NATIVE_REGEX_GENERATORS.entries()) {
-            gen(mod);
-            mod.addFunctionExport(name, name);
-        }
-        const bytes = mod.emitBinary();
+        const mod: EdictModule = {
+            kind: "module",
+            id: "mod-r10-dyn-parity",
+            name: "r10_dyn_parity",
+            schemaVersion: "1.1",
+            imports: [],
+            definitions: [
+                {
+                    kind: "fn",
+                    id: "fn_rt",
+                    name: "w_regexTest",
+                    export: true,
+                    params: [
+                        { kind: "param", id: "p_rt1", name: "pat", type: { kind: "basic", name: "String" } },
+                        { kind: "param", id: "p_rt2", name: "s", type: { kind: "basic", name: "String" } },
+                    ],
+                    effects: ["pure"],
+                    returnType: { kind: "basic", name: "Bool" },
+                    contracts: [],
+                    body: [
+                        {
+                            kind: "call", id: "c_rt", fn: { kind: "ident", id: "i_rt", name: "regexTest" },
+                            args: [{ kind: "ident", id: "a_rt1", name: "pat" }, { kind: "ident", id: "a_rt2", name: "s" }],
+                        },
+                    ],
+                },
+                {
+                    kind: "fn",
+                    id: "fn_fac",
+                    name: "w_regexFindAllCaptures",
+                    export: true,
+                    params: [
+                        { kind: "param", id: "p_fac1", name: "pat", type: { kind: "basic", name: "String" } },
+                        { kind: "param", id: "p_fac2", name: "s", type: { kind: "basic", name: "String" } },
+                    ],
+                    effects: ["pure"],
+                    returnType: { kind: "array", element: { kind: "array", element: { kind: "basic", name: "String" } } },
+                    contracts: [],
+                    body: [
+                        {
+                            kind: "call", id: "c_fac", fn: { kind: "ident", id: "i_fac", name: "regexFindAllCaptures" },
+                            args: [{ kind: "ident", id: "a_fac1", name: "pat" }, { kind: "ident", id: "a_fac2", name: "s" }],
+                        },
+                    ],
+                },
+                {
+                    kind: "fn",
+                    id: "fn_ma",
+                    name: "w_regexMatchAll",
+                    export: true,
+                    params: [
+                        { kind: "param", id: "p_ma1", name: "pat", type: { kind: "basic", name: "String" } },
+                        { kind: "param", id: "p_ma2", name: "s", type: { kind: "basic", name: "String" } },
+                    ],
+                    effects: ["pure"],
+                    returnType: { kind: "array", element: { kind: "basic", name: "String" } },
+                    contracts: [],
+                    body: [
+                        {
+                            kind: "call", id: "c_ma", fn: { kind: "ident", id: "i_ma", name: "regexMatchAll" },
+                            args: [{ kind: "ident", id: "a_ma1", name: "pat" }, { kind: "ident", id: "a_ma2", name: "s" }],
+                        },
+                    ],
+                },
+            ],
+        };
+        const res = compile(mod);
+        expect(res.ok).toBe(true);
+        if (!res.ok) throw new Error(JSON.stringify(res.errors));
+        const bytes = res.wasm;
         const wasmMod = new WebAssembly.Module(bytes as BufferSource);
         expect(WebAssembly.Module.imports(wasmMod)).toEqual([]);
-        nativeEx = (await WebAssembly.instantiate(wasmMod, {})).exports as Record<string, unknown>;
-        interpEx = wasmInstantiate(bytes, {}, { maxSteps: 50_000_000 }).instance.exports;
+        const unwrap = (raw: Record<string, unknown>): Record<string, unknown> => {
+            const out: Record<string, unknown> = { ...raw };
+            for (const [k, v] of Object.entries(raw)) {
+                if (k.startsWith("w_")) out[k.slice(2)] = v;
+            }
+            return out;
+        };
+        nativeEx = unwrap((await WebAssembly.instantiate(wasmMod, {})).exports as Record<string, unknown>);
+        interpEx = unwrap(wasmInstantiate(bytes, {}, { maxSteps: 50_000_000 }).instance.exports as Record<string, unknown>);
     });
 
     const checkParity = (pat: string, input: string): void => {
@@ -826,70 +862,73 @@ describe("Multi-KB unanchored scan prefix-skip speedup", () => {
             { key: "cls", pat: "\\d+\\.\\d+", expectedCount: 6 },
         ] as const;
 
-        const mod = new binaryen.Module();
-        const segments: Array<{ offset: binaryen.ExpressionRef; data: Uint8Array }> = [];
-        const fastOff: Record<string, number> = {};
-        const naiveOff: Record<string, number> = {};
-        let cursor = 64;
-
         for (const bp of benchPatterns) {
-            const fastBlob = precompileRegexNfaBytes(bp.pat)!;
-            fastOff[bp.key] = cursor;
-            segments.push({ offset: mod.i32.const(cursor), data: fastBlob });
-            cursor += (fastBlob.byteLength + 15) & ~15;
+            const mod: EdictModule = {
+                kind: "module",
+                id: `mod_bench_${bp.key}`,
+                name: `bench_${bp.key}`,
+                schemaVersion: "1.1",
+                imports: [],
+                definitions: [
+                    {
+                        kind: "fn",
+                        id: `fn_ma_${bp.key}`,
+                        name: "match_all",
+                        export: true,
+                        params: [{ kind: "param", id: `p_${bp.key}`, name: "s", type: { kind: "basic", name: "String" } }],
+                        effects: ["pure"],
+                        returnType: { kind: "array", element: { kind: "basic", name: "String" } },
+                        contracts: [],
+                        body: [
+                            {
+                                kind: "call",
+                                id: `c_${bp.key}`,
+                                fn: { kind: "ident", id: `i_${bp.key}`, name: "regexMatchAll" },
+                                args: [
+                                    { kind: "literal", id: `l_${bp.key}`, value: bp.pat },
+                                    { kind: "ident", id: `a_${bp.key}`, name: "s" },
+                                ],
+                            },
+                        ],
+                    },
+                ],
+            };
+            const res = compile(mod);
+            expect(res.ok).toBe(true);
+            if (!res.ok) continue;
 
-            // Identical NFA bytecode with prefixMeta zeroed (`PREFIX_NONE`) for apples-to-apples naive baseline
-            const naiveBlob = fastBlob.slice();
-            new DataView(naiveBlob.buffer, naiveBlob.byteOffset, naiveBlob.byteLength).setInt32(36, PREFIX_NONE, true);
-            naiveOff[bp.key] = cursor;
-            segments.push({ offset: mod.i32.const(cursor), data: naiveBlob });
-            cursor += (naiveBlob.byteLength + 15) & ~15;
-        }
+            const inst = await WebAssembly.instantiate(new WebAssembly.Module(res.wasm as BufferSource), {});
+            const ex = inst.exports as Record<string, unknown>;
+            const matchAll = ex.match_all as (s: number) => number;
+            const reset = ex.__heap_reset as () => void;
+            const mem = ex.memory as WebAssembly.Memory;
 
-        const heapStart = Math.max(4096, (cursor + 4095) & ~4095);
-        mod.setMemory(4, 256, "memory", segments);
-        mod.addGlobal("__heap_start", binaryen.i32, false, mod.i32.const(heapStart));
-        mod.addGlobal("__heap_ptr", binaryen.i32, true, mod.i32.const(heapStart));
-        emitAllocHelper(mod);
-        mod.addFunctionExport("__alloc", "__alloc");
-        mod.addFunction(
-            "__heap_reset", binaryen.none, binaryen.none, [],
-            mod.global.set("__heap_ptr", mod.global.get("__heap_start", binaryen.i32)),
-        );
-        mod.addFunctionExport("__heap_reset", "__heap_reset");
-        for (const [name, gen] of WASM_NATIVE_REGEX_NFA_GENERATORS.entries()) {
-            gen(mod);
-            mod.addFunctionExport(name, name);
-        }
+            // Static NFA blob starts at offset 8; prefixMeta is at offset 8 + 36 = 44
+            const origMeta = new DataView(mem.buffer).getInt32(44, true);
+            expect(origMeta & 0xF, `${bp.key} has active prefix`).not.toBe(PREFIX_NONE);
 
-        const inst = await WebAssembly.instantiate(new WebAssembly.Module(mod.emitBinary() as BufferSource), {});
-        const ex = inst.exports as Record<string, unknown>;
-        const matchAllNfa = ex.__regex_match_all_nfa as (nfa: number, s: number) => number;
-        const reset = ex.__heap_reset as () => void;
-
-        const measureUs = (nfaAddr: number): { medianUs: number; items: string[] } => {
-            // Warmup
-            let lastItems: string[] = [];
-            for (let i = 0; i < 20; i++) {
-                reset();
-                lastItems = readStringArray(ex, matchAllNfa(nfaAddr, allocRawBytesString(ex, docBytes)));
-            }
-            const samples: number[] = [];
-            for (let b = 0; b < 5; b++) {
-                const t0 = performance.now();
-                for (let i = 0; i < 80; i++) {
+            const measureUs = (metaVal: number): { medianUs: number; items: string[] } => {
+                new DataView(mem.buffer).setInt32(44, metaVal, true);
+                let lastItems: string[] = [];
+                for (let i = 0; i < 20; i++) {
                     reset();
-                    matchAllNfa(nfaAddr, allocRawBytesString(ex, docBytes));
+                    lastItems = readStringArray(ex, matchAll(allocRawBytesString(ex, docBytes)));
                 }
-                samples.push(((performance.now() - t0) * 1000) / 80);
-            }
-            samples.sort((a, b) => a - b);
-            return { medianUs: samples[2]!, items: lastItems };
-        };
+                const samples: number[] = [];
+                for (let b = 0; b < 5; b++) {
+                    const t0 = performance.now();
+                    for (let i = 0; i < 80; i++) {
+                        reset();
+                        matchAll(allocRawBytesString(ex, docBytes));
+                    }
+                    samples.push(((performance.now() - t0) * 1000) / 80);
+                }
+                samples.sort((a, b) => a - b);
+                return { medianUs: samples[2]!, items: lastItems };
+            };
 
-        for (const bp of benchPatterns) {
-            const fast = measureUs(fastOff[bp.key]!);
-            const naive = measureUs(naiveOff[bp.key]!);
+            const fast = measureUs(origMeta);
+            const naive = measureUs(PREFIX_NONE);
 
             // Fast and naive must return 100% identical matches
             expect(fast.items.length, `${bp.key} match count`).toBe(bp.expectedCount);
@@ -902,91 +941,67 @@ describe("Multi-KB unanchored scan prefix-skip speedup", () => {
 });
 
 // =============================================================================
-// 5. Stage 2 Single-Body Sentinel Extractability & Static-Only Binary Size
+// 5. Static-Only 7-Op Binary Size Budget (< 16 KB, Zero Imports)
 // =============================================================================
 
-describe("Stage 2 single-body sentinel extractability and < 16 KB static-only budget", () => {
+describe("Static-NFA-only 7-op WASM binary budget", () => {
     it("keeps static-NFA-only 7-op WASM binary well under 16 KB with zero imports", () => {
-        const mod = new binaryen.Module();
-        mod.setMemory(4, 256, "memory", []);
-        mod.addGlobal("__heap_start", binaryen.i32, false, mod.i32.const(16));
-        mod.addGlobal("__heap_ptr", binaryen.i32, true, mod.i32.const(16));
-        emitAllocHelper(mod);
-        for (const [name, gen] of WASM_NATIVE_REGEX_NFA_GENERATORS.entries()) {
-            gen(mod);
-            mod.addFunctionExport(name, name);
-        }
-        const bytes = mod.emitBinary();
-        const wasmMod = new WebAssembly.Module(bytes as BufferSource);
+        const mod: EdictModule = {
+            kind: "module",
+            id: "mod-r10-7op-static",
+            name: "static_7op",
+            schemaVersion: "1.1",
+            imports: [],
+            definitions: [
+                {
+                    kind: "fn", id: "f1", name: "t_test", export: true,
+                    params: [{ kind: "param", id: "p1", name: "s", type: { kind: "basic", name: "String" } }],
+                    effects: ["pure"], returnType: { kind: "basic", name: "Bool" }, contracts: [],
+                    body: [{ kind: "call", id: "c1", fn: { kind: "ident", id: "i1", name: "regexTest" }, args: [{ kind: "literal", id: "l1", value: "foo" }, { kind: "ident", id: "a1", name: "s" }] }],
+                },
+                {
+                    kind: "fn", id: "f2", name: "t_match", export: true,
+                    params: [{ kind: "param", id: "p2", name: "s", type: { kind: "basic", name: "String" } }],
+                    effects: ["pure"], returnType: { kind: "basic", name: "String" }, contracts: [],
+                    body: [{ kind: "call", id: "c2", fn: { kind: "ident", id: "i2", name: "regexMatch" }, args: [{ kind: "literal", id: "l2", value: "foo" }, { kind: "ident", id: "a2", name: "s" }] }],
+                },
+                {
+                    kind: "fn", id: "f3", name: "t_caps", export: true,
+                    params: [{ kind: "param", id: "p3", name: "s", type: { kind: "basic", name: "String" } }],
+                    effects: ["pure"], returnType: { kind: "array", element: { kind: "basic", name: "String" } }, contracts: [],
+                    body: [{ kind: "call", id: "c3", fn: { kind: "ident", id: "i3", name: "regexCaptures" }, args: [{ kind: "literal", id: "l3", value: "(foo)" }, { kind: "ident", id: "a3", name: "s" }] }],
+                },
+                {
+                    kind: "fn", id: "f4", name: "t_caps_at", export: true,
+                    params: [{ kind: "param", id: "p4", name: "s", type: { kind: "basic", name: "String" } }],
+                    effects: ["pure"], returnType: { kind: "array", element: { kind: "basic", name: "String" } }, contracts: [],
+                    body: [{ kind: "call", id: "c4", fn: { kind: "ident", id: "i4", name: "regexCapturesAt" }, args: [{ kind: "literal", id: "l4", value: "(foo)" }, { kind: "ident", id: "a4", name: "s" }, { kind: "literal", id: "n4", value: 0 }] }],
+                },
+                {
+                    kind: "fn", id: "f5", name: "t_match_all", export: true,
+                    params: [{ kind: "param", id: "p5", name: "s", type: { kind: "basic", name: "String" } }],
+                    effects: ["pure"], returnType: { kind: "array", element: { kind: "basic", name: "String" } }, contracts: [],
+                    body: [{ kind: "call", id: "c5", fn: { kind: "ident", id: "i5", name: "regexMatchAll" }, args: [{ kind: "literal", id: "l5", value: "foo" }, { kind: "ident", id: "a5", name: "s" }] }],
+                },
+                {
+                    kind: "fn", id: "f6", name: "t_fac", export: true,
+                    params: [{ kind: "param", id: "p6", name: "s", type: { kind: "basic", name: "String" } }],
+                    effects: ["pure"], returnType: { kind: "array", element: { kind: "array", element: { kind: "basic", name: "String" } } }, contracts: [],
+                    body: [{ kind: "call", id: "c6", fn: { kind: "ident", id: "i6", name: "regexFindAllCaptures" }, args: [{ kind: "literal", id: "l6", value: "(foo)" }, { kind: "ident", id: "a6", name: "s" }] }],
+                },
+                {
+                    kind: "fn", id: "f7", name: "t_replace", export: true,
+                    params: [{ kind: "param", id: "p7", name: "s", type: { kind: "basic", name: "String" } }],
+                    effects: ["pure"], returnType: { kind: "basic", name: "String" }, contracts: [],
+                    body: [{ kind: "call", id: "c7", fn: { kind: "ident", id: "i7", name: "regexReplace" }, args: [{ kind: "ident", id: "a7", name: "s" }, { kind: "literal", id: "l7", value: "foo" }, { kind: "literal", id: "r7", value: "bar" }] }],
+                },
+            ],
+        };
+        const res = compile(mod);
+        expect(res.ok).toBe(true);
+        if (!res.ok) return;
+        const wasmMod = new WebAssembly.Module(res.wasm as BufferSource);
         expect(WebAssembly.Module.imports(wasmMod)).toEqual([]);
-        expect(bytes.byteLength).toBeLessThan(16 * 1024);
-    });
-
-    it("preserves Stage 2 single-body extraction for all helpers, *_nfa wrappers, and dynamic public builtins", () => {
-        // Core helpers: __regex_compile, __regex_exec_compiled
-        for (const [name, gen] of WASM_NATIVE_REGEX_HELPERS.entries()) {
-            const m = new binaryen.Module();
-            m.setMemory(1, 256, "memory");
-            m.addGlobal("__heap_start", binaryen.i32, false, m.i32.const(1024));
-            m.addGlobal("__heap_ptr", binaryen.i32, true, m.i32.const(1024));
-            m.addFunctionImport("__alloc", "p", "__alloc", binaryen.createType([binaryen.i32]), binaryen.i32);
-            gen(m);
-            const bytes = m.emitBinary();
-            expect(countWasmCodeBodies(bytes), `helper ${name}`).toBe(1);
-            expect(() => new WebAssembly.Module(bytes as BufferSource)).not.toThrow();
-        }
-
-        // Compile-time precompiler: __regex_precompile_static
-        {
-            const m = new binaryen.Module();
-            m.setMemory(1, 256, "memory");
-            m.addGlobal("__heap_start", binaryen.i32, false, m.i32.const(1024));
-            m.addGlobal("__heap_ptr", binaryen.i32, true, m.i32.const(1024));
-            m.addFunctionImport("__alloc", "p", "__alloc", binaryen.createType([binaryen.i32]), binaryen.i32);
-            m.addFunctionImport("__regex_compile", "p", "__regex_compile", binaryen.createType([binaryen.i32]), binaryen.i32);
-            generateRegexPrecompileStatic(m, true);
-            const bytes = m.emitBinary();
-            expect(countWasmCodeBodies(bytes), "__regex_precompile_static").toBe(1);
-            expect(() => new WebAssembly.Module(bytes as BufferSource)).not.toThrow();
-        }
-
-        // All 7 __regex_*_nfa wrappers
-        for (const [name, gen] of WASM_NATIVE_REGEX_NFA_GENERATORS.entries()) {
-            const m = new binaryen.Module();
-            m.setMemory(1, 256, "memory");
-            m.addGlobal("__heap_start", binaryen.i32, false, m.i32.const(1024));
-            m.addGlobal("__heap_ptr", binaryen.i32, true, m.i32.const(1024));
-            m.addFunctionImport("__alloc", "p", "__alloc", binaryen.createType([binaryen.i32]), binaryen.i32);
-            m.addFunctionImport(
-                "__regex_exec_compiled", "p", "__regex_exec_compiled",
-                binaryen.createType([binaryen.i32, binaryen.i32, binaryen.i32]), binaryen.i32,
-            );
-            gen(m, true);
-            const bytes = m.emitBinary();
-            expect(countWasmCodeBodies(bytes), `nfa wrapper ${name}`).toBe(1);
-            expect(() => new WebAssembly.Module(bytes as BufferSource)).not.toThrow();
-        }
-
-        // All 7 dynamic public wrappers
-        for (const [pubName, gen] of WASM_NATIVE_REGEX_GENERATORS.entries()) {
-            const nfaFn = REGEX_STATIC_NFA_MAP[pubName]!.nfaFn;
-            const nfaParams = (pubName === "regexCapturesAt" || pubName === "regexReplace")
-                ? [binaryen.i32, binaryen.i32, binaryen.i32]
-                : [binaryen.i32, binaryen.i32];
-            const m = new binaryen.Module();
-            m.setMemory(1, 256, "memory");
-            m.addGlobal("__heap_start", binaryen.i32, false, m.i32.const(1024));
-            m.addGlobal("__heap_ptr", binaryen.i32, true, m.i32.const(1024));
-            m.addFunctionImport("__regex_compile", "p", "__regex_compile", binaryen.createType([binaryen.i32]), binaryen.i32);
-            m.addFunctionImport(
-                "__regex_exec_compiled", "p", "__regex_exec_compiled",
-                binaryen.createType([binaryen.i32, binaryen.i32, binaryen.i32]), binaryen.i32,
-            );
-            m.addFunctionImport(nfaFn, "p", nfaFn, binaryen.createType(nfaParams), binaryen.i32);
-            gen(m, true);
-            const bytes = m.emitBinary();
-            expect(countWasmCodeBodies(bytes), `public wrapper ${pubName}`).toBe(1);
-            expect(() => new WebAssembly.Module(bytes as BufferSource)).not.toThrow();
-        }
+        expect(res.wasm.byteLength).toBeLessThan(16 * 1024);
     });
 });

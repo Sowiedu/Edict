@@ -72,7 +72,6 @@ describe("edict_emit_bridge MCP tool & handler", () => {
         const checked = await check(validCompactAst);
         expect(checked.ok).toBe(true);
         const compiled = compile(checked.module!, {
-            backend: "typescript",
             typeInfo: checked.typeInfo,
         });
         expect(compiled.ok).toBe(true);

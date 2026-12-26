@@ -16,7 +16,6 @@
 import { describe, it, expect } from "vitest";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
-import { lowerModule } from "../../src/ir/lower.js";
 import {
     expandCompact,
     compactAst,
@@ -148,7 +147,6 @@ describe("compact AST 'ty' field synonym", () => {
         expect(checked.ok).toBe(true);
 
         const compiled = compile(checked.module!, {
-            backend: "typescript",
             typeInfo: checked.typeInfo,
         });
         expect(compiled.ok).toBe(true);
@@ -340,20 +338,7 @@ describe("compound whole-number Float literal coercion", () => {
         expect(checked.errors).toEqual([]);
         expect(checked.ok).toBe(true);
 
-        // Verify IR lowering produces Float resolvedType on 5 / 2 binop
-        const ir = lowerModule(checked.module!, checked.typeInfo!);
-        const divFn = ir.functions.find((f) => f.name === "div_whole")!;
-        const letExpr = divFn.body[0]!;
-        expect(letExpr.kind).toBe("ir_let");
-        if (letExpr.kind === "ir_let" && letExpr.value.kind === "ir_binop") {
-            expect(letExpr.value.resolvedType).toEqual(FLT);
-            expect(letExpr.value.resolvedOperandType).toEqual(FLT);
-            expect(letExpr.value.left.resolvedType).toEqual(FLT);
-            expect(letExpr.value.right.resolvedType).toEqual(FLT);
-        }
-
         const compiled = compile(checked.module!, {
-            backend: "typescript",
             typeInfo: checked.typeInfo,
         });
         expect(compiled.ok).toBe(true);

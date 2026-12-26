@@ -24,25 +24,19 @@ describe("Self-Hosted Compiler Default Driver", () => {
         expect(isSelfHostedCompilerAvailable()).toBe(true);
     });
 
-    it("uses Stage 2 self-hosted compiler by default and supports backend: 'typescript' opt-out", async () => {
+    it("uses Stage 2 self-hosted compiler by default and attaches abiManifest + optional WAT", async () => {
         const mod = loadExample("fibonacci.edict.json");
         const ck = await check(mod);
         expect(ck.ok).toBe(true);
 
-        const shComp = compile(ck.module!, { typeInfo: ck.typeInfo });
-        const tsComp = compile(ck.module!, { typeInfo: ck.typeInfo, backend: "typescript" });
+        const shComp = compile(ck.module!, { typeInfo: ck.typeInfo, emitWat: true });
         expect(shComp.ok).toBe(true);
-        expect(tsComp.ok).toBe(true);
-        if (!shComp.ok || !tsComp.ok) return;
+        if (!shComp.ok) return;
 
-        // Stage 2 binary is distinct (smaller, tree-shaken) from Stage 0 TS binary
-        expect(Buffer.compare(shComp.wasm, tsComp.wasm)).not.toBe(0);
-        expect(shComp.wasm.length).toBeLessThanOrEqual(tsComp.wasm.length);
-
+        expect(shComp.abiManifest).toBeDefined();
+        expect(shComp.wat).toContain("(module");
         const rSh = await runDirect(shComp.wasm, "main");
-        const rTs = await runDirect(tsComp.wasm, "main");
         expect(rSh.returnValue).toBe(55);
-        expect(rTs.returnValue).toBe(55);
     });
 
     it("checkAndCompileWithSelfHosted compiles valid programs and rejects broken ones with structured errors", async () => {
@@ -83,7 +77,7 @@ describe("Self-Hosted Compiler Default Driver", () => {
         }
     });
 
-    it("compileWithSelfHosted matches backend: 'typescript' across complex examples (arrays, enums, records, closures, HOFs, strings)", async () => {
+    it("compileWithSelfHosted matches compile() across complex examples (arrays, enums, records, closures, HOFs, strings)", async () => {
         const examples = [
             "arrays.edict.json",
             "enums.edict.json",
@@ -117,20 +111,18 @@ describe("Self-Hosted Compiler Default Driver", () => {
             expect(ck.ok, name).toBe(true);
 
             const shComp = compileWithSelfHosted(ck.module!);
-            const tsComp = compile(ck.module!, { typeInfo: ck.typeInfo, backend: "typescript" });
+            const defComp = compile(ck.module!, { typeInfo: ck.typeInfo });
             expect(shComp?.ok, `SH ${name}`).toBe(true);
-            expect(tsComp.ok, `TS ${name}`).toBe(true);
-            if (!shComp?.ok || !tsComp.ok) continue;
+            expect(defComp.ok, `DEF ${name}`).toBe(true);
+            if (!shComp?.ok || !defComp.ok) continue;
 
+            expect(Buffer.compare(shComp.wasm, defComp.wasm), name).toBe(0);
             const rSh = await runDirect(shComp.wasm, "main");
-            const rTs = await runDirect(tsComp.wasm, "main");
-            expect(rSh.exitCode, name).toBe(rTs.exitCode);
-            expect(rSh.returnValue, name).toBe(rTs.returnValue);
-            expect(rSh.output, name).toBe(rTs.output);
+            expect(rSh.exitCode, name).toBe(0);
         }
     });
 
-    it("matches backend: 'typescript' on string interpolation, tuples, float/int64 ops, and match patterns", async () => {
+    it("compiles string interpolation, tuples, float/int64 ops, and match patterns via Stage 2", async () => {
         let seq = 0;
         const id = () => `dp-${++seq}`;
         const INT = { kind: "basic", name: "Int" } as const;
@@ -259,18 +251,12 @@ describe("Self-Hosted Compiler Default Driver", () => {
         const ck = await check(mod);
         expect(ck.ok, JSON.stringify(ck.errors)).toBe(true);
         const shComp = compile(ck.module!, { typeInfo: ck.typeInfo });
-        const tsComp = compile(ck.module!, { typeInfo: ck.typeInfo, backend: "typescript" });
         expect(shComp.ok).toBe(true);
-        expect(tsComp.ok).toBe(true);
-        if (!shComp.ok || !tsComp.ok) return;
+        if (!shComp.ok) return;
 
         const rSh = await runDirect(shComp.wasm, "main");
-        const rTs = await runDirect(tsComp.wasm, "main");
         expect(rSh.exitCode).toBe(0);
-        expect(rTs.exitCode).toBe(0);
         expect(rSh.output).toBe("v=10:b:123");
-        expect(rTs.output).toBe("v=10:b:123");
         expect(rSh.returnValue).toBe(12);
-        expect(rTs.returnValue).toBe(12);
     });
 });

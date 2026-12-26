@@ -321,7 +321,6 @@ describe("p4-1 [P1]: multi-module private symbol scoping", () => {
         };
 
         const res = await compileMultiModule([entryMod, modB, modA, sharedTypes], {
-            backend: "typescript",
         });
         expect(res.errors).toEqual([]);
         expect(res.ok).toBe(true);
@@ -499,7 +498,7 @@ describe("p4-1 [P1]: multi-module private symbol scoping", () => {
             ],
         };
 
-        const res = await compileMultiModule([mod1, mod2], { backend: "typescript" });
+        const res = await compileMultiModule([mod1, mod2], {});
         expect(res.errors).toEqual([]);
         expect(res.ok).toBe(true);
         const makeA = res.mergedModule!.definitions.find(d => d.kind === "fn" && d.name === "make_a");
@@ -637,7 +636,7 @@ describe("p4-1 [P1]: multi-module private symbol scoping", () => {
             ],
         };
 
-        const res = await compileMultiModule([mod1, mod2], { backend: "typescript" });
+        const res = await compileMultiModule([mod1, mod2], {});
         expect(res.errors).toEqual([]);
         expect(res.ok).toBe(true);
 
@@ -725,7 +724,7 @@ describe("p4-1 [P1]: multi-module private symbol scoping", () => {
             ],
         };
 
-        const res = await compileMultiModule([pubMod, privMod], { backend: "typescript" });
+        const res = await compileMultiModule([pubMod, privMod], {});
         expect(res.errors).toEqual([]);
         expect(res.ok).toBe(true);
 

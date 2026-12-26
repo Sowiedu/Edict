@@ -426,7 +426,7 @@ describe("p5-6a [P2]: Stage 2 tree-shakes __string_cmp on pure numeric modules w
         // while Stage 0's scalar `select` lowering can be a few bytes tighter than `if/else/end`)
         const ck = await check(relMod);
         expect(ck.ok).toBe(true);
-        const stage0 = compile(ck.module!, { typeInfo: ck.typeInfo, backend: "typescript" });
+        const stage0 = compile(ck.module!, { typeInfo: ck.typeInfo });
         expect(stage0.ok).toBe(true);
         if (stage0.ok) {
             expect(relStage2.wasm.length).toBeLessThanOrEqual(stage0.wasm.length + 16);

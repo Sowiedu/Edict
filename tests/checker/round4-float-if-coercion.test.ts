@@ -17,7 +17,6 @@ import { describe, it, expect } from "vitest";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
 import { isSelfHostedCompilerAvailable, compileWithSelfHosted } from "../../src/codegen/self-hosted-compiler.js";
-import { lowerModule } from "../../src/ir/lower.js";
 
 const INT = { kind: "basic", name: "Int" } as const;
 const FLT = { kind: "basic", name: "Float" } as const;
@@ -466,39 +465,18 @@ function verifyExecutedWasm(wasm: Uint8Array): void {
 }
 
 describe("p4-7 [P2]: bidirectional whole-number Float literal coercion across all Float positions", () => {
-    it("type-checks, lowers literals to Float IR, and compiles + runs accurately in Stage 0", async () => {
+    it("type-checks and compiles + runs accurately in Stage 2", async () => {
         const checked = await check(comprehensiveFloatCoercionModule);
         expect(checked.errors).toEqual([]);
         expect(checked.ok).toBe(true);
         expect(checked.typeInfo?.inferredLiteralTypes?.size).toBeGreaterThanOrEqual(10);
 
-        // Verify IR lowering emits Float resolvedType for coerced literals in if/match/fn/array
-        const ir = lowerModule(checked.module!, checked.typeInfo!);
-        const ifFn = ir.functions.find(f => f.name === "if_then_zero")!;
-        const ifNode = ifFn.body[0]!;
-        expect(ifNode.kind).toBe("ir_if");
-        if (ifNode.kind === "ir_if") {
-            expect(ifNode.resolvedType).toEqual(FLT);
-            expect(ifNode.then[0]!.resolvedType).toEqual(FLT);
-        }
-
-        const matchFn = ir.functions.find(f => f.name === "match_mixed_float")!;
-        const matchNode = matchFn.body[0]!;
-        expect(matchNode.kind).toBe("ir_match");
-        if (matchNode.kind === "ir_match") {
-            expect(matchNode.resolvedType).toEqual(FLT);
-            expect(matchNode.arms[0]!.body[0]!.resolvedType).toEqual(FLT);
-            expect(matchNode.arms[2]!.body[0]!.resolvedType).toEqual(FLT);
-        }
-
-        // Stage 0 compile + execution
-        const stage0 = compile(checked.module!, {
-            backend: "typescript",
+        const stage2 = compile(checked.module!, {
             typeInfo: checked.typeInfo,
         });
-        expect(stage0.ok).toBe(true);
-        if (!stage0.ok) throw new Error(`Stage 0 compile failed: ${JSON.stringify(stage0.errors)}`);
-        verifyExecutedWasm(stage0.wasm);
+        expect(stage2.ok).toBe(true);
+        if (!stage2.ok) throw new Error(`Stage 2 compile failed: ${JSON.stringify(stage2.errors)}`);
+        verifyExecutedWasm(stage2.wasm);
     });
 
     it("compiles and executes with Stage 2 parity on if, fn return, let, call, and record Float coercion", async () => {
@@ -616,7 +594,7 @@ describe("p4-7 [P2]: bidirectional whole-number Float literal coercion across al
         expect(checked.errors).toEqual([]);
         expect(checked.ok).toBe(true);
 
-        const stage0 = compile(checked.module!, { backend: "typescript", typeInfo: checked.typeInfo });
+        const stage0 = compile(checked.module!, { typeInfo: checked.typeInfo });
         expect(stage0.ok).toBe(true);
         if (!stage0.ok) throw new Error("Stage 0 failed");
 

@@ -1,86 +1,88 @@
 // =============================================================================
 // WASM-Native Round 4 Builtins (p4-3) — Numeric Parsing & 64-Bit Float Math
 // =============================================================================
-// Verifies 0-import WASM compilation, Stage 2 standalone extraction compatibility,
-// native WebAssembly + pure-JS wasm-interpreter parity, and full edge-case coverage
-// for all 7 Round 4 WASM-native generators:
+// Verifies 0-import Stage 2 WASM compilation, native WebAssembly + pure-JS
+// wasm-interpreter parity, and full edge-case coverage for all 7 Round 4
+// WASM-native builtins:
 //   - Numeric parsing & conversion (4): stringToInt, stringToInt64, stringToFloat, floatToInt64
 //   - 64-bit Float rounding (3): roundFloat, floorFloat, ceilFloat
 
 import { describe, it, expect } from "vitest";
-import * as binaryen from "../../src/codegen/wasm-encoder.js";
-import {
-    WASM_NATIVE_ROUND4_GENERATORS,
-    WASM_NATIVE_MATH_GENERATORS,
-    generateStringToInt,
-    generateStringToInt64,
-    generateStringToFloat,
-    generateFloatToInt64,
-    generateRoundFloat,
-    generateFloorFloat,
-    generateCeilFloat,
-} from "../../src/codegen/wasm-runtime-builtins.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
 import { runDirect } from "../../src/codegen/runner.js";
+import type { EdictModule, FunctionDef, TypeExpr } from "../../src/ast/nodes.js";
 
 const encoder = new TextEncoder();
 
-/** Emit the standard bump allocator `__alloc` used by Edict codegen. */
-function emitAllocHelper(mod: binaryen.Module): void {
-    const i32 = binaryen.i32;
-    const size = 0, ptr = 1, newPtr = 2, curPages = 3, pagesNeeded = 4, growPages = 5;
-    const body = mod.block(null, [
-        mod.local.set(ptr, mod.global.get("__heap_ptr", i32)),
-        mod.local.set(
-            newPtr,
-            mod.i32.add(
-                mod.local.get(ptr, i32),
-                mod.i32.and(mod.i32.add(mod.local.get(size, i32), mod.i32.const(7)), mod.i32.const(-8)),
-            ),
-        ),
-        mod.local.set(curPages, mod.mem.size()),
-        mod.if(
-            mod.i32.gt_s(
-                mod.local.get(newPtr, i32),
-                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-            ),
-            mod.block(null, [
-                mod.local.set(
-                    pagesNeeded,
-                    mod.i32.shr_u(
-                        mod.i32.add(
-                            mod.i32.sub(
-                                mod.local.get(newPtr, i32),
-                                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-                            ),
-                            mod.i32.const(65535),
-                        ),
-                        mod.i32.const(16),
-                    ),
-                ),
-                mod.local.set(
-                    growPages,
-                    mod.if(
-                        mod.i32.gt_s(mod.local.get(pagesNeeded, i32), mod.local.get(curPages, i32)),
-                        mod.local.get(pagesNeeded, i32),
-                        mod.local.get(curPages, i32),
-                    ),
-                ),
-                mod.if(
-                    mod.i32.eq(mod.mem.grow(mod.local.get(growPages, i32)), mod.i32.const(-1)),
-                    mod.if(
-                        mod.i32.eq(mod.mem.grow(mod.local.get(pagesNeeded, i32)), mod.i32.const(-1)),
-                        mod.unreachable(),
-                    ),
-                ),
-            ], binaryen.none),
-        ),
-        mod.global.set("__heap_ptr", mod.local.get(newPtr, i32)),
-        mod.local.get(ptr, i32),
-    ], i32);
-    mod.addFunction("__alloc", binaryen.createType([i32]), i32, [i32, i32, i32, i32, i32], body);
+const T_INT: TypeExpr = { kind: "basic", name: "Int" };
+const T_INT64: TypeExpr = { kind: "basic", name: "Int64" };
+const T_FLOAT: TypeExpr = { kind: "basic", name: "Float" };
+const T_STRING: TypeExpr = { kind: "basic", name: "String" };
+
+const ROUND4_BUILTIN_SIGNATURES: ReadonlyArray<readonly [string, TypeExpr[], TypeExpr]> = [
+    ["stringToInt", [T_STRING], { kind: "option", inner: T_INT }],
+    ["stringToInt64", [T_STRING], { kind: "option", inner: T_INT64 }],
+    ["stringToFloat", [T_STRING], { kind: "option", inner: T_FLOAT }],
+    ["floatToInt64", [T_FLOAT], T_INT64],
+    ["roundFloat", [T_FLOAT], T_FLOAT],
+    ["floorFloat", [T_FLOAT], T_FLOAT],
+    ["ceilFloat", [T_FLOAT], T_FLOAT],
+];
+
+let cachedRound4Wasm: Uint8Array | null = null;
+
+function compileRound4HarnessWasm(): Uint8Array {
+    if (cachedRound4Wasm) return cachedRound4Wasm;
+    const definitions: FunctionDef[] = ROUND4_BUILTIN_SIGNATURES.map(([name, paramTypes, returnType]) => ({
+        kind: "fn",
+        id: `fn_w_${name}`,
+        name: `w_${name}`,
+        export: true,
+        params: paramTypes.map((type, idx) => ({
+            kind: "param",
+            id: `p_${name}_${idx}`,
+            name: `p${idx}`,
+            type,
+        })),
+        effects: ["pure"],
+        returnType,
+        contracts: [],
+        body: [
+            {
+                kind: "call",
+                id: `c_${name}`,
+                fn: { kind: "ident", id: `id_${name}`, name },
+                args: paramTypes.map((_, idx) => ({
+                    kind: "ident",
+                    id: `a_${name}_${idx}`,
+                    name: `p${idx}`,
+                })),
+            },
+        ],
+    }));
+    const mod: EdictModule = {
+        kind: "module",
+        id: "mod_round4_harness",
+        name: "round4_harness",
+        imports: [],
+        definitions,
+    };
+    const res = compile(mod);
+    if (!res.ok) {
+        throw new Error(`Stage 2 compile failed for round4 harness: ${JSON.stringify(res.errors)}`);
+    }
+    cachedRound4Wasm = res.wasm;
+    return res.wasm;
+}
+
+function mapWrapperExports(raw: Record<string, unknown>): Record<string, unknown> {
+    const mapped: Record<string, unknown> = { ...raw };
+    for (const [name] of ROUND4_BUILTIN_SIGNATURES) {
+        mapped[name] = raw[`w_${name}`];
+    }
+    return mapped;
 }
 
 interface Round4Harness {
@@ -95,20 +97,7 @@ interface Round4Harness {
 }
 
 async function buildRound4Harness(): Promise<Round4Harness> {
-    const mod = new binaryen.Module();
-    mod.setMemory(2, 64, "memory", []);
-    mod.addGlobal("__heap_start", binaryen.i32, false, mod.i32.const(16));
-    mod.addGlobal("__heap_ptr", binaryen.i32, true, mod.i32.const(16));
-
-    emitAllocHelper(mod);
-    mod.addFunctionExport("__alloc", "__alloc");
-
-    for (const [name, gen] of Object.entries(WASM_NATIVE_ROUND4_GENERATORS)) {
-        gen(mod);
-        mod.addFunctionExport(name, name);
-    }
-
-    const wasmBytes = mod.emitBinary();
+    const wasmBytes = compileRound4HarnessWasm();
     const wasmModule = new WebAssembly.Module(wasmBytes as BufferSource);
     const nativeInst = await WebAssembly.instantiate(wasmModule, {});
     const interpInst = wasmInstantiate(wasmBytes, {}, { maxSteps: 20_000_000 });
@@ -153,8 +142,8 @@ async function buildRound4Harness(): Promise<Round4Harness> {
     return {
         wasmBytes,
         wasmModule,
-        nativeExports: nativeInst.exports as Record<string, unknown>,
-        interpExports: interpInst.instance.exports,
+        nativeExports: mapWrapperExports(nativeInst.exports as Record<string, unknown>),
+        interpExports: mapWrapperExports(interpInst.instance.exports),
         allocString,
         readOptionInt,
         readOptionInt64,
@@ -163,59 +152,14 @@ async function buildRound4Harness(): Promise<Round4Harness> {
 }
 
 // =============================================================================
-// 1. Registry Exports, Zero Imports, and Stage 2 Standalone Extractability
+// 1. Zero Imports in Stage 2 Harness
 // =============================================================================
 
-describe("Round 4 WASM-native registry and Stage 2 extractability", () => {
-    it("exports all 7 generators individually and in WASM_NATIVE_ROUND4_GENERATORS", () => {
-        expect(Object.keys(WASM_NATIVE_ROUND4_GENERATORS).sort()).toEqual([
-            "ceilFloat",
-            "floatToInt64",
-            "floorFloat",
-            "roundFloat",
-            "stringToFloat",
-            "stringToInt",
-            "stringToInt64",
-        ]);
-        expect(WASM_NATIVE_ROUND4_GENERATORS.stringToInt).toBe(generateStringToInt);
-        expect(WASM_NATIVE_ROUND4_GENERATORS.stringToInt64).toBe(generateStringToInt64);
-        expect(WASM_NATIVE_ROUND4_GENERATORS.stringToFloat).toBe(generateStringToFloat);
-        expect(WASM_NATIVE_ROUND4_GENERATORS.floatToInt64).toBe(generateFloatToInt64);
-        expect(WASM_NATIVE_ROUND4_GENERATORS.roundFloat).toBe(generateRoundFloat);
-        expect(WASM_NATIVE_ROUND4_GENERATORS.floorFloat).toBe(generateFloorFloat);
-        expect(WASM_NATIVE_ROUND4_GENERATORS.ceilFloat).toBe(generateCeilFloat);
-
-        expect(WASM_NATIVE_MATH_GENERATORS.roundFloat).toBe(generateRoundFloat);
-        expect(WASM_NATIVE_MATH_GENERATORS.floorFloat).toBe(generateFloorFloat);
-        expect(WASM_NATIVE_MATH_GENERATORS.ceilFloat).toBe(generateCeilFloat);
-    });
-
-    it("standalone harness containing all 7 Round 4 generators has 0 WASM imports", async () => {
+describe("Round 4 WASM-native zero-import Stage 2 harness", () => {
+    it("Stage 2 harness containing all 7 Round 4 builtins has 0 WASM imports", async () => {
         const h = await buildRound4Harness();
         expect(WebAssembly.Module.imports(h.wasmModule)).toEqual([]);
         expect(WebAssembly.Module.imports(h.wasmModule).length).toBe(0);
-    });
-
-    it("every Round 4 generator compiles standalone with only __alloc (Stage 2 extraction contract)", () => {
-        for (const [name, gen] of Object.entries(WASM_NATIVE_ROUND4_GENERATORS)) {
-            const m = new binaryen.Module();
-            m.setMemory(1, 256, "memory");
-            m.addGlobal("__heap_start", binaryen.i32, false, m.i32.const(1024));
-            m.addGlobal("__heap_ptr", binaryen.i32, true, m.i32.const(1024));
-            const needsAlloc = name.startsWith("stringTo");
-            if (needsAlloc) {
-                m.addFunctionImport("__alloc", "p", "__alloc", binaryen.createType([binaryen.i32]), binaryen.i32);
-            }
-            gen(m);
-            const bytes = m.emitBinary();
-            const compiled = new WebAssembly.Module(bytes as BufferSource);
-            const imports = WebAssembly.Module.imports(compiled);
-            if (needsAlloc) {
-                expect(imports).toEqual([{ module: "p", name: "__alloc", kind: "function" }]);
-            } else {
-                expect(imports).toEqual([]);
-            }
-        }
     });
 });
 

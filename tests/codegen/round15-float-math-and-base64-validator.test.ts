@@ -4,25 +4,16 @@
 //       float_exp, float_log, float_pow
 //   - Zero-import, zero-allocation pure-WASM RFC 4648 Base64 validator:
 //       bytes_is_valid_base64
+//   Compiled via Stage 2 self-hosted WASM (`compile()`).
 // =============================================================================
 
 import { describe, it, expect } from "vitest";
 import { performance } from "node:perf_hooks";
-import * as binaryen from "../../src/codegen/wasm-encoder.js";
-import {
-    generateFloatExp,
-    generateFloatLog,
-    generateFloatPow,
-    generateBytesIsValidBase64,
-    generateBytesDecodeBase64,
-    generateBytesEncodeBase64,
-    WASM_NATIVE_MATH_GENERATORS,
-    WASM_NATIVE_ROUND15_GENERATORS,
-} from "../../src/codegen/wasm-runtime-builtins.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
 import { runDirect } from "../../src/codegen/runner.js";
+import type { Definition, EdictModule, FunctionDef, TypeExpr } from "../../src/ast/nodes.js";
 
 const TEXT_ENCODER = new TextEncoder();
 
@@ -63,141 +54,60 @@ function sameFloat(a: number, b: number): boolean {
 }
 
 // =============================================================================
-// WASM Harness & Stage 2 Sentinel Helpers
+// Stage 2 Dual-Runtime Harness Helpers
 // =============================================================================
 
-function emitAllocHelper(mod: binaryen.Module): void {
-    const i32 = binaryen.i32;
-    const size = 0, ptr = 1, newPtr = 2, curPages = 3, pagesNeeded = 4, growPages = 5;
-    const body = mod.block(null, [
-        mod.local.set(ptr, mod.global.get("__heap_ptr", i32)),
-        mod.local.set(
-            newPtr,
-            mod.i32.add(
-                mod.local.get(ptr, i32),
-                mod.i32.and(mod.i32.add(mod.local.get(size, i32), mod.i32.const(7)), mod.i32.const(-8)),
-            ),
-        ),
-        mod.local.set(curPages, mod.mem.size()),
-        mod.if(
-            mod.i32.gt_s(
-                mod.local.get(newPtr, i32),
-                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-            ),
-            mod.block(null, [
-                mod.local.set(
-                    pagesNeeded,
-                    mod.i32.shr_u(
-                        mod.i32.add(
-                            mod.i32.sub(
-                                mod.local.get(newPtr, i32),
-                                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-                            ),
-                            mod.i32.const(65535),
-                        ),
-                        mod.i32.const(16),
-                    ),
-                ),
-                mod.local.set(
-                    growPages,
-                    mod.if(
-                        mod.i32.gt_s(mod.local.get(pagesNeeded, i32), mod.local.get(curPages, i32)),
-                        mod.local.get(pagesNeeded, i32),
-                        mod.local.get(curPages, i32),
-                    ),
-                ),
-                mod.if(
-                    mod.i32.eq(mod.mem.grow(mod.local.get(growPages, i32)), mod.i32.const(-1)),
-                    mod.if(
-                        mod.i32.eq(mod.mem.grow(mod.local.get(pagesNeeded, i32)), mod.i32.const(-1)),
-                        mod.unreachable(),
-                    ),
-                ),
-            ], binaryen.none),
-        ),
-        mod.global.set("__heap_ptr", mod.local.get(newPtr, i32)),
-        mod.local.get(ptr, i32),
-    ], i32);
-    mod.addFunction("__alloc", binaryen.createType([i32]), i32, [i32, i32, i32, i32, i32], body);
+const FLOAT: TypeExpr = { kind: "basic", name: "Float" };
+const STR: TypeExpr = { kind: "basic", name: "String" };
+const BOOL: TypeExpr = { kind: "basic", name: "Bool" };
+const OPT_BYTES: TypeExpr = { kind: "option", inner: { kind: "basic", name: "Bytes" } };
+
+function makeUnaryWrapper(name: string, paramType: TypeExpr, returnType: TypeExpr): FunctionDef {
+    return {
+        kind: "fn",
+        id: `fn_${name}`,
+        name: `w_${name}`,
+        export: true,
+        params: [{ kind: "param", id: `p_${name}_0`, name: "x", type: paramType }],
+        effects: ["pure"],
+        returnType,
+        contracts: [],
+        body: [
+            {
+                kind: "call",
+                id: `c_${name}`,
+                fn: { kind: "ident", id: `i_${name}`, name },
+                args: [{ kind: "ident", id: `a_${name}_0`, name: "x" }],
+            },
+        ],
+    };
 }
 
-function extractCodeSectionBodies(wasm: Uint8Array): Uint8Array[] {
-    let pos = 8;
-    const readU32 = (): number => {
-        let result = 0;
-        let shift = 0;
-        while (true) {
-            const b = wasm[pos++]!;
-            result |= (b & 0x7f) << shift;
-            if ((b & 0x80) === 0) return result >>> 0;
-            shift += 7;
-        }
+function makeBinaryWrapper(name: string, p0Type: TypeExpr, p1Type: TypeExpr, returnType: TypeExpr): FunctionDef {
+    return {
+        kind: "fn",
+        id: `fn_${name}`,
+        name: `w_${name}`,
+        export: true,
+        params: [
+            { kind: "param", id: `p_${name}_0`, name: "x", type: p0Type },
+            { kind: "param", id: `p_${name}_1`, name: "y", type: p1Type },
+        ],
+        effects: ["pure"],
+        returnType,
+        contracts: [],
+        body: [
+            {
+                kind: "call",
+                id: `c_${name}`,
+                fn: { kind: "ident", id: `i_${name}`, name },
+                args: [
+                    { kind: "ident", id: `a_${name}_0`, name: "x" },
+                    { kind: "ident", id: `a_${name}_1`, name: "y" },
+                ],
+            },
+        ],
     };
-    while (pos < wasm.length) {
-        const secId = wasm[pos++]!;
-        const secLen = readU32();
-        const secEnd = pos + secLen;
-        if (secId === 10) {
-            const count = readU32();
-            const bodies: Uint8Array[] = [];
-            for (let k = 0; k < count; k++) {
-                const bodyLen = readU32();
-                bodies.push(wasm.subarray(pos, pos + bodyLen));
-                pos += bodyLen;
-            }
-            return bodies;
-        }
-        pos = secEnd;
-    }
-    throw new Error("Code section not found");
-}
-
-/**
- * Verify Stage 2 single-body leaf sentinel extractability:
- * Compiles `gen(mod)` with 0 imports (confirming standalone leaf validity) and
- * twice with `__alloc` at distinct sentinel indices (200 vs 300), asserting
- * exactly 1 function body and byte-for-byte identity (0 calls, 0 __alloc sites).
- */
-function verifyLeafSentinelExtraction(
-    label: string,
-    gen: (mod: binaryen.Module) => void,
-): { bodyLength: number } {
-    const i32 = binaryen.i32;
-
-    // Standalone zero-import build
-    const standalone = new binaryen.Module();
-    standalone.setMemory(1, 16, "memory");
-    gen(standalone);
-    const standaloneWasm = standalone.emitBinary();
-    const standaloneCompiled = new WebAssembly.Module(standaloneWasm as BufferSource);
-    expect(WebAssembly.Module.imports(standaloneCompiled), `${label} standalone imports`).toEqual([]);
-    const standaloneBodies = extractCodeSectionBodies(standaloneWasm);
-    expect(standaloneBodies.length, `${label} must emit exactly 1 function body`).toBe(1);
-
-    // Dual sentinel offset check (must be 100% byte-identical => 0 call instructions)
-    const compileWithOffset = (baseIdx: number): Uint8Array => {
-        const m = new binaryen.Module();
-        m.setMemory(1, 16, "memory");
-        m.addGlobal("__heap_start", i32, false, m.i32.const(1024));
-        m.addGlobal("__heap_ptr", i32, true, m.i32.const(1024));
-        for (let i = 0; i < baseIdx; i++) {
-            m.addFunctionImport(`__pad_${i}`, "p", `p${i}`, binaryen.none, binaryen.none);
-        }
-        m.addFunctionImport("__alloc", "p", "__alloc", binaryen.createType([i32]), i32);
-        gen(m);
-        const wasm = m.emitBinary();
-        new WebAssembly.Module(wasm as BufferSource);
-        const bodies = extractCodeSectionBodies(wasm);
-        expect(bodies.length, `${label} sentinel body count`).toBe(1);
-        return bodies[0]!;
-    };
-
-    const bA = compileWithOffset(200);
-    const bB = compileWithOffset(300);
-    expect(bA.length, `${label} sentinel body length`).toBe(bB.length);
-    expect(bA, `${label} must contain 0 call relocations`).toEqual(bB);
-
-    return { bodyLength: standaloneBodies[0]!.length };
 }
 
 interface DualRuntimeHarness {
@@ -211,20 +121,24 @@ interface DualRuntimeHarness {
     getHeapPtr: (exports: Record<string, unknown>) => number;
 }
 
-async function buildHarness(register: (mod: binaryen.Module) => void): Promise<DualRuntimeHarness> {
-    const mod = new binaryen.Module();
-    mod.setMemory(4, 128, "memory", []);
-    mod.addGlobal("__heap_start", binaryen.i32, false, mod.i32.const(16));
-    mod.addGlobal("__heap_ptr", binaryen.i32, true, mod.i32.const(16));
-    emitAllocHelper(mod);
-    mod.addFunctionExport("__alloc", "__alloc");
-    mod.addFunction("__get_heap_ptr", binaryen.none, binaryen.i32, [], mod.global.get("__heap_ptr", binaryen.i32));
-    mod.addFunctionExport("__get_heap_ptr", "__get_heap_ptr");
+async function buildStage2Harness(definitions: Definition[], modName = "r15_harness"): Promise<DualRuntimeHarness> {
+    const mod: EdictModule = {
+        kind: "module",
+        id: `mod_${modName}`,
+        name: modName,
+        schemaVersion: "1.1",
+        imports: [],
+        definitions,
+    };
+    const checked = await check(mod);
+    expect(checked.ok, JSON.stringify(checked.errors)).toBe(true);
+    const compiled = compile(checked.module!, { typeInfo: checked.typeInfo });
+    expect(compiled.ok).toBe(true);
+    if (!compiled.ok) throw new Error(JSON.stringify(compiled.errors));
 
-    register(mod);
-
-    const wasmBytes = mod.emitBinary();
+    const wasmBytes = compiled.wasm;
     const wasmModule = new WebAssembly.Module(wasmBytes as BufferSource);
+    expect(WebAssembly.Module.imports(wasmModule)).toEqual([]);
     const nativeInst = await WebAssembly.instantiate(wasmModule, {});
     const interpInst = wasmInstantiate(wasmBytes, {}, { maxSteps: 50_000_000 });
 
@@ -248,11 +162,19 @@ async function buildHarness(register: (mod: binaryen.Module) => void): Promise<D
     const getHeapPtr = (exports: Record<string, unknown>): number =>
         (exports.__get_heap_ptr as () => number)();
 
+    const unwrapExports = (raw: Record<string, unknown>): Record<string, unknown> => {
+        const out: Record<string, unknown> = { ...raw };
+        for (const [k, v] of Object.entries(raw)) {
+            if (k.startsWith("w_")) out[k.slice(2)] = v;
+        }
+        return out;
+    };
+
     return {
         wasmBytes,
         wasmModule,
-        nativeExports: nativeInst.exports as Record<string, unknown>,
-        interpExports: interpInst.instance.exports,
+        nativeExports: unwrapExports(nativeInst.exports as Record<string, unknown>),
+        interpExports: unwrapExports(interpInst.instance.exports as Record<string, unknown>),
         allocString,
         allocRawBytesAsString,
         readOptionTag,
@@ -261,68 +183,34 @@ async function buildHarness(register: (mod: binaryen.Module) => void): Promise<D
 }
 
 // =============================================================================
-// 1. Exports, Zero Imports, Zero Allocation & Stage 2 Leaf Sentinel Extraction
+// 1. Zero Imports & Zero Heap Allocations (Stage 2)
 // =============================================================================
 
-describe("Round 15 exports, zero imports, zero allocations, and Stage 2 sentinel extraction", () => {
-    it("exports all 4 generators individually, in WASM_NATIVE_ROUND15_GENERATORS, and updates WASM_NATIVE_MATH_GENERATORS", () => {
-        expect(WASM_NATIVE_ROUND15_GENERATORS).toBeInstanceOf(Map);
-        expect([...WASM_NATIVE_ROUND15_GENERATORS.keys()]).toEqual([
-            "float_exp",
-            "float_log",
-            "float_pow",
-            "bytes_is_valid_base64",
-        ]);
-        expect(WASM_NATIVE_ROUND15_GENERATORS.get("float_exp")).toBe(generateFloatExp);
-        expect(WASM_NATIVE_ROUND15_GENERATORS.get("float_log")).toBe(generateFloatLog);
-        expect(WASM_NATIVE_ROUND15_GENERATORS.get("float_pow")).toBe(generateFloatPow);
-        expect(WASM_NATIVE_ROUND15_GENERATORS.get("bytes_is_valid_base64")).toBe(generateBytesIsValidBase64);
+describe("Round 15 zero imports and zero allocations", () => {
+    it("emits ZERO WASM imports individually and combined via Stage 2 compile()", async () => {
+        const defs: Definition[] = [
+            makeUnaryWrapper("float_exp", FLOAT, FLOAT),
+            makeUnaryWrapper("float_log", FLOAT, FLOAT),
+            makeBinaryWrapper("float_pow", FLOAT, FLOAT, FLOAT),
+            makeUnaryWrapper("bytes_is_valid_base64", STR, BOOL),
+        ];
 
-        expect(WASM_NATIVE_MATH_GENERATORS.float_exp).toBe(generateFloatExp);
-        expect(WASM_NATIVE_MATH_GENERATORS.float_log).toBe(generateFloatLog);
-        expect(WASM_NATIVE_MATH_GENERATORS.float_pow).toBe(generateFloatPow);
-    });
-
-    it("emits ZERO WASM imports individually and combined", async () => {
-        for (const [name, gen] of WASM_NATIVE_ROUND15_GENERATORS) {
-            const mod = new binaryen.Module();
-            mod.setMemory(1, 16, "memory");
-            gen(mod);
-            mod.addFunctionExport(name, name);
-            const wasm = mod.emitBinary();
-            const compiled = new WebAssembly.Module(wasm as BufferSource);
-            expect(WebAssembly.Module.imports(compiled), `${name} imports`).toEqual([]);
+        for (const def of defs) {
+            const h = await buildStage2Harness([def], `single_${def.name}`);
+            expect(WebAssembly.Module.imports(h.wasmModule), `${def.name} imports`).toEqual([]);
         }
 
-        const combined = new binaryen.Module();
-        combined.setMemory(1, 16, "memory");
-        for (const [name, gen] of WASM_NATIVE_ROUND15_GENERATORS) {
-            gen(combined);
-            combined.addFunctionExport(name, name);
-        }
-        const combinedCompiled = new WebAssembly.Module(combined.emitBinary() as BufferSource);
-        expect(WebAssembly.Module.imports(combinedCompiled)).toEqual([]);
-    });
-
-    it("extracts all 4 leaf generators cleanly via Stage 2 sentinels (1 body, 0 calls, 0 __alloc)", () => {
-        const sizes: Record<string, number> = {};
-        for (const [name, gen] of WASM_NATIVE_ROUND15_GENERATORS) {
-            const { bodyLength } = verifyLeafSentinelExtraction(name, gen);
-            sizes[name] = bodyLength;
-        }
-        expect(sizes.float_exp!).toBeLessThan(600);
-        expect(sizes.float_log!).toBeLessThan(700);
-        expect(sizes.float_pow!).toBeLessThan(3500);
-        expect(sizes.bytes_is_valid_base64!).toBeLessThan(300);
+        const combined = await buildStage2Harness(defs, "combined_r15");
+        expect(WebAssembly.Module.imports(combined.wasmModule)).toEqual([]);
     });
 
     it("performs ZERO heap allocations across all 4 builtins on native + interpreter", async () => {
-        const h = await buildHarness(mod => {
-            for (const [name, gen] of WASM_NATIVE_ROUND15_GENERATORS) {
-                gen(mod);
-                mod.addFunctionExport(name, name);
-            }
-        });
+        const h = await buildStage2Harness([
+            makeUnaryWrapper("float_exp", FLOAT, FLOAT),
+            makeUnaryWrapper("float_log", FLOAT, FLOAT),
+            makeBinaryWrapper("float_pow", FLOAT, FLOAT, FLOAT),
+            makeUnaryWrapper("bytes_is_valid_base64", STR, BOOL),
+        ], "zero_alloc_r15");
 
         for (const [label, exp] of [
             ["native", h.nativeExports],
@@ -354,10 +242,7 @@ describe("Round 15 exports, zero imports, zero allocations, and Stage 2 sentinel
 
 describe("float_exp (native WebAssembly + wasm-interpreter + Math.exp parity)", () => {
     it("matches IEEE-754 special cases and achieves <= 2 ULP across normal, subnormal, and boundary ranges", async () => {
-        const h = await buildHarness(mod => {
-            generateFloatExp(mod);
-            mod.addFunctionExport("float_exp", "float_exp");
-        });
+        const h = await buildStage2Harness([makeUnaryWrapper("float_exp", FLOAT, FLOAT)], "test_float_exp");
 
         const nativeExp = h.nativeExports.float_exp as (x: number) => number;
         const interpExp = h.interpExports.float_exp as (x: number) => number;
@@ -427,10 +312,7 @@ describe("float_exp (native WebAssembly + wasm-interpreter + Math.exp parity)", 
 
 describe("float_log (native WebAssembly + wasm-interpreter + Math.log parity)", () => {
     it("matches IEEE-754 special cases and achieves <= 2 ULP across subnormals, near-1, and full positive f64 range", async () => {
-        const h = await buildHarness(mod => {
-            generateFloatLog(mod);
-            mod.addFunctionExport("float_log", "float_log");
-        });
+        const h = await buildStage2Harness([makeUnaryWrapper("float_log", FLOAT, FLOAT)], "test_float_log");
 
         const nativeLog = h.nativeExports.float_log as (x: number) => number;
         const interpLog = h.interpExports.float_log as (x: number) => number;
@@ -484,10 +366,7 @@ describe("float_log (native WebAssembly + wasm-interpreter + Math.log parity)", 
 
 describe("float_pow (native WebAssembly + wasm-interpreter + Math.pow parity)", () => {
     it("matches ECMAScript Math.pow across the entire 21x21 special-case matrix", async () => {
-        const h = await buildHarness(mod => {
-            generateFloatPow(mod);
-            mod.addFunctionExport("float_pow", "float_pow");
-        });
+        const h = await buildStage2Harness([makeBinaryWrapper("float_pow", FLOAT, FLOAT, FLOAT)], "test_float_pow_matrix");
 
         const nativePow = h.nativeExports.float_pow as (x: number, y: number) => number;
         const interpPow = h.interpExports.float_pow as (x: number, y: number) => number;
@@ -514,10 +393,7 @@ describe("float_pow (native WebAssembly + wasm-interpreter + Math.pow parity)", 
     });
 
     it("achieves <= 4 ULP on integer squaring, exponential decay 0.88^i * 0.5^(age/21.0), cancellation stress cases, and random sweep", async () => {
-        const h = await buildHarness(mod => {
-            generateFloatPow(mod);
-            mod.addFunctionExport("float_pow", "float_pow");
-        });
+        const h = await buildStage2Harness([makeBinaryWrapper("float_pow", FLOAT, FLOAT, FLOAT)], "test_float_pow_sweep");
 
         const nativePow = h.nativeExports.float_pow as (x: number, y: number) => number;
         const interpPow = h.interpExports.float_pow as (x: number, y: number) => number;
@@ -595,14 +471,10 @@ describe("float_pow (native WebAssembly + wasm-interpreter + Math.pow parity)", 
 
 describe("bytes_is_valid_base64 (100% parity with bytes_decode_base64, dual-runtime, 4 KB throughput)", () => {
     it("matches isSome(bytes_decode_base64(s)) identically across all edge cases on native + interpreter", async () => {
-        const h = await buildHarness(mod => {
-            generateBytesIsValidBase64(mod);
-            mod.addFunctionExport("bytes_is_valid_base64", "bytes_is_valid_base64");
-            generateBytesDecodeBase64(mod);
-            mod.addFunctionExport("bytes_decode_base64", "bytes_decode_base64");
-            generateBytesEncodeBase64(mod);
-            mod.addFunctionExport("bytes_encode_base64", "bytes_encode_base64");
-        });
+        const h = await buildStage2Harness([
+            makeUnaryWrapper("bytes_is_valid_base64", STR, BOOL),
+            makeUnaryWrapper("bytes_decode_base64", STR, OPT_BYTES),
+        ], "test_b64_valid");
 
         // Synthesize valid 4 KB binary/WebP-header payloads (lengths 4094, 4095, 4096, 4097)
         const makeBinaryPayload = (len: number): string => {
@@ -697,10 +569,12 @@ describe("bytes_is_valid_base64 (100% parity with bytes_decode_base64, dual-runt
             ["native", h.nativeExports],
             ["interp", h.interpExports],
         ] as const) {
+            const reset = exp.__heap_reset as () => void;
             const isValid = exp.bytes_is_valid_base64 as (sPtr: number) => number;
             const decode = exp.bytes_decode_base64 as (sPtr: number) => number;
 
             for (const tc of cases) {
+                reset();
                 const sPtr = h.allocString(exp, tc.input);
                 const heapBefore = h.getHeapPtr(exp);
                 const gotBool = isValid(sPtr);
@@ -714,6 +588,7 @@ describe("bytes_is_valid_base64 (100% parity with bytes_decode_base64, dual-runt
         }
 
         // 4 KB throughput check on native WebAssembly (< 50 us CI-safe ceiling)
+        (h.nativeExports.__heap_reset as () => void)();
         const isValidNative = h.nativeExports.bytes_is_valid_base64 as (sPtr: number) => number;
         const p4kPtr = h.allocString(h.nativeExports, payload4k);
         // Warmup
@@ -733,10 +608,10 @@ describe("bytes_is_valid_base64 (100% parity with bytes_decode_base64, dual-runt
 });
 
 // =============================================================================
-// 6. End-to-End Edict Pipeline (check -> Stage 0 compile -> runDirect)
+// 6. End-to-End Edict Pipeline (check -> Stage 2 compile -> runDirect)
 // =============================================================================
 
-describe("Round 15 end-to-end Edict pipeline (check + Stage 0 compile + execute)", () => {
+describe("Round 15 end-to-end Edict pipeline (check + Stage 2 compile + execute)", () => {
     it("compiles and executes float_exp, float_log, float_pow, and bytes_is_valid_base64 with 0 WASM imports", async () => {
         const lit = (id: string, value: number | string | boolean) => ({ kind: "literal", id, value });
         const idRef = (id: string, name: string) => ({ kind: "ident", id, name });
@@ -831,19 +706,7 @@ describe("Round 15 end-to-end Edict pipeline (check + Stage 0 compile + execute)
         const checked = await check(ast);
         expect(checked.ok, JSON.stringify(checked.errors)).toBe(true);
 
-        const compiled = compile(checked.module!, { backend: "typescript" });
-        expect(compiled.ok).toBe(true);
-        if (!compiled.ok) throw new Error(compiled.errors.join(", "));
-
-        const wasmModule = new WebAssembly.Module(compiled.wasm as BufferSource);
-        expect(WebAssembly.Module.imports(wasmModule)).toEqual([]);
-
-        const ran = await runDirect(compiled.wasm);
-        expect(ran.exitCode).toBe(0);
-        expect(ran.returnValue).toBe(1);
-
-        // Stage 2 self-hosted WASM compiler produces identical zero-import behavior
-        const stage2 = compile(checked.module!);
+        const stage2 = compile(checked.module!, { typeInfo: checked.typeInfo });
         expect(stage2.ok).toBe(true);
         if (!stage2.ok) throw new Error(stage2.errors.join(", "));
         const stage2Mod = new WebAssembly.Module(stage2.wasm as BufferSource);

@@ -78,7 +78,7 @@ async function compileModule(definitions: unknown[]) {
     if (!ck.ok || !ck.module) {
         throw new Error(`Check failed: ${JSON.stringify(ck.errors, null, 2)}`);
     }
-    const comp = compile(ck.module, { typeInfo: ck.typeInfo, backend: "typescript" });
+    const comp = compile(ck.module, { typeInfo: ck.typeInfo });
     if (!comp.ok) {
         throw new Error(`Compile failed: ${JSON.stringify(comp.errors, null, 2)}`);
     }
@@ -649,6 +649,7 @@ describe("BUG-2, BUG-7, and Q12 regression guards", () => {
                 letBind("noMatch", call("regexMatch", [lit("[0-9]+"), lit("abc")]), T_STR),
                 letBind("replaced", call("regexReplace", [lit("foo-123-bar"), lit("[0-9]+"), lit("X")]), T_STR),
                 letBind("httpRes", call("httpGet", [lit("https://example.com")]), T_RES_STR_STR),
+                letBind("httpErr", call("unwrapErrOr", [ident("httpRes"), lit("")]), T_STR),
                 letBind("m0", call("map_set", [call("map_set", [call("map_new"), lit("a"), lit(10)]), lit("b"), lit(20)]), T_INT),
                 letBind("m1", call("map_delete", [ident("m0"), lit("a")]), T_INT),
                 letBind("vals", call("map_values", [ident("m1")]), T_ARR_INT),
@@ -668,7 +669,7 @@ describe("BUG-2, BUG-7, and Q12 regression guards", () => {
                             lit("|"),
                             ident("replaced"),
                             lit("|"),
-                            call("unwrapErrOr", [ident("httpRes"), lit("")]),
+                            ident("httpErr"),
                             lit("|val="),
                             call("intToString", [call("array_get", [ident("vals"), lit(0)])]),
                             lit("|"),

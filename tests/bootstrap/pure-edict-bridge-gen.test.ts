@@ -35,7 +35,6 @@ import {
     isSelfHostedCompilerAvailable,
 } from "../../src/codegen/self-hosted-compiler.js";
 import { buildAbiManifest, generateTsBridge } from "../../src/codegen/ts-bridge.js";
-import { buildEdictBridgeGenModule } from "../../scripts/build-edict-bridge-gen.js";
 import { buildWasiCompilerArtifacts } from "../../scripts/build-wasi-compiler.js";
 import type { EdictModule, Expression, FunctionDef, Param } from "../../src/ast/nodes.js";
 import type { TypeExpr } from "../../src/ast/types.js";
@@ -824,19 +823,16 @@ describe.skipIf(!isSelfHostedCompilerAvailable())(
             }
         });
 
-        it("matches builder output, passes check(), compiles with Stage 0 & Stage 2, and has ZERO WASM imports", async () => {
+        it("passes check(), compiles with Stage 2, and has ZERO WASM imports", async () => {
             const diskJson = readFileSync(BRIDGE_GEN_AST_PATH, "utf8");
             const ast = JSON.parse(diskJson) as EdictModule;
 
-            // Builder determinism: in-memory builder === bootstrap/edict-bridge-gen.edict.json
-            expect(JSON.stringify(buildEdictBridgeGenModule())).toBe(diskJson);
-
-            // 1. Stage 0 check()
+            // 1. check()
             const checked = await check(ast);
             expect(checked.ok, JSON.stringify(checked.errors)).toBe(true);
 
-            // 2. Stage 0 compile()
-            const s0 = compile(checked.module!, { backend: "typescript", typeInfo: checked.typeInfo });
+            // 2. default compile()
+            const s0 = compile(checked.module!, { typeInfo: checked.typeInfo });
             expect(s0.ok, JSON.stringify(s0.ok ? [] : s0.errors)).toBe(true);
             if (!s0.ok) return;
             expect(WebAssembly.validate(s0.wasm as BufferSource)).toBe(true);

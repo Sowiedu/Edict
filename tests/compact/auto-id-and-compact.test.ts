@@ -308,7 +308,7 @@ describe("collision avoidance on mixed ASTs", () => {
 
         const checked = await check(mixedCanonical);
         expect(checked.ok).toBe(true);
-        const compiled = compile(checked.module!, { backend: "typescript", typeInfo: checked.typeInfo });
+        const compiled = compile(checked.module!, { typeInfo: checked.typeInfo });
         expect(compiled.ok).toBe(true);
         if (compiled.ok) {
             const ran = await runDirect(compiled.wasm);
@@ -351,7 +351,7 @@ describe("collision avoidance on mixed ASTs", () => {
 
         const checked = await check(mixedCompact);
         expect(checked.ok).toBe(true);
-        const compiled = compile(checked.module!, { backend: "typescript", typeInfo: checked.typeInfo });
+        const compiled = compile(checked.module!, { typeInfo: checked.typeInfo });
         expect(compiled.ok).toBe(true);
         if (compiled.ok) {
             const ran = await runDirect(compiled.wasm);
@@ -482,7 +482,6 @@ describe("E2E — ASTs with zero manual IDs", () => {
         expect(new Set(ids).size).toBe(ids.length);
 
         const compiled = compile(checked.module as EdictModule, {
-            backend: "typescript",
             typeInfo: checked.typeInfo,
         });
         expect(compiled.ok).toBe(true);
@@ -570,7 +569,6 @@ describe("E2E — ASTs with zero manual IDs", () => {
         expect(checked.ok).toBe(true);
 
         const compiled = compile(checked.module!, {
-            backend: "typescript",
             typeInfo: checked.typeInfo,
         });
         expect(compiled.ok).toBe(true);
@@ -726,7 +724,6 @@ describe("compact bare child nodes with compact keys", () => {
         expect(checked.ok).toBe(true);
 
         const compiled = compile(checked.module!, {
-            backend: "typescript",
             typeInfo: checked.typeInfo,
         });
         expect(compiled.ok).toBe(true);

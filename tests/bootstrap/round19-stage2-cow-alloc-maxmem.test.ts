@@ -600,7 +600,6 @@ describe("Round 19 P0-1a: Stage 2 COW ownership for >= 30 TCO parameters", () =>
         const s0 = compile(ck.module!, {
             typeInfo: ck.typeInfo,
             provenSafeNodes: ck.provenSafeNodes,
-            backend: "typescript",
         });
         const s2Default = compile(ck.module!, {
             typeInfo: ck.typeInfo,
@@ -684,7 +683,7 @@ describe("Round 19 P0-1b: Unsigned overflow-safe __alloc in Stage 0 and Stage 2"
         const ck = await check(mod);
         expect(ck.ok).toBe(true);
 
-        const s0 = compile(ck.module!, { typeInfo: ck.typeInfo, backend: "typescript" });
+        const s0 = compile(ck.module!, { typeInfo: ck.typeInfo });
         const s2 = compileWithSelfHosted(ck.module!);
         const s2Full = checkAndCompileWithSelfHosted(mod);
 
@@ -714,7 +713,7 @@ describe("Round 19 P0-1b: Unsigned overflow-safe __alloc in Stage 0 and Stage 2"
         const ck = await check(mod);
         expect(ck.ok).toBe(true);
 
-        const s0 = compile(ck.module!, { typeInfo: ck.typeInfo, backend: "typescript" });
+        const s0 = compile(ck.module!, { typeInfo: ck.typeInfo });
         const s2 = compileWithSelfHosted(ck.module!);
         expect(s0.ok).toBe(true);
         expect(s2?.ok).toBe(true);
@@ -781,7 +780,6 @@ describe("Round 19 P0-2: Stage 2 maxMemoryPages support", () => {
             const expectedMax = pages ?? 4096;
             const s0 = compile(ck.module!, {
                 typeInfo: ck.typeInfo,
-                backend: "typescript",
                 ...(pages !== undefined ? { maxMemoryPages: pages } : {}),
             });
             const s2Compile = compile(ck.module!, {
@@ -889,7 +887,7 @@ describe("Round 19 P0-2: Stage 2 maxMemoryPages support", () => {
             [0, 4096],
             [-10, 4096],
         ] as const) {
-            const s0 = compile(ck.module!, { typeInfo: ck.typeInfo, backend: "typescript", maxMemoryPages: input });
+            const s0 = compile(ck.module!, { typeInfo: ck.typeInfo, maxMemoryPages: input });
             const s2 = compileWithSelfHosted(ck.module!, { maxMemoryPages: input });
             expect(s0.ok).toBe(true);
             expect(s2?.ok).toBe(true);

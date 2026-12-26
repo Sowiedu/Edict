@@ -205,7 +205,7 @@ describe("Round 9 E2E - static regex NFAs, Bytes bounds erasure, Stage 2 parity,
         const chk = await check(staticAll7Module);
         expect(chk.ok).toBe(true);
 
-        const s0 = compile(staticAll7Module, { backend: "typescript", emitWat: true });
+        const s0 = compile(staticAll7Module, { emitWat: true });
         expect(s0.ok).toBe(true);
         if (!s0.ok) return;
 
@@ -303,7 +303,7 @@ describe("Round 9 E2E - static regex NFAs, Bytes bounds erasure, Stage 2 parity,
             ],
         };
 
-        const s0 = compile(mod, { backend: "typescript" });
+        const s0 = compile(mod, {});
         const s2 = compileWithSelfHosted(mod);
         expect(s0.ok).toBe(true);
         expect(s2?.ok).toBe(true);
@@ -358,7 +358,7 @@ describe("Round 9 E2E - static regex NFAs, Bytes bounds erasure, Stage 2 parity,
             ],
         };
 
-        const s0 = compile(mod, { backend: "typescript" });
+        const s0 = compile(mod, {});
         const s2 = compileWithSelfHosted(mod);
         expect(s0.ok).toBe(true);
         expect(s2?.ok).toBe(true);

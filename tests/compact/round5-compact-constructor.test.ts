@@ -243,8 +243,8 @@ describe("p5-1 [P1]: compactAst() constructor patterns & Object.prototype collis
         expect(origCk.ok).toBe(true);
         expect(rtCk.ok).toBe(true);
 
-        const origComp = compile(origCk.module!, { typeInfo: origCk.typeInfo, backend: "typescript" });
-        const rtComp = compile(rtCk.module!, { typeInfo: rtCk.typeInfo, backend: "typescript" });
+        const origComp = compile(origCk.module!, { typeInfo: origCk.typeInfo });
+        const rtComp = compile(rtCk.module!, { typeInfo: rtCk.typeInfo });
         expect(origComp.ok).toBe(true);
         expect(rtComp.ok).toBe(true);
         if (!origComp.ok || !rtComp.ok) return;
@@ -320,7 +320,7 @@ describe("p5-1 [P1]: compactAst() constructor patterns & Object.prototype collis
         const expanded = expandCompact(compact);
         const ck = await check(expanded);
         expect(ck.ok).toBe(true);
-        const comp = compile(ck.module!, { typeInfo: ck.typeInfo, backend: "typescript" });
+        const comp = compile(ck.module!, { typeInfo: ck.typeInfo });
         expect(comp.ok).toBe(true);
         if (comp.ok) {
             const run = await runDirect(comp.wasm, "main");

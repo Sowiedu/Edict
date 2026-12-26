@@ -5,7 +5,6 @@
 import type { BuiltinDef } from "../builtin-types.js";
 import { STRING_TYPE } from "../../ast/type-constants.js";
 import { readString, type HostContext } from "../host-helpers.js";
-import { generateStringReplace } from "../../codegen/wasm-runtime-builtins.js";
 
 export const CORE_BUILTINS: BuiltinDef[] = [
     {
@@ -50,7 +49,7 @@ export const CORE_BUILTINS: BuiltinDef[] = [
             effects: ["pure"],
             returnType: STRING_TYPE,
         },
-        impl: { kind: "wasm", generator: generateStringReplace },
+        impl: { kind: "wasm" },
     },
     {
         name: "toString",

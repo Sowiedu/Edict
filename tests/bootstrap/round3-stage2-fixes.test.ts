@@ -16,7 +16,7 @@ import {
     checkAndCompileWithSelfHosted,
 } from "../../src/codegen/self-hosted-compiler.js";
 import { check } from "../../src/check.js";
-import { ARRAY_MAGIC } from "../../src/codegen/wasm-runtime-builtins.js";
+import { ARRAY_MAGIC } from "../../src/codegen/wasm-constants.js";
 import type {
     EdictModule,
     Expression,

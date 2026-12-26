@@ -88,7 +88,7 @@ async function main() {
 
     const needsQuickjs =
         changed === null ||
-        !existsSync(resolve(ROOT, "dist/edict-quickjs-full.js")) ||
+        !existsSync(resolve(ROOT, "dist/edict-quickjs-check.js")) ||
         changed.some((f) =>
             f.startsWith("src/quickjs/") ||
             f === "scripts/build-quickjs-bundle.ts",

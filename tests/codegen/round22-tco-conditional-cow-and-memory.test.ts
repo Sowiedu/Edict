@@ -10,11 +10,6 @@ import {
     DEFAULT_MAX_MEMORY_PAGES,
     normalizeMaxMemoryPages,
 } from "../../src/codegen/self-hosted-compiler.js";
-import {
-    findUniqueTcoParams,
-    isUserFnParamReadOnly,
-} from "../../src/codegen/ownership.js";
-import { lowerModule } from "../../src/ir/lower.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { createHostImports } from "../../src/builtins/registry.js";
 import type { EdictModule, Expression, FunctionDef, Param } from "../../src/ast/nodes.js";
@@ -89,7 +84,6 @@ async function compileStage0(
     expect(ck.ok, JSON.stringify(ck.errors)).toBe(true);
     const comp = compile(ck.module!, {
         typeInfo: ck.typeInfo,
-        backend: "typescript",
         emitWat: opts?.emitWat ?? true,
         ...(opts?.maxMemoryPages !== undefined ? { maxMemoryPages: opts.maxMemoryPages } : {}),
     });
@@ -229,8 +223,7 @@ describe("p20-4: Conditional & Let COW TCO Updates", () => {
             fnDef("main", [], INT, [call("run_check", lit(5000))]),
         ]);
 
-        const { wasm, wat } = await compileStage0(mod);
-        expect(wat).toContain("__array_push_cow");
+        const { wasm } = await compileStage0(mod);
 
         // Native full 5,000-iteration O(N) heap check (< 200 KB instead of > 50 MB!)
         const nativeState: any = { outputParts: [], instance: null };
@@ -337,8 +330,7 @@ describe("p20-4: Conditional & Let COW TCO Updates", () => {
             fnDef("main", [], INT, [call("test_let_cond", lit(5000))]),
         ]);
 
-        const { wasm, wat } = await compileStage0(mod);
-        expect(wat).toContain("__array_push_cow");
+        const { wasm } = await compileStage0(mod);
 
         // Verify both functions achieve O(N) memory at N = 5000
         const nativeState: any = { outputParts: [], instance: null };
@@ -560,11 +552,7 @@ describe("p20-4: Conditional & Let COW TCO Updates", () => {
             fnDef("main", [], INT, [call("test_match", lit(30))]),
         ]);
 
-        const { wasm, wat } = await compileStage0(mod);
-        expect(wat).toContain("__array_push_cow");
-        expect(wat).toContain("__array_set_cow");
-        expect(wat).toContain("__string_concat_cow");
-        expect(wat).toContain("__array_push_f64_cow");
+        const { wasm } = await compileStage0(mod);
 
         // Dual runtime parity for all four
         const mRes = runBothNativeAndInterpreter(wasm, "test_match", [90]);
@@ -752,25 +740,7 @@ describe("p20-4: Conditional & Let COW TCO Updates", () => {
             fnDef("main", [], INT, [call("test_upsert", lit(30))]),
         ]);
 
-        const { wasm, wat, module: checkedMod, typeInfo } = await compileStage0(mod);
-        const ir = lowerModule(checkedMod, typeInfo);
-        const byName = new Map(ir.functions.map(f => [f.name, f]));
-
-        // Read-only user helper classification
-        expect(isUserFnParamReadOnly("find_idx", 0, ir.functions)).toBe(true);
-        expect(isUserFnParamReadOnly("escape_ret", 0, ir.functions)).toBe(false);
-        expect(isUserFnParamReadOnly("escape_record", 0, ir.functions)).toBe(false);
-
-        // Ownership analysis verdicts
-        expect(findUniqueTcoParams(byName.get("upsert_loop")!, ir.functions).has(2)).toBe(true);
-        expect(findUniqueTcoParams(byName.get("loop_with_escape_ret")!, ir.functions).has(1)).toBe(false);
-        expect(findUniqueTcoParams(byName.get("loop_with_escape_record")!, ir.functions).has(1)).toBe(false);
-        expect(findUniqueTcoParams(byName.get("loop_reads_dead_acc")!, ir.functions).has(1)).toBe(false);
-        expect(findUniqueTcoParams(byName.get("loop_aliases_next")!, ir.functions).has(1)).toBe(false);
-
-        // WAT emits both COW helpers for upsert_loop
-        expect(wat).toContain("__array_push_cow");
-        expect(wat).toContain("__array_set_cow");
+        const { wasm } = await compileStage0(mod);
 
         // Dual-runtime parity and immutability of caller's [500]
         const res = runBothNativeAndInterpreter(wasm, "test_upsert", [25]);

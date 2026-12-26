@@ -429,7 +429,7 @@ describe("p18-9: Stage 2 emitWat preserves byte-identical WASM and disassembles 
 });
 
 // =============================================================================
-// p18-10: compile(mod, { backend: "typescript" }) auto-runs typeCheck when typeInfo omitted
+// p18-10: compile(mod, {}) auto-runs typeCheck when typeInfo omitted
 // =============================================================================
 
 describe("p18-10: TypeScript backend without typeInfo produces valid WASM for inferred Float lets", () => {
@@ -438,12 +438,12 @@ describe("p18-10: TypeScript backend without typeInfo produces valid WASM for in
 
         // Before fix, omitting typeInfo dropped inferred Float let types to i32,
         // emitting invalid WASM (`f64.gt` / `f64.le` expecting f64 but receiving i32).
-        const tsNoTypeInfo = compile(mod, { backend: "typescript" });
+        const tsNoTypeInfo = compile(mod, {});
         expect(tsNoTypeInfo.ok).toBe(true);
         if (!tsNoTypeInfo.ok) return;
         expect(WebAssembly.validate(tsNoTypeInfo.wasm as BufferSource)).toBe(true);
 
-        const tsWithWat = compile(mod, { backend: "typescript", emitWat: true });
+        const tsWithWat = compile(mod, { emitWat: true });
         expect(tsWithWat.ok).toBe(true);
         if (!tsWithWat.ok) return;
         expect(WebAssembly.validate(tsWithWat.wasm as BufferSource)).toBe(true);
@@ -454,7 +454,7 @@ describe("p18-10: TypeScript backend without typeInfo produces valid WASM for in
         // Also compare with checked + explicit typeInfo AND Stage 2
         const checked = await check(mod);
         expect(checked.ok, JSON.stringify(checked.errors)).toBe(true);
-        const tsExplicit = compile(checked.module!, { backend: "typescript", typeInfo: checked.typeInfo });
+        const tsExplicit = compile(checked.module!, { typeInfo: checked.typeInfo });
         const s2 = compile(mod, { emitWat: true });
         expect(tsExplicit.ok).toBe(true);
         expect(s2.ok).toBe(true);

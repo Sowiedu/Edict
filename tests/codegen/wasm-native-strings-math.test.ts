@@ -3,143 +3,129 @@
 // =============================================================================
 // Verifies exact JS parity, growable COW string support, wasm-interpreter
 // compatibility, 0 host imports, and verdict.status === "verified" across all
-// 15 Round 2 WASM-native builtins:
+// 15 Round 2 WASM-native builtins compiled via Stage 2 (`compile()`):
 //   String (9): string_trim, toUpperCase, toLowerCase, string_startsWith,
 //               string_endsWith, string_contains, string_indexOf,
 //               string_contains_ci, string_glob_match
 //   Math   (6): abs, min, max, floor, ceil, round
 
 import { describe, it, expect } from "vitest";
-import * as binaryen from "../../src/codegen/wasm-encoder.js";
-import { StringTable } from "../../src/codegen/string-table.js";
-import {
-    generateStringConcatCowHelper,
-    generateStringTrim,
-    generateToUpperCase,
-    generateToLowerCase,
-    generateStringStartsWith,
-    generateStringEndsWith,
-    generateStringContains,
-    generateStringIndexOf,
-    generateStringContainsCi,
-    generateStringGlobMatch,
-    generateMathAbs,
-    generateMathMin,
-    generateMathMax,
-    generateMathFloor,
-    generateMathCeil,
-    generateMathRound,
-    WASM_NATIVE_STRING_GENERATORS,
-    WASM_NATIVE_MATH_GENERATORS,
-    WASM_NATIVE_ROUND2_GENERATORS,
-} from "../../src/codegen/wasm-runtime-builtins.js";
+import { STRING_MAGIC } from "../../src/codegen/wasm-constants.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
 import { runDirect } from "../../src/codegen/runner.js";
 import { buildVerificationVerdict } from "../../src/contracts/verdict.js";
+import type { EdictModule, FunctionDef } from "../../src/ast/nodes.js";
+import type { TypeExpr } from "../../src/ast/types.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-/** Emit the standard bump allocator `__alloc` used by Edict codegen. */
-function emitAllocHelper(mod: binaryen.Module): void {
-    const i32 = binaryen.i32;
-    const size = 0, ptr = 1, newPtr = 2, curPages = 3, pagesNeeded = 4, growPages = 5;
-    const body = mod.block(null, [
-        mod.local.set(ptr, mod.global.get("__heap_ptr", i32)),
-        mod.local.set(
-            newPtr,
-            mod.i32.add(
-                mod.local.get(ptr, i32),
-                mod.i32.and(mod.i32.add(mod.local.get(size, i32), mod.i32.const(7)), mod.i32.const(-8)),
-            ),
-        ),
-        mod.local.set(curPages, mod.mem.size()),
-        mod.if(
-            mod.i32.gt_s(
-                mod.local.get(newPtr, i32),
-                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-            ),
-            mod.block(null, [
-                mod.local.set(
-                    pagesNeeded,
-                    mod.i32.shr_u(
-                        mod.i32.add(
-                            mod.i32.sub(
-                                mod.local.get(newPtr, i32),
-                                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-                            ),
-                            mod.i32.const(65535),
-                        ),
-                        mod.i32.const(16),
-                    ),
-                ),
-                mod.local.set(
-                    growPages,
-                    mod.if(
-                        mod.i32.gt_s(mod.local.get(pagesNeeded, i32), mod.local.get(curPages, i32)),
-                        mod.local.get(pagesNeeded, i32),
-                        mod.local.get(curPages, i32),
-                    ),
-                ),
-                mod.if(
-                    mod.i32.eq(mod.mem.grow(mod.local.get(growPages, i32)), mod.i32.const(-1)),
-                    mod.if(
-                        mod.i32.eq(mod.mem.grow(mod.local.get(pagesNeeded, i32)), mod.i32.const(-1)),
-                        mod.unreachable(),
-                    ),
-                ),
-            ], binaryen.none),
-        ),
-        mod.global.set("__heap_ptr", mod.local.get(newPtr, i32)),
-        mod.local.get(ptr, i32),
-    ], i32);
-    mod.addFunction("__alloc", binaryen.createType([i32]), i32, [i32, i32, i32, i32, i32], body);
-}
+const I: TypeExpr = { kind: "basic", name: "Int" };
+const S: TypeExpr = { kind: "basic", name: "String" };
+const B: TypeExpr = { kind: "basic", name: "Bool" };
+const F: TypeExpr = { kind: "basic", name: "Float" };
 
 interface Harness {
     wasmBytes: Uint8Array;
     wasmModule: WebAssembly.Module;
     nativeExports: Record<string, unknown>;
     interpExports: Record<string, unknown>;
-    staticOffsets: Map<string, number>;
+    getStaticPtr: (exports: Record<string, unknown>, s: string) => number;
     allocString: (exports: Record<string, unknown>, s: string) => number;
+    allocCowString: (exports: Record<string, unknown>, s: string) => number;
     readString: (exports: Record<string, unknown>, ptr: number) => string;
 }
 
 async function buildZeroImportHarness(staticStrings: string[] = []): Promise<Harness> {
-    const mod = new binaryen.Module();
-    const strings = new StringTable();
-    const staticOffsets = new Map<string, number>();
+    let seq = 0;
+    const uid = (p: string) => `${p}_${seq++}`;
+    const mkWrap = (
+        builtinName: string,
+        params: [string, TypeExpr][],
+        returnType: TypeExpr,
+    ): FunctionDef => ({
+        kind: "fn",
+        id: uid("fn"),
+        name: `wrap_${builtinName}`,
+        export: true,
+        params: params.map(([name, type]) => ({ kind: "param", id: uid("p"), name, type })),
+        effects: ["pure"],
+        returnType,
+        contracts: [],
+        body: [
+            {
+                kind: "call",
+                id: uid("call"),
+                fn: { kind: "ident", id: uid("id"), name: builtinName },
+                args: params.map(([name]) => ({ kind: "ident", id: uid("arg"), name })),
+            },
+        ],
+    });
 
+    const staticNameMap = new Map<string, string>();
+    const staticDefs: FunctionDef[] = [];
     for (const s of staticStrings) {
-        const entry = strings.intern(s);
-        staticOffsets.set(s, entry.offset);
+        if (staticNameMap.has(s)) continue;
+        const fnName = `static_str_${staticDefs.length}`;
+        staticNameMap.set(s, fnName);
+        staticDefs.push({
+            kind: "fn",
+            id: uid("fn"),
+            name: fnName,
+            export: true,
+            params: [],
+            effects: ["pure"],
+            returnType: S,
+            contracts: [],
+            body: [{ kind: "literal", id: uid("lit"), value: s }],
+        });
     }
 
-    const segments = strings.toMemorySegments(mod);
-    const pages = Math.max(1, Math.ceil(strings.totalBytes / 65536));
-    mod.setMemory(pages, 64, "memory", segments);
+    const ast: EdictModule = {
+        kind: "module",
+        id: uid("mod"),
+        name: "wasm_native_round2_stage2",
+        imports: [],
+        definitions: [
+            // String (9)
+            mkWrap("string_trim", [["s", S]], S),
+            mkWrap("toUpperCase", [["s", S]], S),
+            mkWrap("toLowerCase", [["s", S]], S),
+            mkWrap("string_startsWith", [["a", S], ["b", S]], B),
+            mkWrap("string_endsWith", [["a", S], ["b", S]], B),
+            mkWrap("string_contains", [["a", S], ["b", S]], B),
+            mkWrap("string_indexOf", [["a", S], ["b", S]], I),
+            mkWrap("string_contains_ci", [["a", S], ["b", S]], B),
+            mkWrap("string_glob_match", [["s", S], ["p", S]], B),
+            // Math (6)
+            mkWrap("abs", [["x", I]], I),
+            mkWrap("min", [["a", I], ["b", I]], I),
+            mkWrap("max", [["a", I], ["b", I]], I),
+            mkWrap("floor", [["x", F]], I),
+            mkWrap("ceil", [["x", F]], I),
+            mkWrap("round", [["x", F]], I),
+            ...staticDefs,
+        ],
+    };
 
-    const heapStart = Math.max(8, Math.ceil(strings.totalBytes / 8) * 8);
-    mod.addGlobal("__heap_start", binaryen.i32, false, mod.i32.const(heapStart));
-    mod.addGlobal("__heap_ptr", binaryen.i32, true, mod.i32.const(heapStart));
+    const ck = await check(ast);
+    expect(ck.ok, JSON.stringify(ck.errors)).toBe(true);
+    const comp = compile(ck.module!, { typeInfo: ck.typeInfo, maxMemoryPages: 64 });
+    expect(comp.ok, JSON.stringify(comp.ok ? [] : comp.errors)).toBe(true);
+    if (!comp.ok) throw new Error("Stage 2 compile failed");
 
-    emitAllocHelper(mod);
-    generateStringConcatCowHelper(mod);
-
-    for (const [name, gen] of Object.entries(WASM_NATIVE_ROUND2_GENERATORS)) {
-        gen(mod);
-        mod.addFunctionExport(name, name);
-    }
-    mod.addFunctionExport("__alloc", "__alloc");
-    mod.addFunctionExport("__string_concat_cow", "__string_concat_cow");
-
-    const wasmBytes = mod.emitBinary();
+    const wasmBytes = comp.wasm;
     const wasmModule = new WebAssembly.Module(wasmBytes as BufferSource);
     const nativeInst = await WebAssembly.instantiate(wasmModule, {});
     const interpInst = wasmInstantiate(wasmBytes, {});
+
+    const getStaticPtr = (exports: Record<string, unknown>, s: string): number => {
+        const fnName = staticNameMap.get(s);
+        if (!fnName) throw new Error(`Static string not registered: ${JSON.stringify(s)}`);
+        return (exports[fnName] as () => number)();
+    };
 
     const allocString = (exports: Record<string, unknown>, s: string): number => {
         const bytes = encoder.encode(s);
@@ -147,6 +133,21 @@ async function buildZeroImportHarness(staticStrings: string[] = []): Promise<Har
         const ptr = alloc(4 + bytes.length);
         const mem = exports.memory as { buffer: ArrayBuffer };
         new DataView(mem.buffer).setInt32(ptr, bytes.length, true);
+        new Uint8Array(mem.buffer).set(bytes, ptr + 4);
+        return ptr;
+    };
+
+    const allocCowString = (exports: Record<string, unknown>, s: string): number => {
+        const bytes = encoder.encode(s);
+        const cap = Math.max(16, bytes.length * 2);
+        const alloc = exports.__alloc as (size: number) => number;
+        const raw = alloc(8 + 4 + cap);
+        const mem = exports.memory as { buffer: ArrayBuffer };
+        const dv = new DataView(mem.buffer);
+        dv.setInt32(raw, STRING_MAGIC, true);
+        dv.setInt32(raw + 4, cap, true);
+        const ptr = raw + 8;
+        dv.setInt32(ptr, bytes.length, true);
         new Uint8Array(mem.buffer).set(bytes, ptr + 4);
         return ptr;
     };
@@ -162,8 +163,9 @@ async function buildZeroImportHarness(staticStrings: string[] = []): Promise<Har
         wasmModule,
         nativeExports: nativeInst.exports as Record<string, unknown>,
         interpExports: interpInst.instance.exports,
-        staticOffsets,
+        getStaticPtr,
         allocString,
+        allocCowString,
         readString,
     };
 }
@@ -196,59 +198,11 @@ function jsGlobMatch(str: string, pattern: string): boolean {
 }
 
 // =============================================================================
-// Exports & Registry Structure
+// Zero-Import Harness Verification
 // =============================================================================
 
-describe("WASM-Native Round 2 Generators: Exports & Zero-Import Harness", () => {
-    it("exports all 15 individual generator functions and combined maps", () => {
-        const expectedEntries: Record<string, unknown> = {
-            string_trim: generateStringTrim,
-            toUpperCase: generateToUpperCase,
-            toLowerCase: generateToLowerCase,
-            string_startsWith: generateStringStartsWith,
-            string_endsWith: generateStringEndsWith,
-            string_contains: generateStringContains,
-            string_indexOf: generateStringIndexOf,
-            string_contains_ci: generateStringContainsCi,
-            string_glob_match: generateStringGlobMatch,
-            abs: generateMathAbs,
-            min: generateMathMin,
-            max: generateMathMax,
-            floor: generateMathFloor,
-            ceil: generateMathCeil,
-            round: generateMathRound,
-        };
-
-        expect(Object.keys(WASM_NATIVE_ROUND2_GENERATORS).sort()).toEqual(
-            Object.keys(expectedEntries).sort(),
-        );
-        for (const [name, fn] of Object.entries(expectedEntries)) {
-            expect(typeof fn).toBe("function");
-            expect(WASM_NATIVE_ROUND2_GENERATORS[name]).toBe(fn);
-        }
-
-        // String generators are also included in WASM_NATIVE_STRING_GENERATORS
-        for (const name of [
-            "string_trim",
-            "toUpperCase",
-            "toLowerCase",
-            "string_startsWith",
-            "string_endsWith",
-            "string_contains",
-            "string_indexOf",
-            "string_contains_ci",
-            "string_glob_match",
-        ]) {
-            expect(WASM_NATIVE_STRING_GENERATORS[name]).toBe(expectedEntries[name]);
-        }
-
-        // Math generators are in WASM_NATIVE_MATH_GENERATORS
-        for (const name of ["abs", "min", "max", "floor", "ceil", "round"]) {
-            expect(WASM_NATIVE_MATH_GENERATORS[name]).toBe(expectedEntries[name]);
-        }
-    });
-
-    it("standalone module with all 15 Round 2 generators has 0 WASM imports", async () => {
+describe("WASM-Native Round 2 Builtins: Zero-Import Harness", () => {
+    it("standalone Stage 2 module with all 15 Round 2 builtins has 0 WASM imports", async () => {
         const h = await buildZeroImportHarness(["hello"]);
         expect(WebAssembly.Module.imports(h.wasmModule)).toEqual([]);
         expect(WebAssembly.Module.imports(h.wasmModule).length).toBe(0);
@@ -284,19 +238,14 @@ describe("WASM-Native Round 2 String Builtins", () => {
         const h = await buildZeroImportHarness(cases);
 
         for (const exports of [h.nativeExports, h.interpExports]) {
-            const trim = exports.string_trim as (p: number) => number;
+            const trim = exports.wrap_string_trim as (p: number) => number;
             for (const s of cases) {
-                const resPtr = trim(h.staticOffsets.get(s)!);
+                const resPtr = trim(h.getStaticPtr(exports, s));
                 expect(h.readString(exports, resPtr), `trim(${JSON.stringify(s)})`).toBe(s.trim());
             }
 
-            // Growable COW string test
-            const concatCow = exports.__string_concat_cow as (a: number, b: number, o: number) => number;
-            const cowPtr = concatCow(
-                h.allocString(exports, "\uFEFF  \u00A0hello "),
-                h.allocString(exports, "world\t\n\u00A0"),
-                0,
-            );
+            // Growable COW string test ([STRING_MAGIC][cap] prefix)
+            const cowPtr = h.allocCowString(exports, "\uFEFF  \u00A0hello world\t\n\u00A0");
             expect(h.readString(exports, trim(cowPtr))).toBe("hello world");
         }
     });
@@ -320,21 +269,16 @@ describe("WASM-Native Round 2 String Builtins", () => {
         const asciiLower = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
 
         for (const exports of [h.nativeExports, h.interpExports]) {
-            const upper = exports.toUpperCase as (p: number) => number;
-            const lower = exports.toLowerCase as (p: number) => number;
+            const upper = exports.wrap_toUpperCase as (p: number) => number;
+            const lower = exports.wrap_toLowerCase as (p: number) => number;
             for (const s of cases) {
-                const ptr = h.staticOffsets.get(s)!;
+                const ptr = h.getStaticPtr(exports, s);
                 expect(h.readString(exports, upper(ptr)), `toUpperCase(${JSON.stringify(s)})`).toBe(asciiUpper(s));
                 expect(h.readString(exports, lower(ptr)), `toLowerCase(${JSON.stringify(s)})`).toBe(asciiLower(s));
             }
 
-            // Growable COW string test
-            const concatCow = exports.__string_concat_cow as (a: number, b: number, o: number) => number;
-            const cowPtr = concatCow(
-                h.allocString(exports, "Hello "),
-                h.allocString(exports, "World 🚀"),
-                0,
-            );
+            // Growable COW string test ([STRING_MAGIC][cap] prefix)
+            const cowPtr = h.allocCowString(exports, "Hello World 🚀");
             expect(h.readString(exports, upper(cowPtr))).toBe("HELLO WORLD 🚀");
             expect(h.readString(exports, lower(cowPtr))).toBe("hello world 🚀");
         }
@@ -361,8 +305,8 @@ describe("WASM-Native Round 2 String Builtins", () => {
         const h = await buildZeroImportHarness();
 
         for (const exports of [h.nativeExports, h.interpExports]) {
-            const startsWith = exports.string_startsWith as (a: number, b: number) => number;
-            const endsWith = exports.string_endsWith as (a: number, b: number) => number;
+            const startsWith = exports.wrap_string_startsWith as (a: number, b: number) => number;
+            const endsWith = exports.wrap_string_endsWith as (a: number, b: number) => number;
             for (const [s, sub] of pairs) {
                 const sp = h.allocString(exports, s);
                 const subp = h.allocString(exports, sub);
@@ -374,9 +318,8 @@ describe("WASM-Native Round 2 String Builtins", () => {
                 );
             }
 
-            // Growable COW string test
-            const concatCow = exports.__string_concat_cow as (a: number, b: number, o: number) => number;
-            const cowPtr = concatCow(h.allocString(exports, "pre_"), h.allocString(exports, "café_suf"), 0);
+            // Growable COW string test ([STRING_MAGIC][cap] prefix)
+            const cowPtr = h.allocCowString(exports, "pre_café_suf");
             expect(startsWith(cowPtr, h.allocString(exports, "pre_c"))).toBe(1);
             expect(endsWith(cowPtr, h.allocString(exports, "é_suf"))).toBe(1);
             expect(startsWith(cowPtr, h.allocString(exports, "suf"))).toBe(0);
@@ -410,8 +353,8 @@ describe("WASM-Native Round 2 String Builtins", () => {
         const h = await buildZeroImportHarness();
 
         for (const exports of [h.nativeExports, h.interpExports]) {
-            const contains = exports.string_contains as (a: number, b: number) => number;
-            const indexOf = exports.string_indexOf as (a: number, b: number) => number;
+            const contains = exports.wrap_string_contains as (a: number, b: number) => number;
+            const indexOf = exports.wrap_string_indexOf as (a: number, b: number) => number;
             for (const [hay, needle] of pairs) {
                 const hp = h.allocString(exports, hay);
                 const np = h.allocString(exports, needle);
@@ -423,9 +366,8 @@ describe("WASM-Native Round 2 String Builtins", () => {
                 );
             }
 
-            // Growable COW string test
-            const concatCow = exports.__string_concat_cow as (a: number, b: number, o: number) => number;
-            const cowPtr = concatCow(h.allocString(exports, "a🚀"), h.allocString(exports, "b_target"), 0);
+            // Growable COW string test ([STRING_MAGIC][cap] prefix)
+            const cowPtr = h.allocCowString(exports, "a🚀b_target");
             expect(contains(cowPtr, h.allocString(exports, "target"))).toBe(1);
             expect(indexOf(cowPtr, h.allocString(exports, "target"))).toBe("a🚀b_target".indexOf("target"));
         }
@@ -453,15 +395,14 @@ describe("WASM-Native Round 2 String Builtins", () => {
         const h = await buildZeroImportHarness();
 
         for (const exports of [h.nativeExports, h.interpExports]) {
-            const containsCi = exports.string_contains_ci as (a: number, b: number) => number;
+            const containsCi = exports.wrap_string_contains_ci as (a: number, b: number) => number;
             for (const [hay, needle, expected] of cases) {
                 const res = containsCi(h.allocString(exports, hay), h.allocString(exports, needle));
                 expect(res, `contains_ci(${JSON.stringify(hay)}, ${JSON.stringify(needle)})`).toBe(expected ? 1 : 0);
             }
 
-            // Growable COW string test
-            const concatCow = exports.__string_concat_cow as (a: number, b: number, o: number) => number;
-            const cowPtr = concatCow(h.allocString(exports, "CI_"), h.allocString(exports, "Pipeline"), 0);
+            // Growable COW string test ([STRING_MAGIC][cap] prefix)
+            const cowPtr = h.allocCowString(exports, "CI_Pipeline");
             expect(containsCi(cowPtr, h.allocString(exports, "ci_pipe"))).toBe(1);
             expect(containsCi(cowPtr, h.allocString(exports, "missing"))).toBe(0);
         }
@@ -502,7 +443,7 @@ describe("WASM-Native Round 2 String Builtins", () => {
         const h = await buildZeroImportHarness();
 
         for (const exports of [h.nativeExports, h.interpExports]) {
-            const glob = exports.string_glob_match as (s: number, p: number) => number;
+            const glob = exports.wrap_string_glob_match as (s: number, p: number) => number;
             for (const [s, pat, expected] of cases) {
                 expect(expected, `sanity check JS reference for (${JSON.stringify(s)}, ${JSON.stringify(pat)})`).toBe(
                     jsGlobMatch(s, pat),
@@ -511,9 +452,8 @@ describe("WASM-Native Round 2 String Builtins", () => {
                 expect(res, `glob(${JSON.stringify(s)}, ${JSON.stringify(pat)})`).toBe(expected ? 1 : 0);
             }
 
-            // Growable COW string test
-            const concatCow = exports.__string_concat_cow as (a: number, b: number, o: number) => number;
-            const cowPtr = concatCow(h.allocString(exports, "Deploy-"), h.allocString(exports, "X"), 0);
+            // Growable COW string test ([STRING_MAGIC][cap] prefix)
+            const cowPtr = h.allocCowString(exports, "Deploy-X");
             expect(glob(cowPtr, h.allocString(exports, "deploy-?"))).toBe(1);
             expect(glob(cowPtr, h.allocString(exports, "*ploy*"))).toBe(1);
         }
@@ -530,9 +470,9 @@ describe("WASM-Native Round 2 Math Builtins", () => {
         const intCases = [-2147483648, -2147483647, -100, -1, 0, 1, 42, 2147483647];
 
         for (const exports of [h.nativeExports, h.interpExports]) {
-            const abs = exports.abs as (x: number) => number;
-            const min = exports.min as (a: number, b: number) => number;
-            const max = exports.max as (a: number, b: number) => number;
+            const abs = exports.wrap_abs as (x: number) => number;
+            const min = exports.wrap_min as (a: number, b: number) => number;
+            const max = exports.wrap_max as (a: number, b: number) => number;
 
             for (const x of intCases) {
                 expect(abs(x), `abs(${x})`).toBe(Math.abs(x) | 0);
@@ -591,9 +531,9 @@ describe("WASM-Native Round 2 Math Builtins", () => {
         ];
 
         for (const exports of [h.nativeExports, h.interpExports]) {
-            const floor = exports.floor as (x: number) => number;
-            const ceil = exports.ceil as (x: number) => number;
-            const round = exports.round as (x: number) => number;
+            const floor = exports.wrap_floor as (x: number) => number;
+            const ceil = exports.wrap_ceil as (x: number) => number;
+            const round = exports.wrap_round as (x: number) => number;
 
             for (const x of floatCases) {
                 expect(floor(x), `floor(${x})`).toBe(Math.floor(x) | 0);
@@ -609,11 +549,6 @@ describe("WASM-Native Round 2 Math Builtins", () => {
 // =============================================================================
 
 describe("Full Edict Pipeline: Zero-Import Pure Module & Verdict Verified", () => {
-    const I = { kind: "basic", name: "Int" } as const;
-    const S = { kind: "basic", name: "String" } as const;
-    const B = { kind: "basic", name: "Bool" } as const;
-    const F = { kind: "basic", name: "Float" } as const;
-
     function makeAstHelpers() {
         let n = 0;
         const nid = () => `r2_${n++}`;

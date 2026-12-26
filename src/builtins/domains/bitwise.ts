@@ -4,50 +4,41 @@
 
 import type { BuiltinDef } from "../builtin-types.js";
 import { INT_TYPE } from "../../ast/type-constants.js";
-import {
-    generateBitAnd,
-    generateBitOr,
-    generateBitXor,
-    generateBitNot,
-    generateBitShl,
-    generateBitShr,
-    generateBitUshr,
-} from "../../codegen/wasm-runtime-builtins.js";
 
 export const BITWISE_BUILTINS: BuiltinDef[] = [
     {
         name: "bit_and",
         type: { kind: "fn_type", params: [INT_TYPE, INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
-        impl: { kind: "wasm", generator: generateBitAnd },
+        impl: { kind: "wasm" },
     },
     {
         name: "bit_or",
         type: { kind: "fn_type", params: [INT_TYPE, INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
-        impl: { kind: "wasm", generator: generateBitOr },
+        impl: { kind: "wasm" },
     },
     {
         name: "bit_xor",
         type: { kind: "fn_type", params: [INT_TYPE, INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
-        impl: { kind: "wasm", generator: generateBitXor },
+        impl: { kind: "wasm" },
     },
     {
         name: "bit_not",
         type: { kind: "fn_type", params: [INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
-        impl: { kind: "wasm", generator: generateBitNot },
+        impl: { kind: "wasm" },
     },
     {
         name: "bit_shl",
         type: { kind: "fn_type", params: [INT_TYPE, INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
-        impl: { kind: "wasm", generator: generateBitShl },
+        impl: { kind: "wasm" },
     },
     {
         name: "bit_shr",
         type: { kind: "fn_type", params: [INT_TYPE, INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
-        impl: { kind: "wasm", generator: generateBitShr },
+        impl: { kind: "wasm" },
     },
     {
         name: "bit_ushr",
         type: { kind: "fn_type", params: [INT_TYPE, INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
-        impl: { kind: "wasm", generator: generateBitUshr },
+        impl: { kind: "wasm" },
     },
 ];

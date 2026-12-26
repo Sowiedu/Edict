@@ -5,14 +5,6 @@
 import type { BuiltinDef } from "../builtin-types.js";
 import { INT64_TYPE, STRING_TYPE } from "../../ast/type-constants.js";
 import { readString, writeStringResult, formatDateString, type HostContext } from "../host-helpers.js";
-import {
-    generateDiffMs,
-    generateDatetimeWeekStart,
-    generateDatetimeUtcDate,
-    generateDatetimeFormatShort,
-    generateDatetimeFormatTz,
-    generateDatetimeParseIso,
-} from "../../codegen/wasm-runtime-builtins.js";
 
 export const DATETIME_BUILTINS: BuiltinDef[] = [
     {
@@ -52,22 +44,22 @@ export const DATETIME_BUILTINS: BuiltinDef[] = [
     {
         name: "diffMs",
         type: { kind: "fn_type", params: [INT64_TYPE, INT64_TYPE], effects: ["pure"], returnType: INT64_TYPE },
-        impl: { kind: "wasm", generator: generateDiffMs },
+        impl: { kind: "wasm" },
     },
     {
         name: "datetime_week_start",
         type: { kind: "fn_type", params: [INT64_TYPE], effects: ["pure"], returnType: INT64_TYPE },
-        impl: { kind: "wasm", generator: generateDatetimeWeekStart },
+        impl: { kind: "wasm" },
     },
     {
         name: "datetime_utc_date",
         type: { kind: "fn_type", params: [INT64_TYPE], effects: ["pure"], returnType: STRING_TYPE },
-        impl: { kind: "wasm", generator: generateDatetimeUtcDate },
+        impl: { kind: "wasm" },
     },
     {
         name: "datetime_format_short",
         type: { kind: "fn_type", params: [INT64_TYPE], effects: ["pure"], returnType: STRING_TYPE },
-        impl: { kind: "wasm", generator: generateDatetimeFormatShort },
+        impl: { kind: "wasm" },
     },
     {
         name: "datetime_format_tz",
@@ -77,7 +69,7 @@ export const DATETIME_BUILTINS: BuiltinDef[] = [
             effects: ["pure"],
             returnType: STRING_TYPE,
         },
-        impl: { kind: "wasm", generator: generateDatetimeFormatTz },
+        impl: { kind: "wasm" },
     },
     {
         name: "datetime_parse_iso",
@@ -87,6 +79,6 @@ export const DATETIME_BUILTINS: BuiltinDef[] = [
             effects: ["pure"],
             returnType: { kind: "option", inner: INT64_TYPE },
         },
-        impl: { kind: "wasm", generator: generateDatetimeParseIso },
+        impl: { kind: "wasm" },
     },
 ];

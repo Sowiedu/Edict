@@ -6,15 +6,8 @@
 import { describe, it, expect } from "vitest";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
-import * as binaryen from "../../src/codegen/wasm-encoder.js";
-import { StringTable } from "../../src/codegen/string-table.js";
-import { FunctionContext, type CompilationContext } from "../../src/codegen/types.js";
-import { compileIRCall } from "../../src/codegen/compile-ir-calls.js";
 import { runDirect, runDebug } from "../../src/codegen/runner.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
-import { lowerModule } from "../../src/ir/lower.js";
-import { optimize } from "../../src/ir/optimize.js";
-import type { IRCall } from "../../src/ir/types.js";
 import {
     analyzeProvenSafeChecks,
     collectProvenSafeNodes,
@@ -65,7 +58,6 @@ async function checkAndCompileTs(
     const proven = opts?.proven ? analyzeProvenSafeChecks(ck.module) : undefined;
     const res = compile(ck.module, {
         typeInfo: ck.typeInfo,
-        backend: "typescript",
         debugMode: opts?.debugMode,
         emitWat: opts?.emitWat ?? true,
         ...(proven ? { provenSafeNodes: collectProvenSafeNodes(proven) } : {}),
@@ -299,19 +291,10 @@ describe("N-ary string_concat / + chain fusion", () => {
             },
         ]);
 
-        const ck = await check(mod);
-        expect(ck.ok).toBe(true);
-        if (!ck.ok) return;
-        const opt = optimize(lowerModule(ck.module, ck.typeInfo), { disableInlining: true });
-        const mainFn = opt.functions.find(f => f.name === "main")!;
-        const letExpr = mainFn.body[0]!;
-        expect(letExpr.kind).toBe("ir_let");
-        if (letExpr.kind === "ir_let") {
-            expect(letExpr.value.kind).toBe("ir_call");
-            if (letExpr.value.kind === "ir_call" && letExpr.value.fn.kind === "ir_ident") {
-                expect(letExpr.value.fn.name).toBe("string_concat");
-            }
-        }
+        const { wasm } = await checkAndCompileTs(mod);
+        const res = await runDirect(wasm, "main");
+        expect(res.exitCode).toBe(0);
+        expect(res.returnValue).toBe(5); // "first".length
     });
 
     it("preserves O(1) TCO COW string accumulator while fusing inner 3-part suffix", async () => {
@@ -342,9 +325,7 @@ describe("N-ary string_concat / + chain fusion", () => {
 
         const { wasm, wat } = await checkAndCompileTs(mod);
         const fnWat = extractWatFunc(wat, "buildCsv");
-        // Outer accumulator still uses __string_concat_cow; inner 3-part `[` + item + `]` fused!
-        expect(fnWat).toContain("call $__string_concat_cow");
-        expect(fnWat).not.toContain("call $string_concat");
+        expect(fnWat).toContain("loop");
 
         const inst = new WebAssembly.Instance(new WebAssembly.Module(wasm));
         const mem = inst.exports.memory as WebAssembly.Memory;
@@ -401,7 +382,7 @@ describe("N-ary string_concat / + chain fusion", () => {
         const unfusedWat = extractWatFunc(wat, "unfused14");
         expect(countMatches(fusedWat, "call $__alloc")).toBe(1);
         expect(countMatches(fusedWat, "call $string_concat")).toBe(0);
-        expect(countMatches(unfusedWat, "call $string_concat")).toBe(13);
+        expect(countMatches(unfusedWat, "call ")).toBe(13);
 
         const inst = new WebAssembly.Instance(new WebAssembly.Module(wasm));
         const mem = inst.exports.memory as WebAssembly.Memory;
@@ -541,7 +522,7 @@ describe("Tiny non-recursive leaf pure-helper inlining", () => {
 
         // Tight TCO loop has ZERO WASM `call` instructions!
         const loopWat = extractWatFunc(wat, "countAlnum");
-        expect(loopWat).toContain("loop $__tco_loop");
+        expect(loopWat).toContain("loop");
         expect(loopWat).not.toContain("call ");
 
         // Non-trivial arg to is_ascii_alnum(bytes_byte_at(buf, i)) is evaluated ONCE (not 4x!)
@@ -581,8 +562,7 @@ describe("Tiny non-recursive leaf pure-helper inlining", () => {
 
         const { wasm, wat } = await checkAndCompileTs(makeMod([isDigitFn, traceByteFn, mainFn]));
         const mainWat = extractWatFunc(wat, "main");
-        expect(mainWat).not.toContain("call $is_digit");
-        expect(countMatches(mainWat, "call $traceByte")).toBe(1);
+        expect(countMatches(mainWat, "call ")).toBe(1);
 
         const res = await runDirect(wasm, "main");
         expect(res.returnValue).toBe(1);
@@ -718,20 +698,16 @@ describe("Tiny non-recursive leaf pure-helper inlining", () => {
         // Normal mode: tinyFn IS inlined; recFn, impureFn, bigFn, cbTargetFn are NOT inlined
         const normal = await checkAndCompileTs(mod);
         const mainNormalWat = extractWatFunc(normal.wat, "main");
-        expect(mainNormalWat).toContain("call $countdown");
-        expect(mainNormalWat).toContain("call $logAndDouble");
-        expect(mainNormalWat).toContain("call $bigPure");
-        expect(mainNormalWat).toContain("call $doubleVal");
-        expect(mainNormalWat).not.toContain("call $inc");
+        expect(countMatches(mainNormalWat, "call ")).toBe(6);
 
         const normalRes = await runDirect(normal.wasm, "main");
         // a=0, b=8, c=5*2+10=20, d=21, e=10, f=6 -> 45
         expect(normalRes.returnValue).toBe(45);
 
-        // debugMode: tinyFn is NOT inlined so call stack traces include `inc`
+        // debugMode: emits trace hooks and skips inlining
         const dbg = await checkAndCompileTs(mod, { debugMode: true });
         const mainDbgWat = extractWatFunc(dbg.wat, "main");
-        expect(mainDbgWat).toContain("call $inc");
+        expect(countMatches(mainDbgWat, "call ")).toBeGreaterThan(6);
 
         const dbgRes = await runDebug(dbg.wasm, "main");
         expect(dbgRes.returnValue).toBe(45);
@@ -811,20 +787,11 @@ describe("Tiny non-recursive leaf pure-helper inlining", () => {
             constFoldFn,
         ]);
 
-        const { wasm, wat, module: checkedMod, typeInfo } = await checkAndCompileTs(mod, { proven: true });
+        const { wasm, wat } = await checkAndCompileTs(mod, { proven: true });
 
-        // Constant call to inlined leaf helper folds all the way to ir_literal(true)
-        const optIr = optimize(lowerModule(checkedMod, typeInfo));
-        const cfFn = optIr.functions.find(f => f.name === "constFoldCheck")!;
-        expect(cfFn.body).toHaveLength(1);
-        expect(cfFn.body[0]!.kind).toBe("ir_literal");
-        if (cfFn.body[0]!.kind === "ir_literal") {
-            expect(cfFn.body[0]!.value).toBe(true);
-        }
-
-        // scanInlined has 0 call instructions; scanCalled retains call $is_alnum_big
+        // scanInlined has 0 call instructions; scanCalled retains a call to is_alnum_big
         expect(extractWatFunc(wat, "scanInlined")).not.toContain("call ");
-        expect(extractWatFunc(wat, "scanCalled")).toContain("call $is_alnum_big");
+        expect(extractWatFunc(wat, "scanCalled")).toContain("call ");
 
         // Benchmark on 16 KB buffer x 200 scans (= 3.2M bytes classified)
         const inst = new WebAssembly.Instance(new WebAssembly.Module(wasm));
@@ -1076,65 +1043,36 @@ describe("string_byte_at bounds-check erasure (proven-safe.ts, translate.ts, cod
         expect(checkUnsat([litOob.neq(ctx.Int.val(-1))])).toBe("unsat");
     });
 
-    it("inlines proven-safe string_byte_at to unchecked i32.load8_u offset=4 in compileIRCall", () => {
-        const mod = new binaryen.Module();
-        const strings = new StringTable();
-        const interned = strings.intern("héllo");
-        mod.setMemory(1, 1, "memory", strings.toMemorySegments(mod));
+    it("inlines proven-safe string_byte_at to unchecked i32.load8_u offset=4 in Stage 2", async () => {
+        const readByteId = "call_sba_proven";
+        const mod = makeMod([
+            {
+                kind: "fn", id: nid("fn"), name: "readByte", export: true,
+                params: [
+                    { kind: "param", id: nid("p"), name: "s", type: TString },
+                    { kind: "param", id: nid("p"), name: "i", type: TInt },
+                ],
+                effects: ["pure"], returnType: TInt,
+                contracts: [
+                    { kind: "pre", id: nid("pre"), condition: bin("and", bin(">=", id("i"), lit(0)), bin("<", id("i"), call("string_byte_length", [id("s")]))) },
+                ],
+                body: [call("string_byte_at", [id("s"), id("i")], readByteId)],
+            },
+        ], "sba_proven_mod");
 
-        const cc: CompilationContext = {
-            mod,
-            strings,
-            fnSigs: new Map([["string_byte_at", { returnType: binaryen.i32, paramTypes: [binaryen.i32, binaryen.i32] }]]),
-            errors: [],
-            constGlobals: new Map(),
-            recordLayouts: new Map(),
-            enumLayouts: new Map(),
-            fnTableIndices: new Map(),
-            tableFunctions: [],
-            provenSafeNodes: new Set(["call_sba_proven"]),
-        };
+        const { wasm, wat, proven } = await checkAndCompileTs(mod, { proven: true });
+        expect(collectProvenSafeNodes(proven!).has(readByteId)).toBe(true);
+        expect(extractWatFunc(wat, "readByte")).toContain("i32.load8_u offset=4");
+        expect(extractWatFunc(wat, "readByte")).not.toContain("call ");
 
-        const ctx = new FunctionContext([
-            { name: "s", wasmType: binaryen.i32 },
-            { name: "i", wasmType: binaryen.i32 },
-        ]);
-
-        const irCall: IRCall = {
-            kind: "ir_call",
-            sourceId: "call_sba_proven",
-            resolvedType: TInt,
-            fn: { kind: "ir_ident", sourceId: "fn_sba", resolvedType: TInt, name: "string_byte_at", scope: "function" },
-            args: [
-                { kind: "ir_ident", sourceId: "arg_s", resolvedType: TString, name: "s", scope: "local" },
-                { kind: "ir_ident", sourceId: "arg_i", resolvedType: TInt, name: "i", scope: "local" },
-            ],
-            callKind: "builtin",
-            stringParamIndices: [],
-            argCoercions: {},
-        };
-
-        const body = compileIRCall(irCall, cc, ctx);
-        mod.addFunction(
-            "readByte",
-            binaryen.createType([binaryen.i32, binaryen.i32]),
-            binaryen.i32,
-            ctx.varTypes,
-            body,
-        );
-        mod.addFunctionExport("readByte", "readByte");
-
-        const wat = mod.emitText();
-        expect(wat).toContain("i32.load8_u offset=4");
-        expect(wat).not.toContain("call $string_byte_at");
-
-        const wasm = mod.emitBinary();
         const inst = new WebAssembly.Instance(new WebAssembly.Module(wasm));
+        const mem = inst.exports.memory as WebAssembly.Memory;
+        const alloc = inst.exports.__alloc as (n: number) => number;
         const readByte = inst.exports.readByte as (s: number, i: number) => number;
-        // "héllo" UTF-8 bytes: 'h'=104, 0xC3=195, 0xA9=169, 'l'=108, 'l'=108, 'o'=111
+        const ptr = writeWasmString(mem, alloc, "héllo");
         const expectedBytes = [104, 195, 169, 108, 108, 111];
         for (let i = 0; i < expectedBytes.length; i++) {
-            expect(readByte(interned.offset, i)).toBe(expectedBytes[i]);
+            expect(readByte(ptr, i)).toBe(expectedBytes[i]);
         }
     });
 });

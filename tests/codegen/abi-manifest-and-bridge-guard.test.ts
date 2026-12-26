@@ -206,7 +206,7 @@ describe("WASM __abi_hash export & TypeScript bridge drift guard", () => {
         expect(checked.ok).toBe(true);
         const mod = checked.module!;
 
-        const compiled = compile(mod, { backend: "typescript", typeInfo: checked.typeInfo });
+        const compiled = compile(mod, { typeInfo: checked.typeInfo });
         expect(compiled.ok).toBe(true);
         if (!compiled.ok) throw new Error("compile failed");
 
@@ -263,7 +263,6 @@ describe("WASM __abi_hash export & TypeScript bridge drift guard", () => {
         const checkedV2 = await check(v2Ast);
         expect(checkedV2.ok).toBe(true);
         const compiledV2 = compile(checkedV2.module!, {
-            backend: "typescript",
             typeInfo: checkedV2.typeInfo,
         });
         expect(compiledV2.ok).toBe(true);

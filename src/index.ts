@@ -60,12 +60,6 @@ export type { TranslationContext, TranslationError } from "./contracts/translate
 export { computeVerificationHash } from "./contracts/hash.js";
 
 // ---------------------------------------------------------------------------
-// IR Lowering: AST + TypedModuleInfo → mid-level IR
-// ---------------------------------------------------------------------------
-export { lowerModule } from "./ir/lower.js";
-export { optimize } from "./ir/optimize.js";
-
-// ---------------------------------------------------------------------------
 // Deploy: Worker scaffold generation for edge runtimes
 // ---------------------------------------------------------------------------
 export { generateWorkerScaffold, getHostBuiltinNames } from "./deploy/scaffold.js";
@@ -334,7 +328,13 @@ export {
     compileWithSelfHosted,
     checkAndCompileWithSelfHosted,
     isSelfHostedCompilerAvailable,
+    setCompilerWasmBytes,
 } from "./codegen/self-hosted-compiler.js";
+export {
+    disassembleWasmToWat,
+    setWatDisassemblerWasmBytes,
+    isPureWatDisassemblerAvailable,
+} from "./codegen/wasm-disassembler.js";
 export { generateTsBridge, buildAbiManifest, computeAbiHash } from "./codegen/ts-bridge.js";
 export type { TsBridgeOptions, AbiManifest, AbiExportEntry } from "./codegen/ts-bridge.js";
 export { analyzeProvenSafeChecks } from "./contracts/proven-safe.js";
@@ -371,7 +371,6 @@ export type {
     CompileAndRunSuccess,
     CompileAndRunFailure,
 } from "./compile.js";
-export { StringTable } from "./codegen/string-table.js";
 export { BUILTIN_FUNCTIONS, isBuiltin, getBuiltin } from "./builtins/builtins.js";
 
 // ---------------------------------------------------------------------------
@@ -496,50 +495,6 @@ export type {
     PackageSkillFailure,
     InvokeSkillResult,
 } from "./skills/types.js";
-
-// ---------------------------------------------------------------------------
-// Mid-Level IR: codegen-friendly representation between AST and WASM
-// ---------------------------------------------------------------------------
-export { countIRNodes, irExprKindLabel } from "./ir/types.js";
-export type {
-    IRModule,
-    IRImport,
-    IRFunction,
-    IRParam,
-    IRClosureVar,
-    IRConstant,
-    IRRecordDef,
-    IRFieldDef,
-    IREnumDef,
-    IRVariantDef,
-    IRExpr,
-    IRLiteral,
-    IRIdent,
-    IRIdentScope,
-    IRBinop,
-    IRUnop,
-    IRCall,
-    IRCallKind,
-    IRIf,
-    IRLet,
-    IRBlock,
-    IRMatch,
-    IRMatchArm,
-    IRArray,
-    IRTuple,
-    IRRecordExpr,
-    IREnumConstructor,
-    IRFieldInit,
-    IRAccess,
-    IRLambdaRef,
-    IRStringInterp,
-    IRStringInterpPart,
-} from "./ir/types.js";
-
-// ---------------------------------------------------------------------------
-// IR Codegen: compile IR expressions → WASM (parallel path to AST codegen)
-// ---------------------------------------------------------------------------
-export { compileIRExpr, irExprWasmType } from "./codegen/compile-ir-expr.js";
 
 // ---------------------------------------------------------------------------
 // MCP Server: factory and Smithery registry integration

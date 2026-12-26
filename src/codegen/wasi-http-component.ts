@@ -42,8 +42,7 @@ import {
     type WasmFuncSignature,
 } from "./wasi-wasm-linker.js";
 
-/** Magic header identifying Edict dynamic heap arrays (`"EDAR"`). */
-const ARRAY_MAGIC = 0x45444152;
+import { ARRAY_MAGIC } from "./wasm-constants.js";
 
 // =============================================================================
 // Public Types

@@ -7,7 +7,6 @@ import { compile } from "../../src/codegen/codegen.js";
 import { runDebug, runDirect } from "../../src/codegen/runner.js";
 import { check } from "../../src/check.js";
 import { validate } from "../../src/validator/validate.js";
-import { lowerModule } from "../../src/ir/lower.js";
 import { createHostImports } from "../../src/builtins/registry.js";
 import type { RuntimeState } from "../../src/builtins/host-helpers.js";
 import type { EdictModule, FunctionDef, Expression } from "../../src/ast/nodes.js";
@@ -54,7 +53,6 @@ async function compileAndInstantiate(mod: EdictModule, emitWat = false) {
         throw new Error(`Check failed: ${JSON.stringify(checked.errors)}`);
     }
     const compiled = compile(checked.module, {
-        backend: "typescript",
         typeInfo: checked.typeInfo,
         emitWat,
     });
@@ -199,7 +197,7 @@ describe("WASM export ABI (__env-free trampolines)", () => {
             ]),
         ]);
 
-        const compiled = compile(mod, { backend: "typescript", debugMode: true });
+        const compiled = compile(mod, { debugMode: true });
         expect(compiled.ok).toBe(true);
         if (!compiled.ok) return;
         expect(compiled.debugMetadata?.fnMap).toEqual({
@@ -335,22 +333,6 @@ describe("Multi-function library exports", () => {
 
         expect((instance.exports.main as () => number)()).toBe(7);
         expect((instance.exports.double as (x: number) => number)(21)).toBe(42);
-    });
-
-    it("propagates export flag onto IRFunction during lowering", async () => {
-        const mod = mkModule([
-            mkFn("pub_fn", [mkLiteral(1, "l-1")], { export: true }),
-            mkFn("priv_fn", [mkLiteral(2, "l-2")], { export: false }),
-            mkFn("default_fn", [mkLiteral(3, "l-3")]),
-        ]);
-        const checked = await check(mod);
-        expect(checked.ok).toBe(true);
-        if (!checked.ok || !checked.module || !checked.typeInfo) return;
-
-        const ir = lowerModule(checked.module, checked.typeInfo);
-        expect(ir.functions.find(f => f.name === "pub_fn")?.export).toBe(true);
-        expect(ir.functions.find(f => f.name === "priv_fn")?.export).toBe(false);
-        expect(ir.functions.find(f => f.name === "default_fn")?.export).toBeUndefined();
     });
 });
 

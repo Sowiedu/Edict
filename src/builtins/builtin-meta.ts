@@ -6,7 +6,7 @@
 // codegen-specific modules, making it safe for browser/edge environments.
 //
 // Used by: resolver, checker, effect-checker (need type metadata only).
-// For WASM runtime (createHostImports, generateWasmBuiltins), use registry.ts.
+// For WASM runtime (`createHostImports`), use registry.ts.
 
 import type { FunctionType } from "../ast/types.js";
 import type { BuiltinDef } from "./builtin-types.js";

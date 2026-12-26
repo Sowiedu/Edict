@@ -14,56 +14,46 @@ import {
     ARRAY_T_TYPE,
     T_TYPE,
 } from "../../ast/type-constants.js";
-import {
-    generateMapNew,
-    generateMapSet,
-    generateMapGet,
-    generateMapHas,
-    generateMapSize,
-    generateMapKeys,
-    generateMapDelete,
-    generateMapValues,
-} from "../../codegen/wasm-runtime-builtins.js";
 
 export const MAP_BUILTINS: BuiltinDef[] = [
     {
         name: "map_new",
         type: { kind: "fn_type", params: [], effects: ["pure"], returnType: INT_TYPE },
-        impl: { kind: "wasm", generator: generateMapNew },
+        impl: { kind: "wasm" },
     },
     {
         name: "map_set",
         type: { kind: "fn_type", params: [INT_TYPE, STRING_TYPE, T_TYPE], effects: ["pure"], returnType: INT_TYPE },
-        impl: { kind: "wasm", generator: generateMapSet },
+        impl: { kind: "wasm" },
     },
     {
         name: "map_get",
         type: { kind: "fn_type", params: [INT_TYPE, STRING_TYPE, T_TYPE], effects: ["pure"], returnType: T_TYPE },
-        impl: { kind: "wasm", generator: generateMapGet },
+        impl: { kind: "wasm" },
     },
     {
         name: "map_has",
         type: { kind: "fn_type", params: [INT_TYPE, STRING_TYPE], effects: ["pure"], returnType: BOOL_TYPE },
-        impl: { kind: "wasm", generator: generateMapHas },
+        impl: { kind: "wasm" },
     },
     {
         name: "map_size",
         type: { kind: "fn_type", params: [INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
-        impl: { kind: "wasm", generator: generateMapSize },
+        impl: { kind: "wasm" },
     },
     {
         name: "map_keys",
         type: { kind: "fn_type", params: [INT_TYPE], effects: ["pure"], returnType: ARRAY_STRING_TYPE },
-        impl: { kind: "wasm", generator: generateMapKeys },
+        impl: { kind: "wasm" },
     },
     {
         name: "map_delete",
         type: { kind: "fn_type", params: [INT_TYPE, STRING_TYPE], effects: ["pure"], returnType: INT_TYPE },
-        impl: { kind: "wasm", generator: generateMapDelete },
+        impl: { kind: "wasm" },
     },
     {
         name: "map_values",
         type: { kind: "fn_type", params: [INT_TYPE], effects: ["pure"], returnType: ARRAY_T_TYPE },
-        impl: { kind: "wasm", generator: generateMapValues },
+        impl: { kind: "wasm" },
     },
 ];

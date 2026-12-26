@@ -1,23 +1,10 @@
 // =============================================================================
 // WASM-Native Round 9 (p9-3 & p9-4):
-//   - 9 Zero-Import Pure-WASM Binary Integer Readers on `Bytes`
+//   - 9 Zero-Import Pure-WASM Binary Integer Readers on `Bytes` (via Stage 2)
 //   - Compact AST `et` shorthand key for `ArrayType.element`
 // =============================================================================
 
 import { describe, it, expect } from "vitest";
-import * as binaryen from "../../src/codegen/wasm-encoder.js";
-import {
-    generateBytesReadU32LeI64,
-    generateBytesReadU16Be,
-    generateBytesReadU32BeI64,
-    generateBytesReadU64Le,
-    generateBytesReadU64Be,
-    generateBytesU16LeAt,
-    generateBytesU32LeAt,
-    generateBytesU16BeAt,
-    generateBytesU32BeAt,
-    WASM_NATIVE_ROUND9_BYTES_GENERATORS,
-} from "../../src/codegen/wasm-runtime-builtins.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import {
     KEY_MAP,
@@ -29,167 +16,31 @@ import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
 import { runDirect } from "../../src/codegen/runner.js";
 
-/** Emit the standard bump allocator `__alloc` used by Edict codegen. */
-function emitAllocHelper(mod: binaryen.Module): void {
-    const i32 = binaryen.i32;
-    const size = 0, ptr = 1, newPtr = 2, curPages = 3, pagesNeeded = 4, growPages = 5;
-    const body = mod.block(null, [
-        mod.local.set(ptr, mod.global.get("__heap_ptr", i32)),
-        mod.local.set(
-            newPtr,
-            mod.i32.add(
-                mod.local.get(ptr, i32),
-                mod.i32.and(mod.i32.add(mod.local.get(size, i32), mod.i32.const(7)), mod.i32.const(-8)),
-            ),
-        ),
-        mod.local.set(curPages, mod.mem.size()),
-        mod.if(
-            mod.i32.gt_s(
-                mod.local.get(newPtr, i32),
-                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-            ),
-            mod.block(null, [
-                mod.local.set(
-                    pagesNeeded,
-                    mod.i32.shr_u(
-                        mod.i32.add(
-                            mod.i32.sub(
-                                mod.local.get(newPtr, i32),
-                                mod.i32.shl(mod.local.get(curPages, i32), mod.i32.const(16)),
-                            ),
-                            mod.i32.const(65535),
-                        ),
-                        mod.i32.const(16),
-                    ),
-                ),
-                mod.local.set(
-                    growPages,
-                    mod.if(
-                        mod.i32.gt_s(mod.local.get(pagesNeeded, i32), mod.local.get(curPages, i32)),
-                        mod.local.get(pagesNeeded, i32),
-                        mod.local.get(curPages, i32),
-                    ),
-                ),
-                mod.if(
-                    mod.i32.eq(mod.mem.grow(mod.local.get(growPages, i32)), mod.i32.const(-1)),
-                    mod.if(
-                        mod.i32.eq(mod.mem.grow(mod.local.get(pagesNeeded, i32)), mod.i32.const(-1)),
-                        mod.unreachable(),
-                    ),
-                ),
-            ], binaryen.none),
-        ),
-        mod.global.set("__heap_ptr", mod.local.get(newPtr, i32)),
-        mod.local.get(ptr, i32),
-    ], i32);
-    mod.addFunction("__alloc", binaryen.createType([i32]), i32, [i32, i32, i32, i32, i32], body);
+const BYTES_TYPE = { kind: "basic", name: "Bytes" } as const;
+const INT_TYPE = { kind: "basic", name: "Int" } as const;
+const INT64_TYPE = { kind: "basic", name: "Int64" } as const;
+const OPT_INT_TYPE = { kind: "option", inner: INT_TYPE } as const;
+const OPT_INT64_TYPE = { kind: "option", inner: INT64_TYPE } as const;
+
+interface BuiltinSpec {
+    readonly builtin: string;
+    readonly params: readonly unknown[];
+    readonly returnType: unknown;
 }
 
-/** Extract WASM code-section function bodies (mirrors Stage 2 extraction). */
-function extractCodeSectionBodies(wasm: Uint8Array): Uint8Array[] {
-    let pos = 8; // skip magic + version
-    const readU32 = (): number => {
-        let result = 0;
-        let shift = 0;
-        while (true) {
-            const b = wasm[pos++]!;
-            result |= (b & 0x7f) << shift;
-            if ((b & 0x80) === 0) return result >>> 0;
-            shift += 7;
-        }
-    };
-    while (pos < wasm.length) {
-        const secId = wasm[pos++]!;
-        const secLen = readU32();
-        const secEnd = pos + secLen;
-        if (secId === 10) {
-            const count = readU32();
-            const bodies: Uint8Array[] = [];
-            for (let k = 0; k < count; k++) {
-                const bodyLen = readU32();
-                bodies.push(wasm.subarray(pos, pos + bodyLen));
-                pos += bodyLen;
-            }
-            return bodies;
-        }
-        pos = secEnd;
-    }
-    throw new Error("Code section not found");
-}
+const ROUND9_READER_SPECS: Readonly<Record<string, BuiltinSpec>> = {
+    bytes_read_u32_le_i64: { builtin: "bytes_read_u32_le_i64", params: [BYTES_TYPE, INT_TYPE], returnType: OPT_INT64_TYPE },
+    bytes_read_u16_be: { builtin: "bytes_read_u16_be", params: [BYTES_TYPE, INT_TYPE], returnType: OPT_INT_TYPE },
+    bytes_read_u32_be_i64: { builtin: "bytes_read_u32_be_i64", params: [BYTES_TYPE, INT_TYPE], returnType: OPT_INT64_TYPE },
+    bytes_read_u64_le: { builtin: "bytes_read_u64_le", params: [BYTES_TYPE, INT_TYPE], returnType: OPT_INT64_TYPE },
+    bytes_read_u64_be: { builtin: "bytes_read_u64_be", params: [BYTES_TYPE, INT_TYPE], returnType: OPT_INT64_TYPE },
+    bytes_u16_le_at: { builtin: "bytes_u16_le_at", params: [BYTES_TYPE, INT_TYPE], returnType: INT_TYPE },
+    bytes_u32_le_at: { builtin: "bytes_u32_le_at", params: [BYTES_TYPE, INT_TYPE], returnType: INT64_TYPE },
+    bytes_u16_be_at: { builtin: "bytes_u16_be_at", params: [BYTES_TYPE, INT_TYPE], returnType: INT_TYPE },
+    bytes_u32_be_at: { builtin: "bytes_u32_be_at", params: [BYTES_TYPE, INT_TYPE], returnType: INT64_TYPE },
+};
 
-function encodeU32Leb(val: number): number[] {
-    const out: number[] = [];
-    let v = val >>> 0;
-    do {
-        let b = v & 0x7f;
-        v >>>= 7;
-        if (v !== 0) b |= 0x80;
-        out.push(b);
-    } while (v !== 0);
-    return out;
-}
-
-/**
- * Verify Stage 2 sentinel extractability for a single-function generator:
- * Compiles `gen(mod)` twice with `__alloc` at distinct 2-byte LEB128 sentinel
- * indices (200 vs 300), verifies exactly 1 emitted function body, and asserts
- * that the two binaries differ ONLY at `0x10 <sentinelIdx>` call sites.
- */
-function verifyStage2SentinelExtraction(
-    label: string,
-    gen: (mod: binaryen.Module) => void,
-    expectedAllocCalls: number,
-): { bodyLength: number; allocCalls: number } {
-    const i32 = binaryen.i32;
-    const compileWithOffset = (baseIdx: number): Uint8Array => {
-        const m = new binaryen.Module();
-        m.setMemory(1, 256, "memory");
-        m.addGlobal("__heap_start", i32, false, m.i32.const(1024));
-        m.addGlobal("__heap_ptr", i32, true, m.i32.const(1024));
-        for (let i = 0; i < baseIdx; i++) {
-            m.addFunctionImport(`__pad_${i}`, "p", `p${i}`, binaryen.none, binaryen.none);
-        }
-        m.addFunctionImport("__alloc", "p", "__alloc", binaryen.createType([i32]), i32);
-        gen(m);
-        const wasm = m.emitBinary();
-        const compiled = new WebAssembly.Module(wasm as BufferSource);
-        if (baseIdx === 0) {
-            expect(
-                WebAssembly.Module.imports(compiled).map(imp => imp.name),
-                `${label} declared imports`,
-            ).toEqual(["__alloc"]);
-        }
-        const bodies = extractCodeSectionBodies(wasm);
-        expect(bodies.length, `${label} must emit exactly 1 function body`).toBe(1);
-        return bodies[0]!;
-    };
-
-    compileWithOffset(0);
-    const bA = compileWithOffset(200);
-    const bB = compileWithOffset(300);
-    expect(bA.length, `${label} sentinel body length`).toBe(bB.length);
-
-    const seqA = [0x10, ...encodeU32Leb(200)];
-    const seqB = [0x10, ...encodeU32Leb(300)];
-    let allocCalls = 0;
-
-    for (let i = 0; i < bA.length; ) {
-        if (
-            i + seqA.length <= bA.length &&
-            seqA.every((byte, k) => bA[i + k] === byte) &&
-            seqB.every((byte, k) => bB[i + k] === byte)
-        ) {
-            allocCalls++;
-            i += seqA.length;
-        } else {
-            expect(bA[i], `${label} unexpected non-sentinel diff at byte ${i}`).toBe(bB[i]);
-            i++;
-        }
-    }
-
-    expect(allocCalls, `${label} __alloc call count`).toBe(expectedAllocCalls);
-    return { bodyLength: bA.length, allocCalls };
-}
+const ALL_9_READERS = Object.keys(ROUND9_READER_SPECS);
 
 interface DualRuntimeHarness {
     wasmBytes: Uint8Array;
@@ -201,19 +52,54 @@ interface DualRuntimeHarness {
     readOptionI64: (exports: Record<string, unknown>, optPtr: number) => { tag: number; value: bigint };
 }
 
-async function buildHarness(register: (mod: binaryen.Module) => void): Promise<DualRuntimeHarness> {
-    const mod = new binaryen.Module();
-    mod.setMemory(4, 128, "memory", []);
-    mod.addGlobal("__heap_start", binaryen.i32, false, mod.i32.const(16));
-    mod.addGlobal("__heap_ptr", binaryen.i32, true, mod.i32.const(16));
-    emitAllocHelper(mod);
-    mod.addFunctionExport("__alloc", "__alloc");
-    mod.addFunction("__get_heap_ptr", binaryen.none, binaryen.i32, [], mod.global.get("__heap_ptr", binaryen.i32));
-    mod.addFunctionExport("__get_heap_ptr", "__get_heap_ptr");
+async function buildHarness(builtins: readonly string[]): Promise<DualRuntimeHarness> {
+    const ast = {
+        kind: "module",
+        id: "mod-r9-harness",
+        name: "r9_harness",
+        imports: [],
+        definitions: builtins.map((name, i) => {
+            const spec = ROUND9_READER_SPECS[name];
+            if (!spec) throw new Error(`Unknown builtin spec: ${name}`);
+            return {
+                kind: "fn",
+                id: `fn-w-${i}`,
+                name: `w_${spec.builtin}`,
+                export: true,
+                params: spec.params.map((type, j) => ({
+                    kind: "param",
+                    id: `p-${i}-${j}`,
+                    name: `a${j}`,
+                    type,
+                })),
+                effects: ["pure"],
+                returnType: spec.returnType,
+                contracts: [],
+                body: [
+                    {
+                        kind: "call",
+                        id: `c-${i}`,
+                        fn: { kind: "ident", id: `id-${i}`, name: spec.builtin },
+                        args: spec.params.map((_, j) => ({
+                            kind: "ident",
+                            id: `arg-${i}-${j}`,
+                            name: `a${j}`,
+                        })),
+                    },
+                ],
+            };
+        }),
+    };
+    const checked = await check(ast);
+    if (!checked.ok || !checked.module) {
+        throw new Error(`Check failed: ${JSON.stringify(checked.errors)}`);
+    }
+    const compiled = compile(checked.module);
+    if (!compiled.ok) {
+        throw new Error(`Compile failed: ${JSON.stringify(compiled.errors)}`);
+    }
 
-    register(mod);
-
-    const wasmBytes = mod.emitBinary();
+    const wasmBytes = compiled.wasm;
     const wasmModule = new WebAssembly.Module(wasmBytes as BufferSource);
     const nativeInst = await WebAssembly.instantiate(wasmModule, {});
     const interpInst = wasmInstantiate(wasmBytes, {}, { maxSteps: 50_000_000 });
@@ -255,75 +141,18 @@ async function buildHarness(register: (mod: binaryen.Module) => void): Promise<D
 }
 
 // =============================================================================
-// 1. Exports, Zero Imports & Stage 2 Sentinel Extraction
+// 1. Zero Imports (Stage 2 Self-Hosted WASM)
 // =============================================================================
 
-describe("Round 9 exports, zero imports, and Stage 2 sentinel extraction", () => {
-    it("exports all 9 Bytes integer reader generators and WASM_NATIVE_ROUND9_BYTES_GENERATORS", () => {
-        expect(WASM_NATIVE_ROUND9_BYTES_GENERATORS).toBeInstanceOf(Map);
-        expect([...WASM_NATIVE_ROUND9_BYTES_GENERATORS.keys()]).toEqual([
-            "bytes_read_u32_le_i64",
-            "bytes_read_u16_be",
-            "bytes_read_u32_be_i64",
-            "bytes_read_u64_le",
-            "bytes_read_u64_be",
-            "bytes_u16_le_at",
-            "bytes_u32_le_at",
-            "bytes_u16_be_at",
-            "bytes_u32_be_at",
-        ]);
-        expect(WASM_NATIVE_ROUND9_BYTES_GENERATORS.get("bytes_read_u32_le_i64")).toBe(generateBytesReadU32LeI64);
-        expect(WASM_NATIVE_ROUND9_BYTES_GENERATORS.get("bytes_read_u16_be")).toBe(generateBytesReadU16Be);
-        expect(WASM_NATIVE_ROUND9_BYTES_GENERATORS.get("bytes_read_u32_be_i64")).toBe(generateBytesReadU32BeI64);
-        expect(WASM_NATIVE_ROUND9_BYTES_GENERATORS.get("bytes_read_u64_le")).toBe(generateBytesReadU64Le);
-        expect(WASM_NATIVE_ROUND9_BYTES_GENERATORS.get("bytes_read_u64_be")).toBe(generateBytesReadU64Be);
-        expect(WASM_NATIVE_ROUND9_BYTES_GENERATORS.get("bytes_u16_le_at")).toBe(generateBytesU16LeAt);
-        expect(WASM_NATIVE_ROUND9_BYTES_GENERATORS.get("bytes_u32_le_at")).toBe(generateBytesU32LeAt);
-        expect(WASM_NATIVE_ROUND9_BYTES_GENERATORS.get("bytes_u16_be_at")).toBe(generateBytesU16BeAt);
-        expect(WASM_NATIVE_ROUND9_BYTES_GENERATORS.get("bytes_u32_be_at")).toBe(generateBytesU32BeAt);
-    });
-
+describe("Round 9 zero-import invariants", () => {
     it("emits ZERO WASM imports for all 9 builtins individually and combined", async () => {
-        for (const [name, gen] of WASM_NATIVE_ROUND9_BYTES_GENERATORS) {
-            const h = await buildHarness(mod => {
-                gen(mod);
-                mod.addFunctionExport(name, name);
-            });
+        for (const name of ALL_9_READERS) {
+            const h = await buildHarness([name]);
             expect(WebAssembly.Module.imports(h.wasmModule), `${name} must have 0 imports`).toEqual([]);
         }
 
-        const combined = await buildHarness(mod => {
-            for (const [name, gen] of WASM_NATIVE_ROUND9_BYTES_GENERATORS) {
-                gen(mod);
-                mod.addFunctionExport(name, name);
-            }
-        });
+        const combined = await buildHarness(ALL_9_READERS);
         expect(WebAssembly.Module.imports(combined.wasmModule)).toEqual([]);
-    });
-
-    it("extracts all 9 generators cleanly via Stage 2 sentinels (0 __alloc for *_at, __alloc-only for Option readers)", () => {
-        // Group A: 5 Option-returning readers call ONLY __alloc (2 sites: Some + None)
-        for (const [name, gen, maxBody] of [
-            ["bytes_read_u32_le_i64", generateBytesReadU32LeI64, 160],
-            ["bytes_read_u16_be", generateBytesReadU16Be, 180],
-            ["bytes_read_u32_be_i64", generateBytesReadU32BeI64, 240],
-            ["bytes_read_u64_le", generateBytesReadU64Le, 160],
-            ["bytes_read_u64_be", generateBytesReadU64Be, 320],
-        ] as const) {
-            const res = verifyStage2SentinelExtraction(name, gen, 2);
-            expect(res.bodyLength, `${name} body length`).toBeLessThan(maxBody);
-        }
-
-        // Group B: 4 *_at fast-scan readers have ZERO __alloc calls
-        for (const [name, gen, maxBody] of [
-            ["bytes_u16_le_at", generateBytesU16LeAt, 100],
-            ["bytes_u32_le_at", generateBytesU32LeAt, 80],
-            ["bytes_u16_be_at", generateBytesU16BeAt, 100],
-            ["bytes_u32_be_at", generateBytesU32BeAt, 140],
-        ] as const) {
-            const res = verifyStage2SentinelExtraction(name, gen, 0);
-            expect(res.bodyLength, `${name} body length`).toBeLessThan(maxBody);
-        }
     });
 });
 
@@ -333,12 +162,7 @@ describe("Round 9 exports, zero imports, and Stage 2 sentinel extraction", () =>
 
 describe("Round 9 pure-WASM Bytes integer readers (native + wasm-interpreter parity)", () => {
     it("reads unsigned 32-bit values cleanly as non-negative Int64 (0xFFFFFFFF, 0x80000000, 0x06054b50) for both LE and BE", async () => {
-        const h = await buildHarness(mod => {
-            for (const [name, gen] of WASM_NATIVE_ROUND9_BYTES_GENERATORS) {
-                gen(mod);
-                mod.addFunctionExport(name, name);
-            }
-        });
+        const h = await buildHarness(ALL_9_READERS);
 
         // Buffer layout:
         // [0..3]:   FF FF FF FF  -> u32 LE = 4294967295n, u32 BE = 4294967295n
@@ -366,13 +190,13 @@ describe("Round 9 pure-WASM Bytes integer readers (native + wasm-interpreter par
             ["native", h.nativeExports],
             ["interp", h.interpExports],
         ] as const) {
-            const readU32LeI64 = exp.bytes_read_u32_le_i64 as (b: number, off: number) => number;
-            const readU16Be = exp.bytes_read_u16_be as (b: number, off: number) => number;
-            const readU32BeI64 = exp.bytes_read_u32_be_i64 as (b: number, off: number) => number;
-            const u16LeAt = exp.bytes_u16_le_at as (b: number, off: number) => number;
-            const u32LeAt = exp.bytes_u32_le_at as (b: number, off: number) => bigint;
-            const u16BeAt = exp.bytes_u16_be_at as (b: number, off: number) => number;
-            const u32BeAt = exp.bytes_u32_be_at as (b: number, off: number) => bigint;
+            const readU32LeI64 = exp.w_bytes_read_u32_le_i64 as (b: number, off: number) => number;
+            const readU16Be = exp.w_bytes_read_u16_be as (b: number, off: number) => number;
+            const readU32BeI64 = exp.w_bytes_read_u32_be_i64 as (b: number, off: number) => number;
+            const u16LeAt = exp.w_bytes_u16_le_at as (b: number, off: number) => number;
+            const u32LeAt = exp.w_bytes_u32_le_at as (b: number, off: number) => bigint;
+            const u16BeAt = exp.w_bytes_u16_be_at as (b: number, off: number) => number;
+            const u32BeAt = exp.w_bytes_u32_be_at as (b: number, off: number) => bigint;
 
             const bPtr = h.allocBytes(exp, buf);
 
@@ -433,12 +257,7 @@ describe("Round 9 pure-WASM Bytes integer readers (native + wasm-interpreter par
     });
 
     it("reads full 64-bit u64_le and u64_be values (0n, 1n, 0x0102030405060708n, -1n, INT64_MAX, INT64_MIN, unaligned)", async () => {
-        const h = await buildHarness(mod => {
-            generateBytesReadU64Le(mod);
-            mod.addFunctionExport("bytes_read_u64_le", "bytes_read_u64_le");
-            generateBytesReadU64Be(mod);
-            mod.addFunctionExport("bytes_read_u64_be", "bytes_read_u64_be");
-        });
+        const h = await buildHarness(["bytes_read_u64_le", "bytes_read_u64_be"]);
 
         // 8-byte blocks at aligned offsets + 1 unaligned check
         const buf = new Uint8Array([
@@ -468,8 +287,8 @@ describe("Round 9 pure-WASM Bytes integer readers (native + wasm-interpreter par
             ["native", h.nativeExports],
             ["interp", h.interpExports],
         ] as const) {
-            const readU64Le = exp.bytes_read_u64_le as (b: number, off: number) => number;
-            const readU64Be = exp.bytes_read_u64_be as (b: number, off: number) => number;
+            const readU64Le = exp.w_bytes_read_u64_le as (b: number, off: number) => number;
+            const readU64Be = exp.w_bytes_read_u64_be as (b: number, off: number) => number;
             const bPtr = h.allocBytes(exp, buf);
 
             expect(h.readOptionI64(exp, readU64Le(bPtr, 0)), `${label} u64_le@0`).toEqual({ tag: 1, value: 0n });
@@ -520,26 +339,21 @@ describe("Round 9 pure-WASM Bytes integer readers (native + wasm-interpreter par
     });
 
     it("guards out-of-bounds and integer-overflow offsets (-2147483648, -1, len-width+1, len, 2147483647) across all 9 readers", async () => {
-        const h = await buildHarness(mod => {
-            for (const [name, gen] of WASM_NATIVE_ROUND9_BYTES_GENERATORS) {
-                gen(mod);
-                mod.addFunctionExport(name, name);
-            }
-        });
+        const h = await buildHarness(ALL_9_READERS);
 
         for (const [label, exp] of [
             ["native", h.nativeExports],
             ["interp", h.interpExports],
         ] as const) {
-            const readU32LeI64 = exp.bytes_read_u32_le_i64 as (b: number, off: number) => number;
-            const readU16Be = exp.bytes_read_u16_be as (b: number, off: number) => number;
-            const readU32BeI64 = exp.bytes_read_u32_be_i64 as (b: number, off: number) => number;
-            const readU64Le = exp.bytes_read_u64_le as (b: number, off: number) => number;
-            const readU64Be = exp.bytes_read_u64_be as (b: number, off: number) => number;
-            const u16LeAt = exp.bytes_u16_le_at as (b: number, off: number) => number;
-            const u32LeAt = exp.bytes_u32_le_at as (b: number, off: number) => bigint;
-            const u16BeAt = exp.bytes_u16_be_at as (b: number, off: number) => number;
-            const u32BeAt = exp.bytes_u32_be_at as (b: number, off: number) => bigint;
+            const readU32LeI64 = exp.w_bytes_read_u32_le_i64 as (b: number, off: number) => number;
+            const readU16Be = exp.w_bytes_read_u16_be as (b: number, off: number) => number;
+            const readU32BeI64 = exp.w_bytes_read_u32_be_i64 as (b: number, off: number) => number;
+            const readU64Le = exp.w_bytes_read_u64_le as (b: number, off: number) => number;
+            const readU64Be = exp.w_bytes_read_u64_be as (b: number, off: number) => number;
+            const u16LeAt = exp.w_bytes_u16_le_at as (b: number, off: number) => number;
+            const u32LeAt = exp.w_bytes_u32_le_at as (b: number, off: number) => bigint;
+            const u16BeAt = exp.w_bytes_u16_be_at as (b: number, off: number) => number;
+            const u32BeAt = exp.w_bytes_u32_be_at as (b: number, off: number) => bigint;
 
             const buf10 = h.allocBytes(exp, new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
             const empty = h.allocBytes(exp, new Uint8Array(0));
@@ -586,16 +400,12 @@ describe("Round 9 pure-WASM Bytes integer readers (native + wasm-interpreter par
     });
 
     it("Zero-allocation proof: 65,000 iterations of all 4 *_at readers on a 65 KB buffer advance __get_heap_ptr() by 0 bytes", async () => {
-        const h = await buildHarness(mod => {
-            generateBytesU16LeAt(mod);
-            mod.addFunctionExport("bytes_u16_le_at", "bytes_u16_le_at");
-            generateBytesU32LeAt(mod);
-            mod.addFunctionExport("bytes_u32_le_at", "bytes_u32_le_at");
-            generateBytesU16BeAt(mod);
-            mod.addFunctionExport("bytes_u16_be_at", "bytes_u16_be_at");
-            generateBytesU32BeAt(mod);
-            mod.addFunctionExport("bytes_u32_be_at", "bytes_u32_be_at");
-        });
+        const h = await buildHarness([
+            "bytes_u16_le_at",
+            "bytes_u32_le_at",
+            "bytes_u16_be_at",
+            "bytes_u32_be_at",
+        ]);
 
         // 65,536-byte buffer with recognizable 4-byte signature near the end
         const bigBuf = new Uint8Array(65536);
@@ -610,10 +420,10 @@ describe("Round 9 pure-WASM Bytes integer readers (native + wasm-interpreter par
             ["interp", h.interpExports],
         ] as const) {
             const getHeapPtr = exp.__get_heap_ptr as () => number;
-            const u16LeAt = exp.bytes_u16_le_at as (b: number, off: number) => number;
-            const u32LeAt = exp.bytes_u32_le_at as (b: number, off: number) => bigint;
-            const u16BeAt = exp.bytes_u16_be_at as (b: number, off: number) => number;
-            const u32BeAt = exp.bytes_u32_be_at as (b: number, off: number) => bigint;
+            const u16LeAt = exp.w_bytes_u16_le_at as (b: number, off: number) => number;
+            const u32LeAt = exp.w_bytes_u32_le_at as (b: number, off: number) => bigint;
+            const u16BeAt = exp.w_bytes_u16_be_at as (b: number, off: number) => number;
+            const u32BeAt = exp.w_bytes_u32_be_at as (b: number, off: number) => bigint;
 
             const bPtr = h.allocBytes(exp, bigBuf);
             const heapBefore = getHeapPtr();

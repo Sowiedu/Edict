@@ -27,7 +27,6 @@ import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { lint } from "../../src/lint/lint.js";
 import { applyPatches, type AstPatch } from "../../src/patch/apply.js";
 import { compose } from "../../src/compose/compose.js";
-import { buildEdictToolsModule } from "../../scripts/build-edict-tools.js";
 import { buildWasiCompilerArtifacts } from "../../scripts/build-wasi-compiler.js";
 
 const TOOLS_AST_PATH = resolve(process.cwd(), "bootstrap/edict-tools.edict.json");
@@ -108,19 +107,16 @@ describe.skipIf(!isSelfHostedCompilerAvailable())(
         // 1. Compilation, zero-import guarantee, WASI AOT, and interpreter
         // ---------------------------------------------------------------------
 
-        it("passes Stage 0 check(), compiles with Stage 0 & Stage 2, and has ZERO WASM imports", async () => {
+        it("passes check(), compiles with Stage 2, and has ZERO WASM imports", async () => {
             const ast = loadToolsAst();
 
-            // Verify checked-in artifact is in sync with scripts/build-edict-tools.ts
-            expect(ast.definitions.length).toBe(buildEdictToolsModule().definitions.length);
-
-            // 1. Stage 0 full check (validator, resolver, typechecker, effects, contracts)
+            // 1. Full check (validator, resolver, typechecker, effects, contracts)
             const checked = await check(ast);
             expect(checked.ok, JSON.stringify(checked.errors)).toBe(true);
             if (!checked.ok || !checked.module) return;
 
-            // 2. Stage 0 compile (TypeScript backend)
-            const s0 = compile(checked.module, { typeInfo: checked.typeInfo, backend: "typescript" });
+            // 2. Default compile()
+            const s0 = compile(checked.module, { typeInfo: checked.typeInfo });
             expect(s0.ok, JSON.stringify(s0.errors)).toBe(true);
             if (!s0.ok) return;
             expect(WebAssembly.validate(s0.wasm as BufferSource)).toBe(true);

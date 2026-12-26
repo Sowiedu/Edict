@@ -70,7 +70,6 @@ async function runFormatTz(epochMs: number, timeZone: string, fmt: string): Prom
     expect(checked.ok).toBe(true);
 
     const compiled = compile(checked.module!, {
-        backend: "typescript",
         typeInfo: checked.typeInfo,
     });
     expect(compiled.ok).toBe(true);
