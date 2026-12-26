@@ -5120,7 +5120,7 @@ function emitRecordCallConstraints(
     tctx.arrayParams = nextArrayParams;
     tctx.bytesParams = nextBytesParams;
     tctx.unsupportedParams = nextUnsupportedParams;
-    tctx.inContractPredicate = false;
+    tctx.inContractPredicate = Boolean(savedInContractPredicate);
     tctx.callDepth = depth + 1;
     tctx.visitedFunctions = new Set(visited);
     tctx.visitedFunctions.add(calleeName);
@@ -6037,6 +6037,27 @@ function translateMatch(
 
 const MAX_CALL_DEPTH = 5;
 
+/**
+ * Pure boolean string/bytes predicates whose exact value depends on string or
+ * byte contents that SMT length modeling does not track. Inside function bodies
+ * (`!tctx.inContractPredicate`), each call is soundly over-approximated as a
+ * fresh unconstrained Bool SMT constant so direct calls in `if`/`else`, `not`,
+ * `and`, `or`, `match`, `block`, and return expressions work uniformly with
+ * `let`-bound calls without skipping verification.
+ */
+const PURE_BOOL_STRING_BYTES_PREDICATES: ReadonlyMap<string, number> = new Map([
+    ["string_startsWith", 2],
+    ["string_endsWith", 2],
+    ["string_contains", 2],
+    ["string_contains_ci", 2],
+    ["string_glob_match", 2],
+    ["string_equals", 2],
+    ["bytes_ct_eq", 2],
+    ["bytes_is_valid_base64", 1],
+    ["bytes_is_valid_base64_strict", 1],
+    ["isValidUtf8", 1],
+]);
+
 function translateCall(
     tctx: TranslationContext,
     expr: Expression & { kind: "call" },
@@ -6614,6 +6635,32 @@ function translateCall(
         return vInt;
     }
 
+    // Pure boolean string/bytes predicates: inside function bodies
+    // (`!tctx.inContractPredicate`), soundly over-approximate with a fresh
+    // unconstrained Bool so direct calls in `if`/`else`, `not`, `and`, `or`,
+    // `match`, `block`, or return expressions behave uniformly with `let`-bound
+    // calls instead of returning null and triggering `contract_skipped_unsupported_params`.
+    // Inside contract predicates (`pre`/`post`), keep unmodeled so content-dependent
+    // contracts are safely skipped/flagged rather than falsely proven.
+    const pureBoolPredArity = PURE_BOOL_STRING_BYTES_PREDICATES.get(calleeName);
+    if (
+        pureBoolPredArity !== undefined &&
+        !(tctx.module && getModuleFnMap(tctx.module, tctx).has(calleeName))
+    ) {
+        if (expr.args.length !== pureBoolPredArity) {
+            tctx.errors.push({ contractId, functionName, unsupportedNodeKind: `call:arity:${calleeName}` });
+            return null;
+        }
+        if (!tctx.inContractPredicate) {
+            const seq = tctx.builtinCounter ?? 0;
+            tctx.builtinCounter = seq + 1;
+            markOverApprox(tctx);
+            return tctx.ctx.Bool.const(`__pred_${calleeName}_${seq}`);
+        }
+        tctx.errors.push({ contractId, functionName, unsupportedNodeKind: `call:builtin:${calleeName}` });
+        return null;
+    }
+
     // Need module context for function lookup
     if (!tctx.module) {
         tctx.errors.push({ contractId, functionName, unsupportedNodeKind: "call:no_module" });
@@ -6940,7 +6987,7 @@ function translateCall(
     tctx.arrayParams = nextArrayParams;
     tctx.bytesParams = nextBytesParams;
     tctx.unsupportedParams = nextUnsupportedParams;
-    tctx.inContractPredicate = false;
+    tctx.inContractPredicate = Boolean(savedInContractPredicate);
 
     for (const { paramName, recDef } of freshRecordParamsToAssume) {
         assertRecordInvariants(
