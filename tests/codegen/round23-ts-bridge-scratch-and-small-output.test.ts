@@ -504,8 +504,8 @@ describe("round23: Node ASCII cutoff measurement table and structural invariants
         assertStrictTypeChecks(defaultTs, "r23-six-call-default");
         assertStrictTypeChecks(workersTs, "r23-six-call-workers", true);
 
-        // Node keeps measured optimal 24 cutoff; Workers/browser stays 32
-        expect(defaultTs).toContain("const __asciiWriteLimit = __nodeBufCtor !== null ? 24 : 32;");
+        // Node uses measured optimal 12 cutoff; Workers/browser stays 32
+        expect(defaultTs).toContain("const __asciiWriteLimit = __nodeBufCtor !== null ? 12 : 32;");
         expect(workersTs).toContain("if (slen <= 32) {");
 
         // Hoisted __scratchLimit updated in __syncViews()

@@ -247,6 +247,7 @@ interface HelperUsage {
     needsWriteString: boolean;
     needsWriteStringAt: boolean;
     needsWriteScratchStr1: boolean;
+    needsWriteStringArray: boolean;
     needsFinishStringBatch: boolean;
     needsWriteStringBatchSlow: boolean;
     needsAllocStringBatch: boolean;
@@ -282,6 +283,7 @@ function createEmptyHelperUsage(): HelperUsage {
         needsWriteString: false,
         needsWriteStringAt: false,
         needsWriteScratchStr1: false,
+        needsWriteStringArray: false,
         needsFinishStringBatch: false,
         needsWriteStringBatchSlow: false,
         needsAllocStringBatch: false,
@@ -307,6 +309,7 @@ function mergeHelperUsage(a: HelperUsage, b: HelperUsage): HelperUsage {
         needsWriteString: a.needsWriteString || b.needsWriteString,
         needsWriteStringAt: a.needsWriteStringAt || b.needsWriteStringAt,
         needsWriteScratchStr1: a.needsWriteScratchStr1 || b.needsWriteScratchStr1,
+        needsWriteStringArray: a.needsWriteStringArray || b.needsWriteStringArray,
         needsFinishStringBatch: a.needsFinishStringBatch || b.needsFinishStringBatch,
         needsWriteStringBatchSlow: a.needsWriteStringBatchSlow || b.needsWriteStringBatchSlow,
         needsAllocStringBatch: a.needsAllocStringBatch || b.needsAllocStringBatch,
@@ -331,6 +334,7 @@ function hasAnyRuntimeHelper(u: HelperUsage): boolean {
         || u.needsWriteString
         || u.needsWriteStringAt
         || u.needsWriteScratchStr1
+        || u.needsWriteStringArray
         || u.needsFinishStringBatch
         || u.needsWriteStringBatchSlow
         || u.needsAllocStringBatch
@@ -355,6 +359,7 @@ function getRuntimeHelperNames(
     if (u.needsAlloc) names.push("__alloc");
     if (u.needsReadString) names.push("__readString");
     if (u.needsWriteString) names.push("__writeString");
+    if (u.needsWriteStringArray) names.push("__writeStringArray");
     if (u.needsAllocStringBatch) names.push("__allocStringBatch");
     if (u.needsWriteStringAt) names.push("__writeStringAt");
     if (u.needsFinishStringBatch) names.push("__finishStringBatch");
@@ -1423,7 +1428,7 @@ function emitExportedFnParamMarshalling(
         lines.push(`${indent}    __strOff = __writeStringAt(${paramNames[i]!}, __strOff, __sl${i});`);
     }
     if (standalone) {
-        lines.push(`${indent}    if (!__autoResetHeap || __strTotal - (__strOff - __strBase) > 4096) {`);
+        lines.push(`${indent}    if (!__autoResetHeap || (__strTotal > 4096 && __strTotal - (__strOff - __strBase) > 4096)) {`);
         lines.push(`${indent}        __finishStringBatch(__strBase, __strTotal, __strOff);`);
         lines.push(`${indent}    }`);
     } else {
@@ -1506,6 +1511,15 @@ function markTypeUsage(
         }
         case "array": {
             if (dir === "write") {
+                if (isStringType(rt.element, index)) {
+                    usage.needsWriteStringArray = true;
+                    usage.needsGetViews = true;
+                    usage.needsAlloc = true;
+                    usage.needsWriteStringAt = true;
+                    usage.needsFinishStringBatch = true;
+                    usage.needsWriteString = true;
+                    return;
+                }
                 const elemRt = resolveRuntimeType(rt.element, index);
                 const elemRec = elemRt.kind === "named" ? index.records.get(elemRt.name) : undefined;
                 if (elemRec && elemRec.fields.length > 0) {
@@ -1606,6 +1620,10 @@ function markDirectTypeUsage(
             break;
         case "array": {
             if (dir === "write") {
+                if (isStringType(rt.element, index)) {
+                    direct.needsWriteStringArray = true;
+                    return;
+                }
                 const elemRt = resolveRuntimeType(rt.element, index);
                 const elemRec = elemRt.kind === "named" ? index.records.get(elemRt.name) : undefined;
                 if (elemRec && elemRec.fields.length > 0) {
@@ -1910,6 +1928,9 @@ function emitEncodeWasmValue(
             }
             return `(${valExpr} | 0)`;
         case "array": {
+            if (isStringType(rt.element, index)) {
+                return `__writeStringArray(${valExpr})`;
+            }
             const elemRt = resolveRuntimeType(rt.element, index);
             const elemRec = elemRt.kind === "named" ? index.records.get(elemRt.name) : undefined;
             if (elemRec && elemRec.fields.length > 0) {
@@ -2433,6 +2454,48 @@ function emitStringAndTypeHelpers(
         lines.push(`        }`);
         lines.push(`    }`);
         lines.push(``);
+        lines.push(`    function __decodeStringSlow(start: number, end: number, len: number): string {`);
+        lines.push(
+            isWorkers
+                ? `        if (len > 32 && len <= 64 && end <= __cachedU8.length) {`
+                : `        if (__cachedNodeBuf === null && len > 32 && len <= 64 && end <= __cachedU8.length) {`,
+        );
+        lines.push(`            let s = "";`);
+        lines.push(`            let i = start;`);
+        lines.push(`            const end16 = start + (len & ~15);`);
+        lines.push(`            let ok = true;`);
+        lines.push(`            for (; i < end16; i += 16) {`);
+        lines.push(`                const chunk = __readAscii16(i);`);
+        lines.push(`                if (chunk === null) {`);
+        lines.push(`                    ok = false;`);
+        lines.push(`                    break;`);
+        lines.push(`                }`);
+        lines.push(`                s += chunk;`);
+        lines.push(`            }`);
+        lines.push(`            if (ok) {`);
+        lines.push(`                if (i === end) return s;`);
+        lines.push(`                const tail = __readAsciiSmall(i, end - i);`);
+        lines.push(`                if (tail !== null) return s + tail;`);
+        lines.push(`            }`);
+        lines.push(`        }`);
+        if (!isWorkers) {
+            if (internMode === "standalone") {
+                lines.push(`        if (__hasUtf8Slice) {`);
+                lines.push(`            return ((__cachedNodeBuf as __NodeBuf).utf8Slice as (s: number, e: number) => string)(start, end);`);
+                lines.push(`        }`);
+                lines.push(`        if (__cachedNodeBuf !== null) {`);
+                lines.push(`            return __cachedNodeBuf.toString("utf8", start, end);`);
+                lines.push(`        }`);
+            } else {
+                lines.push(`        const nb = __cachedNodeBuf;`);
+                lines.push(`        if (nb !== null) {`);
+                lines.push(`            return nb.utf8Slice ? nb.utf8Slice(start, end) : nb.toString("utf8", start, end);`);
+                lines.push(`        }`);
+            }
+        }
+        lines.push(`        return __textDecoder.decode(__cachedU8.subarray(start, end));`);
+        lines.push(`    }`);
+        lines.push(``);
         lines.push(`    function __decodeString(ptr: number): string {`);
         if (internMode === "runtime") {
             lines.push(`        __syncViews();`);
@@ -2451,43 +2514,9 @@ function emitStringAndTypeHelpers(
         lines.push(`                    const b = __readAsciiSmall(start + 16, len - 16);`);
         lines.push(`                    if (b !== null) return a + b;`);
         lines.push(`                }`);
-        lines.push(
-            isWorkers
-                ? `            } else if (len <= 64) {`
-                : `            } else if (__cachedNodeBuf === null && len <= 64) {`,
-        );
-        lines.push(`                let s = "";`);
-        lines.push(`                let i = start;`);
-        lines.push(`                const end16 = start + (len & ~15);`);
-        lines.push(`                let ok = true;`);
-        lines.push(`                for (; i < end16; i += 16) {`);
-        lines.push(`                    const chunk = __readAscii16(i);`);
-        lines.push(`                    if (chunk === null) {`);
-        lines.push(`                        ok = false;`);
-        lines.push(`                        break;`);
-        lines.push(`                    }`);
-        lines.push(`                    s += chunk;`);
-        lines.push(`                }`);
-        lines.push(`                if (ok) {`);
-        lines.push(`                    if (i === end) return s;`);
-        lines.push(`                    const tail = __readAsciiSmall(i, end - i);`);
-        lines.push(`                    if (tail !== null) return s + tail;`);
-        lines.push(`                }`);
         lines.push(`            }`);
         lines.push(`        }`);
-        if (!isWorkers) {
-            lines.push(`        const nb = __cachedNodeBuf;`);
-            lines.push(`        if (nb !== null) {`);
-            if (internMode === "standalone") {
-                lines.push(`            return __hasUtf8Slice`);
-                lines.push(`                ? (nb.utf8Slice as (s: number, e: number) => string)(start, end)`);
-                lines.push(`                : nb.toString("utf8", start, end);`);
-            } else {
-                lines.push(`            return nb.utf8Slice ? nb.utf8Slice(start, end) : nb.toString("utf8", start, end);`);
-            }
-            lines.push(`        }`);
-        }
-        lines.push(`        return __textDecoder.decode(__cachedU8.subarray(start, end));`);
+        lines.push(`        return __decodeStringSlow(start, end, len);`);
         lines.push(`    }`);
         lines.push(``);
         if (internMode === "runtime") {
@@ -2530,7 +2559,7 @@ function emitStringAndTypeHelpers(
         if (lines.length > 0) lines.push(``);
         lines.push(`    const __textEncoder = new TextEncoder();`);
         if (!isWorkers) {
-            lines.push(`    const __asciiWriteLimit = __nodeBufCtor !== null ? 24 : 32;`);
+            lines.push(`    const __asciiWriteLimit = __nodeBufCtor !== null ? 12 : 32;`);
             if (internMode === "standalone") {
                 lines.push(`    const __hasUtf8Write = __cachedNodeBuf !== null && typeof __cachedNodeBuf.utf8Write === "function";`);
             }
@@ -2543,12 +2572,11 @@ function emitStringAndTypeHelpers(
         }
         if (internMode === "standalone") {
             return [
-                `            const nb = __cachedNodeBuf;`,
-                `            const written = nb !== null`,
-                `                ? (__hasUtf8Write`,
-                `                    ? (nb.utf8Write as (s: string, o: number, l: number) => number)(${strExpr}, ${offExpr}, ${maxExpr})`,
-                `                    : nb.write(${strExpr}, ${offExpr}, ${maxExpr}, "utf8"))`,
-                `                : (__textEncoder.encodeInto(${strExpr}, __cachedU8.subarray(${offExpr}, ${offExpr} + ${maxExpr})).written ?? 0);`,
+                `            const written = __hasUtf8Write`,
+                `                ? ((__cachedNodeBuf as __NodeBuf).utf8Write as (s: string, o: number, l: number) => number)(${strExpr}, ${offExpr}, ${maxExpr})`,
+                `                : (__cachedNodeBuf !== null`,
+                `                    ? __cachedNodeBuf.write(${strExpr}, ${offExpr}, ${maxExpr}, "utf8")`,
+                `                    : (__textEncoder.encodeInto(${strExpr}, __cachedU8.subarray(${offExpr}, ${offExpr} + ${maxExpr})).written ?? 0));`,
             ];
         }
         return [
@@ -2563,14 +2591,27 @@ function emitStringAndTypeHelpers(
 
     if (usage.needsWriteString) {
         lines.push(``);
+        lines.push(`    function __writeStringLarge(str: string): number {`);
+        if (!isWorkers) {
+            lines.push(`        if (__nodeBufCtor !== null && typeof __nodeBufCtor.byteLength === "function") {`);
+            lines.push(`            const byteLen = __nodeBufCtor.byteLength(str, "utf8");`);
+            lines.push(`            const ptr = __alloc(4 + byteLen);`);
+            lines.push(`            ${syncViewsStmt}`);
+            lines.push(...emitNodeUtf8WriteExpr("str", "ptr + 4", "byteLen"));
+            lines.push(`            __cachedDV.setInt32(ptr, written, true);`);
+            lines.push(`            return ptr;`);
+            lines.push(`        }`);
+        }
+        lines.push(`        const bytes = __textEncoder.encode(str);`);
+        lines.push(`        const ptr = __alloc(4 + bytes.length);`);
+        lines.push(`        ${syncViewsStmt}`);
+        lines.push(`        __cachedDV.setInt32(ptr, bytes.length, true);`);
+        lines.push(`        __cachedU8.set(bytes, ptr + 4);`);
+        lines.push(`        return ptr;`);
+        lines.push(`    }`);
+        lines.push(``);
         lines.push(`    function __writeString(str: string): number {`);
         lines.push(`        const slen = str.length;`);
-        lines.push(`        if (slen === 0) {`);
-        lines.push(`            const ptr = __alloc(4);`);
-        lines.push(`            ${syncViewsStmt}`);
-        lines.push(`            __cachedDV.setInt32(ptr, 0, true);`);
-        lines.push(`            return ptr;`);
-        lines.push(`        }`);
         lines.push(`        if (slen <= ${isWorkers ? "32" : "__asciiWriteLimit"}) {`);
         lines.push(`            const ptr = __alloc(4 + slen);`);
         lines.push(`            ${syncViewsStmt}`);
@@ -2601,22 +2642,7 @@ function emitStringAndTypeHelpers(
         lines.push(`            }`);
         lines.push(`            return ptr;`);
         lines.push(`        }`);
-        if (!isWorkers) {
-            lines.push(`        if (__nodeBufCtor !== null && typeof __nodeBufCtor.byteLength === "function") {`);
-            lines.push(`            const byteLen = __nodeBufCtor.byteLength(str, "utf8");`);
-            lines.push(`            const ptr = __alloc(4 + byteLen);`);
-            lines.push(`            ${syncViewsStmt}`);
-            lines.push(...emitNodeUtf8WriteExpr("str", "ptr + 4", "byteLen"));
-            lines.push(`            __cachedDV.setInt32(ptr, written, true);`);
-            lines.push(`            return ptr;`);
-            lines.push(`        }`);
-        }
-        lines.push(`        const bytes = __textEncoder.encode(str);`);
-        lines.push(`        const ptr = __alloc(4 + bytes.length);`);
-        lines.push(`        ${syncViewsStmt}`);
-        lines.push(`        __cachedDV.setInt32(ptr, bytes.length, true);`);
-        lines.push(`        __cachedU8.set(bytes, ptr + 4);`);
-        lines.push(`        return ptr;`);
+        lines.push(`        return __writeStringLarge(str);`);
         lines.push(`    }`);
     }
 
@@ -2728,6 +2754,80 @@ function emitStringAndTypeHelpers(
         lines.push(`            }`);
         lines.push(`        }`);
         lines.push(`        return ptrs;`);
+        lines.push(`    }`);
+    }
+
+    if (usage.needsWriteStringArray) {
+        lines.push(``);
+        lines.push(`    function __writeStringArray(items: Array<string>): number {`);
+        lines.push(`        const n = items.length;`);
+        lines.push(`        if (n === 0) {`);
+        lines.push(`            const base = __alloc(12);`);
+        lines.push(`            ${syncViewsStmt}`);
+        lines.push(`            __cachedDV.setInt32(base, ${ARRAY_MAGIC}, true);`);
+        lines.push(`            __cachedDV.setInt32(base + 4, 0, true);`);
+        lines.push(`            const ptr = base + 8;`);
+        lines.push(`            __cachedDV.setInt32(ptr, 0, true);`);
+        lines.push(`            return ptr;`);
+        lines.push(`        }`);
+        lines.push(`        let strMax = 0;`);
+        lines.push(`        let hasBig = false;`);
+        lines.push(`        for (let i = 0; i < n; i++) {`);
+        lines.push(`            const slen = (items[i] as string).length;`);
+        lines.push(`            if (slen > 1024) {`);
+        lines.push(`                hasBig = true;`);
+        lines.push(`            } else {`);
+        lines.push(`                strMax += (11 + slen * 3) & ~7;`);
+        lines.push(`            }`);
+        lines.push(`        }`);
+        lines.push(`        const arrAligned = (12 + n * 4 + 7) & ~7;`);
+        lines.push(`        const slabTotal = arrAligned + strMax;`);
+        lines.push(`        const base = __alloc(slabTotal);`);
+        lines.push(`        ${syncViewsStmt}`);
+        lines.push(`        const dv = __cachedDV;`);
+        lines.push(`        dv.setInt32(base, ${ARRAY_MAGIC}, true);`);
+        lines.push(`        dv.setInt32(base + 4, n, true);`);
+        lines.push(`        const ptr = base + 8;`);
+        lines.push(`        dv.setInt32(ptr, n, true);`);
+        lines.push(`        let off = base + arrAligned;`);
+        lines.push(`        if (!hasBig) {`);
+        lines.push(`            for (let i = 0; i < n; i++) {`);
+        lines.push(`                const s = items[i] as string;`);
+        lines.push(`                dv.setInt32(ptr + 4 + i * 4, off, true);`);
+        lines.push(`                off = __writeStringAt(s, off, s.length);`);
+        lines.push(`            }`);
+        if (internMode === "standalone") {
+            lines.push(`            if (!__autoResetHeap || (slabTotal > 4096 && slabTotal - (off - base) > 4096)) {`);
+            lines.push(`                __finishStringBatch(base, slabTotal, off);`);
+            lines.push(`            }`);
+        } else {
+            lines.push(`            __finishStringBatch(base, slabTotal, off);`);
+        }
+        lines.push(`            return ptr;`);
+        lines.push(`        }`);
+        lines.push(`        for (let i = 0; i < n; i++) {`);
+        lines.push(`            const s = items[i] as string;`);
+        lines.push(`            const slen = s.length;`);
+        lines.push(`            if (slen <= 1024) {`);
+        lines.push(`                dv.setInt32(ptr + 4 + i * 4, off, true);`);
+        lines.push(`                off = __writeStringAt(s, off, slen);`);
+        lines.push(`            }`);
+        lines.push(`        }`);
+        if (internMode === "standalone") {
+            lines.push(`        if (!__autoResetHeap || (slabTotal > 4096 && slabTotal - (off - base) > 4096)) {`);
+            lines.push(`            __finishStringBatch(base, slabTotal, off);`);
+            lines.push(`        }`);
+        } else {
+            lines.push(`        __finishStringBatch(base, slabTotal, off);`);
+        }
+        lines.push(`        for (let i = 0; i < n; i++) {`);
+        lines.push(`            const s = items[i] as string;`);
+        lines.push(`            if (s.length > 1024) {`);
+        lines.push(`                const bigPtr = __writeString(s);`);
+        lines.push(`                __cachedDV.setInt32(ptr + 4 + i * 4, bigPtr, true);`);
+        lines.push(`            }`);
+        lines.push(`        }`);
+        lines.push(`        return ptr;`);
         lines.push(`    }`);
     }
 
@@ -3728,17 +3828,19 @@ export function generateTsBridge(
     } else {
         lines.push(`    void options;`);
     }
-    lines.push(`    const __heapReset = typeof __exports.__heap_reset === "function"`);
-    lines.push(`        ? (__exports.__heap_reset as () => void)`);
-    lines.push(`        : null;`);
-
     const runtimeNeedsAutoResetHeap = unionUsage.needsWriteString || unionUsage.needsFinishStringBatch;
     if (hasHostImports) {
+        lines.push(`    const __heapReset = typeof __exports.__heap_reset === "function"`);
+        lines.push(`        ? (__exports.__heap_reset as () => void)`);
+        lines.push(`        : null;`);
         if (bridgeDirectNames.length > 0) {
             const runtimeArgs = runtimeNeedsAutoResetHeap ? `() => instance, __autoResetHeap` : `() => instance`;
             lines.push(`    const { ${bridgeDirectNames.join(", ")} } = __createBridgeRuntime(${runtimeArgs});`);
         }
     } else {
+        lines.push(`    const __rawHeapReset = typeof __exports.__heap_reset === "function"`);
+        lines.push(`        ? (__exports.__heap_reset as () => void)`);
+        lines.push(`        : null;`);
         if (usage.needsGetViews || usage.needsAlloc) {
             lines.push(`    const __memory = __exports.memory as WebAssembly.Memory;`);
         }
@@ -3746,6 +3848,12 @@ export function generateTsBridge(
         if (usage.needsAlloc || usage.needsReadString) {
             lines.push(`    const __getHeapPtr = typeof __exports.__get_heap_ptr === "function"`);
             lines.push(`        ? (__exports.__get_heap_ptr as () => number)`);
+            lines.push(`        : null;`);
+        }
+
+        if (usage.needsAlloc) {
+            lines.push(`    const __setHeapPtr = typeof __exports.__set_heap_ptr === "function"`);
+            lines.push(`        ? (__exports.__set_heap_ptr as (v: number) => void)`);
             lines.push(`        : null;`);
         }
 
@@ -3779,6 +3887,20 @@ export function generateTsBridge(
             }
             if (hasScratchFastPath) {
                 lines.push(`    const __scratchReady = __autoResetHeap && __getHeapStart !== null && __heapStart > 0;`);
+            }
+        }
+
+        if (hasHeapExports) {
+            lines.push(`    const __doAutoReset = __autoResetHeap && __rawHeapReset !== null;`);
+            if (usage.needsReadString) {
+                lines.push(`    const __heapReset: () => void = __rawHeapReset !== null`);
+                lines.push(`        ? (__heapStartExact ? __rawHeapReset : () => {`);
+                lines.push(`            __rawHeapReset();`);
+                lines.push(`            if (!__heapStartExact) __afterHeapReset();`);
+                lines.push(`        })`);
+                lines.push(`        : () => {};`);
+            } else {
+                lines.push(`    const __heapReset: () => void = __rawHeapReset ?? (() => {});`);
             }
         }
 
@@ -3825,9 +3947,6 @@ export function generateTsBridge(
             lines.push(`    const __wasmAlloc = typeof __exports.__alloc === "function"`);
             lines.push(`        ? (__exports.__alloc as (size: number) => number)`);
             lines.push(`        : null;`);
-            lines.push(`    const __setHeapPtr = typeof __exports.__set_heap_ptr === "function"`);
-            lines.push(`        ? (__exports.__set_heap_ptr as (v: number) => void)`);
-            lines.push(`        : null;`);
             lines.push(``);
             lines.push(`    function __allocFallback(size: number): number {`);
             lines.push(`        if (!__getHeapPtr || !__setHeapPtr) {`);
@@ -3862,16 +3981,20 @@ export function generateTsBridge(
             lines.push(`        return ptr;`);
             lines.push(`    }`);
             lines.push(``);
-            lines.push(`    function __alloc(size: number): number {`);
-            lines.push(`        const ptr = __wasmAlloc ? __wasmAlloc(size) : __allocFallback(size);`);
             if (usage.needsReadString) {
-                lines.push(`        if (!__heapStartExact && ptr < __heapStart) {`);
-                lines.push(`            __heapStart = ptr;`);
-                lines.push(`            __litCache.clear();`);
-                lines.push(`        }`);
+                lines.push(`    const __alloc: (size: number) => number = __wasmAlloc !== null && __heapStartExact`);
+                lines.push(`        ? __wasmAlloc`);
+                lines.push(`        : (size: number): number => {`);
+                lines.push(`            const ptr = __wasmAlloc ? __wasmAlloc(size) : __allocFallback(size);`);
+                lines.push(`            if (!__heapStartExact && ptr < __heapStart) {`);
+                lines.push(`                __heapStart = ptr;`);
+                lines.push(`                __litCache.clear();`);
+                lines.push(`            }`);
+                lines.push(`            return ptr;`);
+                lines.push(`        };`);
+            } else {
+                lines.push(`    const __alloc: (size: number) => number = __wasmAlloc ?? __allocFallback;`);
             }
-            lines.push(`        return ptr;`);
-            lines.push(`    }`);
         }
 
         lines.push(...emitStringAndTypeHelpers(usage, records, enums, index, isWorkers, "standalone"));
@@ -3924,20 +4047,26 @@ export function generateTsBridge(
                 lines.push(...emitReturnDecodeStatements(callExpr, retType, index, "                ", !hasHostImports, false));
             }
             lines.push(`            } finally {`);
-            lines.push(`                if (__autoResetHeap && __heapReset) {`);
-            lines.push(`                    __heapReset();`);
-            if (!hasHostImports && usage.needsReadString) {
-                lines.push(`                    if (!__heapStartExact) __afterHeapReset();`);
+            if (!hasHostImports) {
+                lines.push(`                if (__doAutoReset) __heapReset();`);
+            } else {
+                lines.push(`                if (__autoResetHeap && __heapReset) {`);
+                lines.push(`                    __heapReset();`);
+                lines.push(`                }`);
             }
-            lines.push(`                }`);
             lines.push(`            }`);
         }
         lines.push(`        },`);
     }
 
     lines.push(`        resetHeap(): void {`);
-    lines.push(`            if (__heapReset) {`);
-    lines.push(`                __heapReset();`);
+    if (hasHostImports) {
+        lines.push(`            if (__heapReset) {`);
+        lines.push(`                __heapReset();`);
+    } else {
+        lines.push(`            if (__rawHeapReset) {`);
+        lines.push(`                __rawHeapReset();`);
+    }
     if (!hasHostImports && usage.needsReadString) {
         lines.push(`                if (!__heapStartExact && __getHeapPtr) {`);
         lines.push(`                    const __h = __getHeapPtr();`);

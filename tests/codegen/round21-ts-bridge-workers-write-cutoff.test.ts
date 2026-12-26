@@ -456,8 +456,8 @@ describe("round21: __writeString non-Node cutoff (32) and autoResetHeap rewind t
         assertHygiene(defaultTs, false);
         assertHygiene(workersTs, true);
 
-        // Default target: Node = 24, non-Node = 32, rewind threshold = 4096
-        expect(defaultTs).toContain("const __asciiWriteLimit = __nodeBufCtor !== null ? 24 : 32;");
+        // Default target: Node = 12, non-Node = 32, rewind threshold = 4096
+        expect(defaultTs).toContain("const __asciiWriteLimit = __nodeBufCtor !== null ? 12 : 32;");
         expect(defaultTs).toContain("if ((!__autoResetHeap || maxLen - written > 4096)");
         expect(defaultTs).not.toContain("maxLen - written > 256");
 
