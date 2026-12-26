@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.39.0](https://github.com/Sowiedu/Edict/compare/v1.38.0...v1.39.0) (2026-12-26)
+
+
+### Features
+
+* **diagnostics,lint:** detect swapped regexReplace args and dynamic regex patterns (p13-3) ([a2a4cec](https://github.com/Sowiedu/Edict/commit/a2a4cecafd02ddbeeea35a527d5eb6cf103faa25))
+
+
+### Bug Fixes
+
+* **contracts:** close Tier-1 SoundBuiltinSolver record postcondition and 3-var slicing gaps (p13-2) ([069eaad](https://github.com/Sowiedu/Edict/commit/069eaad54d97ee99539d2edf558e5cb4b37c5e76))
+
+
+### Performance Improvements
+
+* **regex:** 4-byte SWAR lazy dot-star fast-forward, alternation PREFIX_CLASS, and atomic greedy-class run-skip ([1cea792](https://github.com/Sowiedu/Edict/commit/1cea7923f311598690444a9c8e6b0640dfca8528))
+
 ## [1.38.0](https://github.com/Sowiedu/Edict/compare/v1.37.0...v1.38.0) (2026-12-26)
 
 
