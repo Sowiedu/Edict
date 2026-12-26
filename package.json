@@ -91,7 +91,8 @@
     "mcp": "tsx src/mcp/server.ts",
     "benchmark": "tsx scripts/benchmark.ts",
     "build:quickjs": "tsx scripts/build-quickjs-bundle.ts",
-    "quickjs:test": "tsx scripts/quickjs-feasibility.ts"
+    "quickjs:test": "tsx scripts/quickjs-feasibility.ts",
+    "perf:signoff": "node scripts/hooks/pre-push-perf-gate.mjs --signoff"
   },
   "devDependencies": {
     "@types/express": "^5.0.6",

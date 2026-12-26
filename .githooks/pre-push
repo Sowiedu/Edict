@@ -5,10 +5,19 @@
 # Skip when the push only deletes remote branches: nothing new is uploaded.
 zero=0000000000000000000000000000000000000000
 only_deletes=true
-while read -r _local_ref local_sha _remote_ref _remote_sha; do
+refs_input=""
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ -z "$local_ref" ] && continue
+  refs_input="${refs_input}${local_ref} ${local_sha} ${remote_ref} ${remote_sha}
+"
   [ "$local_sha" = "$zero" ] || only_deletes=false
 done
 [ "$only_deletes" = true ] && exit 0
+
+# 100x Performance Gate: audit changed hot paths before running CI and pushing.
+printf '%s' "$refs_input" | node scripts/hooks/pre-push-perf-gate.mjs --git-hook || {
+  exit 1
+}
 
 echo "🔍 Running full local CI before push..."
 npm run ci:local || {

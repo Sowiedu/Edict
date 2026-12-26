@@ -19,5 +19,19 @@
         "timeout": 5
       }
     ]
+  },
+  "edict-pre-push-perf-gate": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ../scripts/hooks/pre-push-perf-gate.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
   }
 }
