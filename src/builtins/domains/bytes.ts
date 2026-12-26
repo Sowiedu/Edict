@@ -34,6 +34,7 @@ import {
     generateBytesU16BeAt,
     generateBytesU32BeAt,
     generateBytesZero,
+    generateBytesCtEq,
 } from "../../codegen/wasm-runtime-builtins.js";
 import type { TypeExpr } from "../../ast/types.js";
 
@@ -469,5 +470,10 @@ export const BYTES_BUILTINS: BuiltinDef[] = [
         name: "bytes_zero",
         type: { kind: "fn_type", params: [BYTES_TYPE], effects: ["pure"], returnType: VOID_TYPE },
         impl: { kind: "wasm", generator: generateBytesZero },
+    },
+    {
+        name: "bytes_ct_eq",
+        type: { kind: "fn_type", params: [BYTES_TYPE, BYTES_TYPE], effects: ["pure"], returnType: BOOL_TYPE },
+        impl: { kind: "wasm", generator: generateBytesCtEq },
     },
 ];

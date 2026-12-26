@@ -8702,14 +8702,16 @@ export function generateHmacSha256Prepare(mod: binaryen.Module, skipHelpers = fa
 }
 
 /**
- * hmac_sha256_sign(preparedKey: i32, msg: i32) -> i32 (Bytes)
- * Computes a 32-byte raw RFC 2104 HMAC-SHA256 digest from a 64-byte prepared
- * key state produced by `hmac_sha256_prepare` without re-hashing the ipad/opad
- * key blocks. Returns an empty 0-byte `Bytes` if `bytes_length(preparedKey) != 64`.
- * Zeroes its own temporary scratch and rewinds `__heap_ptr` so only the 36-byte
- * output buffer remains allocated.
+ * Shared generator for `hmac_sha256_sign` (`Bytes`) and `hmac_sha256_sign_str` (`String`).
+ * Both `Bytes` and `String` share the identical `[len: i32 (LE)][utf8/raw bytes...]`
+ * linear-memory layout, so UTF-8 string signing runs with zero copy and calls only
+ * `__alloc` and `__sha256_compress`.
  */
-export function generateHmacSha256Sign(mod: binaryen.Module, skipHelpers = false): void {
+function generateHmacSha256SignImpl(
+    mod: binaryen.Module,
+    fnName: string,
+    skipHelpers = false,
+): void {
     if (!skipHelpers) {
         generateSha256Compress(mod);
     }
@@ -8890,10 +8892,138 @@ export function generateHmacSha256Sign(mod: binaryen.Module, skipHelpers = false
     ], i32);
 
     mod.addFunction(
-        "hmac_sha256_sign",
+        fnName,
         binaryen.createType([i32, i32]),
         i32,
         [i32, i32, i32, i32, i32, i32, i32, i32, i64],
+        body,
+    );
+}
+
+/**
+ * hmac_sha256_sign(preparedKey: i32, msg: i32) -> i32 (Bytes)
+ * Computes a 32-byte raw RFC 2104 HMAC-SHA256 digest from a 64-byte prepared
+ * key state produced by `hmac_sha256_prepare` without re-hashing the ipad/opad
+ * key blocks. Returns an empty 0-byte `Bytes` if `bytes_length(preparedKey) != 64`.
+ * Zeroes its own temporary scratch and rewinds `__heap_ptr` so only the 36-byte
+ * output buffer remains allocated.
+ */
+export function generateHmacSha256Sign(mod: binaryen.Module, skipHelpers = false): void {
+    generateHmacSha256SignImpl(mod, "hmac_sha256_sign", skipHelpers);
+}
+
+/**
+ * hmac_sha256_sign_str(preparedKey: i32, msg: i32) -> i32 (Bytes)
+ * Computes a 32-byte raw RFC 2104 HMAC-SHA256 digest directly over a UTF-8
+ * `String` using a 64-byte prepared key state produced by `hmac_sha256_prepare`
+ * with zero intermediate `string_to_bytes` copy. Returns an empty 0-byte `Bytes`
+ * if `bytes_length(preparedKey) != 64`.
+ */
+export function generateHmacSha256SignStr(mod: binaryen.Module, skipHelpers = false): void {
+    generateHmacSha256SignImpl(mod, "hmac_sha256_sign_str", skipHelpers);
+}
+
+/**
+ * bytes_ct_eq(a: i32, b: i32) -> i32 (Bool)
+ * Constant-time equality comparison for two `Bytes` buffers (`0` calls, `0` allocations).
+ * Returns `0` immediately when `lenA != lenB`; otherwise accumulates XOR differences
+ * across all 8-byte `i64` words, optional 4-byte `i32` tail, and remaining bytes with
+ * zero early exit on mismatch, returning `i64.eqz(diff)`.
+ */
+export function generateBytesCtEq(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const i64 = binaryen.i64;
+    const aPtr = 0, bPtr = 1;
+    const len = 2, aBase = 3, bBase = 4, i = 5, diff = 6;
+
+    const body = mod.block(null, [
+        mod.local.set(len, mod.i32.load(0, 0, mod.local.get(aPtr, i32))),
+        mod.if(
+            mod.i32.ne(mod.local.get(len, i32), mod.i32.load(0, 0, mod.local.get(bPtr, i32))),
+            mod.i32.const(0),
+            mod.block(null, [
+                mod.local.set(diff, mod.i64.const(0, 0)),
+                mod.if(
+                    mod.i32.gt_s(mod.local.get(len, i32), mod.i32.const(0)),
+                    mod.block(null, [
+                        mod.local.set(aBase, mod.i32.add(mod.local.get(aPtr, i32), mod.i32.const(4))),
+                        mod.local.set(bBase, mod.i32.add(mod.local.get(bPtr, i32), mod.i32.const(4))),
+                        mod.local.set(i, mod.i32.const(0)),
+                        mod.if(
+                            mod.i32.le_s(mod.i32.const(8), mod.local.get(len, i32)),
+                            mod.loop("__bct_q", mod.block(null, [
+                                mod.local.set(
+                                    diff,
+                                    mod.i64.or(
+                                        mod.local.get(diff, i64),
+                                        mod.i64.xor(
+                                            mod.i64.load(0, 0, mod.i32.add(mod.local.get(aBase, i32), mod.local.get(i, i32))),
+                                            mod.i64.load(0, 0, mod.i32.add(mod.local.get(bBase, i32), mod.local.get(i, i32))),
+                                        ),
+                                    ),
+                                ),
+                                mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(8))),
+                                mod.br(
+                                    "__bct_q",
+                                    mod.i32.le_s(
+                                        mod.i32.add(mod.local.get(i, i32), mod.i32.const(8)),
+                                        mod.local.get(len, i32),
+                                    ),
+                                ),
+                            ], binaryen.none)),
+                        ),
+                        mod.if(
+                            mod.i32.le_s(mod.i32.add(mod.local.get(i, i32), mod.i32.const(4)), mod.local.get(len, i32)),
+                            mod.block(null, [
+                                mod.local.set(
+                                    diff,
+                                    mod.i64.or(
+                                        mod.local.get(diff, i64),
+                                        mod.i64.extend_u.i32(
+                                            mod.i32.xor(
+                                                mod.i32.load(0, 0, mod.i32.add(mod.local.get(aBase, i32), mod.local.get(i, i32))),
+                                                mod.i32.load(0, 0, mod.i32.add(mod.local.get(bBase, i32), mod.local.get(i, i32))),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                                mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(4))),
+                            ], binaryen.none),
+                        ),
+                        mod.if(
+                            mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(len, i32)),
+                            mod.loop("__bct_b", mod.block(null, [
+                                mod.local.set(
+                                    diff,
+                                    mod.i64.or(
+                                        mod.local.get(diff, i64),
+                                        mod.i64.extend_u.i32(
+                                            mod.i32.xor(
+                                                mod.i32.load8_u(0, 0, mod.i32.add(mod.local.get(aBase, i32), mod.local.get(i, i32))),
+                                                mod.i32.load8_u(0, 0, mod.i32.add(mod.local.get(bBase, i32), mod.local.get(i, i32))),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                                mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
+                                mod.br(
+                                    "__bct_b",
+                                    mod.i32.lt_s(mod.local.get(i, i32), mod.local.get(len, i32)),
+                                ),
+                            ], binaryen.none)),
+                        ),
+                    ], binaryen.none),
+                ),
+                mod.i64.eqz(mod.local.get(diff, i64)),
+            ], i32),
+        ),
+    ], i32);
+
+    mod.addFunction(
+        "bytes_ct_eq",
+        binaryen.createType([i32, i32]),
+        i32,
+        [i32, i32, i32, i32, i64],
         body,
     );
 }
@@ -11629,6 +11759,7 @@ export const WASM_NATIVE_CRYPTO_DEPS: ReadonlyMap<string, readonly string[]> = n
     ["hmac_bytes_raw", ["__sha256_raw", "__md5_raw"]],
     ["hmac_sha256_prepare", ["__sha256_compress"]],
     ["hmac_sha256_sign", ["__sha256_compress"]],
+    ["hmac_sha256_sign_str", ["__sha256_compress"]],
 ]);
 
 /**
@@ -11748,4 +11879,14 @@ export const WASM_NATIVE_ROUND19_CRYPTO_GENERATORS: ReadonlyMap<string, (mod: bi
  */
 export const WASM_NATIVE_ROUND20_STRING_GENERATORS: ReadonlyMap<string, (mod: binaryen.Module) => void> = new Map([
     ["string_byte_at", generateStringByteAt],
+]);
+
+/**
+ * Registry of Round 21 zero-import pure-WASM crypto/bytes builtin generators:
+ * zero-copy UTF-8 string signing (`hmac_sha256_sign_str`) and constant-time
+ * byte-buffer equality (`bytes_ct_eq`), Stage 2 sentinel extractable.
+ */
+export const WASM_NATIVE_ROUND21_CRYPTO_GENERATORS: ReadonlyMap<string, (mod: binaryen.Module) => void> = new Map([
+    ["hmac_sha256_sign_str", generateHmacSha256SignStr],
+    ["bytes_ct_eq", generateBytesCtEq],
 ]);
