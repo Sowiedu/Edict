@@ -790,14 +790,15 @@ export type AnalysisDiagnosticKind =
     | "effect_skipped_import"
     | "effect_skipped_unknown_callee"
     | "contract_skipped_unsupported_params"
-    | "contract_skipped_unmodeled_callsite_arg";
+    | "contract_skipped_unmodeled_callsite_arg"
+    | "regex_replace_swapped_args";
 
 export interface AnalysisDiagnostic {
     diagnostic: AnalysisDiagnosticKind;
     functionName: string;
     nodeId: string;
-    phase: "effects" | "contracts";
-    /** Additional context, e.g. the import name or unsupported param type */
+    phase: "effects" | "contracts" | "checker";
+    /** Additional context, e.g. the import name, unsupported param type, or checker hint */
     detail?: string;
 }
 
@@ -810,7 +811,7 @@ export function analysisDiagnostic(
     diagnostic: AnalysisDiagnosticKind,
     functionName: string,
     nodeId: string,
-    phase: "effects" | "contracts",
+    phase: "effects" | "contracts" | "checker",
     detail?: string,
 ): AnalysisDiagnostic {
     const d: AnalysisDiagnostic = { diagnostic, functionName, nodeId, phase };

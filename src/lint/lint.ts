@@ -24,9 +24,15 @@ import {
     toolCallNoTimeout,
     unsupportedContainer,
     vacuousContract,
+    regexReplaceSwappedArgs,
+    dynamicRegexPattern,
     type LintWarning,
     type SuggestedSplit,
 } from "./warnings.js";
+import {
+    findSwappedRegexReplaceCalls,
+    findDynamicRegexPatternCalls,
+} from "../checker/regex-diagnostics.js";
 import { walkExpression } from "../ast/walk.js";
 import type { TypeExpr } from "../ast/types.js";
 import { BUILTIN_FUNCTIONS } from "../builtins/builtins.js";
@@ -73,6 +79,7 @@ export function lint(module: EdictModule): LintWarning[] {
     checkToolCallWarnings(module, warnings);
     checkMonomorphicContainers(module, warnings);
     checkVacuousContracts(module, warnings);
+    checkRegexWarnings(module, warnings);
 
     return warnings;
 }
@@ -1069,5 +1076,44 @@ function checkVacuousContracts(module: EdictModule, warnings: LintWarning[]): vo
         if (solver.checkSync!() === "unsat") {
             warnings.push(vacuousContract(def.id, def.name, addedIds));
         }
+    }
+}
+
+// =============================================================================
+// Regex diagnostics: swapped regexReplace args & dynamic pattern fallbacks
+// =============================================================================
+
+/**
+ * Warn on `regexReplace(pattern, input, replacement)` argument swaps and on
+ * dynamic (non-literal) regex pattern expressions that force `__regex_compile`.
+ *
+ * When `regex_replace_swapped_args` fires on a call site, skip emitting a
+ * duplicate `dynamic_regex_pattern` on that same node ID.
+ */
+function checkRegexWarnings(module: EdictModule, warnings: LintWarning[]): void {
+    const swappedNodeIds = new Set<string>();
+
+    for (const hit of findSwappedRegexReplaceCalls(module)) {
+        swappedNodeIds.add(hit.nodeId);
+        warnings.push(
+            regexReplaceSwappedArgs(
+                hit.nodeId,
+                hit.functionName,
+                hit.suspectedPattern,
+                { nodeId: hit.nodeId, field: "args", value: hit.swappedArgs },
+            ),
+        );
+    }
+
+    for (const hit of findDynamicRegexPatternCalls(module)) {
+        if (swappedNodeIds.has(hit.nodeId)) continue;
+        warnings.push(
+            dynamicRegexPattern(
+                hit.nodeId,
+                hit.functionName,
+                hit.builtinName,
+                hit.patternArgIndex,
+            ),
+        );
     }
 }

@@ -10,6 +10,7 @@ import { validateNormalized } from "./validator/validate.js";
 import { resolve } from "./resolver/resolve.js";
 import { typeCheck, type TypedModuleInfo } from "./checker/check.js";
 import { complexityCheck } from "./checker/complexity.js";
+import { collectRegexDiagnostics } from "./checker/regex-diagnostics.js";
 import { effectCheck } from "./effects/effect-check.js";
 import type { EdictModule } from "./ast/nodes.js";
 import { expandCompact } from "./compact/expand.js";
@@ -90,7 +91,15 @@ export function checkBrowser(ast: unknown): CheckBrowserResult {
         return { ok: false, errors: effectResult.errors, module: null, typeInfo, diagnostics: effectResult.diagnostics };
     }
 
-    return { ok: true, errors: [], module, typeInfo, diagnostics: effectResult.diagnostics };
+    const checkerDiagnostics = collectRegexDiagnostics(module);
+
+    return {
+        ok: true,
+        errors: [],
+        module,
+        typeInfo,
+        diagnostics: [...effectResult.diagnostics, ...checkerDiagnostics],
+    };
 }
 
 /**
@@ -106,7 +115,13 @@ export function computeVerificationCoverage(
 ): VerificationCoverage {
     const fnCount = module.definitions.filter(d => d.kind === "fn").length;
     const effectSkipped = new Set(
-        effectDiagnostics.map(d => d.functionName),
+        effectDiagnostics
+            .filter(
+                d =>
+                    d.diagnostic === "effect_skipped_import"
+                    || d.diagnostic === "effect_skipped_unknown_callee",
+            )
+            .map(d => d.functionName),
     ).size;
     const fnsWithContractsSet = new Set(
         module.definitions

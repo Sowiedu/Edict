@@ -10,6 +10,7 @@ import { computeVerificationCoverage } from "./check-browser.js";
 import { resolve } from "./resolver/resolve.js";
 import { typeCheck, type TypedModuleInfo } from "./checker/check.js";
 import { complexityCheck } from "./checker/complexity.js";
+import { collectRegexDiagnostics } from "./checker/regex-diagnostics.js";
 import { effectCheck } from "./effects/effect-check.js";
 import { contractVerify } from "./contracts/verify.js";
 import { verifyRecordInvariants } from "./contracts/record-invariants.js";
@@ -112,8 +113,12 @@ export async function check(ast: unknown): Promise<CheckResult> {
     // Phase 4d — Proof-guided bounds-check & div-zero safety analysis
     const provenSafe = analyzeProvenSafeChecks(module);
 
+    // Advisory checker diagnostics (non-blocking, do not affect coverage or verdict status)
+    const checkerDiagnostics = collectRegexDiagnostics(module);
+
     // Combine all diagnostics
-    const diagnostics = [...effectResult.diagnostics, ...contractResult.diagnostics];
+    const analysisDiagnostics = [...effectResult.diagnostics, ...contractResult.diagnostics];
+    const diagnostics = [...analysisDiagnostics, ...checkerDiagnostics];
 
     // Compute verification coverage
     const coverage = computeVerificationCoverage(
@@ -125,7 +130,7 @@ export async function check(ast: unknown): Promise<CheckResult> {
     // Build tamper-evident Verification Verdict & Trust Certificate
     const verdict = buildVerificationVerdict({
         module,
-        diagnostics,
+        diagnostics: analysisDiagnostics,
         errors: [],
         totalFunctions: terminationResult.totalFunctions,
         boundsChecksEliminated: provenSafe.provenArrayGetIds.size + provenSafe.provenBytesAtIds.size,

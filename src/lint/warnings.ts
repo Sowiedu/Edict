@@ -29,7 +29,9 @@ export type LintWarning =
     | ToolCallNoRetryWarning
     | ToolCallNoTimeoutWarning
     | UnsupportedContainerWarning
-    | VacuousContractWarning;
+    | VacuousContractWarning
+    | RegexReplaceSwappedArgsWarning
+    | DynamicRegexPatternWarning;
 
 // =============================================================================
 // Individual warning types
@@ -182,6 +184,25 @@ export interface VacuousContractWarning {
     nodeId: string;
     functionName: string;
     contractIds: string[];
+}
+
+export interface RegexReplaceSwappedArgsWarning {
+    warning: "regex_replace_swapped_args";
+    severity: "warning";
+    nodeId: string;
+    functionName: string;
+    suspectedPattern: string;
+    expectedSignature: "regexReplace(input, pattern, replacement)";
+    suggestion?: FixSuggestion;
+}
+
+export interface DynamicRegexPatternWarning {
+    warning: "dynamic_regex_pattern";
+    severity: "warning";
+    nodeId: string;
+    functionName: string;
+    builtinName: string;
+    patternArgIndex: number;
 }
 
 // =============================================================================
@@ -400,5 +421,41 @@ export function vacuousContract(
         nodeId,
         functionName,
         contractIds,
+    };
+}
+
+/** Create a warning when `regexReplace` appears to have its `input` and `pattern` arguments swapped. */
+export function regexReplaceSwappedArgs(
+    nodeId: string,
+    functionName: string,
+    suspectedPattern: string,
+    suggestion?: FixSuggestion,
+): RegexReplaceSwappedArgsWarning {
+    const w: RegexReplaceSwappedArgsWarning = {
+        warning: "regex_replace_swapped_args",
+        severity: "warning",
+        nodeId,
+        functionName,
+        suspectedPattern,
+        expectedSignature: "regexReplace(input, pattern, replacement)",
+    };
+    if (suggestion) w.suggestion = suggestion;
+    return w;
+}
+
+/** Create a warning when a regex builtin receives a non-literal pattern expression, preventing static NFA baking. */
+export function dynamicRegexPattern(
+    nodeId: string,
+    functionName: string,
+    builtinName: string,
+    patternArgIndex: number,
+): DynamicRegexPatternWarning {
+    return {
+        warning: "dynamic_regex_pattern",
+        severity: "warning",
+        nodeId,
+        functionName,
+        builtinName,
+        patternArgIndex,
     };
 }

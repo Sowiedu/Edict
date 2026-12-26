@@ -378,6 +378,8 @@ export type {
     ToolCallNoRetryWarning,
     ToolCallNoTimeoutWarning,
     VacuousContractWarning,
+    RegexReplaceSwappedArgsWarning,
+    DynamicRegexPatternWarning,
 } from "./lint/warnings.js";
 export {
     unusedVariable,
@@ -391,6 +393,8 @@ export {
     toolCallNoRetry,
     toolCallNoTimeout,
     vacuousContract,
+    regexReplaceSwappedArgs,
+    dynamicRegexPattern,
 } from "./lint/warnings.js";
 
 // ---------------------------------------------------------------------------
