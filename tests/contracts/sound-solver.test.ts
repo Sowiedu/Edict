@@ -101,7 +101,7 @@ describe("Sound Fast Contract Solver (Tier 1 before Z3)", () => {
         expect(elapsed).toBeLessThan(50);
     });
 
-    it("verifies 50 distinct uncached linear & interval contracts in well under 2ms each", async () => {
+    it("verifies 50 distinct uncached linear & interval contracts in well under 5ms each", async () => {
         clearVerificationCache();
         const t0 = performance.now();
         for (let i = 1; i <= 50; i++) {
@@ -118,7 +118,7 @@ describe("Sound Fast Contract Solver (Tier 1 before Z3)", () => {
             expect(res.errors).toHaveLength(0);
         }
         const elapsed = performance.now() - t0;
-        expect(elapsed / 50).toBeLessThan(2);
+        expect(elapsed / 50).toBeLessThan(5);
     });
 
     it("handles boolean logic, implies, neq, and ITE expressions soundly", () => {

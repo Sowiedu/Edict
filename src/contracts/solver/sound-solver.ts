@@ -2879,6 +2879,19 @@ function trySlicedUnsat(
     working: Expr[],
     sorts: Map<string, Sort>,
 ): boolean {
+    if (working.length < 2) return false;
+    // Fast-path skip: flat purely-linear conjunctions with no nonlinear ops or
+    // disjunctions/ITEs are solved directly in microseconds by Step 2.
+    let hasNonLinear = false;
+    let hasBranching = false;
+    for (let i = 0; i < working.length; i++) {
+        const c = working[i]!;
+        if (!hasNonLinear && exprHasNonLinear(c)) hasNonLinear = true;
+        if (!hasBranching && (c.tag === "bool_binop" || c.tag === "ite")) hasBranching = true;
+        if (hasNonLinear) break;
+    }
+    if (!hasNonLinear && !hasBranching) return false;
+
     const components = partitionConnectedComponents(working);
 
     // 1. Disjoint purely-linear connected components (smallest first)
