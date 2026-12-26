@@ -23,7 +23,7 @@ Which stages are affected?
 - [ ] All existing tests pass (`npm test`)
 - [ ] New tests added for this change
 - [ ] Examples updated if AST schema changed
-- [ ] Tested on Node.js 20+
+- [ ] Tested on Node.js 26+
 
 ## Checklist
 

@@ -12,7 +12,7 @@
 # ---------------------------------------------------------------------------
 # Stage 1: Build — install all deps, generate schema, compile TypeScript
 # ---------------------------------------------------------------------------
-FROM node:24.24.0-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4 AS build
+FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS build
 
 WORKDIR /edict
 
@@ -34,7 +34,7 @@ RUN npx tsc
 # ---------------------------------------------------------------------------
 # Stage 2: Production — minimal runtime image
 # ---------------------------------------------------------------------------
-FROM node:24.24.0-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4
+FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33
 
 # OCI Labels (these will be enriched by GitHub Actions)
 LABEL org.opencontainers.image.title="Edict MCP Server"

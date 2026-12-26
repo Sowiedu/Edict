@@ -44,7 +44,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '24' # npm 11.5+ is needed for trusted publishing
+          node-version: '26' # Node 26 LTS (ships npm 11.21+ for OIDC trusted publishing)
           registry-url: 'https://registry.npmjs.org'
 
       - name: Install dependencies
