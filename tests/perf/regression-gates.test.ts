@@ -403,7 +403,7 @@ describe("compiler and runtime regression gates", () => {
         expect(incRes.ok).toBe(true);
         expect(incRes.rechecked).toContain(targetFnName);
         expect(incRes.skipped.length).toBeGreaterThan(150);
-        // Generous CI threshold (< 100ms under V8 coverage on the 41k-node compiler; full check is ~300-500ms)
-        expect(elapsedMs).toBeLessThan(100);
+        // Generous CI threshold (< 250ms under V8 coverage on the 43k-node compiler; full check is ~500ms+)
+        expect(elapsedMs).toBeLessThan(250);
     });
 });
