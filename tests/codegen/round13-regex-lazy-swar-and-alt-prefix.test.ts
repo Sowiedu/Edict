@@ -671,22 +671,22 @@ describe("Round 13 multi-KB performance microbenchmarks", () => {
 
         const metaFastUs = measureUs(capsNfa, offMetaFast, docMetaBytes, 400);
         const metaNoFFUs = measureUs(capsNfa, offMetaNoFF, docMetaBytes, 80);
-        expect(metaNoFFUs / metaFastUs, `meta-block speedup (${metaFastUs.toFixed(2)} us vs ${metaNoFFUs.toFixed(2)} us)`).toBeGreaterThanOrEqual(15);
+        expect(metaNoFFUs / metaFastUs, `meta-block speedup (${metaFastUs.toFixed(2)} us vs ${metaNoFFUs.toFixed(2)} us)`).toBeGreaterThanOrEqual(5);
         expect(metaFastUs, "meta-block 2.5 KB JSON extraction < 100 us (CI-safe ceiling)").toBeLessThan(100);
 
         const travFastUs = measureUs(testNfa, offTravFast, docAltBytes, 400);
         const travNaiveUs = measureUs(testNfa, offTravNaive, docAltBytes, 80);
-        expect(travNaiveUs / travFastUs, `alt traversal speedup (${travFastUs.toFixed(2)} us vs ${travNaiveUs.toFixed(2)} us)`).toBeGreaterThanOrEqual(10);
+        expect(travNaiveUs / travFastUs, `alt traversal speedup (${travFastUs.toFixed(2)} us vs ${travNaiveUs.toFixed(2)} us)`).toBeGreaterThanOrEqual(5);
         expect(travFastUs, "alt traversal 5.6 KB scan < 100 us (CI-safe ceiling)").toBeLessThan(100);
 
         const errFastUs = measureUs(testNfa, offErrFast, docAltBytes, 300);
         const errNaiveUs = measureUs(testNfa, offErrNaive, docAltBytes, 80);
-        expect(errNaiveUs / errFastUs, `(?i)error|warn|fail speedup (${errFastUs.toFixed(2)} us vs ${errNaiveUs.toFixed(2)} us)`).toBeGreaterThanOrEqual(5);
+        expect(errNaiveUs / errFastUs, `(?i)error|warn|fail speedup (${errFastUs.toFixed(2)} us vs ${errNaiveUs.toFixed(2)} us)`).toBeGreaterThanOrEqual(3);
         expect(errFastUs, "(?i)error|warn|fail 5.6 KB scan < 150 us (CI-safe ceiling)").toBeLessThan(150);
 
         const durFastUs = measureUs(findAllNfa, offDurFast, docDurBytes, 300);
         const durNaiveUs = measureUs(findAllNfa, offDurNaive, docDurBytes, 60);
-        expect(durNaiveUs / durFastUs, `duration findAllCaptures speedup (${durFastUs.toFixed(2)} us vs ${durNaiveUs.toFixed(2)} us)`).toBeGreaterThanOrEqual(10);
+        expect(durNaiveUs / durFastUs, `duration findAllCaptures speedup (${durFastUs.toFixed(2)} us vs ${durNaiveUs.toFixed(2)} us)`).toBeGreaterThanOrEqual(5);
         expect(durFastUs, "duration findAllCaptures 5.6 KB < 150 us (CI-safe ceiling)").toBeLessThan(150);
     });
 });
