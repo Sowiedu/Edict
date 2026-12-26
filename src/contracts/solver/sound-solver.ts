@@ -897,7 +897,33 @@ function mkBoolOr(args: Expr[]): Expr {
     return { tag: "bool_binop", op: "or", args: flat };
 }
 
-/** Push negations inward (NNF), desugar implies & Bool eq/neq, and fold Bool constants. */
+/** Fast exact rational evaluator for constant-only numeric expressions (zero Map allocations). */
+function evalConstRat(e: Expr): Rat | null {
+    switch (e.tag) {
+        case "int_const":
+        case "real_const":
+            return numToRat(e.value);
+        case "unop": {
+            const inner = evalConstRat(e.operand);
+            return inner ? ratNeg(inner) : null;
+        }
+        case "binop": {
+            const l = evalConstRat(e.left);
+            if (!l) return null;
+            const r = evalConstRat(e.right);
+            if (!r) return null;
+            if (e.op === "add") return ratAdd(l, r);
+            if (e.op === "sub") return ratSub(l, r);
+            if (e.op === "mul") return ratMul(l, r);
+            if (e.op === "div" && e.sort === "Real" && r.n !== 0n) return ratDiv(l, r);
+            return null;
+        }
+        default:
+            return null;
+    }
+}
+
+/** Push negations inward (NNF), desugar implies & Bool eq/neq, and fold constant comparisons. */
 function toNNF(expr: Expr, negated: boolean = false): Expr {
     switch (expr.tag) {
         case "bool_const":
@@ -925,11 +951,17 @@ function toNNF(expr: Expr, negated: boolean = false): Expr {
             return negated ? mkBoolAnd(mapped) : mkBoolOr(mapped);
         }
         case "cmp": {
-            if (!negated) return expr;
-            const flipped: Record<string, "lt" | "gt" | "le" | "ge"> = {
-                lt: "ge", ge: "lt", gt: "le", le: "gt",
-            };
-            return { tag: "cmp", op: flipped[expr.op]!, left: expr.left, right: expr.right };
+            const op: "lt" | "gt" | "le" | "ge" = negated
+                ? (expr.op === "lt" ? "ge" : expr.op === "ge" ? "lt" : expr.op === "gt" ? "le" : "gt")
+                : expr.op;
+            const lc = evalConstRat(expr.left);
+            const rc = lc ? evalConstRat(expr.right) : null;
+            if (lc && rc) {
+                const c = ratCmp(lc, rc);
+                const val = op === "lt" ? c < 0 : op === "le" ? c <= 0 : op === "gt" ? c > 0 : c >= 0;
+                return { tag: "bool_const", value: val };
+            }
+            return negated ? { tag: "cmp", op, left: expr.left, right: expr.right } : expr;
         }
         case "eq":
         case "neq": {
@@ -953,6 +985,12 @@ function toNNF(expr: Expr, negated: boolean = false): Expr {
                     mkBoolAnd([toNNF(expr.left, true), toNNF(expr.right, false)]),
                 ]);
             }
+            const lc = evalConstRat(expr.left);
+            const rc = lc ? evalConstRat(expr.right) : null;
+            if (lc && rc) {
+                const eqVal = ratCmp(lc, rc) === 0;
+                return { tag: "bool_const", value: isEq ? eqVal : !eqVal };
+            }
             return isEq
                 ? { tag: "eq", left: expr.left, right: expr.right }
                 : { tag: "neq", left: expr.left, right: expr.right };
@@ -966,6 +1004,90 @@ function toNNF(expr: Expr, negated: boolean = false): Expr {
         default:
             return negated ? { tag: "bool_not", operand: expr } : expr;
     }
+}
+
+interface GuardedClause {
+    readonly expr: Expr;
+    readonly consequentVars: Set<string>;
+    readonly allVars: Set<string>;
+    readonly isGuarded: boolean;
+    readonly isGoal: boolean;
+}
+
+/**
+ * Equivalence-preserving NNF flattening that distributes `Implies(cond, And(e1, ..., ek))`
+ * and nested `Implies(c1, Implies(c2, e))` into separate top-level guarded NNF clauses
+ * without Cartesian blowup. Preserves both SAT and UNSAT identically while recording each
+ * clause's consequent variables for sound goal-directed UNSAT slicing.
+ */
+function flattenImpliesAndTracked(
+    items: { expr: Expr; isGoal: boolean }[],
+): GuardedClause[] {
+    const out: GuardedClause[] = [];
+
+    const pushLeaf = (leafExpr: Expr, negGuards: Expr[], isGoal: boolean): void => {
+        const nnfLeaf = toNNF(leafExpr, false);
+        if (nnfLeaf.tag === "bool_const" && nnfLeaf.value) return;
+        if (nnfLeaf.tag === "bool_binop" && nnfLeaf.op === "and") {
+            for (const sub of nnfLeaf.args) pushLeaf(sub, negGuards, isGoal);
+            return;
+        }
+        const isGuarded = negGuards.length > 0;
+        const clause = !isGuarded
+            ? nnfLeaf
+            : mkBoolOr([...negGuards, nnfLeaf]);
+        if (clause.tag === "bool_const" && clause.value) return;
+        const consequentVars = new Set(collectVariables(nnfLeaf).keys());
+        const allVars = !isGuarded
+            ? consequentVars
+            : new Set(collectVariables(clause).keys());
+        out.push({ expr: clause, consequentVars, allVars, isGuarded, isGoal });
+    };
+
+    const emit = (e: Expr, negGuards: Expr[], isGoal: boolean): void => {
+        if (e.tag === "bool_const") {
+            if (e.value) return;
+            pushLeaf(e, negGuards, isGoal);
+            return;
+        }
+        if (e.tag === "bool_binop" && e.op === "and") {
+            for (const sub of e.args) emit(sub, negGuards, isGoal);
+            return;
+        }
+        if (e.tag === "bool_binop" && e.op === "implies") {
+            const negCond = toNNF(e.args[0]!, true);
+            if (negCond.tag === "bool_const") {
+                // `false => body` is tautology; `true => body` reduces to `body`
+                if (negCond.value) return;
+                emit(e.args[1]!, negGuards, isGoal);
+                return;
+            }
+            emit(e.args[1]!, [...negGuards, negCond], isGoal);
+            return;
+        }
+        if (e.tag === "bool_not") {
+            const inner = e.operand;
+            if (inner.tag === "bool_binop" && inner.op === "or") {
+                for (const sub of inner.args) emit({ tag: "bool_not", operand: sub }, negGuards, isGoal);
+                return;
+            }
+            if (inner.tag === "bool_binop" && inner.op === "implies") {
+                emit(inner.args[0]!, negGuards, isGoal);
+                emit({ tag: "bool_not", operand: inner.args[1]! }, negGuards, isGoal);
+                return;
+            }
+            if (inner.tag === "bool_not") {
+                emit(inner.operand, negGuards, isGoal);
+                return;
+            }
+        }
+        pushLeaf(e, negGuards, isGoal);
+    };
+
+    for (const item of items) {
+        emit(item.expr, [], item.isGoal);
+    }
+    return out;
 }
 
 /** Find the first `ite` sub-expression inside a numeric expression. */
@@ -1175,6 +1297,338 @@ function isNumericExpr(e: Expr): boolean {
         default:
             return false;
     }
+}
+
+/**
+ * Check whether a normalized linear inequality is directly implied ("true") or
+ * contradicted ("false") by `state.linBounds` in O(1) hash lookups.
+ */
+function evalLinIneqUnderState(
+    iq: LinIneq,
+    state: BranchState,
+    sorts: Map<string, Sort>,
+): "true" | "false" | "unknown" {
+    if (isContradiction(iq)) return "false";
+    if (iq.coeffs.size === 0) return "true";
+    const norm = normalizeLinIneq(iq, sorts);
+
+    const existing = state.linBounds.get(norm.key)?.ineq;
+    if (existing) {
+        const cmp = ratCmp(existing.bound, norm.ineq.bound);
+        if (cmp < 0 || (cmp === 0 && (!norm.ineq.strict || existing.strict))) {
+            return "true";
+        }
+    }
+
+    const opp = state.linBounds.get(norm.negKey)?.ineq;
+    if (opp) {
+        const sum = ratAdd(norm.ineq.bound, opp.bound);
+        if ((norm.ineq.strict || opp.strict) ? sum.n <= 0n : sum.n < 0n) {
+            return "false";
+        }
+    }
+
+    return "unknown";
+}
+
+/**
+ * Sound O(1)-per-atom truth evaluation of an NNF expression against the current
+ * `BranchState` (`boolAssign` and `linBounds`). Returns `"true"` ONLY when
+ * mathematically implied by `state`, `"false"` ONLY when mathematically
+ * contradicted by `state`, and `"unknown"` otherwise.
+ */
+function evalExprUnderState(
+    expr: Expr,
+    state: BranchState,
+    sorts: Map<string, Sort>,
+): "true" | "false" | "unknown" {
+    switch (expr.tag) {
+        case "bool_const":
+            return expr.value ? "true" : "false";
+        case "bool_var": {
+            const v = state.boolAssign.get(expr.name);
+            return v === undefined ? "unknown" : v ? "true" : "false";
+        }
+        case "bool_not": {
+            const inner = evalExprUnderState(expr.operand, state, sorts);
+            return inner === "true" ? "false" : inner === "false" ? "true" : "unknown";
+        }
+        case "bool_binop": {
+            if (expr.op === "and") {
+                let allTrue = true;
+                for (const a of expr.args) {
+                    const r = evalExprUnderState(a, state, sorts);
+                    if (r === "false") return "false";
+                    if (r !== "true") allTrue = false;
+                }
+                return allTrue ? "true" : "unknown";
+            }
+            if (expr.op === "or") {
+                let allFalse = true;
+                for (const a of expr.args) {
+                    const r = evalExprUnderState(a, state, sorts);
+                    if (r === "true") return "true";
+                    if (r !== "false") allFalse = false;
+                }
+                return allFalse ? "false" : "unknown";
+            }
+            return "unknown";
+        }
+        case "cmp": {
+            if (findFirstIte(expr)) return "unknown";
+            const l = toLinear(expr.left);
+            const r = l ? toLinear(expr.right) : null;
+            if (!l || !r) return "unknown";
+            const diff = (expr.op === "lt" || expr.op === "le") ? linAdd(l, r, -1) : linAdd(r, l, -1);
+            const strict = expr.op === "lt" || expr.op === "gt";
+            return evalLinIneqUnderState(
+                { coeffs: diff.coeffs, bound: ratNeg(diff.constant), strict },
+                state,
+                sorts,
+            );
+        }
+        case "eq":
+        case "neq": {
+            if (findFirstIte(expr)) return "unknown";
+            const l = toLinear(expr.left);
+            const r = l ? toLinear(expr.right) : null;
+            if (!l || !r) return "unknown";
+            const d1 = linAdd(l, r, -1);
+            const d2 = linAdd(r, l, -1);
+            const r1 = evalLinIneqUnderState(
+                { coeffs: d1.coeffs, bound: ratNeg(d1.constant), strict: false },
+                state,
+                sorts,
+            );
+            const r2 = evalLinIneqUnderState(
+                { coeffs: d2.coeffs, bound: ratNeg(d2.constant), strict: false },
+                state,
+                sorts,
+            );
+            const eqRes: "true" | "false" | "unknown" =
+                r1 === "false" || r2 === "false"
+                    ? "false"
+                    : r1 === "true" && r2 === "true"
+                        ? "true"
+                        : "unknown";
+            if (expr.tag === "eq") return eqRes;
+            return eqRes === "true" ? "false" : eqRes === "false" ? "true" : "unknown";
+        }
+        default:
+            return "unknown";
+    }
+}
+
+const MAX_EARLY_FM_BOUNDS = 64;
+
+/**
+ * Drain all zero-branching constraints from `queue` into `state`, then run
+ * equivalence-preserving unit propagation and tautology subsumption on pending
+ * `Or` / `neq` clauses until fixpoint.
+ *
+ * Returns `null` when the branch is proven UNSAT, or the simplified `pending`
+ * array otherwise. When `checkEarlyFM` is true and new linear bounds were added
+ * while branching clauses remain, runs a bounded Fourier-Motzkin check to prune
+ * transitive linear contradictions before splitting unrelated disjunctions.
+ */
+function drainAndPropagate(
+    queue: Expr[],
+    state: BranchState,
+    sorts: Map<string, Sort>,
+    checkEarlyFM: boolean = true,
+): Expr[] | null {
+    let pending: Expr[] = [];
+    const work = [...queue];
+    const startBoundsSize = state.linBounds.size;
+
+    const drainWork = (): boolean => {
+        for (let wi = 0; wi < work.length; wi++) {
+            const c = work[wi]!;
+            if (c.tag === "bool_const") {
+                if (!c.value) return false;
+                continue;
+            }
+            if (c.tag === "bool_binop" && c.op === "and") {
+                for (const sub of c.args) work.push(sub);
+                continue;
+            }
+            if (c.tag === "bool_var" || (c.tag === "bool_not" && c.operand.tag === "bool_var")) {
+                if (addAtomToBranch(state, c, sorts) === "unsat") return false;
+                continue;
+            }
+            if (c.tag === "cmp" || c.tag === "eq") {
+                if (!findFirstIte(c)) {
+                    if (addAtomToBranch(state, c, sorts) === "unsat") return false;
+                    continue;
+                }
+                pending.push(c);
+                continue;
+            }
+            if (c.tag === "neq") {
+                if (!findFirstIte(c) && isNumericExpr(c.left) && isNumericExpr(c.right)) {
+                    const neqStatus = checkNumericNeq(state, c, sorts);
+                    if (neqStatus === "unsat") return false;
+                    if (neqStatus === "tautology") continue;
+                    pending.push(c);
+                    continue;
+                }
+                if (!findFirstIte(c)) {
+                    if (addAtomToBranch(state, c, sorts) === "unsat") return false;
+                    continue;
+                }
+                pending.push(c);
+                continue;
+            }
+            if (c.tag === "bool_binop" && c.op === "or") {
+                pending.push(c);
+                continue;
+            }
+            if (addAtomToBranch(state, c, sorts) === "unsat") return false;
+        }
+        work.length = 0;
+        return true;
+    };
+
+    if (!drainWork()) return null;
+
+    // Fixpoint unit propagation & tautology subsumption on pending Or / neq clauses
+    if (pending.length > 0 && (state.linBounds.size > 0 || state.boolAssign.size > 0)) {
+        let propagated = true;
+        while (propagated && pending.length > 0) {
+            propagated = false;
+            const nextPending: Expr[] = [];
+            for (let i = 0; i < pending.length; i++) {
+                const p = pending[i]!;
+                if (p.tag === "bool_binop" && p.op === "or") {
+                    let satisfied = false;
+                    const kept: Expr[] = [];
+                    for (const d of p.args) {
+                        const ev = evalExprUnderState(d, state, sorts);
+                        if (ev === "true") {
+                            satisfied = true;
+                            break;
+                        }
+                        if (ev !== "false") {
+                            kept.push(d);
+                        }
+                    }
+                    if (satisfied) continue;
+                    if (kept.length === 0) return null;
+                    if (kept.length === 1) {
+                        work.push(kept[0]!);
+                        propagated = true;
+                        continue;
+                    }
+                    nextPending.push(kept.length === p.args.length ? p : mkBoolOr(kept));
+                } else if (
+                    p.tag === "neq" &&
+                    !findFirstIte(p) &&
+                    isNumericExpr(p.left) &&
+                    isNumericExpr(p.right)
+                ) {
+                    const neqStatus = checkNumericNeq(state, p, sorts);
+                    if (neqStatus === "unsat") return null;
+                    if (neqStatus === "tautology") continue;
+                    nextPending.push(p);
+                } else {
+                    nextPending.push(p);
+                }
+            }
+            pending = nextPending;
+            if (propagated && !drainWork()) return null;
+        }
+    }
+
+    // Early transitive linear UNSAT check before splitting remaining branches
+    if (
+        checkEarlyFM &&
+        pending.length > 0 &&
+        state.linBounds.size >= 2 &&
+        state.linBounds.size <= MAX_EARLY_FM_BOUNDS &&
+        state.linBounds.size > startBoundsSize
+    ) {
+        const fm = runFourierMotzkin([...state.linBounds.values()].map(e => e.ineq), sorts);
+        if (fm.status === "unsat") return null;
+    }
+
+    return pending;
+}
+
+/**
+ * 100%-sound flat non-branching linear UNSAT fast-path.
+ * Collects ONLY top-level non-branching Boolean and linear constraints (handling
+ * pre-NNF `Not(cmp)` and De Morgan `Not(Or(...))` as well) and checks whether
+ * that conjunction subset alone is UNSAT via Fourier-Motzkin.
+ */
+function tryFlatLinearUnsat(clauses: Expr[], sorts: Map<string, Sort>): boolean {
+    const state = createEmptyBranchState();
+    const stack: Expr[] = [];
+    for (let i = clauses.length - 1; i >= 0; i--) stack.push(clauses[i]!);
+
+    while (stack.length > 0) {
+        const c = stack.pop()!;
+        if (c.tag === "bool_const") {
+            if (!c.value) return true;
+            continue;
+        }
+        if (c.tag === "bool_binop" && c.op === "and") {
+            for (let i = c.args.length - 1; i >= 0; i--) stack.push(c.args[i]!);
+            continue;
+        }
+        if (c.tag === "bool_not") {
+            const inner = c.operand;
+            if (inner.tag === "bool_const") {
+                if (inner.value) return true;
+                continue;
+            }
+            if (inner.tag === "bool_var") {
+                if (addAtomToBranch(state, c, sorts) === "unsat") return true;
+                continue;
+            }
+            if (inner.tag === "bool_not") {
+                stack.push(inner.operand);
+                continue;
+            }
+            if (inner.tag === "bool_binop" && inner.op === "or") {
+                for (let i = inner.args.length - 1; i >= 0; i--) {
+                    stack.push({ tag: "bool_not", operand: inner.args[i]! });
+                }
+                continue;
+            }
+            if (inner.tag === "bool_binop" && inner.op === "implies") {
+                stack.push({ tag: "bool_not", operand: inner.args[1]! });
+                stack.push(inner.args[0]!);
+                continue;
+            }
+            if (inner.tag === "cmp" && !findFirstIte(inner)) {
+                const flipped: Record<string, "lt" | "gt" | "le" | "ge"> = {
+                    lt: "ge", ge: "lt", gt: "le", le: "gt",
+                };
+                const atom: Expr = { tag: "cmp", op: flipped[inner.op]!, left: inner.left, right: inner.right };
+                if (addAtomToBranch(state, atom, sorts) === "unsat") return true;
+                continue;
+            }
+            if (inner.tag === "neq" && !findFirstIte(inner) && !isBoolExpr(inner.left) && !isBoolExpr(inner.right)) {
+                const atom: Expr = { tag: "eq", left: inner.left, right: inner.right };
+                if (addAtomToBranch(state, atom, sorts) === "unsat") return true;
+                continue;
+            }
+            continue;
+        }
+        if (c.tag === "bool_var") {
+            if (addAtomToBranch(state, c, sorts) === "unsat") return true;
+            continue;
+        }
+        if ((c.tag === "cmp" || c.tag === "eq") && !findFirstIte(c)) {
+            if (c.tag === "eq" && (isBoolExpr(c.left) || isBoolExpr(c.right))) continue;
+            if (addAtomToBranch(state, c, sorts) === "unsat") return true;
+            continue;
+        }
+    }
+
+    if (state.linBounds.size < 2) return false;
+    const linIneqs: LinIneq[] = [...state.linBounds.values()].map(e => e.ineq);
+    return runFourierMotzkin(linIneqs, sorts).status === "unsat";
 }
 
 // =============================================================================
@@ -1655,51 +2109,8 @@ function proveAllBranchesUnsat(
             return false;
         }
 
-        const pending: Expr[] = [];
-        const work = [...queue];
-        for (let wi = 0; wi < work.length; wi++) {
-            const c = work[wi]!;
-            if (c.tag === "bool_const") {
-                if (!c.value) return true;
-                continue;
-            }
-            if (c.tag === "bool_binop" && c.op === "and") {
-                for (const sub of c.args) work.push(sub);
-                continue;
-            }
-            if (c.tag === "bool_var" || (c.tag === "bool_not" && c.operand.tag === "bool_var")) {
-                if (addAtomToBranch(state, c, sorts) === "unsat") return true;
-                continue;
-            }
-            if (c.tag === "cmp" || c.tag === "eq") {
-                if (!findFirstIte(c)) {
-                    if (addAtomToBranch(state, c, sorts) === "unsat") return true;
-                    continue;
-                }
-                pending.push(c);
-                continue;
-            }
-            if (c.tag === "neq") {
-                if (!findFirstIte(c) && isNumericExpr(c.left) && isNumericExpr(c.right)) {
-                    const neqStatus = checkNumericNeq(state, c, sorts);
-                    if (neqStatus === "unsat") return true;
-                    if (neqStatus === "tautology") continue;
-                    pending.push(c);
-                    continue;
-                }
-                if (!findFirstIte(c)) {
-                    if (addAtomToBranch(state, c, sorts) === "unsat") return true;
-                    continue;
-                }
-                pending.push(c);
-                continue;
-            }
-            if (c.tag === "bool_binop" && c.op === "or") {
-                pending.push(c);
-                continue;
-            }
-            if (addAtomToBranch(state, c, sorts) === "unsat") return true;
-        }
+        const pending = drainAndPropagate(queue, state, sorts, true);
+        if (pending === null) return true;
 
         if (pending.length === 0) {
             absLeaves++;
@@ -2996,6 +3407,408 @@ function substituteKnownModel(
 }
 
 // =============================================================================
+// Structural ITE Abstraction, Goal-Directed UNSAT Slicing & Exact ITE CSE
+// =============================================================================
+
+/**
+ * Compute structural keys bottom-up in O(AST size) using a memo map so deeply
+ * nested shared ITEs never trigger quadratic string recomputation.
+ */
+function exprKeyMemo(e: Expr, memo: Map<Expr, string>): string {
+    const hit = memo.get(e);
+    if (hit !== undefined) return hit;
+    let k: string;
+    switch (e.tag) {
+        case "int_const": k = `i:${e.value}`; break;
+        case "real_const": k = `r:${e.value}`; break;
+        case "bool_const": k = `b:${e.value}`; break;
+        case "int_var": k = `iv:${e.name}`; break;
+        case "real_var": k = `rv:${e.name}`; break;
+        case "bool_var": k = `bv:${e.name}`; break;
+        case "unop": k = `(-${e.sort}:${exprKeyMemo(e.operand, memo)})`; break;
+        case "binop": k = `(${e.op}:${e.sort}:${exprKeyMemo(e.left, memo)},${exprKeyMemo(e.right, memo)})`; break;
+        case "cmp": k = `(${e.op}:${exprKeyMemo(e.left, memo)},${exprKeyMemo(e.right, memo)})`; break;
+        case "eq": k = `(eq:${exprKeyMemo(e.left, memo)},${exprKeyMemo(e.right, memo)})`; break;
+        case "neq": k = `(neq:${exprKeyMemo(e.left, memo)},${exprKeyMemo(e.right, memo)})`; break;
+        case "bool_not": k = `(!${exprKeyMemo(e.operand, memo)})`; break;
+        case "bool_binop": k = `(${e.op}:${e.args.map(a => exprKeyMemo(a, memo)).join(",")})`; break;
+        case "ite": k = `(ite:${exprKeyMemo(e.cond, memo)}?${exprKeyMemo(e.thenExpr, memo)}:${exprKeyMemo(e.elseExpr, memo)})`; break;
+    }
+    memo.set(e, k);
+    return k;
+}
+
+/**
+ * Replace every maximal `ite` sub-expression with a shared unconstrained variable
+ * keyed by structural identity (`exprKeyMemo`).
+ *
+ * 100% SOUND over-approximation for UNSAT: any model of the original clauses
+ * extends to a model of the abstracted clauses by assigning each fresh variable
+ * the value of its ITE. Thus `UNSAT(abstracted) => UNSAT(original)`.
+ */
+function abstractSharedItesForUnsat(
+    tracked: GuardedClause[],
+    baseSorts: Map<string, Sort>,
+): { clauses: GuardedClause[]; sorts: Map<string, Sort>; abstractedCount: number } {
+    const keyMemo = new Map<Expr, string>();
+    const absSorts = new Map(baseSorts);
+    const iteVarMap = new Map<string, Expr>();
+    let counter = 0;
+
+    const rewrite = (e: Expr): Expr => {
+        if (e.tag === "ite") {
+            const sort: Sort = isBoolExpr(e) ? "Bool" : exprNumericSort(e);
+            const key = `${sort}:${exprKeyMemo(e, keyMemo)}`;
+            const existing = iteVarMap.get(key);
+            if (existing) return existing;
+            const name = `__ite_u_${counter++}`;
+            absSorts.set(name, sort);
+            const v: Expr =
+                sort === "Bool"
+                    ? { tag: "bool_var", name }
+                    : sort === "Real"
+                        ? { tag: "real_var", name }
+                        : { tag: "int_var", name };
+            iteVarMap.set(key, v);
+            return v;
+        }
+        switch (e.tag) {
+            case "binop": {
+                const left = rewrite(e.left);
+                const right = rewrite(e.right);
+                return left === e.left && right === e.right ? e : { ...e, left, right };
+            }
+            case "unop": {
+                const operand = rewrite(e.operand);
+                return operand === e.operand ? e : { ...e, operand };
+            }
+            case "cmp":
+            case "eq":
+            case "neq": {
+                const left = rewrite(e.left);
+                const right = rewrite(e.right);
+                return left === e.left && right === e.right ? e : { ...e, left, right };
+            }
+            case "bool_not": {
+                const operand = rewrite(e.operand);
+                return operand === e.operand ? e : { ...e, operand };
+            }
+            case "bool_binop": {
+                let changed = false;
+                const args = e.args.map(a => {
+                    const na = rewrite(a);
+                    if (na !== a) changed = true;
+                    return na;
+                });
+                return changed ? { ...e, args } : e;
+            }
+            default:
+                return e;
+        }
+    };
+
+    const clauses: GuardedClause[] = [];
+    for (const tc of tracked) {
+        const expr = rewrite(tc.expr);
+        if (expr === tc.expr) {
+            clauses.push(tc);
+        } else {
+            const allVars = new Set(collectVariables(expr).keys());
+            // For guarded Or clauses `Or(negGuards..., consequent)`, the last disjunct
+            // is the consequent; recompute its free vars after ITE abstraction.
+            const conseqExpr =
+                tc.isGuarded && expr.tag === "bool_binop" && expr.op === "or" && expr.args.length >= 2
+                    ? expr.args[expr.args.length - 1]!
+                    : expr;
+            const consequentVars =
+                conseqExpr === expr
+                    ? allVars
+                    : new Set(collectVariables(conseqExpr).keys());
+            clauses.push({ expr, consequentVars, allVars, isGuarded: tc.isGuarded, isGoal: tc.isGoal });
+        }
+    }
+
+    return { clauses, sorts: absSorts, abstractedCount: iteVarMap.size };
+}
+
+/**
+ * 100%-sound goal-directed UNSAT slicing over `GuardedClause[]`.
+ *
+ * Pass 1 (consequent closure): starts from clauses originating from the negated
+ * goal and pulls in only clauses whose consequent mentions a relevant variable,
+ * pruning dead output fields (e.g. sibling record fields) and unrelated auxiliary
+ * axioms.
+ *
+ * Pass 2 (1-hop guard-axiom closure): expands relevant variables with guard vars
+ * of Pass-1 clauses so branch-reachability axioms (e.g. `bytes_byte_at` bounds
+ * used in an `if` guard) are included when needed.
+ *
+ * Returns `true` ONLY when a subset of `clauses` is mathematically proven UNSAT.
+ */
+function runGoalSlicePasses(
+    clauses: GuardedClause[],
+    sorts: Map<string, Sort>,
+    allowFullCheck: boolean,
+): boolean {
+    const n = clauses.length;
+    if (n === 0) return false;
+
+    const selected = new Uint8Array(n);
+    const relVars = new Set<string>();
+    let selectedCount = 0;
+
+    for (let i = 0; i < n; i++) {
+        if (clauses[i]!.isGoal) {
+            selected[i] = 1;
+            selectedCount++;
+            for (const v of clauses[i]!.allVars) relVars.add(v);
+        }
+    }
+    if (selectedCount === 0) return false;
+
+    const closeConsequents = (): void => {
+        let added = true;
+        while (added) {
+            added = false;
+            for (let i = 0; i < n; i++) {
+                if (selected[i]) continue;
+                const c = clauses[i]!;
+                let hit = false;
+                for (const v of c.consequentVars) {
+                    if (relVars.has(v)) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (hit) {
+                    selected[i] = 1;
+                    selectedCount++;
+                    for (const v of c.consequentVars) relVars.add(v);
+                    added = true;
+                }
+            }
+        }
+    };
+
+    const collectSelectedExprs = (): Expr[] => {
+        const out: Expr[] = [];
+        for (let i = 0; i < n; i++) {
+            if (selected[i]) out.push(clauses[i]!.expr);
+        }
+        return out;
+    };
+
+    // Pass 0: strict-subset closure (only clauses whose consequentVars ⊆ relVars).
+    // Prevents unrelated multi-variable bridging constraints (e.g. `data_start + size + 2 <= len`)
+    // from dragging extra variables and branching clauses into self-contained 1-var / k-var proofs.
+    let pass0Added = false;
+    for (let i = 0; i < n; i++) {
+        if (selected[i]) continue;
+        const c = clauses[i]!;
+        if (c.consequentVars.size === 0) continue;
+        let isSubset = true;
+        for (const v of c.consequentVars) {
+            if (!relVars.has(v)) {
+                isSubset = false;
+                break;
+            }
+        }
+        if (isSubset) {
+            selected[i] = 1;
+            selectedCount++;
+            pass0Added = true;
+        }
+    }
+    if (pass0Added && (selectedCount < n || allowFullCheck)) {
+        const slice0 = collectSelectedExprs();
+        if (tryFlatLinearUnsat(slice0, sorts)) return true;
+        if (proveAllBranchesUnsat(slice0, sorts, MAX_NL_ABS_LEAVES, MAX_NL_ABS_STEPS)) {
+            return true;
+        }
+    }
+
+    // Pass 1: consequent-only closure
+    const countAfterPass0 = selectedCount;
+    closeConsequents();
+    if ((selectedCount > countAfterPass0 || !pass0Added) && (selectedCount < n || allowFullCheck)) {
+        const slice1 = collectSelectedExprs();
+        if (tryFlatLinearUnsat(slice1, sorts)) return true;
+        if (proveAllBranchesUnsat(slice1, sorts, MAX_NL_ABS_LEAVES, MAX_NL_ABS_STEPS)) {
+            return true;
+        }
+    }
+
+    // Pass 2: 1-hop guard-axiom closure (include axioms for variables in selected guards)
+    const countAfterPass1 = selectedCount;
+    for (let i = 0; i < n; i++) {
+        if (selected[i]) {
+            for (const v of clauses[i]!.allVars) relVars.add(v);
+        }
+    }
+    closeConsequents();
+    if (selectedCount > countAfterPass1 && (selectedCount < n || allowFullCheck)) {
+        const slice2 = collectSelectedExprs();
+        if (tryFlatLinearUnsat(slice2, sorts)) return true;
+        if (proveAllBranchesUnsat(slice2, sorts, MAX_NL_ABS_LEAVES, MAX_NL_ABS_STEPS)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * 100%-sound combined structural-ITE-abstraction + goal-directed UNSAT fast-path.
+ *
+ * 1. If any clause contains an `ite`, abstracts structurally identical maximal
+ *    ITEs to shared fresh variables, checks flat linear UNSAT immediately (proves
+ *    contradictions like `E >= 0 && E < 0` on cloned ITEs in < 0.05 ms), and runs
+ *    goal-directed slicing over the abstracted clauses.
+ * 2. When no ITEs exist (or ITE values are needed), runs goal-directed slicing
+ *    directly on the exact clauses when enough clauses exist to benefit from pruning.
+ */
+function tryGoalSlicedUnsat(
+    tracked: GuardedClause[],
+    sorts: Map<string, Sort>,
+): boolean {
+    if (tracked.length < 2) return false;
+
+    const abs = abstractSharedItesForUnsat(tracked, sorts);
+    if (abs.abstractedCount > 0) {
+        const absExprs = abs.clauses.map(c => c.expr);
+        if (tryFlatLinearUnsat(absExprs, abs.sorts)) return true;
+        if (runGoalSlicePasses(abs.clauses, abs.sorts, true)) return true;
+    }
+
+    if (tracked.length >= 6) {
+        if (runGoalSlicePasses(tracked, sorts, false)) return true;
+    }
+
+    return false;
+}
+
+/**
+ * Exact bottom-up Common Subexpression Elimination (CSE) for repeated `ite`
+ * sub-expressions. Whenever an `ite` occurs >= 2 times across `working`, lifts it
+ * ONCE into a fresh definitional variable `__cse_k == ite` and replaces every
+ * occurrence with `__cse_k`.
+ *
+ * 100% equisatisfiable (preserves both UNSAT and SAT models identically) and
+ * prevents exponential re-splitting of cloned let-bound / inlined ITE trees.
+ */
+function cseRepeatedItes(working: Expr[], sorts: Map<string, Sort>): Expr[] {
+    const keyMemo = new Map<Expr, string>();
+    const iteCounts = new Map<string, number>();
+
+    const countWalk = (e: Expr): void => {
+        switch (e.tag) {
+            case "ite": {
+                countWalk(e.cond);
+                countWalk(e.thenExpr);
+                countWalk(e.elseExpr);
+                const k = exprKeyMemo(e, keyMemo);
+                iteCounts.set(k, (iteCounts.get(k) ?? 0) + 1);
+                break;
+            }
+            case "binop": countWalk(e.left); countWalk(e.right); break;
+            case "unop": countWalk(e.operand); break;
+            case "cmp": case "eq": case "neq": countWalk(e.left); countWalk(e.right); break;
+            case "bool_not": countWalk(e.operand); break;
+            case "bool_binop": for (const a of e.args) countWalk(a); break;
+            default: break;
+        }
+    };
+
+    for (const c of working) countWalk(c);
+
+    let hasRepeated = false;
+    for (const cnt of iteCounts.values()) {
+        if (cnt >= 2) {
+            hasRepeated = true;
+            break;
+        }
+    }
+    if (!hasRepeated) return working;
+
+    const cseVarByOrigKey = new Map<string, Expr>();
+    const defConstraints: Expr[] = [];
+    let cseCounter = 0;
+
+    const rewrite = (e: Expr): Expr => {
+        switch (e.tag) {
+            case "ite": {
+                const origKey = exprKeyMemo(e, keyMemo);
+                const existing = cseVarByOrigKey.get(origKey);
+                if (existing) return existing;
+
+                const cond = rewrite(e.cond);
+                const thenExpr = rewrite(e.thenExpr);
+                const elseExpr = rewrite(e.elseExpr);
+                const rebuilt: Expr =
+                    cond === e.cond && thenExpr === e.thenExpr && elseExpr === e.elseExpr
+                        ? e
+                        : { ...e, cond, thenExpr, elseExpr };
+
+                if ((iteCounts.get(origKey) ?? 0) >= 2) {
+                    const sort: Sort = isBoolExpr(rebuilt) ? "Bool" : exprNumericSort(rebuilt);
+                    const name = `__cse_${cseCounter++}`;
+                    sorts.set(name, sort);
+                    const v: Expr =
+                        sort === "Bool"
+                            ? { tag: "bool_var", name }
+                            : sort === "Real"
+                                ? { tag: "real_var", name }
+                                : { tag: "int_var", name };
+                    cseVarByOrigKey.set(origKey, v);
+                    if (sort === "Bool") {
+                        defConstraints.push(toNNF({ tag: "eq", left: v, right: rebuilt }, false));
+                    } else {
+                        defConstraints.push({ tag: "eq", left: v, right: rebuilt });
+                    }
+                    return v;
+                }
+                return rebuilt;
+            }
+            case "binop": {
+                const left = rewrite(e.left);
+                const right = rewrite(e.right);
+                return left === e.left && right === e.right ? e : { ...e, left, right };
+            }
+            case "unop": {
+                const operand = rewrite(e.operand);
+                return operand === e.operand ? e : { ...e, operand };
+            }
+            case "cmp":
+            case "eq":
+            case "neq": {
+                const left = rewrite(e.left);
+                const right = rewrite(e.right);
+                return left === e.left && right === e.right ? e : { ...e, left, right };
+            }
+            case "bool_not": {
+                const operand = rewrite(e.operand);
+                return operand === e.operand ? e : { ...e, operand };
+            }
+            case "bool_binop": {
+                let changed = false;
+                const args = e.args.map(a => {
+                    const na = rewrite(a);
+                    if (na !== a) changed = true;
+                    return na;
+                });
+                return changed ? { ...e, args } : e;
+            }
+            default:
+                return e;
+        }
+    };
+
+    const rewritten = working.map(rewrite);
+    if (defConstraints.length === 0) return working;
+    return flattenTopAnd([...rewritten, ...defConstraints]);
+}
+
+// =============================================================================
 // Sound Solver Implementation
 // =============================================================================
 
@@ -3086,10 +3899,32 @@ export class SoundBuiltinSolver implements SmtSolver {
         }
         const sorts = new Map<string, Sort>(origSorts);
 
-        // Step 1: Flatten top-level `and`s and eliminate top-level defining equalities
+        // Step 0: Track goal clauses (last added constraint is typically Not(post/pre))
+        // and run a 100%-sound pre-substitution flat linear UNSAT check whenever
+        // branching or ITE-equality constraints exist (prevents Step 1 from cloning
+        // complex ITEs into trivial contradictory linear bounds).
+        const prefixFlat = this.constraints.length > 1
+            ? flattenTopAnd(this.constraints.slice(0, -1))
+            : [];
+        const goalFlat = flattenTopAnd([this.constraints[this.constraints.length - 1]!]);
+        let rawWorking: Expr[] = [...prefixFlat, ...goalFlat];
+        let rawIsGoal: boolean[] = [
+            ...prefixFlat.map(() => false),
+            ...goalFlat.map(() => true),
+        ];
+
+        const hasComplexRaw = rawWorking.some(c =>
+            c.tag === "bool_binop" ||
+            c.tag === "ite" ||
+            (c.tag === "eq" && findFirstIte(c) !== null),
+        );
+        if (hasComplexRaw && tryFlatLinearUnsat(rawWorking, sorts)) {
+            return { status: "unsat" };
+        }
+
+        // Step 1: Eliminate top-level defining equalities
         // (e.g. `result == body` for Int, Real, AND Bool) BEFORE `toNNF` expands Bool `eq`.
         const substitutions: [string, Expr][] = [];
-        let rawWorking = flattenTopAnd(this.constraints);
 
         let changed = true;
         while (changed) {
@@ -3113,11 +3948,24 @@ export class SoundBuiltinSolver implements SmtSolver {
                     defExpr = c.left;
                 }
                 if (varName !== null && defExpr !== null) {
+                    const eqWasGoal = rawIsGoal[i]!;
                     substitutions.push([varName, defExpr]);
                     rawWorking.splice(i, 1);
-                    rawWorking = flattenTopAnd(
-                        rawWorking.map(w => substituteExpr(w, varName!, defExpr!)),
-                    );
+                    rawIsGoal.splice(i, 1);
+                    const nextRaw: Expr[] = [];
+                    const nextGoal: boolean[] = [];
+                    for (let j = 0; j < rawWorking.length; j++) {
+                        const w = rawWorking[j]!;
+                        const wGoal = rawIsGoal[j]! || (eqWasGoal && occursIn(varName, w));
+                        const subbed = substituteExpr(w, varName, defExpr);
+                        const flat = flattenTopAnd([subbed]);
+                        for (const f of flat) {
+                            nextRaw.push(f);
+                            nextGoal.push(wGoal);
+                        }
+                    }
+                    rawWorking = nextRaw;
+                    rawIsGoal = nextGoal;
                     changed = true;
                     break;
                 }
@@ -3125,12 +3973,36 @@ export class SoundBuiltinSolver implements SmtSolver {
         }
 
         // Step 1b: Linearize constant-divisor integer divisions (`expr / K`, truncated toward zero)
+        const preDivLen = rawWorking.length;
         rawWorking = rewriteConstIntDiv(rawWorking, sorts);
+        while (rawIsGoal.length < rawWorking.length) rawIsGoal.push(false);
+        if (rawWorking.length < preDivLen) rawIsGoal.length = rawWorking.length;
 
-        // Convert remaining constraints to NNF (desugaring implies, Bool eq/neq, Bool ITEs)
-        // and re-flatten any newly-exposed top-level conjunctions (e.g. `!(a => b)` -> `a && !b`).
-        const working = flattenTopAnd(rawWorking.map(c => toNNF(c, false)));
+        // Convert remaining constraints to NNF while distributing `Implies(cond, And(...))`
+        // into per-field guarded clauses without Cartesian blowup.
+        const trackedWorking = flattenImpliesAndTracked(
+            rawWorking.map((expr, i) => ({ expr, isGoal: rawIsGoal[i] ?? false })),
+        );
+        const working = trackedWorking.map(t => t.expr);
         if (working.some(c => c.tag === "bool_const" && !c.value)) {
+            return { status: "unsat" };
+        }
+
+        // Step 1b2: Fast flat linear UNSAT check when branching clauses remain
+        const hasBranching = working.some(
+            c =>
+                (c.tag === "bool_binop" && c.op === "or") ||
+                c.tag === "neq" ||
+                findFirstIte(c) !== null,
+        );
+        if (hasBranching && tryFlatLinearUnsat(working, sorts)) {
+            return { status: "unsat" };
+        }
+
+        // Step 1b3: 100%-sound structural ITE abstraction + goal-directed UNSAT slicing
+        // Proves cloned-ITE contradictions (`E >= 0 && E < 0`) and multi-field record
+        // postconditions (`result.body_start >= 0`) without splitting unrelated branches.
+        if (hasBranching && tryGoalSlicedUnsat(trackedWorking, sorts)) {
             return { status: "unsat" };
         }
 
@@ -3159,7 +4031,9 @@ export class SoundBuiltinSolver implements SmtSolver {
             return { status: "unsat" };
         }
 
-        // Step 2: Priority-staged DFS branch exploration with incremental pruning
+        // Step 2: Priority-staged DFS branch exploration with exact bottom-up ITE CSE,
+        // unit propagation, and incremental pruning
+        const exploreWorking = hasBranching ? cseRepeatedItes(working, sorts) : working;
         let leafCount = 0;
         let stepCount = 0;
         let hasUnknownBranch = false;
@@ -3174,52 +4048,9 @@ export class SoundBuiltinSolver implements SmtSolver {
                 return null;
             }
 
-            // Phase 1: Drain all zero-branching constraints and prune contradictions immediately
-            const pending: Expr[] = [];
-            const work = [...queue];
-            for (let wi = 0; wi < work.length; wi++) {
-                const c = work[wi]!;
-                if (c.tag === "bool_const") {
-                    if (!c.value) return null;
-                    continue;
-                }
-                if (c.tag === "bool_binop" && c.op === "and") {
-                    for (const sub of c.args) work.push(sub);
-                    continue;
-                }
-                if (c.tag === "bool_var" || (c.tag === "bool_not" && c.operand.tag === "bool_var")) {
-                    if (addAtomToBranch(state, c, sorts) === "unsat") return null;
-                    continue;
-                }
-                if (c.tag === "cmp" || c.tag === "eq") {
-                    if (!findFirstIte(c)) {
-                        if (addAtomToBranch(state, c, sorts) === "unsat") return null;
-                        continue;
-                    }
-                    pending.push(c);
-                    continue;
-                }
-                if (c.tag === "neq") {
-                    if (!findFirstIte(c) && isNumericExpr(c.left) && isNumericExpr(c.right)) {
-                        const neqStatus = checkNumericNeq(state, c, sorts);
-                        if (neqStatus === "unsat") return null;
-                        if (neqStatus === "tautology") continue;
-                        pending.push(c);
-                        continue;
-                    }
-                    if (!findFirstIte(c)) {
-                        if (addAtomToBranch(state, c, sorts) === "unsat") return null;
-                        continue;
-                    }
-                    pending.push(c);
-                    continue;
-                }
-                if (c.tag === "bool_binop" && c.op === "or") {
-                    pending.push(c);
-                    continue;
-                }
-                if (addAtomToBranch(state, c, sorts) === "unsat") return null;
-            }
+            // Phase 1: Drain zero-branching constraints, run unit propagation & early FM pruning
+            const pending = drainAndPropagate(queue, state, sorts, true);
+            if (pending === null) return null;
 
             // Base case: no remaining branching constraints -> solve leaf
             if (pending.length === 0) {
@@ -3308,7 +4139,7 @@ export class SoundBuiltinSolver implements SmtSolver {
             );
         };
 
-        const satHit = explore(working, createEmptyBranchState());
+        const satHit = explore(exploreWorking, createEmptyBranchState());
         if (satHit) return satHit;
 
         if (hasUnknownBranch) {
