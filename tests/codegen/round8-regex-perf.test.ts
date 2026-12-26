@@ -263,11 +263,13 @@ describe("Zero-alloc inline UTF-8 PikeVM performance & binary budgets", () => {
             expect(actual.length).toBe(25);
         }
 
+        const patBytes = encoder.encode(pat);
         const measureMs = (doc: string): number => {
+            const docBytes = encoder.encode(doc);
             // Warmup JIT
             for (let i = 0; i < 40; i++) {
                 resetN();
-                fnN(allocString(H.nativeEx, pat), allocString(H.nativeEx, doc));
+                fnN(allocRawBytesString(H.nativeEx, patBytes), allocRawBytesString(H.nativeEx, docBytes));
             }
             // Median of 5 batches of 100 runs to eliminate timer jitter
             const samples: number[] = [];
@@ -275,7 +277,7 @@ describe("Zero-alloc inline UTF-8 PikeVM performance & binary budgets", () => {
                 const t0 = performance.now();
                 for (let i = 0; i < 100; i++) {
                     resetN();
-                    fnN(allocString(H.nativeEx, pat), allocString(H.nativeEx, doc));
+                    fnN(allocRawBytesString(H.nativeEx, patBytes), allocRawBytesString(H.nativeEx, docBytes));
                 }
                 samples.push((performance.now() - t0) / 100);
             }
@@ -294,30 +296,31 @@ describe("Zero-alloc inline UTF-8 PikeVM performance & binary budgets", () => {
     });
 
     it("keeps PREFIX_NONE and PREFIX_LIT scans on emoji Markdown well below the pre-fix 3.6x cliff", () => {
-        const asciiDoc = buildMarkdownDoc("ascii");
-        const singleEmojiDoc = buildMarkdownDoc("single-emoji");
+        const asciiBytes = encoder.encode(buildMarkdownDoc("ascii"));
+        const singleEmojiBytes = encoder.encode(buildMarkdownDoc("single-emoji"));
         const matchAllN = H.nativeEx.regexMatchAll as (p: number, s: number) => number;
         const resetN = H.nativeEx.__heap_reset as () => void;
 
         const measureInterleavedRatio = (pat: string): number => {
+            const patBytes = encoder.encode(pat);
             for (let i = 0; i < 20; i++) {
                 resetN();
-                matchAllN(allocString(H.nativeEx, pat), allocString(H.nativeEx, asciiDoc));
+                matchAllN(allocRawBytesString(H.nativeEx, patBytes), allocRawBytesString(H.nativeEx, asciiBytes));
                 resetN();
-                matchAllN(allocString(H.nativeEx, pat), allocString(H.nativeEx, singleEmojiDoc));
+                matchAllN(allocRawBytesString(H.nativeEx, patBytes), allocRawBytesString(H.nativeEx, singleEmojiBytes));
             }
             const ratios: number[] = [];
             for (let b = 0; b < 7; b++) {
                 const t0 = performance.now();
                 for (let i = 0; i < 50; i++) {
                     resetN();
-                    matchAllN(allocString(H.nativeEx, pat), allocString(H.nativeEx, asciiDoc));
+                    matchAllN(allocRawBytesString(H.nativeEx, patBytes), allocRawBytesString(H.nativeEx, asciiBytes));
                 }
                 const aMs = performance.now() - t0;
                 const t1 = performance.now();
                 for (let i = 0; i < 50; i++) {
                     resetN();
-                    matchAllN(allocString(H.nativeEx, pat), allocString(H.nativeEx, singleEmojiDoc));
+                    matchAllN(allocRawBytesString(H.nativeEx, patBytes), allocRawBytesString(H.nativeEx, singleEmojiBytes));
                 }
                 const eMs = performance.now() - t1;
                 ratios.push(eMs / Math.max(aMs, 0.001));
