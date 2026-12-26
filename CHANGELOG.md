@@ -1,5 +1,24 @@
 # Changelog
 
+## [2.0.0](https://github.com/Sowiedu/Edict/compare/v1.53.0...v2.0.0) (2026-12-26)
+
+
+### ⚠ BREAKING CHANGES
+
+* Removed the legacy Stage 0 TypeScript compiler backend (src/ir/, Stage 0 codegen/builtin generators, TS wasm-disassembler, and TS AST builder scripts), the `backend: "typescript"` compile option, and `dist/edict-quickjs-full.js`. Edict now compiles purely via the self-hosted Stage 2 WASM compiler (`dist/compiler.wasm`, bootstrapped from `bootstrap/compiler.wasm` + `bootstrap/compiler.edict.json`), disassembles via pure-Edict `dist/wat-disassembler.wasm`, and builds standalone zero-Node WASI/AOT binaries (`dist/edict.wasm`).
+
+### Features
+
+* **bootstrap:** add native __debugMode and setCompilerWasmBytes to Stage 2 compiler ([9b75dce](https://github.com/Sowiedu/Edict/commit/9b75dce02991d5a3c8ea6b4e106fbb58ca8ac548))
+* **codegen:** add pure-Edict wat-disassembler wrapper (2.09x faster) and shared wasm-constants ([dd2c7ab](https://github.com/Sowiedu/Edict/commit/dd2c7ab01821f00f6bdc2faaf64657af5b1a1189))
+* retire Stage 0 TypeScript compiler backend and switch to pure self-hosted WASM bootstrap (ADR 0001 Milestone 4c) ([304ef92](https://github.com/Sowiedu/Edict/commit/304ef9248a5aed066cbcda97ed44c7ab8e14267f))
+* **wasi:** compile WASI P1 and WASI P2 HTTP components purely via Stage 2 + static WASM linker (zero Stage 0) ([7abcb06](https://github.com/Sowiedu/Edict/commit/7abcb063abbce900eb430f2c0073880b70b95644))
+
+
+### Performance Improvements
+
+* **codegen:** skip __markExt/__releaseExt on non-ext exports and __enterAllocCall on zero-alloc pass-through Bytes (p26-1) ([1ca00da](https://github.com/Sowiedu/Edict/commit/1ca00da69dc4885264729a7db8d3ef2de3a07e8f))
+
 ## [1.53.0](https://github.com/Sowiedu/Edict/compare/v1.52.3...v1.53.0) (2026-12-26)
 
 
