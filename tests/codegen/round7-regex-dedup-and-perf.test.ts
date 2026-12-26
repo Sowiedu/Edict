@@ -17,6 +17,7 @@ import { describe, it, expect, beforeAll } from "vitest";
 import * as binaryen from "../../src/codegen/wasm-encoder.js";
 import { ARRAY_MAGIC } from "../../src/codegen/wasm-runtime-builtins.js";
 import {
+    REGEX_STATIC_NFA_MAP,
     WASM_NATIVE_REGEX_HELPERS,
     WASM_NATIVE_REGEX_GENERATORS,
     WASM_NATIVE_REGEX_DEPS,
@@ -369,17 +370,21 @@ describe("Regex WASM deduplication, binary sizes, and Stage 2 registries", () =>
 
         expect(WASM_NATIVE_REGEX_DEPS.size).toBe(7);
         for (const name of WASM_NATIVE_REGEX_GENERATORS.keys()) {
-            expect(WASM_NATIVE_REGEX_DEPS.get(name)).toEqual(["__regex_compile", "__regex_exec_compiled"]);
+            expect(WASM_NATIVE_REGEX_DEPS.get(name)).toEqual([
+                "__regex_compile",
+                "__regex_exec_compiled",
+                REGEX_STATIC_NFA_MAP[name]!.nfaFn,
+            ]);
         }
     });
 
     it("deduplicates 4 original builtins to < 45 KB (down from 121.7 KB) and all 7 builtins to < 50 KB", () => {
         expect(H.wasmBytes4.byteLength).toBeLessThan(45 * 1024);
         expect(H.wasmBytes7.byteLength).toBeLessThan(50 * 1024);
-        // 4 original builtins + __alloc + __heap_reset + 2 shared helpers = 8 functions
-        expect(countWasmCodeBodies(H.wasmBytes4)).toBe(8);
-        // 7 public builtins + __alloc + __heap_reset + 2 shared helpers = 11 functions
-        expect(countWasmCodeBodies(H.wasmBytes7)).toBe(11);
+        // 4 original builtins + 4 __regex_*_nfa helpers + __alloc + __heap_reset + 2 shared helpers = 12 functions
+        expect(countWasmCodeBodies(H.wasmBytes4)).toBe(12);
+        // 7 public builtins + 7 __regex_*_nfa helpers + __alloc + __heap_reset + 2 shared helpers = 18 functions
+        expect(countWasmCodeBodies(H.wasmBytes7)).toBe(18);
     });
 
     it("has zero WASM imports for all 7 builtins combined and standalone", () => {
@@ -414,8 +419,9 @@ describe("Regex WASM deduplication, binary sizes, and Stage 2 registries", () =>
             expect(() => new WebAssembly.Module(bytes as BufferSource)).not.toThrow();
         }
 
-        // Public wrappers: when __regex_compile & __regex_exec_compiled are pre-imported,
-        // each wrapper emits exactly 1 code body (no duplicate helper emission).
+        // Public wrappers: when __regex_compile, __regex_exec_compiled, and each
+        // builtin's __regex_*_nfa helper are pre-imported, each wrapper emits
+        // exactly 1 code body (no duplicate helper emission).
         for (const [name, gen] of WASM_NATIVE_REGEX_GENERATORS.entries()) {
             const m = new binaryen.Module();
             m.setMemory(1, 256, "memory");
@@ -427,6 +433,11 @@ describe("Regex WASM deduplication, binary sizes, and Stage 2 registries", () =>
                 "__regex_exec_compiled", "p", "__regex_exec_compiled",
                 binaryen.createType([binaryen.i32, binaryen.i32, binaryen.i32]), binaryen.i32,
             );
+            const nfaFn = REGEX_STATIC_NFA_MAP[name]!.nfaFn;
+            const nfaParams = (name === "regexCapturesAt" || name === "regexReplace")
+                ? [binaryen.i32, binaryen.i32, binaryen.i32]
+                : [binaryen.i32, binaryen.i32];
+            m.addFunctionImport(nfaFn, "p", nfaFn, binaryen.createType(nfaParams), binaryen.i32);
             gen(m);
             const bytes = m.emitBinary();
             expect(countWasmCodeBodies(bytes), `wrapper ${name}`).toBe(1);

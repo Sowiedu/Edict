@@ -11,7 +11,8 @@
 //   - regexReplace(input: String, pattern: String, replacement: String) -> String
 //
 // Architecture:
-//   Two shared internal WASM helpers eliminate code duplication across builtins:
+//   Shared internal WASM helpers eliminate code duplication and enable
+//   compile-time static NFA baking with zero runtime compilation:
 //     1. `__regex_compile(patPtr: i32) -> i32`
 //        Decodes pattern UTF-8, compiles iterative Thompson NFA bytecode
 //        (16 bytes/insn) with 128-bit ASCII bitsets + non-ASCII ranges for
@@ -21,24 +22,34 @@
 //        `__alloc` block using only relative offsets (or returns 0 on invalid
 //        syntax).
 //     2. `__regex_exec_compiled(nfaPtr: i32, inputPtr: i32, startByte: i32) -> i32`
-//        Zero-allocation direct UTF-8 PikeVM: runs directly over raw UTF-8
-//        bytes with per-position inline UTF-8 decoding (2-instruction ASCII
-//        fast-path for `b0 < 0x80`, inline 2/3/4-byte decode for `b0 >= 0x80`,
-//        O(1) 128-bit ASCII bitset class matching, and raw-byte BOS/BOL/literal
-//        prefix skipping active for ALL inputs including emojis). Iterative
-//        O(n * m) PikeVM guarantees leftmost-first semantics and ReDoS immunity.
-//        Returns a pointer to `[numCaps, nextSearchByte, s0, e0, s1, e1, ...]`
-//        in UTF-8 byte offsets (or 0 on no match).
+//        Direct UTF-8 PikeVM: runs directly over raw UTF-8 bytes with
+//        per-position inline UTF-8 decoding (2-instruction ASCII fast-path for
+//        `b0 < 0x80`, inline 2/3/4-byte decode for `b0 >= 0x80`), O(1) 128-bit
+//        ASCII bitset class matching, and raw-byte BOS/BOL/literal prefix
+//        skipping active for ALL inputs including emojis. Supports BOTH:
+//          - mutable heap/shadow-header NFAs (`scratchOff !== 0`, 0 allocs), and
+//          - immutable read-only static NFAs (`scratchOff === 0`, allocates
+//            private scratch of `scratchBytes` via `__alloc` and never writes to
+//            `nfaPtr`, ensuring 100% JSPI concurrency safety).
+//        Iterative O(n * m) PikeVM guarantees leftmost-first semantics and
+//        ReDoS immunity. Returns a pointer to `[numCaps, nextSearchByte, s0,
+//        e0, s1, e1, ...]` in UTF-8 byte offsets (or 0 on no match).
+//     3. `__regex_precompile_static(patPtr: i32) -> i32`
+//        Pure-WASM compile-time helper returning an Edict `Bytes` blob
+//        containing ONLY the stripped, 4-byte-aligned read-only `[header][prog]
+//        [clsPool]` with `scratchOff = 0` and `scratchBytes` preserved (or empty
+//        `Bytes` on invalid syntax). `precompileRegexNfaBytes(pattern)` invokes
+//        this exact function for bit-for-bit Stage 0 / Stage 2 identity.
+//     4. Seven `__regex_*_nfa` internal helpers execute any compiled or static
+//        NFA calling ONLY `__alloc` and `__regex_exec_compiled` (never
+//        `__regex_compile`). Multi-match loops allocate a 48-byte shadow header
+//        plus scratch ONCE before the loop for immutable static NFAs.
+//     5. All 7 public builtins are ultra-thin wrappers delegating to
+//        `__regex_*_nfa(..., __regex_compile(pat), ...)`.
 //
-//   Because compiled NFAs are contiguous and position-independent (zero
-//   absolute pointers), `precompileRegexNfaBytes(pattern)` can precompile a
-//   constant pattern into a relocatable byte slice suitable for embedding
-//   directly in a WASM data segment with zero runtime compilation cost.
-//
-//   All 7 public builtins are thin wrappers that compile the NFA once per call
-//   and invoke `__regex_exec_compiled` (in a loop for global builtins).
 //   Zero mutable globals beyond Edict's standard `__heap_start`/`__heap_ptr`
-//   ensures full re-entrancy, `__heap_reset` safety, and Stage 2 compatibility.
+//   ensures full re-entrancy, `__heap_reset` safety, JSPI concurrency safety,
+//   and Stage 2 compatibility.
 
 import * as binaryen from "./wasm-encoder.js";
 import { wasmInstantiate } from "./wasm-interpreter.js";
@@ -82,7 +93,8 @@ const ASCII_MASK = -2139062144; // 0x80808080 as signed i32
 
 // Contiguous position-independent compiled NFA header offsets (48 bytes total).
 // Every section offset is relative to `nfaPtr` (zero absolute pointers anywhere):
-//   [header (48B)][prog (progLen*16B)][clsPool (clsBytes)][scratch (scratchBytes)]
+//   Heap NFA:   [header (48B)][prog (progLen*16B)][clsPool (clsBytes)][scratch (scratchBytes)]
+//   Static NFA: [header (48B)][prog (progLen*16B)][clsPool (clsBytes)]  (scratchOff === 0, read-only)
 const NFA_OFF_TOTAL_BYTES = 0;
 const NFA_OFF_PROG_OFF = 4;
 const NFA_OFF_PROG_LEN = 8;
@@ -94,6 +106,7 @@ const NFA_OFF_PREFIX_CI = 28;
 const NFA_OFF_CLS_OFF = 32;
 const NFA_OFF_SCRATCH_OFF = 36;
 const NFA_OFF_CUR_GEN = 40;
+const NFA_OFF_SCRATCH_BYTES = 44;
 const NFA_HEADER_BYTES = 48;
 
 // Character-class entry header size inside `clsPool`:
@@ -117,6 +130,7 @@ const RES_OFF_GROUPS = 8;
 
 const emittedCompileMods = new WeakSet<binaryen.Module>();
 const emittedExecMods = new WeakSet<binaryen.Module>();
+const emittedNfaMods = new WeakMap<binaryen.Module, Set<string>>();
 
 function modHasFuncOrImport(mod: binaryen.Module, name: string): boolean {
     const m = mod as unknown as {
@@ -128,16 +142,39 @@ function modHasFuncOrImport(mod: binaryen.Module, name: string): boolean {
     return false;
 }
 
-/**
- * Emit `__regex_compile` and `__regex_exec_compiled` into `mod` once per module
- * unless already defined or imported (e.g. via Stage 2 sentinel extraction).
- */
-function ensureRegexHelpers(mod: binaryen.Module): void {
+/** Emit `__regex_compile` into `mod` once unless already defined or imported. */
+function ensureRegexCompile(mod: binaryen.Module): void {
     if (!emittedCompileMods.has(mod) && !modHasFuncOrImport(mod, "__regex_compile")) {
         generateRegexCompile(mod);
     }
+}
+
+/** Emit `__regex_exec_compiled` into `mod` once unless already defined or imported. */
+function ensureRegexExecCompiled(mod: binaryen.Module): void {
     if (!emittedExecMods.has(mod) && !modHasFuncOrImport(mod, "__regex_exec_compiled")) {
         generateRegexExecCompiled(mod);
+    }
+}
+
+/** Record that `nfaName` was emitted into `mod`. */
+function markNfaEmitted(mod: binaryen.Module, nfaName: string): void {
+    let set = emittedNfaMods.get(mod);
+    if (!set) {
+        set = new Set<string>();
+        emittedNfaMods.set(mod, set);
+    }
+    set.add(nfaName);
+}
+
+/** Emit a `__regex_*_nfa` helper into `mod` once unless already defined or imported. */
+function ensureRegexNfaHelper(
+    mod: binaryen.Module,
+    nfaName: string,
+    genFn: (m: binaryen.Module, skipHelpers?: boolean) => void,
+): void {
+    const emitted = emittedNfaMods.get(mod);
+    if ((!emitted || !emitted.has(nfaName)) && !modHasFuncOrImport(mod, nfaName)) {
+        genFn(mod);
     }
 }
 
@@ -364,6 +401,92 @@ function emitGrowableArrayPush(
         ),
         set(mod, arrLenLocal, mod.i32.add(get(mod, arrLenLocal), c(mod, 1))),
         mod.i32.store(0, 0, get(mod, arrPtrLocal), get(mod, arrLenLocal)),
+    ], binaryen.none);
+}
+
+/**
+ * Prepare `workNfaLocal` for a multi-match loop over `nfaPtrLocal` (non-zero).
+ * - Mutable heap NFA (`scratchOff !== 0`): uses `nfaPtrLocal` directly (0 allocs).
+ * - Immutable static NFA (`scratchOff === 0`): allocates ONE `[48B shadow header]
+ *   [scratchBytes]` block before the loop, rebases relative `progOff`/`clsOff`
+ *   to point back into the read-only data segment via wrapping i32 arithmetic,
+ *   sets `scratchOff = 48` and `curGen = 0`, and zeroes `visitedGen` so every
+ *   subsequent `__regex_exec_compiled` iteration performs 0 allocations while
+ *   keeping the static NFA 100% read-only and JSPI-concurrent safe.
+ */
+function emitPrepareLoopNfa(
+    mod: binaryen.Module,
+    lbl: LabelGen,
+    nfaPtrLocal: number,
+    workNfaLocal: number,
+    tmpProgLenLocal: number,
+    tmpVGenLocal: number,
+    tmpIdxLocal: number,
+): binaryen.ExpressionRef {
+    const zDone = lbl.next("lnfa_zdone");
+    const zLp = lbl.next("lnfa_zlp");
+    return mod.block(null, [
+        set(mod, workNfaLocal, get(mod, nfaPtrLocal)),
+        mod.if(
+            mod.i32.eqz(mod.i32.load(NFA_OFF_SCRATCH_OFF, 0, get(mod, nfaPtrLocal))),
+            mod.block(null, [
+                set(
+                    mod,
+                    workNfaLocal,
+                    mod.call(
+                        "__alloc",
+                        [mod.i32.add(c(mod, NFA_HEADER_BYTES), mod.i32.load(NFA_OFF_SCRATCH_BYTES, 0, get(mod, nfaPtrLocal)))],
+                        binaryen.i32,
+                    ),
+                ),
+                mod.mem.copy(get(mod, workNfaLocal), get(mod, nfaPtrLocal), c(mod, NFA_HEADER_BYTES)),
+                // Rebase relative progOff and clsOff back into the immutable data segment
+                mod.i32.store(
+                    NFA_OFF_PROG_OFF,
+                    0,
+                    get(mod, workNfaLocal),
+                    mod.i32.sub(
+                        mod.i32.add(get(mod, nfaPtrLocal), mod.i32.load(NFA_OFF_PROG_OFF, 0, get(mod, nfaPtrLocal))),
+                        get(mod, workNfaLocal),
+                    ),
+                ),
+                mod.i32.store(
+                    NFA_OFF_CLS_OFF,
+                    0,
+                    get(mod, workNfaLocal),
+                    mod.i32.sub(
+                        mod.i32.add(get(mod, nfaPtrLocal), mod.i32.load(NFA_OFF_CLS_OFF, 0, get(mod, nfaPtrLocal))),
+                        get(mod, workNfaLocal),
+                    ),
+                ),
+                mod.i32.store(NFA_OFF_SCRATCH_OFF, 0, get(mod, workNfaLocal), c(mod, NFA_HEADER_BYTES)),
+                mod.i32.store(NFA_OFF_CUR_GEN, 0, get(mod, workNfaLocal), c(mod, 0)),
+                // Zero-initialize visitedGen at workNfa + 48 + progLen * 8 (safe across __heap_reset)
+                set(mod, tmpProgLenLocal, mod.i32.load(NFA_OFF_PROG_LEN, 0, get(mod, workNfaLocal))),
+                set(
+                    mod,
+                    tmpVGenLocal,
+                    mod.i32.add(
+                        mod.i32.add(get(mod, workNfaLocal), c(mod, NFA_HEADER_BYTES)),
+                        mod.i32.shl(get(mod, tmpProgLenLocal), c(mod, 3)),
+                    ),
+                ),
+                set(mod, tmpIdxLocal, c(mod, 0)),
+                mod.block(zDone, [
+                    mod.loop(zLp, mod.block(null, [
+                        mod.br(zDone, mod.i32.ge_s(get(mod, tmpIdxLocal), get(mod, tmpProgLenLocal))),
+                        mod.i32.store(
+                            0,
+                            0,
+                            mod.i32.add(get(mod, tmpVGenLocal), mod.i32.shl(get(mod, tmpIdxLocal), c(mod, 2))),
+                            c(mod, 0),
+                        ),
+                        set(mod, tmpIdxLocal, mod.i32.add(get(mod, tmpIdxLocal), c(mod, 1))),
+                        mod.br(zLp),
+                    ], binaryen.none)),
+                ], binaryen.none),
+            ], binaryen.none),
+        ),
     ], binaryen.none);
 }
 
@@ -2010,10 +2133,8 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                 set(mod, tmpB, mod.i32.mul(mod.i32.add(mod.i32.shl(get(mod, progLen), c(mod, 1)), c(mod, 8)), c(mod, 12))),
                 set(mod, tmpC, mod.i32.shl(mod.i32.mul(get(mod, progLen), get(mod, savesBytes)), c(mod, 1))),
                 set(mod, tmpD, mod.i32.add(mod.i32.mul(get(mod, savesBytes), c(mod, 3)), c(mod, RES_OFF_GROUPS))),
-                set(mod, totalBytes, mod.i32.add(
-                    get(mod, scratchOff),
-                    mod.i32.add(mod.i32.add(get(mod, tmpA), get(mod, tmpB)), mod.i32.add(get(mod, tmpC), get(mod, tmpD))),
-                )),
+                set(mod, tmpE, mod.i32.add(mod.i32.add(get(mod, tmpA), get(mod, tmpB)), mod.i32.add(get(mod, tmpC), get(mod, tmpD)))),
+                set(mod, totalBytes, mod.i32.add(get(mod, scratchOff), get(mod, tmpE))),
 
                 set(mod, nfaPtr, mod.call("__alloc", [get(mod, totalBytes)], binaryen.i32)),
                 mod.i32.store(NFA_OFF_TOTAL_BYTES, 0, get(mod, nfaPtr), get(mod, totalBytes)),
@@ -2027,7 +2148,7 @@ export function generateRegexCompile(mod: binaryen.Module): void {
                 mod.i32.store(NFA_OFF_CLS_OFF, 0, get(mod, nfaPtr), get(mod, clsOff)),
                 mod.i32.store(NFA_OFF_SCRATCH_OFF, 0, get(mod, nfaPtr), get(mod, scratchOff)),
                 mod.i32.store(NFA_OFF_CUR_GEN, 0, get(mod, nfaPtr), c(mod, 0)),
-                mod.i32.store(44, 0, get(mod, nfaPtr), c(mod, 0)),
+                mod.i32.store(NFA_OFF_SCRATCH_BYTES, 0, get(mod, nfaPtr), get(mod, tmpE)),
 
                 // Copy NFA bytecode & character-class pool into the contiguous block
                 mod.mem.copy(
@@ -2073,15 +2194,16 @@ export function generateRegexCompile(mod: binaryen.Module): void {
 /**
  * Generate the shared internal WASM helper
  * `__regex_exec_compiled(nfaPtr: i32, inputPtr: i32, startByte: i32) -> i32`.
- * Executes a position-independent compiled NFA directly over raw UTF-8 bytes
- * starting at UTF-8 byte offset `startByte` with zero heap allocations:
- * per-position inline UTF-8 decoding (2-instruction ASCII fast-path for
- * `b0 < 0x80`, inline 2/3/4-byte decoding for `b0 >= 0x80`), O(1) 128-bit
- * ASCII bitset class matching, and raw-byte BOS/BOL/literal prefix skipping
- * active for all inputs including multi-byte UTF-8 / emojis.
+ * Executes a position-independent compiled or immutable static NFA directly
+ * over raw UTF-8 bytes starting at UTF-8 byte offset `startByte`:
+ * - Mutable heap or shadow-header NFA (`scratchOff !== 0`): uses
+ *   `nfaPtr + scratchOff` with zero heap allocations.
+ * - Immutable static NFA (`scratchOff === 0`): allocates private scratch via
+ *   `__alloc(scratchBytes)` and never mutates `nfaPtr` (100% read-only and
+ *   JSPI-concurrent safe).
  * Returns `resPtr` (`[numCaps, nextSearchByte, s0, e0, s1, e1, ...]`) in UTF-8
  * byte offsets on match, or `0` on no match.
- * Zero host imports; zero function calls (does not call `__alloc`).
+ * Zero host imports; calls only `__alloc` (and only when `scratchOff === 0`).
  */
 export function generateRegexExecCompiled(mod: binaryen.Module): void {
     emittedExecMods.add(mod);
@@ -2098,6 +2220,7 @@ export function generateRegexExecCompiled(mod: binaryen.Module): void {
     const numSlots = L.i32();
     const savesBytes = L.i32();
     const clsBase = L.i32();
+    const scratchOff = L.i32();
     const currPcs = L.i32();
     const nextPcs = L.i32();
     const visitedGen = L.i32();
@@ -2563,11 +2686,23 @@ export function generateRegexExecCompiled(mod: binaryen.Module): void {
                         set(mod, prefixByte, mod.i32.load(NFA_OFF_PREFIX_BYTE, 0, get(mod, nfaPtr))),
                         set(mod, prefixCi, mod.i32.load(NFA_OFF_PREFIX_CI, 0, get(mod, nfaPtr))),
                         set(mod, clsBase, mod.i32.add(get(mod, nfaPtr), mod.i32.load(NFA_OFF_CLS_OFF, 0, get(mod, nfaPtr)))),
-                        set(mod, curGen, mod.i32.load(NFA_OFF_CUR_GEN, 0, get(mod, nfaPtr))),
+                        set(mod, scratchOff, mod.i32.load(NFA_OFF_SCRATCH_OFF, 0, get(mod, nfaPtr))),
 
-                        // Derive deterministic PikeVM scratch pointers from `nfaPtr + scratchOff`
+                        // Resolve PikeVM scratch base:
+                        //   scratchOff !== 0 -> nfaPtr + scratchOff (0 allocs)
+                        //   scratchOff === 0 -> __alloc(scratchBytes) (read-only static NFA, JSPI-safe)
                         set(mod, tmpW1, mod.i32.shl(get(mod, progLen), c(mod, 2))), // progWords
-                        set(mod, currPcs, mod.i32.add(get(mod, nfaPtr), mod.i32.load(NFA_OFF_SCRATCH_OFF, 0, get(mod, nfaPtr)))),
+                        mod.if(
+                            mod.i32.ne(get(mod, scratchOff), c(mod, 0)),
+                            mod.block(null, [
+                                set(mod, currPcs, mod.i32.add(get(mod, nfaPtr), get(mod, scratchOff))),
+                                set(mod, curGen, mod.i32.load(NFA_OFF_CUR_GEN, 0, get(mod, nfaPtr))),
+                            ], binaryen.none),
+                            mod.block(null, [
+                                set(mod, currPcs, mod.call("__alloc", [mod.i32.load(NFA_OFF_SCRATCH_BYTES, 0, get(mod, nfaPtr))], binaryen.i32)),
+                                set(mod, curGen, c(mod, 0)),
+                            ], binaryen.none),
+                        ),
                         set(mod, nextPcs, mod.i32.add(get(mod, currPcs), get(mod, tmpW1))),
                         set(mod, visitedGen, mod.i32.add(get(mod, nextPcs), get(mod, tmpW1))),
                         set(mod, dfsStack, mod.i32.add(get(mod, visitedGen), get(mod, tmpW1))),
@@ -2585,9 +2720,12 @@ export function generateRegexExecCompiled(mod: binaryen.Module): void {
                         set(mod, bestSaves, mod.i32.add(get(mod, workSaves), get(mod, savesBytes))),
                         set(mod, resBuf, mod.i32.add(get(mod, bestSaves), get(mod, savesBytes))),
 
-                        // Guard curGen overflow on long-lived / static NFA reuse
+                        // Zero visitedGen on fresh static-NFA scratch allocation or curGen overflow
                         mod.if(
-                            mod.i32.gt_s(get(mod, curGen), c(mod, 0x70000000)),
+                            mod.i32.or(
+                                mod.i32.eqz(get(mod, scratchOff)),
+                                mod.i32.gt_s(get(mod, curGen), c(mod, 0x70000000)),
+                            ),
                             mod.block(null, [
                                 set(mod, tmpI, c(mod, 0)),
                                 mod.block(genZDone, [
@@ -2756,8 +2894,11 @@ export function generateRegexExecCompiled(mod: binaryen.Module): void {
                             ], binaryen.none),
                         ),
 
-                        // Persist updated curGen back into nfaPtr header
-                        mod.i32.store(NFA_OFF_CUR_GEN, 0, get(mod, nfaPtr), get(mod, curGen)),
+                        // Persist updated curGen only for mutable NFAs (never mutate read-only static NFAs)
+                        mod.if(
+                            mod.i32.ne(get(mod, scratchOff), c(mod, 0)),
+                            mod.i32.store(NFA_OFF_CUR_GEN, 0, get(mod, nfaPtr), get(mod, curGen)),
+                        ),
 
                         // Populate match result struct directly (bestSaves already stores UTF-8 byte offsets!)
                         mod.if(
@@ -2810,47 +2951,108 @@ export function generateRegexExecCompiled(mod: binaryen.Module): void {
 }
 
 // =============================================================================
-// 4. Thin Pure-WASM Public Builtin Generators (All 7 Builtins)
+// 4. Static NFA Precompiler Helper: `__regex_precompile_static(patPtr) -> Bytes`
 // =============================================================================
 
 /**
- * Generate the pure-WASM `regexTest(pattern: i32, input: i32) -> i32` builtin.
- * Returns `1` if `pattern` matches anywhere in `input`, or `0` on no match or
- * invalid pattern. Delegates to `__regex_compile` and `__regex_exec_compiled`.
+ * Generate the pure-WASM compile-time helper
+ * `__regex_precompile_static(patPtr: i32) -> i32`.
+ * Compiles `patPtr` via `__regex_compile`, strips the trailing mutable PikeVM
+ * scratch tail so only `[header][prog][clsPool]` (4-byte aligned) remains, sets
+ * `scratchOff = 0` and `curGen = 0` while preserving `scratchBytes` in the
+ * header, updates `totalBytes` to the stripped immutable size, and returns an
+ * Edict `Bytes` `[len: i32][immutableNfaBlob]` (or empty `Bytes` `[0]` on
+ * invalid syntax).
+ *
+ * Calls only `__alloc` and `__regex_compile` (Stage 2 extractable).
  */
-export function generateRegexTest(mod: binaryen.Module): void {
-    ensureRegexHelpers(mod);
+export function generateRegexPrecompileStatic(mod: binaryen.Module, skipHelpers?: boolean): void {
+    if (!skipHelpers) ensureRegexCompile(mod);
     const patPtr = 0;
-    const inputPtr = 1;
-    const L = new LocalAlloc(2);
-    const nfa = L.i32();
+    const L = new LocalAlloc(1);
+
+    const nfaPtr = L.i32();
+    const rawBytes = L.i32();
+    const paddedBytes = L.i32();
+    const outPtr = L.i32();
+    const blobPtr = L.i32();
 
     const body = mod.block(null, [
-        set(mod, nfa, mod.call("__regex_compile", [get(mod, patPtr)], binaryen.i32)),
+        set(mod, nfaPtr, mod.call("__regex_compile", [get(mod, patPtr)], binaryen.i32)),
         mod.if(
-            mod.i32.eqz(get(mod, nfa)),
-            c(mod, 0),
-            mod.i32.ne(
-                mod.call("__regex_exec_compiled", [get(mod, nfa), get(mod, inputPtr), c(mod, 0)], binaryen.i32),
-                c(mod, 0),
-            ),
+            mod.i32.eqz(get(mod, nfaPtr)),
+            mod.block(null, [
+                set(mod, outPtr, mod.call("__alloc", [c(mod, 4)], binaryen.i32)),
+                mod.i32.store(0, 0, get(mod, outPtr), c(mod, 0)),
+            ], binaryen.none),
+            mod.block(null, [
+                // rawBytes = scratchOff (= end of [header][prog][clsPool])
+                set(mod, rawBytes, mod.i32.load(NFA_OFF_SCRATCH_OFF, 0, get(mod, nfaPtr))),
+                set(mod, paddedBytes, mod.i32.and(mod.i32.add(get(mod, rawBytes), c(mod, 3)), c(mod, -4))),
+                set(mod, outPtr, mod.call("__alloc", [mod.i32.add(c(mod, 4), get(mod, paddedBytes))], binaryen.i32)),
+                mod.i32.store(0, 0, get(mod, outPtr), get(mod, paddedBytes)),
+                set(mod, blobPtr, mod.i32.add(get(mod, outPtr), c(mod, 4))),
+                mod.if(
+                    mod.i32.gt_s(get(mod, paddedBytes), get(mod, rawBytes)),
+                    mod.i32.store(
+                        0,
+                        0,
+                        mod.i32.add(get(mod, blobPtr), mod.i32.sub(get(mod, paddedBytes), c(mod, 4))),
+                        c(mod, 0),
+                    ),
+                ),
+                mod.mem.copy(get(mod, blobPtr), get(mod, nfaPtr), get(mod, rawBytes)),
+                // Mark header as immutable read-only static NFA (scratchBytes at +44 preserved!)
+                mod.i32.store(NFA_OFF_TOTAL_BYTES, 0, get(mod, blobPtr), get(mod, paddedBytes)),
+                mod.i32.store(NFA_OFF_SCRATCH_OFF, 0, get(mod, blobPtr), c(mod, 0)),
+                mod.i32.store(NFA_OFF_CUR_GEN, 0, get(mod, blobPtr), c(mod, 0)),
+            ], binaryen.none),
         ),
+        get(mod, outPtr),
     ], binaryen.i32);
 
-    mod.addFunction("regexTest", binaryen.createType([binaryen.i32, binaryen.i32]), binaryen.i32, L.vars, body);
+    mod.addFunction("__regex_precompile_static", binaryen.createType([binaryen.i32]), binaryen.i32, L.vars, body);
+}
+
+// =============================================================================
+// 5. Internal Precompiled-NFA Execution Helpers (`__regex_*_nfa`, ZERO `__regex_compile`)
+// =============================================================================
+
+/**
+ * Generate the internal WASM helper `__regex_test_nfa(nfaPtr: i32, inputPtr: i32) -> i32`.
+ * Executes a compiled or immutable static NFA without referencing `__regex_compile`.
+ * Returns `1` on match, or `0` on no match or invalid NFA (`nfaPtr === 0`).
+ */
+export function generateRegexTestNfa(mod: binaryen.Module, skipHelpers?: boolean): void {
+    if (!skipHelpers) ensureRegexExecCompiled(mod);
+    markNfaEmitted(mod, "__regex_test_nfa");
+    const nfaPtr = 0;
+    const inputPtr = 1;
+
+    const body = mod.if(
+        mod.i32.eqz(get(mod, nfaPtr)),
+        c(mod, 0),
+        mod.i32.ne(
+            mod.call("__regex_exec_compiled", [get(mod, nfaPtr), get(mod, inputPtr), c(mod, 0)], binaryen.i32),
+            c(mod, 0),
+        ),
+    );
+
+    mod.addFunction("__regex_test_nfa", binaryen.createType([binaryen.i32, binaryen.i32]), binaryen.i32, [], body);
 }
 
 /**
- * Generate the pure-WASM `regexMatch(pattern: i32, input: i32) -> i32` builtin.
+ * Generate the internal WASM helper `__regex_match_nfa(nfaPtr: i32, inputPtr: i32) -> i32`.
+ * Executes a compiled or immutable static NFA without referencing `__regex_compile`.
  * Returns the first matched substring as a fresh Edict string, or `""` on no
- * match or invalid pattern. Delegates to `__regex_compile` and `__regex_exec_compiled`.
+ * match or invalid NFA (`nfaPtr === 0`).
  */
-export function generateRegexMatch(mod: binaryen.Module): void {
-    ensureRegexHelpers(mod);
-    const patPtr = 0;
+export function generateRegexMatchNfa(mod: binaryen.Module, skipHelpers?: boolean): void {
+    if (!skipHelpers) ensureRegexExecCompiled(mod);
+    markNfaEmitted(mod, "__regex_match_nfa");
+    const nfaPtr = 0;
     const inputPtr = 1;
     const L = new LocalAlloc(2);
-    const nfa = L.i32();
     const res = L.i32();
     const outPtr = L.i32();
     const tmpStart = L.i32();
@@ -2858,11 +3060,10 @@ export function generateRegexMatch(mod: binaryen.Module): void {
 
     const body = mod.block(null, [
         set(mod, outPtr, c(mod, 0)),
-        set(mod, nfa, mod.call("__regex_compile", [get(mod, patPtr)], binaryen.i32)),
         mod.if(
-            mod.i32.ne(get(mod, nfa), c(mod, 0)),
+            mod.i32.ne(get(mod, nfaPtr), c(mod, 0)),
             mod.block(null, [
-                set(mod, res, mod.call("__regex_exec_compiled", [get(mod, nfa), get(mod, inputPtr), c(mod, 0)], binaryen.i32)),
+                set(mod, res, mod.call("__regex_exec_compiled", [get(mod, nfaPtr), get(mod, inputPtr), c(mod, 0)], binaryen.i32)),
                 mod.if(
                     mod.i32.ne(get(mod, res), c(mod, 0)),
                     emitSliceBytes(
@@ -2881,23 +3082,23 @@ export function generateRegexMatch(mod: binaryen.Module): void {
         get(mod, outPtr),
     ], binaryen.i32);
 
-    mod.addFunction("regexMatch", binaryen.createType([binaryen.i32, binaryen.i32]), binaryen.i32, L.vars, body);
+    mod.addFunction("__regex_match_nfa", binaryen.createType([binaryen.i32, binaryen.i32]), binaryen.i32, L.vars, body);
 }
 
 /**
- * Generate the pure-WASM `regexCaptures(pattern: i32, input: i32) -> i32` builtin.
- * Returns a growable Edict `Array<String>` containing `[fullMatch, g1, g2, ...]`
- * for the first match (unmatched optional groups as `""`), or `[]` on no match
- * or invalid pattern. Delegates to `__regex_compile` and `__regex_exec_compiled`.
+ * Generate the internal WASM helper `__regex_captures_nfa(nfaPtr: i32, inputPtr: i32) -> i32`.
+ * Executes a compiled or immutable static NFA without referencing `__regex_compile`.
+ * Returns a growable Edict `Array<String>` `[fullMatch, g1, ...]` for the first
+ * match, or `[]` on no match or invalid NFA (`nfaPtr === 0`).
  */
-export function generateRegexCaptures(mod: binaryen.Module): void {
-    ensureRegexHelpers(mod);
-    const patPtr = 0;
+export function generateRegexCapturesNfa(mod: binaryen.Module, skipHelpers?: boolean): void {
+    if (!skipHelpers) ensureRegexExecCompiled(mod);
+    markNfaEmitted(mod, "__regex_captures_nfa");
+    const nfaPtr = 0;
     const inputPtr = 1;
     const L = new LocalAlloc(2);
     const lbl = new LabelGen("caps");
 
-    const nfa = L.i32();
     const res = L.i32();
     const arrBase = L.i32();
     const arrPtr = L.i32();
@@ -2911,11 +3112,10 @@ export function generateRegexCaptures(mod: binaryen.Module): void {
 
     const body = mod.block(null, [
         set(mod, arrPtr, c(mod, 0)),
-        set(mod, nfa, mod.call("__regex_compile", [get(mod, patPtr)], binaryen.i32)),
         mod.if(
-            mod.i32.ne(get(mod, nfa), c(mod, 0)),
+            mod.i32.ne(get(mod, nfaPtr), c(mod, 0)),
             mod.block(null, [
-                set(mod, res, mod.call("__regex_exec_compiled", [get(mod, nfa), get(mod, inputPtr), c(mod, 0)], binaryen.i32)),
+                set(mod, res, mod.call("__regex_exec_compiled", [get(mod, nfaPtr), get(mod, inputPtr), c(mod, 0)], binaryen.i32)),
                 mod.if(
                     mod.i32.ne(get(mod, res), c(mod, 0)),
                     emitBuildCapturesArray(
@@ -2929,19 +3129,20 @@ export function generateRegexCaptures(mod: binaryen.Module): void {
         get(mod, arrPtr),
     ], binaryen.i32);
 
-    mod.addFunction("regexCaptures", binaryen.createType([binaryen.i32, binaryen.i32]), binaryen.i32, L.vars, body);
+    mod.addFunction("__regex_captures_nfa", binaryen.createType([binaryen.i32, binaryen.i32]), binaryen.i32, L.vars, body);
 }
 
 /**
- * Generate the pure-WASM `regexCapturesAt(pattern: i32, input: i32, startIndex: i32) -> i32` builtin.
- * Finds the first match at or after `startIndex` (in UTF-16 code units matching
- * `string_length`/`substring`/`string_indexOf`, clamped to `>= 0`; returns `[]`
- * if `startIndex > strLen`, no match, or invalid pattern). Anchors `^` match
- * only at byte 0 (or after `\n` in `(?m)` mode), not at arbitrary offsets.
+ * Generate the internal WASM helper
+ * `__regex_captures_at_nfa(nfaPtr: i32, inputPtr: i32, startIndex: i32) -> i32`.
+ * Executes a compiled or immutable static NFA at or after UTF-16 `startIndex`
+ * without referencing `__regex_compile`. Returns `[]` on invalid NFA
+ * (`nfaPtr === 0`), out-of-bounds `startIndex`, or no match.
  */
-export function generateRegexCapturesAt(mod: binaryen.Module): void {
-    ensureRegexHelpers(mod);
-    const patPtr = 0;
+export function generateRegexCapturesAtNfa(mod: binaryen.Module, skipHelpers?: boolean): void {
+    if (!skipHelpers) ensureRegexExecCompiled(mod);
+    markNfaEmitted(mod, "__regex_captures_at_nfa");
+    const nfaPtr = 0;
     const inputPtr = 1;
     const startIndex = 2;
     const L = new LocalAlloc(3);
@@ -2954,7 +3155,6 @@ export function generateRegexCapturesAt(mod: binaryen.Module): void {
     const stepBytes = L.i32();
     const stepChars = L.i32();
     const validStart = L.i32();
-    const nfa = L.i32();
     const res = L.i32();
     const arrBase = L.i32();
     const arrPtr = L.i32();
@@ -2973,91 +3173,90 @@ export function generateRegexCapturesAt(mod: binaryen.Module): void {
 
     const body = mod.block(null, [
         set(mod, arrPtr, c(mod, 0)),
-        mod.if(mod.i32.lt_s(get(mod, startIndex), c(mod, 0)), set(mod, startIndex, c(mod, 0))),
-        set(mod, byteLen, mod.i32.load(0, 0, get(mod, inputPtr))),
-        mod.if(mod.i32.lt_s(get(mod, byteLen), c(mod, 0)), set(mod, byteLen, c(mod, 0))),
-        set(mod, bi, c(mod, 0)),
-        set(mod, chars, c(mod, 0)),
-        set(mod, validStart, c(mod, 1)),
-
-        // Convert UTF-16 startIndex -> UTF-8 byte offset `bi` (SWAR ASCII fast-path + UTF-8 loop)
         mod.if(
-            mod.i32.gt_s(get(mod, startIndex), c(mod, 0)),
+            mod.i32.ne(get(mod, nfaPtr), c(mod, 0)),
             mod.block(null, [
-                mod.block(ascDone, [
-                    mod.loop(ascLp, mod.block(null, [
-                        mod.br(ascDone, mod.i32.gt_s(mod.i32.add(get(mod, bi), c(mod, 4)), get(mod, byteLen))),
-                        mod.br(ascDone, mod.i32.gt_s(mod.i32.add(get(mod, chars), c(mod, 4)), get(mod, startIndex))),
-                        mod.br(
-                            ascDone,
-                            mod.i32.and(
-                                mod.i32.load(4, 0, mod.i32.add(get(mod, inputPtr), get(mod, bi))),
-                                c(mod, ASCII_MASK),
-                            ),
-                        ),
-                        set(mod, bi, mod.i32.add(get(mod, bi), c(mod, 4))),
-                        set(mod, chars, mod.i32.add(get(mod, chars), c(mod, 4))),
-                        mod.br(ascLp),
-                    ], binaryen.none)),
-                ], binaryen.none),
-                mod.block(u8Done, [
-                    mod.loop(u8Lp, mod.block(null, [
-                        mod.br(u8Done, mod.i32.ge_s(get(mod, chars), get(mod, startIndex))),
-                        mod.br(u8Done, mod.i32.ge_s(get(mod, bi), get(mod, byteLen))),
-                        set(mod, b, mod.i32.load8_u(4, 0, mod.i32.add(get(mod, inputPtr), get(mod, bi)))),
-                        mod.if(
-                            mod.i32.lt_s(get(mod, b), c(mod, 0x80)),
-                            mod.block(null, [
-                                set(mod, stepBytes, c(mod, 1)),
-                                set(mod, stepChars, c(mod, 1)),
-                            ], binaryen.none),
-                            mod.if(
-                                mod.i32.ge_s(get(mod, b), c(mod, 0xF0)),
-                                mod.block(null, [
-                                    set(mod, stepBytes, c(mod, 4)),
-                                    set(mod, stepChars, c(mod, 2)),
-                                ], binaryen.none),
+                mod.if(mod.i32.lt_s(get(mod, startIndex), c(mod, 0)), set(mod, startIndex, c(mod, 0))),
+                set(mod, byteLen, mod.i32.load(0, 0, get(mod, inputPtr))),
+                mod.if(mod.i32.lt_s(get(mod, byteLen), c(mod, 0)), set(mod, byteLen, c(mod, 0))),
+                set(mod, bi, c(mod, 0)),
+                set(mod, chars, c(mod, 0)),
+                set(mod, validStart, c(mod, 1)),
+
+                // Convert UTF-16 startIndex -> UTF-8 byte offset `bi` (SWAR ASCII fast-path + UTF-8 loop)
+                mod.if(
+                    mod.i32.gt_s(get(mod, startIndex), c(mod, 0)),
+                    mod.block(null, [
+                        mod.block(ascDone, [
+                            mod.loop(ascLp, mod.block(null, [
+                                mod.br(ascDone, mod.i32.gt_s(mod.i32.add(get(mod, bi), c(mod, 4)), get(mod, byteLen))),
+                                mod.br(ascDone, mod.i32.gt_s(mod.i32.add(get(mod, chars), c(mod, 4)), get(mod, startIndex))),
+                                mod.br(
+                                    ascDone,
+                                    mod.i32.and(
+                                        mod.i32.load(4, 0, mod.i32.add(get(mod, inputPtr), get(mod, bi))),
+                                        c(mod, ASCII_MASK),
+                                    ),
+                                ),
+                                set(mod, bi, mod.i32.add(get(mod, bi), c(mod, 4))),
+                                set(mod, chars, mod.i32.add(get(mod, chars), c(mod, 4))),
+                                mod.br(ascLp),
+                            ], binaryen.none)),
+                        ], binaryen.none),
+                        mod.block(u8Done, [
+                            mod.loop(u8Lp, mod.block(null, [
+                                mod.br(u8Done, mod.i32.ge_s(get(mod, chars), get(mod, startIndex))),
+                                mod.br(u8Done, mod.i32.ge_s(get(mod, bi), get(mod, byteLen))),
+                                set(mod, b, mod.i32.load8_u(4, 0, mod.i32.add(get(mod, inputPtr), get(mod, bi)))),
                                 mod.if(
-                                    mod.i32.ge_s(get(mod, b), c(mod, 0xE0)),
+                                    mod.i32.lt_s(get(mod, b), c(mod, 0x80)),
                                     mod.block(null, [
-                                        set(mod, stepBytes, c(mod, 3)),
+                                        set(mod, stepBytes, c(mod, 1)),
                                         set(mod, stepChars, c(mod, 1)),
                                     ], binaryen.none),
                                     mod.if(
-                                        mod.i32.ge_s(get(mod, b), c(mod, 0xC0)),
+                                        mod.i32.ge_s(get(mod, b), c(mod, 0xF0)),
                                         mod.block(null, [
-                                            set(mod, stepBytes, c(mod, 2)),
-                                            set(mod, stepChars, c(mod, 1)),
+                                            set(mod, stepBytes, c(mod, 4)),
+                                            set(mod, stepChars, c(mod, 2)),
                                         ], binaryen.none),
-                                        mod.block(null, [
-                                            set(mod, stepBytes, c(mod, 1)),
-                                            set(mod, stepChars, c(mod, 0)),
-                                        ], binaryen.none),
+                                        mod.if(
+                                            mod.i32.ge_s(get(mod, b), c(mod, 0xE0)),
+                                            mod.block(null, [
+                                                set(mod, stepBytes, c(mod, 3)),
+                                                set(mod, stepChars, c(mod, 1)),
+                                            ], binaryen.none),
+                                            mod.if(
+                                                mod.i32.ge_s(get(mod, b), c(mod, 0xC0)),
+                                                mod.block(null, [
+                                                    set(mod, stepBytes, c(mod, 2)),
+                                                    set(mod, stepChars, c(mod, 1)),
+                                                ], binaryen.none),
+                                                mod.block(null, [
+                                                    set(mod, stepBytes, c(mod, 1)),
+                                                    set(mod, stepChars, c(mod, 0)),
+                                                ], binaryen.none),
+                                            ),
+                                        ),
                                     ),
                                 ),
-                            ),
+                                set(mod, bi, mod.i32.add(get(mod, bi), get(mod, stepBytes))),
+                                mod.if(mod.i32.gt_s(get(mod, bi), get(mod, byteLen)), set(mod, bi, get(mod, byteLen))),
+                                set(mod, chars, mod.i32.add(get(mod, chars), get(mod, stepChars))),
+                                mod.br(u8Lp),
+                            ], binaryen.none)),
+                        ], binaryen.none),
+                        mod.if(
+                            mod.i32.lt_s(get(mod, chars), get(mod, startIndex)),
+                            set(mod, validStart, c(mod, 0)),
                         ),
-                        set(mod, bi, mod.i32.add(get(mod, bi), get(mod, stepBytes))),
-                        mod.if(mod.i32.gt_s(get(mod, bi), get(mod, byteLen)), set(mod, bi, get(mod, byteLen))),
-                        set(mod, chars, mod.i32.add(get(mod, chars), get(mod, stepChars))),
-                        mod.br(u8Lp),
-                    ], binaryen.none)),
-                ], binaryen.none),
-                mod.if(
-                    mod.i32.lt_s(get(mod, chars), get(mod, startIndex)),
-                    set(mod, validStart, c(mod, 0)),
+                    ], binaryen.none),
                 ),
-            ], binaryen.none),
-        ),
 
-        mod.if(
-            get(mod, validStart),
-            mod.block(null, [
-                set(mod, nfa, mod.call("__regex_compile", [get(mod, patPtr)], binaryen.i32)),
                 mod.if(
-                    mod.i32.ne(get(mod, nfa), c(mod, 0)),
+                    get(mod, validStart),
                     mod.block(null, [
-                        set(mod, res, mod.call("__regex_exec_compiled", [get(mod, nfa), get(mod, inputPtr), get(mod, bi)], binaryen.i32)),
+                        set(mod, res, mod.call("__regex_exec_compiled", [get(mod, nfaPtr), get(mod, inputPtr), get(mod, bi)], binaryen.i32)),
                         mod.if(
                             mod.i32.ne(get(mod, res), c(mod, 0)),
                             emitBuildCapturesArray(
@@ -3074,7 +3273,7 @@ export function generateRegexCapturesAt(mod: binaryen.Module): void {
     ], binaryen.i32);
 
     mod.addFunction(
-        "regexCapturesAt",
+        "__regex_captures_at_nfa",
         binaryen.createType([binaryen.i32, binaryen.i32, binaryen.i32]),
         binaryen.i32,
         L.vars,
@@ -3083,19 +3282,22 @@ export function generateRegexCapturesAt(mod: binaryen.Module): void {
 }
 
 /**
- * Generate the pure-WASM `regexMatchAll(pattern: i32, input: i32) -> i32` builtin.
- * Compiles the NFA once and returns all non-overlapping matched substrings as a
- * growable `Array<String>` (advancing 1 codepoint on zero-length matches).
- * Returns `[]` on no match or invalid pattern.
+ * Generate the internal WASM helper `__regex_match_all_nfa(nfaPtr: i32, inputPtr: i32) -> i32`.
+ * Executes a compiled or immutable static NFA globally without referencing
+ * `__regex_compile`. For immutable static NFAs (`scratchOff === 0`), allocates
+ * a single 48-byte shadow header + scratch once before the loop so every match
+ * iteration performs zero scratch allocations. Returns `[]` on invalid NFA
+ * (`nfaPtr === 0`) or no match.
  */
-export function generateRegexMatchAll(mod: binaryen.Module): void {
-    ensureRegexHelpers(mod);
-    const patPtr = 0;
+export function generateRegexMatchAllNfa(mod: binaryen.Module, skipHelpers?: boolean): void {
+    if (!skipHelpers) ensureRegexExecCompiled(mod);
+    markNfaEmitted(mod, "__regex_match_all_nfa");
+    const nfaPtr = 0;
     const inputPtr = 1;
     const L = new LocalAlloc(2);
     const lbl = new LabelGen("mall");
 
-    const nfa = L.i32();
+    const workNfa = L.i32();
     const res = L.i32();
     const byteLen = L.i32();
     const searchByte = L.i32();
@@ -3117,17 +3319,17 @@ export function generateRegexMatchAll(mod: binaryen.Module): void {
         emitAllocEmptyArray(mod, arrBase, arrPtr),
         set(mod, arrLen, c(mod, 0)),
         set(mod, arrCap, c(mod, 0)),
-        set(mod, nfa, mod.call("__regex_compile", [get(mod, patPtr)], binaryen.i32)),
         mod.if(
-            mod.i32.ne(get(mod, nfa), c(mod, 0)),
+            mod.i32.ne(get(mod, nfaPtr), c(mod, 0)),
             mod.block(null, [
+                emitPrepareLoopNfa(mod, lbl, nfaPtr, workNfa, tmpNewCap, tmpNewBase, tmpNewPtr),
                 set(mod, byteLen, mod.i32.load(0, 0, get(mod, inputPtr))),
                 mod.if(mod.i32.lt_s(get(mod, byteLen), c(mod, 0)), set(mod, byteLen, c(mod, 0))),
                 set(mod, searchByte, c(mod, 0)),
                 mod.block(mDone, [
                     mod.loop(mLp, mod.block(null, [
                         mod.br(mDone, mod.i32.gt_s(get(mod, searchByte), get(mod, byteLen))),
-                        set(mod, res, mod.call("__regex_exec_compiled", [get(mod, nfa), get(mod, inputPtr), get(mod, searchByte)], binaryen.i32)),
+                        set(mod, res, mod.call("__regex_exec_compiled", [get(mod, workNfa), get(mod, inputPtr), get(mod, searchByte)], binaryen.i32)),
                         mod.br(mDone, mod.i32.eqz(get(mod, res))),
                         emitSliceBytes(
                             mod,
@@ -3151,23 +3353,27 @@ export function generateRegexMatchAll(mod: binaryen.Module): void {
         get(mod, arrPtr),
     ], binaryen.i32);
 
-    mod.addFunction("regexMatchAll", binaryen.createType([binaryen.i32, binaryen.i32]), binaryen.i32, L.vars, body);
+    mod.addFunction("__regex_match_all_nfa", binaryen.createType([binaryen.i32, binaryen.i32]), binaryen.i32, L.vars, body);
 }
 
 /**
- * Generate the pure-WASM `regexFindAllCaptures(pattern: i32, input: i32) -> i32` builtin.
- * Compiles the NFA once and returns all non-overlapping matches with all capture
- * groups as a growable `Array<Array<String>>` (`[[full0, g1, ...], ...]`).
- * Advances 1 codepoint on zero-length matches; returns `[]` on no match or invalid pattern.
+ * Generate the internal WASM helper
+ * `__regex_find_all_captures_nfa(nfaPtr: i32, inputPtr: i32) -> i32`.
+ * Executes a compiled or immutable static NFA globally without referencing
+ * `__regex_compile`. For immutable static NFAs (`scratchOff === 0`), allocates
+ * a single 48-byte shadow header + scratch once before the loop so every match
+ * iteration performs zero scratch allocations. Returns `[]` on invalid NFA
+ * (`nfaPtr === 0`) or no match.
  */
-export function generateRegexFindAllCaptures(mod: binaryen.Module): void {
-    ensureRegexHelpers(mod);
-    const patPtr = 0;
+export function generateRegexFindAllCapturesNfa(mod: binaryen.Module, skipHelpers?: boolean): void {
+    if (!skipHelpers) ensureRegexExecCompiled(mod);
+    markNfaEmitted(mod, "__regex_find_all_captures_nfa");
+    const nfaPtr = 0;
     const inputPtr = 1;
     const L = new LocalAlloc(2);
     const lbl = new LabelGen("fallc");
 
-    const nfa = L.i32();
+    const workNfa = L.i32();
     const res = L.i32();
     const byteLen = L.i32();
     const searchByte = L.i32();
@@ -3195,17 +3401,17 @@ export function generateRegexFindAllCaptures(mod: binaryen.Module): void {
         emitAllocEmptyArray(mod, outerBase, outerPtr),
         set(mod, outerLen, c(mod, 0)),
         set(mod, outerCap, c(mod, 0)),
-        set(mod, nfa, mod.call("__regex_compile", [get(mod, patPtr)], binaryen.i32)),
         mod.if(
-            mod.i32.ne(get(mod, nfa), c(mod, 0)),
+            mod.i32.ne(get(mod, nfaPtr), c(mod, 0)),
             mod.block(null, [
+                emitPrepareLoopNfa(mod, lbl, nfaPtr, workNfa, tmpNewCap, tmpNewBase, tmpNewPtr),
                 set(mod, byteLen, mod.i32.load(0, 0, get(mod, inputPtr))),
                 mod.if(mod.i32.lt_s(get(mod, byteLen), c(mod, 0)), set(mod, byteLen, c(mod, 0))),
                 set(mod, searchByte, c(mod, 0)),
                 mod.block(fDone, [
                     mod.loop(fLp, mod.block(null, [
                         mod.br(fDone, mod.i32.gt_s(get(mod, searchByte), get(mod, byteLen))),
-                        set(mod, res, mod.call("__regex_exec_compiled", [get(mod, nfa), get(mod, inputPtr), get(mod, searchByte)], binaryen.i32)),
+                        set(mod, res, mod.call("__regex_exec_compiled", [get(mod, workNfa), get(mod, inputPtr), get(mod, searchByte)], binaryen.i32)),
                         mod.br(fDone, mod.i32.eqz(get(mod, res))),
                         emitBuildCapturesArray(
                             mod, lbl, inputPtr, res, innerBase, innerPtr, numCaps,
@@ -3224,26 +3430,29 @@ export function generateRegexFindAllCaptures(mod: binaryen.Module): void {
         get(mod, outerPtr),
     ], binaryen.i32);
 
-    mod.addFunction("regexFindAllCaptures", binaryen.createType([binaryen.i32, binaryen.i32]), binaryen.i32, L.vars, body);
+    mod.addFunction("__regex_find_all_captures_nfa", binaryen.createType([binaryen.i32, binaryen.i32]), binaryen.i32, L.vars, body);
 }
 
 /**
- * Generate the pure-WASM `regexReplace(input: i32, pattern: i32, replacement: i32) -> i32` builtin.
- * Compiles the NFA once and performs global replacement matching
- * `input.replace(new RegExp(pattern, "g"), replacement)`:
- * advances by 1 codepoint on zero-length matches, expands `$&`, `$$`, `` $` ``,
- * `$'`, `$1`..`$31`, and `${1}`..`${31}`, and returns a copy of `input` unchanged
- * on invalid pattern.
+ * Generate the internal WASM helper
+ * `__regex_replace_nfa(inputPtr: i32, nfaPtr: i32, replPtr: i32) -> i32`.
+ * Note parameter order matches `regexReplace(input, pattern, replacement)`.
+ * Executes global replacement without referencing `__regex_compile`. For
+ * immutable static NFAs (`scratchOff === 0`), allocates a single 48-byte shadow
+ * header + scratch once before the loop so every match iteration performs zero
+ * scratch allocations. Returns a copy of `inputPtr` unchanged when
+ * `nfaPtr === 0`.
  */
-export function generateRegexReplace(mod: binaryen.Module): void {
-    ensureRegexHelpers(mod);
+export function generateRegexReplaceNfa(mod: binaryen.Module, skipHelpers?: boolean): void {
+    if (!skipHelpers) ensureRegexExecCompiled(mod);
+    markNfaEmitted(mod, "__regex_replace_nfa");
     const inputPtr = 0;
-    const patPtr = 1;
+    const nfaPtr = 1;
     const replPtr = 2;
     const L = new LocalAlloc(3);
     const lbl = new LabelGen("repl");
 
-    const nfa = L.i32();
+    const workNfa = L.i32();
     const res = L.i32();
     const inputLen = L.i32();
     const numCaps = L.i32();
@@ -3490,10 +3699,10 @@ export function generateRegexReplace(mod: binaryen.Module): void {
 
     const body = mod.block(null, [
         set(mod, resPtr, c(mod, 0)),
-        set(mod, nfa, mod.call("__regex_compile", [get(mod, patPtr)], binaryen.i32)),
         mod.if(
-            mod.i32.ne(get(mod, nfa), c(mod, 0)),
+            mod.i32.ne(get(mod, nfaPtr), c(mod, 0)),
             mod.block(null, [
+                emitPrepareLoopNfa(mod, lbl, nfaPtr, workNfa, newCap, newBuf, tmpLen),
                 set(mod, inputLen, mod.i32.load(0, 0, get(mod, inputPtr))),
                 mod.if(mod.i32.lt_s(get(mod, inputLen), c(mod, 0)), set(mod, inputLen, c(mod, 0))),
                 set(mod, replLen, mod.i32.load(0, 0, get(mod, replPtr))),
@@ -3508,7 +3717,7 @@ export function generateRegexReplace(mod: binaryen.Module): void {
                 mod.block(gDone, [
                     mod.loop(gLp, mod.block(null, [
                         mod.br(gDone, mod.i32.gt_s(get(mod, searchByte), get(mod, inputLen))),
-                        set(mod, res, mod.call("__regex_exec_compiled", [get(mod, nfa), get(mod, inputPtr), get(mod, searchByte)], binaryen.i32)),
+                        set(mod, res, mod.call("__regex_exec_compiled", [get(mod, workNfa), get(mod, inputPtr), get(mod, searchByte)], binaryen.i32)),
                         mod.br(gDone, mod.i32.eqz(get(mod, res))),
                         set(mod, numCaps, mod.i32.load(RES_OFF_NUM_CAPS, 0, get(mod, res))),
                         set(mod, matchS, mod.i32.load(RES_OFF_GROUPS, 0, get(mod, res))),
@@ -3530,18 +3739,160 @@ export function generateRegexReplace(mod: binaryen.Module): void {
         get(mod, resPtr),
     ], binaryen.i32);
 
-    mod.addFunction("regexReplace", binaryen.createType([binaryen.i32, binaryen.i32, binaryen.i32]), binaryen.i32, L.vars, body);
+    mod.addFunction(
+        "__regex_replace_nfa",
+        binaryen.createType([binaryen.i32, binaryen.i32, binaryen.i32]),
+        binaryen.i32,
+        L.vars,
+        body,
+    );
 }
 
 // =============================================================================
-// 5. Compile-Time Static NFA Precompiler (`precompileRegexNfaBytes`)
+// 6. Ultra-Thin Pure-WASM Public Builtin Generators (All 7 Dynamic Wrappers)
+// =============================================================================
+
+/**
+ * Generate the pure-WASM `regexTest(pattern: i32, input: i32) -> i32` builtin.
+ * Ultra-thin dynamic wrapper delegating to `__regex_test_nfa(__regex_compile(pattern), input)`.
+ */
+export function generateRegexTest(mod: binaryen.Module, skipHelpers?: boolean): void {
+    if (!skipHelpers) {
+        ensureRegexCompile(mod);
+        ensureRegexExecCompiled(mod);
+        ensureRegexNfaHelper(mod, "__regex_test_nfa", generateRegexTestNfa);
+    }
+    const body = mod.call(
+        "__regex_test_nfa",
+        [mod.call("__regex_compile", [get(mod, 0)], binaryen.i32), get(mod, 1)],
+        binaryen.i32,
+    );
+    mod.addFunction("regexTest", binaryen.createType([binaryen.i32, binaryen.i32]), binaryen.i32, [], body);
+}
+
+/**
+ * Generate the pure-WASM `regexMatch(pattern: i32, input: i32) -> i32` builtin.
+ * Ultra-thin dynamic wrapper delegating to `__regex_match_nfa(__regex_compile(pattern), input)`.
+ */
+export function generateRegexMatch(mod: binaryen.Module, skipHelpers?: boolean): void {
+    if (!skipHelpers) {
+        ensureRegexCompile(mod);
+        ensureRegexExecCompiled(mod);
+        ensureRegexNfaHelper(mod, "__regex_match_nfa", generateRegexMatchNfa);
+    }
+    const body = mod.call(
+        "__regex_match_nfa",
+        [mod.call("__regex_compile", [get(mod, 0)], binaryen.i32), get(mod, 1)],
+        binaryen.i32,
+    );
+    mod.addFunction("regexMatch", binaryen.createType([binaryen.i32, binaryen.i32]), binaryen.i32, [], body);
+}
+
+/**
+ * Generate the pure-WASM `regexCaptures(pattern: i32, input: i32) -> i32` builtin.
+ * Ultra-thin dynamic wrapper delegating to `__regex_captures_nfa(__regex_compile(pattern), input)`.
+ */
+export function generateRegexCaptures(mod: binaryen.Module, skipHelpers?: boolean): void {
+    if (!skipHelpers) {
+        ensureRegexCompile(mod);
+        ensureRegexExecCompiled(mod);
+        ensureRegexNfaHelper(mod, "__regex_captures_nfa", generateRegexCapturesNfa);
+    }
+    const body = mod.call(
+        "__regex_captures_nfa",
+        [mod.call("__regex_compile", [get(mod, 0)], binaryen.i32), get(mod, 1)],
+        binaryen.i32,
+    );
+    mod.addFunction("regexCaptures", binaryen.createType([binaryen.i32, binaryen.i32]), binaryen.i32, [], body);
+}
+
+/**
+ * Generate the pure-WASM `regexCapturesAt(pattern: i32, input: i32, startIndex: i32) -> i32` builtin.
+ * Ultra-thin dynamic wrapper delegating to `__regex_captures_at_nfa(__regex_compile(pattern), input, startIndex)`.
+ */
+export function generateRegexCapturesAt(mod: binaryen.Module, skipHelpers?: boolean): void {
+    if (!skipHelpers) {
+        ensureRegexCompile(mod);
+        ensureRegexExecCompiled(mod);
+        ensureRegexNfaHelper(mod, "__regex_captures_at_nfa", generateRegexCapturesAtNfa);
+    }
+    const body = mod.call(
+        "__regex_captures_at_nfa",
+        [mod.call("__regex_compile", [get(mod, 0)], binaryen.i32), get(mod, 1), get(mod, 2)],
+        binaryen.i32,
+    );
+    mod.addFunction(
+        "regexCapturesAt",
+        binaryen.createType([binaryen.i32, binaryen.i32, binaryen.i32]),
+        binaryen.i32,
+        [],
+        body,
+    );
+}
+
+/**
+ * Generate the pure-WASM `regexMatchAll(pattern: i32, input: i32) -> i32` builtin.
+ * Ultra-thin dynamic wrapper delegating to `__regex_match_all_nfa(__regex_compile(pattern), input)`.
+ */
+export function generateRegexMatchAll(mod: binaryen.Module, skipHelpers?: boolean): void {
+    if (!skipHelpers) {
+        ensureRegexCompile(mod);
+        ensureRegexExecCompiled(mod);
+        ensureRegexNfaHelper(mod, "__regex_match_all_nfa", generateRegexMatchAllNfa);
+    }
+    const body = mod.call(
+        "__regex_match_all_nfa",
+        [mod.call("__regex_compile", [get(mod, 0)], binaryen.i32), get(mod, 1)],
+        binaryen.i32,
+    );
+    mod.addFunction("regexMatchAll", binaryen.createType([binaryen.i32, binaryen.i32]), binaryen.i32, [], body);
+}
+
+/**
+ * Generate the pure-WASM `regexFindAllCaptures(pattern: i32, input: i32) -> i32` builtin.
+ * Ultra-thin dynamic wrapper delegating to `__regex_find_all_captures_nfa(__regex_compile(pattern), input)`.
+ */
+export function generateRegexFindAllCaptures(mod: binaryen.Module, skipHelpers?: boolean): void {
+    if (!skipHelpers) {
+        ensureRegexCompile(mod);
+        ensureRegexExecCompiled(mod);
+        ensureRegexNfaHelper(mod, "__regex_find_all_captures_nfa", generateRegexFindAllCapturesNfa);
+    }
+    const body = mod.call(
+        "__regex_find_all_captures_nfa",
+        [mod.call("__regex_compile", [get(mod, 0)], binaryen.i32), get(mod, 1)],
+        binaryen.i32,
+    );
+    mod.addFunction("regexFindAllCaptures", binaryen.createType([binaryen.i32, binaryen.i32]), binaryen.i32, [], body);
+}
+
+/**
+ * Generate the pure-WASM `regexReplace(input: i32, pattern: i32, replacement: i32) -> i32` builtin.
+ * Ultra-thin dynamic wrapper delegating to `__regex_replace_nfa(input, __regex_compile(pattern), replacement)`.
+ */
+export function generateRegexReplace(mod: binaryen.Module, skipHelpers?: boolean): void {
+    if (!skipHelpers) {
+        ensureRegexCompile(mod);
+        ensureRegexExecCompiled(mod);
+        ensureRegexNfaHelper(mod, "__regex_replace_nfa", generateRegexReplaceNfa);
+    }
+    const body = mod.call(
+        "__regex_replace_nfa",
+        [get(mod, 0), mod.call("__regex_compile", [get(mod, 1)], binaryen.i32), get(mod, 2)],
+        binaryen.i32,
+    );
+    mod.addFunction("regexReplace", binaryen.createType([binaryen.i32, binaryen.i32, binaryen.i32]), binaryen.i32, [], body);
+}
+
+// =============================================================================
+// 7. Compile-Time Immutable Static NFA Precompiler (`precompileRegexNfaBytes`)
 // =============================================================================
 
 interface StaticRegexCompilerInstance {
     memory: { readonly buffer: ArrayBuffer };
     alloc: (size: number) => number;
     heapReset: () => void;
-    regexCompile: (patPtr: number) => number;
+    regexPrecompileStatic: (patPtr: number) => number;
 }
 
 interface SyncWebAssemblyCtor {
@@ -3624,8 +3975,8 @@ function getStaticRegexCompiler(): StaticRegexCompilerInstance {
     );
     mod.addFunctionExport("__heap_reset", "__heap_reset");
 
-    generateRegexCompile(mod);
-    mod.addFunctionExport("__regex_compile", "__regex_compile");
+    generateRegexPrecompileStatic(mod);
+    mod.addFunctionExport("__regex_precompile_static", "__regex_precompile_static");
 
     const wasmBytes = mod.emitBinary();
     const wa = (globalThis as unknown as { WebAssembly?: SyncWebAssemblyCtor }).WebAssembly;
@@ -3645,19 +3996,23 @@ function getStaticRegexCompiler(): StaticRegexCompilerInstance {
         memory: ex.memory as { readonly buffer: ArrayBuffer },
         alloc: ex.__alloc as (size: number) => number,
         heapReset: ex.__heap_reset as () => void,
-        regexCompile: ex.__regex_compile as (patPtr: number) => number,
+        regexPrecompileStatic: ex.__regex_precompile_static as (patPtr: number) => number,
     };
     return cachedStaticRegexCompiler;
 }
 
 /**
- * Compile a regex pattern at build/codegen time into a self-contained,
- * position-independent contiguous NFA byte block (`Uint8Array`) using the exact
- * `__regex_compile` WASM helper (single source of truth, zero duplicate compiler
- * logic). Because every offset inside the returned block is relative to the
- * block's base address, it can be embedded directly into any WASM data segment
- * and executed by `__regex_exec_compiled(staticNfaPtr, inputPtr, startByte)`
- * with zero runtime compilation and zero heap allocation.
+ * Compile a regex pattern at build/codegen time into a stripped, read-only,
+ * position-independent immutable NFA byte block (`Uint8Array`) via the exact
+ * `__regex_precompile_static` WASM helper (single source of truth, guaranteed
+ * bit-for-bit identical to Stage 2 compile-time precompilation).
+ *
+ * The returned block contains ONLY `[header (48B)][prog][clsPool]` (4-byte
+ * aligned) with `scratchOff === 0`, `scratchBytes` preserved in the header, and
+ * `totalBytes === block.byteLength`. Because it contains zero mutable state and
+ * zero absolute pointers, it can be embedded directly into any WASM data
+ * segment and executed concurrently by `__regex_*_nfa` / `__regex_exec_compiled`
+ * with zero runtime `__regex_compile` calls and 100% JSPI concurrency safety.
  *
  * Returns `null` if `pattern` has invalid regex syntax.
  */
@@ -3670,23 +4025,39 @@ export function precompileRegexNfaBytes(pattern: string): Uint8Array | null {
         new DataView(compiler.memory.buffer).setInt32(patPtr, patBytes.length, true);
         new Uint8Array(compiler.memory.buffer).set(patBytes, patPtr + 4);
 
-        const nfaPtr = compiler.regexCompile(patPtr);
-        if (nfaPtr === 0) return null;
+        const bytesPtr = compiler.regexPrecompileStatic(patPtr);
+        if (bytesPtr === 0) return null;
 
-        const totalBytes = new DataView(compiler.memory.buffer).getInt32(nfaPtr + NFA_OFF_TOTAL_BYTES, true);
-        if (totalBytes <= 0) return null;
-        return new Uint8Array(compiler.memory.buffer, nfaPtr, totalBytes).slice();
+        const blobLen = new DataView(compiler.memory.buffer).getInt32(bytesPtr, true);
+        if (blobLen <= 0) return null;
+        return new Uint8Array(compiler.memory.buffer, bytesPtr + 4, blobLen).slice();
     } finally {
         compiler.heapReset();
     }
 }
 
 // =============================================================================
-// Combined Registry Exports for Stage 2 Multi-Callee Extraction & Testing
+// Combined Registry Exports for Stage 0 Static Baking, Stage 2 Extraction & Testing
 // =============================================================================
 
 /**
- * Shared internal WASM regex helper generators (`__regex_compile`,
+ * Mapping from each public regex builtin name to its precompiled-NFA internal
+ * helper (`__regex_*_nfa`) and the argument index holding the regex pattern
+ * string literal. Used by Stage 0 and Stage 2 codegen to bake constant regex
+ * literals into read-only WASM data segments and eliminate `__regex_compile`.
+ */
+export const REGEX_STATIC_NFA_MAP: Readonly<Record<string, { nfaFn: string; patternArgIndex: number }>> = Object.freeze({
+    regexTest: { nfaFn: "__regex_test_nfa", patternArgIndex: 0 },
+    regexMatch: { nfaFn: "__regex_match_nfa", patternArgIndex: 0 },
+    regexCaptures: { nfaFn: "__regex_captures_nfa", patternArgIndex: 0 },
+    regexCapturesAt: { nfaFn: "__regex_captures_at_nfa", patternArgIndex: 0 },
+    regexMatchAll: { nfaFn: "__regex_match_all_nfa", patternArgIndex: 0 },
+    regexFindAllCaptures: { nfaFn: "__regex_find_all_captures_nfa", patternArgIndex: 0 },
+    regexReplace: { nfaFn: "__regex_replace_nfa", patternArgIndex: 1 },
+});
+
+/**
+ * Shared core internal WASM regex helper generators (`__regex_compile`,
  * `__regex_exec_compiled`) that each call at most `__alloc`.
  */
 export const WASM_NATIVE_REGEX_HELPERS: ReadonlyMap<string, (mod: binaryen.Module) => void> = new Map<
@@ -3698,13 +4069,47 @@ export const WASM_NATIVE_REGEX_HELPERS: ReadonlyMap<string, (mod: binaryen.Modul
 ]);
 
 /**
+ * Registry of all 7 internal precompiled-NFA regex helper generators
+ * (`__regex_*_nfa`). Each calls ONLY `__alloc` and `__regex_exec_compiled`
+ * (never `__regex_compile`), enabling static-NFA-only WASM binaries < 16 KB.
+ */
+export const WASM_NATIVE_REGEX_NFA_GENERATORS: ReadonlyMap<
+    string,
+    (mod: binaryen.Module, skipHelpers?: boolean) => void
+> = new Map<string, (mod: binaryen.Module, skipHelpers?: boolean) => void>([
+    ["__regex_test_nfa", generateRegexTestNfa],
+    ["__regex_match_nfa", generateRegexMatchNfa],
+    ["__regex_captures_nfa", generateRegexCapturesNfa],
+    ["__regex_captures_at_nfa", generateRegexCapturesAtNfa],
+    ["__regex_match_all_nfa", generateRegexMatchAllNfa],
+    ["__regex_find_all_captures_nfa", generateRegexFindAllCapturesNfa],
+    ["__regex_replace_nfa", generateRegexReplaceNfa],
+]);
+
+const REGEX_NFA_EXEC_DEP: readonly string[] = ["__regex_exec_compiled"];
+
+/**
+ * Dependency map for every `__regex_*_nfa` helper (each depends ONLY on
+ * `__regex_exec_compiled`, never `__regex_compile`).
+ */
+export const WASM_NATIVE_REGEX_NFA_DEPS: ReadonlyMap<string, readonly string[]> = new Map<string, readonly string[]>([
+    ["__regex_test_nfa", REGEX_NFA_EXEC_DEP],
+    ["__regex_match_nfa", REGEX_NFA_EXEC_DEP],
+    ["__regex_captures_nfa", REGEX_NFA_EXEC_DEP],
+    ["__regex_captures_at_nfa", REGEX_NFA_EXEC_DEP],
+    ["__regex_match_all_nfa", REGEX_NFA_EXEC_DEP],
+    ["__regex_find_all_captures_nfa", REGEX_NFA_EXEC_DEP],
+    ["__regex_replace_nfa", REGEX_NFA_EXEC_DEP],
+]);
+
+/**
  * Combined registry of all 7 zero-import pure-WASM public regex builtin
  * generators for Stage 2 self-hosted compiler extraction and parity testing.
  */
-export const WASM_NATIVE_REGEX_GENERATORS: ReadonlyMap<string, (mod: binaryen.Module) => void> = new Map<
+export const WASM_NATIVE_REGEX_GENERATORS: ReadonlyMap<
     string,
-    (mod: binaryen.Module) => void
->([
+    (mod: binaryen.Module, skipHelpers?: boolean) => void
+> = new Map<string, (mod: binaryen.Module, skipHelpers?: boolean) => void>([
     ["regexTest", generateRegexTest],
     ["regexMatch", generateRegexMatch],
     ["regexCaptures", generateRegexCaptures],
@@ -3714,18 +4119,18 @@ export const WASM_NATIVE_REGEX_GENERATORS: ReadonlyMap<string, (mod: binaryen.Mo
     ["regexReplace", generateRegexReplace],
 ]);
 
-const REGEX_COMMON_DEPS: readonly string[] = ["__regex_compile", "__regex_exec_compiled"];
-
 /**
- * Internal helper dependency map for every public regex builtin so Stage 2
- * multi-callee sentinel extraction can import and rewire shared helpers cleanly.
+ * Internal helper dependency map (ordered dependencies-first) for every public
+ * regex builtin so Stage 2 multi-callee sentinel extraction can import and
+ * rewire `__regex_compile`, `__regex_exec_compiled`, and each `__regex_*_nfa`
+ * helper cleanly.
  */
 export const WASM_NATIVE_REGEX_DEPS: ReadonlyMap<string, readonly string[]> = new Map<string, readonly string[]>([
-    ["regexTest", REGEX_COMMON_DEPS],
-    ["regexMatch", REGEX_COMMON_DEPS],
-    ["regexCaptures", REGEX_COMMON_DEPS],
-    ["regexCapturesAt", REGEX_COMMON_DEPS],
-    ["regexMatchAll", REGEX_COMMON_DEPS],
-    ["regexFindAllCaptures", REGEX_COMMON_DEPS],
-    ["regexReplace", REGEX_COMMON_DEPS],
+    ["regexTest", ["__regex_compile", "__regex_exec_compiled", "__regex_test_nfa"]],
+    ["regexMatch", ["__regex_compile", "__regex_exec_compiled", "__regex_match_nfa"]],
+    ["regexCaptures", ["__regex_compile", "__regex_exec_compiled", "__regex_captures_nfa"]],
+    ["regexCapturesAt", ["__regex_compile", "__regex_exec_compiled", "__regex_captures_at_nfa"]],
+    ["regexMatchAll", ["__regex_compile", "__regex_exec_compiled", "__regex_match_all_nfa"]],
+    ["regexFindAllCaptures", ["__regex_compile", "__regex_exec_compiled", "__regex_find_all_captures_nfa"]],
+    ["regexReplace", ["__regex_compile", "__regex_exec_compiled", "__regex_replace_nfa"]],
 ]);
