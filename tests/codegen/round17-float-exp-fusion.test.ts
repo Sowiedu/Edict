@@ -1002,6 +1002,103 @@ describe("p17-3 benchmark: 1M fused decay calls vs unfused 2-call baseline", () 
                     binop("*", ident("a"), ident("b")),
                 ],
             }),
+            fnDef({
+                name: "bench_fused_loop",
+                export: true,
+                params: [param("k", INT), param("n", INT), param("i", FLOAT), param("d", FLOAT), param("acc", FLOAT)],
+                returnType: FLOAT,
+                body: [
+                    {
+                        kind: "if",
+                        id: nid("if"),
+                        condition: binop(">=", ident("k"), ident("n")),
+                        then: [ident("acc")],
+                        else: [
+                            call("bench_fused_loop", [
+                                binop("+", ident("k"), lit(1)),
+                                ident("n"),
+                                {
+                                    kind: "if",
+                                    id: nid("if"),
+                                    condition: binop(">=", ident("i"), lit(31.0, FLOAT)),
+                                    then: [lit(0.0, FLOAT)],
+                                    else: [binop("+", ident("i"), lit(1.0, FLOAT))],
+                                },
+                                {
+                                    kind: "if",
+                                    id: nid("if"),
+                                    condition: binop(">=", ident("d"), lit(63.0, FLOAT)),
+                                    then: [lit(0.0, FLOAT)],
+                                    else: [binop("+", ident("d"), lit(1.0, FLOAT))],
+                                },
+                                binop(
+                                    "+",
+                                    ident("acc"),
+                                    binop(
+                                        "*",
+                                        call("float_pow", [lit(0.88, FLOAT), ident("i")]),
+                                        call("float_pow", [
+                                            lit(0.5, FLOAT),
+                                            binop(
+                                                "/",
+                                                binop("*", ident("d"), lit(86400000.0, FLOAT)),
+                                                lit(HALF_LIFE_MS, FLOAT),
+                                            ),
+                                        ]),
+                                    ),
+                                ),
+                            ]),
+                        ],
+                    },
+                ],
+            }),
+            fnDef({
+                name: "bench_unfused_loop",
+                export: true,
+                params: [param("k", INT), param("n", INT), param("i", FLOAT), param("d", FLOAT), param("acc", FLOAT)],
+                returnType: FLOAT,
+                body: [
+                    {
+                        kind: "if",
+                        id: nid("if"),
+                        condition: binop(">=", ident("k"), ident("n")),
+                        then: [ident("acc")],
+                        else: [
+                            letExpr("a", call("float_pow", [lit(0.88, FLOAT), ident("i")])),
+                            letExpr(
+                                "b",
+                                call("float_pow", [
+                                    lit(0.5, FLOAT),
+                                    binop(
+                                        "/",
+                                        binop("*", ident("d"), lit(86400000.0, FLOAT)),
+                                        lit(HALF_LIFE_MS, FLOAT),
+                                    ),
+                                ]),
+                            ),
+                            call("bench_unfused_loop", [
+                                binop("+", ident("k"), lit(1)),
+                                ident("n"),
+                                {
+                                    kind: "if",
+                                    id: nid("if"),
+                                    condition: binop(">=", ident("i"), lit(31.0, FLOAT)),
+                                    then: [lit(0.0, FLOAT)],
+                                    else: [binop("+", ident("i"), lit(1.0, FLOAT))],
+                                },
+                                {
+                                    kind: "if",
+                                    id: nid("if"),
+                                    condition: binop(">=", ident("d"), lit(63.0, FLOAT)),
+                                    then: [lit(0.0, FLOAT)],
+                                    else: [binop("+", ident("d"), lit(1.0, FLOAT))],
+                                },
+                                binop("+", ident("acc"), binop("*", ident("a"), ident("b"))),
+                            ]),
+                        ],
+                    },
+                ],
+            }),
             fnDef({ name: "main", params: [], returnType: INT, body: [lit(0)] }),
         ], "decay_bench");
 
@@ -1011,22 +1108,22 @@ describe("p17-3 benchmark: 1M fused decay calls vs unfused 2-call baseline", () 
         expect(compiled.ok).toBe(true);
         if (!compiled.ok) throw new Error("compile failed");
 
-        // Confirm decay_fused has 1 call and decay_unfused has 2 calls
+        // Confirm decay_fused and bench_fused_loop have 1 float_exp call vs 2 in unfused baselines
         const parsed = parseWasmModule(compiled.wasm);
         expect(decodeBodyCalls(resolveExportedInternalBody(parsed, "decay_fused")).length).toBe(1);
         expect(decodeBodyCalls(resolveExportedInternalBody(parsed, "decay_unfused")).length).toBe(2);
+        expect(decodeBodyCalls(resolveExportedInternalBody(parsed, "bench_fused_loop")).length).toBe(1);
+        expect(decodeBodyCalls(resolveExportedInternalBody(parsed, "bench_unfused_loop")).length).toBe(2);
 
         const inst = await WebAssembly.instantiate(new WebAssembly.Module(compiled.wasm as BufferSource), {});
-        const fusedFn = inst.exports.decay_fused as (i: number, age: number) => number;
-        const unfusedFn = inst.exports.decay_unfused as (i: number, age: number) => number;
+        const fusedLoop = inst.exports.bench_fused_loop as (k: number, n: number, i: number, d: number, acc: number) => number;
+        const unfusedLoop = inst.exports.bench_unfused_loop as (k: number, n: number, i: number, d: number, acc: number) => number;
 
-        // Warmup
-        for (let k = 0; k < 10_000; k++) {
-            fusedFn(k & 31, (k & 63) * 86400000.0);
-            unfusedFn(k & 31, (k & 63) * 86400000.0);
-        }
+        // Warmup so V8 Liftoff -> TurboFan tier-up completes before timing
+        fusedLoop(0, 50_000, 0.0, 0.0, 0.0);
+        unfusedLoop(0, 50_000, 0.0, 0.0, 0.0);
 
-        const N = 250_000;
+        const N = 200_000;
         let accFused = 0.0;
         let accUnfused = 0.0;
         let accV8 = 0.0;
@@ -1034,36 +1131,31 @@ describe("p17-3 benchmark: 1M fused decay calls vs unfused 2-call baseline", () 
         let unfusedMs = Infinity;
         let v8Ms = Infinity;
 
-        for (let batch = 0; batch < 3; batch++) {
+        // Interleave 5 batches inside WASM (0 JS->WASM boundary overhead) and take best-of-5
+        for (let batch = 0; batch < 5; batch++) {
             const t0 = performance.now();
-            accFused = 0.0;
-            for (let k = 0; k < N; k++) {
-                accFused += fusedFn(k & 31, (k & 63) * 86400000.0);
-            }
-            fusedMs = Math.min(fusedMs, (performance.now() - t0) * 4);
+            accFused = fusedLoop(0, N, 0.0, 0.0, 0.0);
+            fusedMs = Math.min(fusedMs, (performance.now() - t0) * 5);
 
             const t1 = performance.now();
-            accUnfused = 0.0;
-            for (let k = 0; k < N; k++) {
-                accUnfused += unfusedFn(k & 31, (k & 63) * 86400000.0);
-            }
-            unfusedMs = Math.min(unfusedMs, (performance.now() - t1) * 4);
+            accUnfused = unfusedLoop(0, N, 0.0, 0.0, 0.0);
+            unfusedMs = Math.min(unfusedMs, (performance.now() - t1) * 5);
 
             const t2 = performance.now();
             accV8 = 0.0;
             for (let k = 0; k < N; k++) {
                 accV8 += Math.pow(0.88, k & 31) * Math.pow(0.5, ((k & 63) * 86400000.0) / HALF_LIFE_MS);
             }
-            v8Ms = Math.min(v8Ms, (performance.now() - t2) * 4);
+            v8Ms = Math.min(v8Ms, (performance.now() - t2) * 5);
         }
 
         // Sanity check numerical agreement across all 3 runs
         expect(Math.abs(accFused - accV8) / accV8).toBeLessThan(1e-12);
         expect(Math.abs(accUnfused - accV8) / accV8).toBeLessThan(1e-12);
 
-        // CI-safe ceiling (< 200 ms for 1M-equiv calls on loaded CI runners)
+        // CI-safe ceiling (< 200 ms for 1M-equiv in-WASM iterations on loaded CI runners)
         expect(fusedMs, `1M fused=${fusedMs.toFixed(2)}ms unfused=${unfusedMs.toFixed(2)}ms v8=${v8Ms.toFixed(2)}ms`).toBeLessThan(200);
-        // Fused single-call must be strictly faster than unfused 2-call
+        // Fused single-call in-WASM loop must be strictly faster than unfused 2-call baseline
         expect(fusedMs, `fused=${fusedMs.toFixed(2)}ms should beat unfused=${unfusedMs.toFixed(2)}ms`).toBeLessThan(unfusedMs);
     });
 });
