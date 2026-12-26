@@ -5,7 +5,7 @@
 // with zero mutation. Pure JS (Node-free) so it runs in Node, browser, and QuickJS.
 
 import type { BuiltinDef } from "../builtin-types.js";
-import { INT_TYPE, INT64_TYPE, FLOAT_TYPE, STRING_TYPE, BYTES_TYPE } from "../../ast/type-constants.js";
+import { INT_TYPE, INT64_TYPE, FLOAT_TYPE, STRING_TYPE, BOOL_TYPE, BYTES_TYPE } from "../../ast/type-constants.js";
 import {
     generateBytesLength,
     generateStringToBytes,
@@ -20,6 +20,7 @@ import {
     generateBytesFromHex,
     generateBytesEncodeBase64,
     generateBytesDecodeBase64,
+    generateBytesIsValidBase64,
     generateBytesReadU16Le,
     generateBytesReadU32Le,
     generateBytesReadU32LeI64,
@@ -396,6 +397,11 @@ export const BYTES_BUILTINS: BuiltinDef[] = [
         name: "bytes_decode_base64",
         type: { kind: "fn_type", params: [STRING_TYPE], effects: ["pure"], returnType: OPTION_BYTES_TYPE },
         impl: { kind: "wasm", generator: generateBytesDecodeBase64 },
+    },
+    {
+        name: "bytes_is_valid_base64",
+        type: { kind: "fn_type", params: [STRING_TYPE], effects: ["pure"], returnType: BOOL_TYPE },
+        impl: { kind: "wasm", generator: generateBytesIsValidBase64 },
     },
     {
         name: "bytes_read_u16_le",

@@ -9125,6 +9125,1147 @@ export function generateBytesU32BeAt(mod: binaryen.Module): void {
     mod.addFunction("bytes_u32_be_at", binaryen.createType([i32, i32]), i64, [i32, i32], body);
 }
 
+// =============================================================================
+// Round 15: Zero-import, zero-allocation pure-WASM IEEE-754 f64 transcendents
+// (`float_exp`, `float_log`, `float_pow`) and RFC 4648 Base64 validator
+// (`bytes_is_valid_base64`). All 4 are self-contained single-body leaf functions
+// with 0 calls, 0 imports, and 0 __alloc sites (Stage 2 sentinel extractable).
+// =============================================================================
+
+/** Construct a bit-exact IEEE-754 f64 constant from high/low 32-bit halves. */
+function f64FromBits(hi: number, lo: number): number {
+    const buf = new ArrayBuffer(8);
+    const dv = new DataView(buf);
+    dv.setUint32(0, lo >>> 0, true);
+    dv.setUint32(4, hi >>> 0, true);
+    return dv.getFloat64(0, true);
+}
+
+/** Emit a non-negative 64-bit integer constant from a bigint literal. */
+function i64ConstBig(mod: binaryen.Module, v: bigint): binaryen.ExpressionRef {
+    return mod.i64.const(Number(v & 0xffffffffn), Number((v >> 32n) & 0xffffffffn));
+}
+
+// IEEE-754 f64 constants shared by float_exp, float_log, and float_pow
+const F64_LN2_CODY_HI = f64FromBits(0x3fe62e42, 0xfee00000); // 33-bit hi half of ln(2)
+const F64_LN2_CODY_LO = f64FromBits(0x3dea39ef, 0x35793c76); // trailing lo half of ln(2)
+const F64_LN2_FULL_HI = f64FromBits(0x3fe62e42, 0xfefa39ef); // 53-bit Math.LN2
+const F64_LN2_FULL_LO = f64FromBits(0x3c7abc9e, 0x3b39803f); // 106-bit tail of ln(2)
+const F64_INV_LN2 = f64FromBits(0x3ff71547, 0x652b82fe);     // 1 / ln(2)
+const F64_EXP_OVF = f64FromBits(0x40862e42, 0xfefa39ef);     // largest finite x with finite exp(x)
+const F64_EXP_UNF = f64FromBits(0xc0874910, 0xd52d3052);     // -745.1332191019412 (exp == 0.0)
+const F64_SQRT2 = f64FromBits(0x3ff6a09e, 0x667f3bcd);       // sqrt(2)
+const F64_TWO_POW_54 = 18014398509481984.0;                  // 2^54 (subnormal normalizer)
+const F64_TWO_POW_53 = 9007199254740992.0;                   // 2^53 (odd-integer bound)
+const F64_TWO_POW_64 = 1.8446744073709552e19;                // 2^64 (pow overflow/underflow guard)
+const F64_VELTKAMP_SPLIT = 134217729.0;                      // 2^27 + 1 (Dekker/Veltkamp split)
+const F64_C2_3_HI = f64FromBits(0x3fe55555, 0x55555555);     // hi 53 bits of 2/3
+const F64_C2_3_LO = f64FromBits(0x3c855555, 0x55555555);     // lo 53 bits of 2/3
+
+// FDLIBM rational minimax coefficients for exp(r) on |r| <= ln(2)/2
+const EXP_P1 = 1.66666666666666019037e-01;
+const EXP_P2 = -2.77777777770155933842e-03;
+const EXP_P3 = 6.61375632143793436117e-05;
+const EXP_P4 = -1.65339022054652515390e-06;
+const EXP_P5 = 4.13813679705723846039e-08;
+
+// FDLIBM minimax coefficients for log(1 + f) on [sqrt(0.5), sqrt(2)]
+const LOG_L1 = 6.666666666666735130e-01;
+const LOG_L2 = 3.999999999940941908e-01;
+const LOG_L3 = 2.857142874366239149e-01;
+const LOG_L4 = 2.222219843214978396e-01;
+const LOG_L5 = 1.818357216161805012e-01;
+const LOG_L6 = 1.531383769920937332e-01;
+const LOG_L7 = 1.479819860511658591e-01;
+
+/** Emit `2^n` as f64 for any valid normal exponent `-1022 <= n <= 1023`. */
+function emitPow2F64(mod: binaryen.Module, nExpr: binaryen.ExpressionRef): binaryen.ExpressionRef {
+    return mod.f64.reinterpret.i64(
+        mod.i64.shl(
+            mod.i64.extend_s.i32(mod.i32.add(nExpr, mod.i32.const(1023))),
+            mod.i64.const(52, 0),
+        ),
+    );
+}
+
+/**
+ * float_exp(x: f64) -> f64
+ * Zero-import, zero-allocation pure-WASM IEEE-754 natural exponential (`e^x`).
+ * Handles NaN, ±Infinity, ±0.0, overflow (`> 709.7827...`), underflow (`<= -745.1332...`),
+ * and exact subnormal/near-DBL_MAX two-step `2^k` scaling within `<= 1 ULP` of `Math.exp`.
+ */
+export function generateFloatExp(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const f64 = binaryen.f64;
+    const x = 0;
+    const locals: binaryen.Type[] = [];
+    const alloc = (t: binaryen.Type): number => 1 + (locals.push(t) - 1);
+
+    const res = alloc(f64);
+    const kf = alloc(f64);
+    const k = alloc(i32);
+    const hi = alloc(f64);
+    const lo = alloc(f64);
+    const r = alloc(f64);
+    const t = alloc(f64);
+    const c = alloc(f64);
+    const y = alloc(f64);
+
+    const g = (idx: number): binaryen.ExpressionRef => mod.local.get(idx, f64);
+    const gi = (idx: number): binaryen.ExpressionRef => mod.local.get(idx, i32);
+
+    const body = mod.block(null, [
+        mod.block("__fexp_done", [
+            // NaN -> NaN
+            mod.if(
+                mod.f64.ne(g(x), g(x)),
+                mod.block(null, [
+                    mod.local.set(res, g(x)),
+                    mod.br("__fexp_done"),
+                ], binaryen.none),
+            ),
+            // ±0.0 -> 1.0
+            mod.if(
+                mod.f64.eq(g(x), mod.f64.const(0.0)),
+                mod.block(null, [
+                    mod.local.set(res, mod.f64.const(1.0)),
+                    mod.br("__fexp_done"),
+                ], binaryen.none),
+            ),
+            // x > ln(DBL_MAX) (includes +Inf) -> +Inf
+            mod.if(
+                mod.f64.gt(g(x), mod.f64.const(F64_EXP_OVF)),
+                mod.block(null, [
+                    mod.local.set(res, mod.f64.const(Infinity)),
+                    mod.br("__fexp_done"),
+                ], binaryen.none),
+            ),
+            // x <= ln(2^-1075) (includes -Inf) -> 0.0
+            mod.if(
+                mod.f64.le(g(x), mod.f64.const(F64_EXP_UNF)),
+                mod.block(null, [
+                    mod.local.set(res, mod.f64.const(0.0)),
+                    mod.br("__fexp_done"),
+                ], binaryen.none),
+            ),
+            // Range reduction: k = nearest(x / ln(2)), Cody-Waite split
+            mod.local.set(kf, mod.f64.nearest(mod.f64.mul(g(x), mod.f64.const(F64_INV_LN2)))),
+            mod.local.set(k, mod.i32.trunc_s_sat.f64(g(kf))),
+            mod.local.set(hi, mod.f64.sub(g(x), mod.f64.mul(g(kf), mod.f64.const(F64_LN2_CODY_HI)))),
+            mod.local.set(lo, mod.f64.mul(g(kf), mod.f64.const(F64_LN2_CODY_LO))),
+            mod.local.set(r, mod.f64.sub(g(hi), g(lo))),
+            // FDLIBM rational minimax on |r| <= ln(2)/2
+            mod.local.set(t, mod.f64.mul(g(r), g(r))),
+            mod.local.set(
+                c,
+                mod.f64.sub(
+                    g(r),
+                    mod.f64.mul(
+                        g(t),
+                        mod.f64.add(
+                            mod.f64.const(EXP_P1),
+                            mod.f64.mul(
+                                g(t),
+                                mod.f64.add(
+                                    mod.f64.const(EXP_P2),
+                                    mod.f64.mul(
+                                        g(t),
+                                        mod.f64.add(
+                                            mod.f64.const(EXP_P3),
+                                            mod.f64.mul(
+                                                g(t),
+                                                mod.f64.add(
+                                                    mod.f64.const(EXP_P4),
+                                                    mod.f64.mul(g(t), mod.f64.const(EXP_P5)),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+            mod.local.set(
+                y,
+                mod.f64.sub(
+                    mod.f64.const(1.0),
+                    mod.f64.sub(
+                        mod.f64.sub(
+                            g(lo),
+                            mod.f64.div(mod.f64.mul(g(r), g(c)), mod.f64.sub(mod.f64.const(2.0), g(c))),
+                        ),
+                        g(hi),
+                    ),
+                ),
+            ),
+            // Scale y by 2^k (two-step scaling for k > 1023 or k < -1022)
+            mod.if(
+                mod.i32.gt_s(gi(k), mod.i32.const(1023)),
+                mod.local.set(
+                    res,
+                    mod.f64.mul(
+                        mod.f64.mul(g(y), emitPow2F64(mod, mod.i32.const(512))),
+                        emitPow2F64(mod, mod.i32.sub(gi(k), mod.i32.const(512))),
+                    ),
+                ),
+                mod.if(
+                    mod.i32.lt_s(gi(k), mod.i32.const(-1022)),
+                    mod.local.set(
+                        res,
+                        mod.f64.mul(
+                            mod.f64.mul(g(y), emitPow2F64(mod, mod.i32.const(-512))),
+                            emitPow2F64(mod, mod.i32.add(gi(k), mod.i32.const(512))),
+                        ),
+                    ),
+                    mod.local.set(res, mod.f64.mul(g(y), emitPow2F64(mod, gi(k)))),
+                ),
+            ),
+        ], binaryen.none),
+        g(res),
+    ], f64);
+
+    mod.addFunction("float_exp", binaryen.createType([f64]), f64, locals, body);
+}
+
+/**
+ * float_log(x: f64) -> f64
+ * Zero-import, zero-allocation pure-WASM IEEE-754 natural logarithm (`ln(x)`).
+ * Handles NaN, negatives (`-> NaN`), ±0.0 (`-> -Inf`), 1.0 (`-> 0.0`), +Inf (`-> +Inf`),
+ * and subnormal inputs down to `2^-1074` within `<= 1 ULP` of `Math.log`.
+ */
+export function generateFloatLog(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const i64 = binaryen.i64;
+    const f64 = binaryen.f64;
+    const x = 0;
+    const locals: binaryen.Type[] = [];
+    const alloc = (t: binaryen.Type): number => 1 + (locals.push(t) - 1);
+
+    const res = alloc(f64);
+    const mx = alloc(f64);
+    const bits = alloc(i64);
+    const expBits = alloc(i32);
+    const e = alloc(i32);
+    const m = alloc(f64);
+    const f = alloc(f64);
+    const hfsq = alloc(f64);
+    const s = alloc(f64);
+    const z = alloc(f64);
+    const w = alloc(f64);
+    const poly = alloc(f64);
+    const ef = alloc(f64);
+
+    const g = (idx: number): binaryen.ExpressionRef => mod.local.get(idx, f64);
+    const gi = (idx: number): binaryen.ExpressionRef => mod.local.get(idx, i32);
+    const gl = (idx: number): binaryen.ExpressionRef => mod.local.get(idx, i64);
+
+    const body = mod.block(null, [
+        mod.block("__flog_done", [
+            // NaN or negative -> NaN
+            mod.if(
+                mod.i32.or(mod.f64.ne(g(x), g(x)), mod.f64.lt(g(x), mod.f64.const(0.0))),
+                mod.block(null, [
+                    mod.local.set(res, mod.f64.const(NaN)),
+                    mod.br("__flog_done"),
+                ], binaryen.none),
+            ),
+            // ±0.0 -> -Inf
+            mod.if(
+                mod.f64.eq(g(x), mod.f64.const(0.0)),
+                mod.block(null, [
+                    mod.local.set(res, mod.f64.const(-Infinity)),
+                    mod.br("__flog_done"),
+                ], binaryen.none),
+            ),
+            // +Inf -> +Inf
+            mod.if(
+                mod.f64.eq(g(x), mod.f64.const(Infinity)),
+                mod.block(null, [
+                    mod.local.set(res, mod.f64.const(Infinity)),
+                    mod.br("__flog_done"),
+                ], binaryen.none),
+            ),
+            // 1.0 -> +0.0
+            mod.if(
+                mod.f64.eq(g(x), mod.f64.const(1.0)),
+                mod.block(null, [
+                    mod.local.set(res, mod.f64.const(0.0)),
+                    mod.br("__flog_done"),
+                ], binaryen.none),
+            ),
+            // Normalize subnormals and extract exponent e and mantissa m in [1, 2)
+            mod.local.set(mx, g(x)),
+            mod.local.set(bits, mod.i64.reinterpret.f64(g(mx))),
+            mod.local.set(expBits, mod.i32.wrap.i64(mod.i64.shr_u(gl(bits), mod.i64.const(52, 0)))),
+            mod.if(
+                mod.i32.eqz(gi(expBits)),
+                mod.block(null, [
+                    mod.local.set(mx, mod.f64.mul(g(mx), mod.f64.const(F64_TWO_POW_54))),
+                    mod.local.set(bits, mod.i64.reinterpret.f64(g(mx))),
+                    mod.local.set(
+                        e,
+                        mod.i32.sub(
+                            mod.i32.wrap.i64(mod.i64.shr_u(gl(bits), mod.i64.const(52, 0))),
+                            mod.i32.const(1077),
+                        ),
+                    ),
+                ], binaryen.none),
+                mod.local.set(e, mod.i32.sub(gi(expBits), mod.i32.const(1023))),
+            ),
+            mod.local.set(
+                m,
+                mod.f64.reinterpret.i64(
+                    mod.i64.or(
+                        mod.i64.and(gl(bits), i64ConstBig(mod, 0x000fffffffffffffn)),
+                        i64ConstBig(mod, 0x3ff0000000000000n),
+                    ),
+                ),
+            ),
+            // Center mantissa into [sqrt(0.5), sqrt(2)]
+            mod.if(
+                mod.f64.gt(g(m), mod.f64.const(F64_SQRT2)),
+                mod.block(null, [
+                    mod.local.set(m, mod.f64.mul(g(m), mod.f64.const(0.5))),
+                    mod.local.set(e, mod.i32.add(gi(e), mod.i32.const(1))),
+                ], binaryen.none),
+            ),
+            // FDLIBM polynomial for ln(1 + f)
+            mod.local.set(f, mod.f64.sub(g(m), mod.f64.const(1.0))),
+            mod.local.set(hfsq, mod.f64.mul(mod.f64.const(0.5), mod.f64.mul(g(f), g(f)))),
+            mod.local.set(s, mod.f64.div(g(f), mod.f64.add(mod.f64.const(2.0), g(f)))),
+            mod.local.set(z, mod.f64.mul(g(s), g(s))),
+            mod.local.set(w, mod.f64.mul(g(z), g(z))),
+            mod.local.set(
+                poly,
+                mod.f64.add(
+                    mod.f64.mul(
+                        g(z),
+                        mod.f64.add(
+                            mod.f64.const(LOG_L1),
+                            mod.f64.mul(
+                                g(w),
+                                mod.f64.add(
+                                    mod.f64.const(LOG_L3),
+                                    mod.f64.mul(
+                                        g(w),
+                                        mod.f64.add(
+                                            mod.f64.const(LOG_L5),
+                                            mod.f64.mul(g(w), mod.f64.const(LOG_L7)),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                    mod.f64.mul(
+                        g(w),
+                        mod.f64.add(
+                            mod.f64.const(LOG_L2),
+                            mod.f64.mul(
+                                g(w),
+                                mod.f64.add(
+                                    mod.f64.const(LOG_L4),
+                                    mod.f64.mul(g(w), mod.f64.const(LOG_L6)),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+            mod.local.set(ef, mod.f64.convert_s.i32(gi(e))),
+            mod.local.set(
+                res,
+                mod.f64.sub(
+                    mod.f64.mul(g(ef), mod.f64.const(F64_LN2_CODY_HI)),
+                    mod.f64.sub(
+                        mod.f64.sub(
+                            g(hfsq),
+                            mod.f64.add(
+                                mod.f64.mul(g(ef), mod.f64.const(F64_LN2_CODY_LO)),
+                                mod.f64.mul(g(s), mod.f64.add(g(hfsq), g(poly))),
+                            ),
+                        ),
+                        g(f),
+                    ),
+                ),
+            ),
+        ], binaryen.none),
+        g(res),
+    ], f64);
+
+    mod.addFunction("float_log", binaryen.createType([f64]), f64, locals, body);
+}
+
+/**
+ * float_pow(base: f64, exponent: f64) -> f64
+ * Self-contained, zero-import, zero-allocation pure-WASM IEEE-754 exponentiation (`base^exponent`).
+ * Matches ECMAScript `Math.pow(x, y)` on all IEEE-754 special cases (NaN, ±0.0, ±1.0, ±Inf,
+ * negative base with odd/even/non-integer exponents), uses double-double exponentiation-by-squaring
+ * for bounded integer exponents `|y| <= 1024`, and uses double-double `exp(y * ln(|x|))` with
+ * Dekker/Veltkamp `TwoProd` + Knuth `TwoSum` for general exponents within `<= 2 ULP` of `Math.pow`.
+ */
+export function generateFloatPow(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const i64 = binaryen.i64;
+    const f64 = binaryen.f64;
+    const x = 0;
+    const y = 1;
+    const locals: binaryen.Type[] = [];
+    const alloc = (t: binaryen.Type): number => 2 + (locals.push(t) - 1);
+
+    const res = alloc(f64);
+    const ax = alloc(f64);
+    const ay = alloc(f64);
+    const yIsInt = alloc(i32);
+    const yIsOddInt = alloc(i32);
+    const negRes = alloc(i32);
+    const n = alloc(i32);
+    const sqOk = alloc(i32);
+
+    // Double-double scratch locals for inline TwoSum & TwoProd
+    const aTmp = alloc(f64);
+    const bTmp = alloc(f64);
+    const tsS = alloc(f64);
+    const tsBb = alloc(f64);
+    const tpP = alloc(f64);
+    const tpCa = alloc(f64);
+    const tpAHi = alloc(f64);
+    const tpALo = alloc(f64);
+    const tpCb = alloc(f64);
+    const tpBHi = alloc(f64);
+    const tpBLo = alloc(f64);
+    const splitC = alloc(f64);
+
+    // Squaring & log-exp working locals
+    const rHi = alloc(f64);
+    const rLo = alloc(f64);
+    const bHi = alloc(f64);
+    const bLo = alloc(f64);
+    const pH = alloc(f64);
+    const pL = alloc(f64);
+    const q1 = alloc(f64);
+
+    const mx = alloc(f64);
+    const bits = alloc(i64);
+    const expBits = alloc(i32);
+    const e = alloc(i32);
+    const m = alloc(f64);
+    const f = alloc(f64);
+    const vHi = alloc(f64);
+    const vLo = alloc(f64);
+    const sHi = alloc(f64);
+    const sLo = alloc(f64);
+    const zH = alloc(f64);
+    const zL = alloc(f64);
+    const s3H = alloc(f64);
+    const s3L = alloc(f64);
+    const t3H = alloc(f64);
+    const t3L = alloc(f64);
+    const polyRest = alloc(f64);
+    const lmH = alloc(f64);
+    const lmL = alloc(f64);
+    const elH = alloc(f64);
+    const elL = alloc(f64);
+    const logH = alloc(f64);
+    const logL = alloc(f64);
+    const wH = alloc(f64);
+    const wL = alloc(f64);
+    const ef = alloc(f64);
+    const kf = alloc(f64);
+    const k = alloc(i32);
+    const hi = alloc(f64);
+    const lo = alloc(f64);
+    const r = alloc(f64);
+    const t = alloc(f64);
+    const c = alloc(f64);
+    const ey = alloc(f64);
+
+    const g = (idx: number): binaryen.ExpressionRef => mod.local.get(idx, f64);
+    const gi = (idx: number): binaryen.ExpressionRef => mod.local.get(idx, i32);
+    const gl = (idx: number): binaryen.ExpressionRef => mod.local.get(idx, i64);
+
+    /** Inline Knuth TwoSum: `(dstHi, dstLo) = a + b` exact to 106 bits. */
+    const emitTwoSum = (
+        dstHi: number,
+        dstLo: number,
+        aExpr: binaryen.ExpressionRef,
+        bExpr: binaryen.ExpressionRef,
+    ): binaryen.ExpressionRef =>
+        mod.block(null, [
+            mod.local.set(aTmp, aExpr),
+            mod.local.set(bTmp, bExpr),
+            mod.local.set(tsS, mod.f64.add(g(aTmp), g(bTmp))),
+            mod.local.set(tsBb, mod.f64.sub(g(tsS), g(aTmp))),
+            mod.local.set(dstHi, g(tsS)),
+            mod.local.set(
+                dstLo,
+                mod.f64.add(
+                    mod.f64.sub(g(aTmp), mod.f64.sub(g(tsS), g(tsBb))),
+                    mod.f64.sub(g(bTmp), g(tsBb)),
+                ),
+            ),
+        ], binaryen.none);
+
+    /** Inline Dekker/Veltkamp TwoProd: `(dstHi, dstLo) = a * b` exact to 106 bits (no FMA). */
+    const emitTwoProd = (
+        dstHi: number,
+        dstLo: number,
+        aExpr: binaryen.ExpressionRef,
+        bExpr: binaryen.ExpressionRef,
+    ): binaryen.ExpressionRef =>
+        mod.block(null, [
+            mod.local.set(aTmp, aExpr),
+            mod.local.set(bTmp, bExpr),
+            mod.local.set(tpP, mod.f64.mul(g(aTmp), g(bTmp))),
+            mod.local.set(tpCa, mod.f64.mul(g(splitC), g(aTmp))),
+            mod.local.set(tpAHi, mod.f64.sub(g(tpCa), mod.f64.sub(g(tpCa), g(aTmp)))),
+            mod.local.set(tpALo, mod.f64.sub(g(aTmp), g(tpAHi))),
+            mod.local.set(tpCb, mod.f64.mul(g(splitC), g(bTmp))),
+            mod.local.set(tpBHi, mod.f64.sub(g(tpCb), mod.f64.sub(g(tpCb), g(bTmp)))),
+            mod.local.set(tpBLo, mod.f64.sub(g(bTmp), g(tpBHi))),
+            mod.local.set(dstHi, g(tpP)),
+            mod.local.set(
+                dstLo,
+                mod.f64.add(
+                    mod.f64.add(
+                        mod.f64.add(
+                            mod.f64.sub(mod.f64.mul(g(tpAHi), g(tpBHi)), g(tpP)),
+                            mod.f64.mul(g(tpAHi), g(tpBLo)),
+                        ),
+                        mod.f64.mul(g(tpALo), g(tpBHi)),
+                    ),
+                    mod.f64.mul(g(tpALo), g(tpBLo)),
+                ),
+            ),
+        ], binaryen.none);
+
+    /** Apply `negRes` sign flip to `res` and exit `__fpow_done`. */
+    const emitSignedReturn = (magExpr: binaryen.ExpressionRef): binaryen.ExpressionRef =>
+        mod.block(null, [
+            mod.local.set(
+                res,
+                mod.if(gi(negRes), mod.f64.neg(magExpr), magExpr),
+            ),
+            mod.br("__fpow_done"),
+        ], binaryen.none);
+
+    /** Check whether `val` is out of safe double-double squaring range `(1e-150, 1e150)`. */
+    const isOutOfSqRange = (valIdx: number): binaryen.ExpressionRef =>
+        mod.i32.or(
+            mod.f64.ne(g(valIdx), g(valIdx)),
+            mod.i32.or(
+                mod.f64.gt(mod.f64.abs(g(valIdx)), mod.f64.const(1e150)),
+                mod.f64.lt(mod.f64.abs(g(valIdx)), mod.f64.const(1e-150)),
+            ),
+        );
+
+    // Horner polynomial for 2 * s * z^2 * (1/5 + z/7 + ... + z^10/25)
+    const polyTailCoeffs = [
+        1 / 5, 1 / 7, 1 / 9, 1 / 11, 1 / 13, 1 / 15, 1 / 17, 1 / 19, 1 / 21, 1 / 23, 1 / 25,
+    ];
+    let polyHorner: binaryen.ExpressionRef = mod.f64.const(polyTailCoeffs[polyTailCoeffs.length - 1]!);
+    for (let idx = polyTailCoeffs.length - 2; idx >= 0; idx--) {
+        polyHorner = mod.f64.add(mod.f64.const(polyTailCoeffs[idx]!), mod.f64.mul(g(zH), polyHorner));
+    }
+
+    const body = mod.block(null, [
+        mod.block("__fpow_done", [
+            // 1. y == ±0.0 -> 1.0 (even when x is NaN)
+            mod.if(
+                mod.f64.eq(g(y), mod.f64.const(0.0)),
+                mod.block(null, [
+                    mod.local.set(res, mod.f64.const(1.0)),
+                    mod.br("__fpow_done"),
+                ], binaryen.none),
+            ),
+            // 2. NaN in either operand -> NaN
+            mod.if(
+                mod.i32.or(mod.f64.ne(g(x), g(x)), mod.f64.ne(g(y), g(y))),
+                mod.block(null, [
+                    mod.local.set(res, mod.f64.const(NaN)),
+                    mod.br("__fpow_done"),
+                ], binaryen.none),
+            ),
+            mod.local.set(ax, mod.f64.abs(g(x))),
+            mod.local.set(ay, mod.f64.abs(g(y))),
+            // 3. y == +Infinity
+            mod.if(
+                mod.f64.eq(g(y), mod.f64.const(Infinity)),
+                mod.block(null, [
+                    mod.local.set(
+                        res,
+                        mod.if(
+                            mod.f64.gt(g(ax), mod.f64.const(1.0)),
+                            mod.f64.const(Infinity),
+                            mod.if(
+                                mod.f64.eq(g(ax), mod.f64.const(1.0)),
+                                mod.f64.const(NaN),
+                                mod.f64.const(0.0),
+                            ),
+                        ),
+                    ),
+                    mod.br("__fpow_done"),
+                ], binaryen.none),
+            ),
+            // 4. y == -Infinity
+            mod.if(
+                mod.f64.eq(g(y), mod.f64.const(-Infinity)),
+                mod.block(null, [
+                    mod.local.set(
+                        res,
+                        mod.if(
+                            mod.f64.gt(g(ax), mod.f64.const(1.0)),
+                            mod.f64.const(0.0),
+                            mod.if(
+                                mod.f64.eq(g(ax), mod.f64.const(1.0)),
+                                mod.f64.const(NaN),
+                                mod.f64.const(Infinity),
+                            ),
+                        ),
+                    ),
+                    mod.br("__fpow_done"),
+                ], binaryen.none),
+            ),
+            // 5. Classify finite non-zero y as integer / odd integer
+            mod.local.set(yIsInt, mod.f64.eq(mod.f64.trunc(g(y)), g(y))),
+            mod.local.set(
+                yIsOddInt,
+                mod.i32.and(
+                    gi(yIsInt),
+                    mod.i32.and(
+                        mod.f64.lt(g(ay), mod.f64.const(F64_TWO_POW_53)),
+                        mod.i64.ne(
+                            mod.i64.and(mod.i64.trunc_s_sat.f64(g(y)), mod.i64.const(1, 0)),
+                            mod.i64.const(0, 0),
+                        ),
+                    ),
+                ),
+            ),
+            // 6. x == +Infinity
+            mod.if(
+                mod.f64.eq(g(x), mod.f64.const(Infinity)),
+                mod.block(null, [
+                    mod.local.set(
+                        res,
+                        mod.if(
+                            mod.f64.gt(g(y), mod.f64.const(0.0)),
+                            mod.f64.const(Infinity),
+                            mod.f64.const(0.0),
+                        ),
+                    ),
+                    mod.br("__fpow_done"),
+                ], binaryen.none),
+            ),
+            // 7. x == -Infinity
+            mod.if(
+                mod.f64.eq(g(x), mod.f64.const(-Infinity)),
+                mod.block(null, [
+                    mod.local.set(
+                        res,
+                        mod.if(
+                            mod.f64.gt(g(y), mod.f64.const(0.0)),
+                            mod.if(gi(yIsOddInt), mod.f64.const(-Infinity), mod.f64.const(Infinity)),
+                            mod.if(gi(yIsOddInt), mod.f64.neg(mod.f64.const(0.0)), mod.f64.const(0.0)),
+                        ),
+                    ),
+                    mod.br("__fpow_done"),
+                ], binaryen.none),
+            ),
+            // 8. x == ±0.0
+            mod.if(
+                mod.f64.eq(g(x), mod.f64.const(0.0)),
+                mod.block(null, [
+                    mod.local.set(
+                        negRes,
+                        mod.i32.and(
+                            mod.i64.lt_s(mod.i64.reinterpret.f64(g(x)), mod.i64.const(0, 0)),
+                            gi(yIsOddInt),
+                        ),
+                    ),
+                    mod.local.set(
+                        res,
+                        mod.if(
+                            mod.f64.gt(g(y), mod.f64.const(0.0)),
+                            mod.if(gi(negRes), mod.f64.neg(mod.f64.const(0.0)), mod.f64.const(0.0)),
+                            mod.if(gi(negRes), mod.f64.const(-Infinity), mod.f64.const(Infinity)),
+                        ),
+                    ),
+                    mod.br("__fpow_done"),
+                ], binaryen.none),
+            ),
+            // 9. x == 1.0 -> 1.0; x == -1.0 -> ±1.0 (int y) or NaN
+            mod.if(
+                mod.f64.eq(g(x), mod.f64.const(1.0)),
+                mod.block(null, [
+                    mod.local.set(res, mod.f64.const(1.0)),
+                    mod.br("__fpow_done"),
+                ], binaryen.none),
+            ),
+            mod.if(
+                mod.f64.eq(g(x), mod.f64.const(-1.0)),
+                mod.block(null, [
+                    mod.local.set(
+                        res,
+                        mod.if(
+                            gi(yIsInt),
+                            mod.if(gi(yIsOddInt), mod.f64.const(-1.0), mod.f64.const(1.0)),
+                            mod.f64.const(NaN),
+                        ),
+                    ),
+                    mod.br("__fpow_done"),
+                ], binaryen.none),
+            ),
+            // 10. Fast exact shortcuts: y == 1.0, y == 2.0, y == 0.5 (for x > 0)
+            mod.if(
+                mod.f64.eq(g(y), mod.f64.const(1.0)),
+                mod.block(null, [
+                    mod.local.set(res, g(x)),
+                    mod.br("__fpow_done"),
+                ], binaryen.none),
+            ),
+            mod.if(
+                mod.f64.eq(g(y), mod.f64.const(2.0)),
+                mod.block(null, [
+                    mod.local.set(res, mod.f64.mul(g(x), g(x))),
+                    mod.br("__fpow_done"),
+                ], binaryen.none),
+            ),
+            mod.if(
+                mod.i32.and(mod.f64.eq(g(y), mod.f64.const(0.5)), mod.f64.gt(g(x), mod.f64.const(0.0))),
+                mod.block(null, [
+                    mod.local.set(res, mod.f64.sqrt(g(x))),
+                    mod.br("__fpow_done"),
+                ], binaryen.none),
+            ),
+            // 11. Negative base: non-integer exponent -> NaN, else record sign
+            mod.local.set(negRes, mod.i32.const(0)),
+            mod.if(
+                mod.f64.lt(g(x), mod.f64.const(0.0)),
+                mod.block(null, [
+                    mod.if(
+                        mod.i32.eqz(gi(yIsInt)),
+                        mod.block(null, [
+                            mod.local.set(res, mod.f64.const(NaN)),
+                            mod.br("__fpow_done"),
+                        ], binaryen.none),
+                    ),
+                    mod.local.set(negRes, gi(yIsOddInt)),
+                ], binaryen.none),
+            ),
+            // 12. Huge |y| > 2^64 guard (|ln(ax)| >= 2^-53 => guaranteed overflow or underflow)
+            mod.if(
+                mod.f64.gt(g(ay), mod.f64.const(F64_TWO_POW_64)),
+                emitSignedReturn(
+                    mod.if(
+                        mod.i32.eq(
+                            mod.f64.gt(g(ax), mod.f64.const(1.0)),
+                            mod.f64.gt(g(y), mod.f64.const(0.0)),
+                        ),
+                        mod.f64.const(Infinity),
+                        mod.f64.const(0.0),
+                    ),
+                ),
+            ),
+            // 13. Fast double-double exponentiation-by-squaring for integer |y| <= 1024
+            mod.local.set(splitC, mod.f64.const(F64_VELTKAMP_SPLIT)),
+            mod.if(
+                mod.i32.and(
+                    gi(yIsInt),
+                    mod.i32.and(
+                        mod.f64.le(g(ay), mod.f64.const(1024.0)),
+                        mod.i32.and(
+                            mod.f64.gt(g(ax), mod.f64.const(1e-150)),
+                            mod.f64.lt(g(ax), mod.f64.const(1e150)),
+                        ),
+                    ),
+                ),
+                mod.block(null, [
+                    mod.local.set(n, mod.i32.trunc_s_sat.f64(g(ay))),
+                    mod.local.set(rHi, mod.f64.const(1.0)),
+                    mod.local.set(rLo, mod.f64.const(0.0)),
+                    mod.local.set(bHi, g(ax)),
+                    mod.local.set(bLo, mod.f64.const(0.0)),
+                    mod.local.set(sqOk, mod.i32.const(1)),
+                    mod.block("__fpow_sq_done", [
+                        mod.loop("__fpow_sq_loop", mod.block(null, [
+                            mod.if(
+                                mod.i32.and(gi(n), mod.i32.const(1)),
+                                mod.block(null, [
+                                    emitTwoProd(pH, pL, g(rHi), g(bHi)),
+                                    emitTwoSum(
+                                        rHi,
+                                        rLo,
+                                        g(pH),
+                                        mod.f64.add(
+                                            mod.f64.add(g(pL), mod.f64.mul(g(rHi), g(bLo))),
+                                            mod.f64.mul(g(rLo), g(bHi)),
+                                        ),
+                                    ),
+                                    mod.if(
+                                        isOutOfSqRange(rHi),
+                                        mod.block(null, [
+                                            mod.local.set(sqOk, mod.i32.const(0)),
+                                            mod.br("__fpow_sq_done"),
+                                        ], binaryen.none),
+                                    ),
+                                ], binaryen.none),
+                            ),
+                            mod.local.set(n, mod.i32.shr_u(gi(n), mod.i32.const(1))),
+                            mod.br("__fpow_sq_done", mod.i32.eqz(gi(n))),
+                            emitTwoProd(pH, pL, g(bHi), g(bHi)),
+                            emitTwoSum(
+                                bHi,
+                                bLo,
+                                g(pH),
+                                mod.f64.add(g(pL), mod.f64.mul(mod.f64.const(2.0), mod.f64.mul(g(bHi), g(bLo)))),
+                            ),
+                            mod.if(
+                                isOutOfSqRange(bHi),
+                                mod.block(null, [
+                                    mod.local.set(sqOk, mod.i32.const(0)),
+                                    mod.br("__fpow_sq_done"),
+                                ], binaryen.none),
+                            ),
+                            mod.br("__fpow_sq_loop"),
+                        ], binaryen.none)),
+                    ], binaryen.none),
+                    mod.if(
+                        gi(sqOk),
+                        mod.block(null, [
+                            mod.if(
+                                mod.f64.lt(g(y), mod.f64.const(0.0)),
+                                mod.block(null, [
+                                    // Accurate 1 / (rHi + rLo) with one double-double residual step
+                                    mod.local.set(q1, mod.f64.div(mod.f64.const(1.0), g(rHi))),
+                                    emitTwoProd(pH, pL, g(q1), g(rHi)),
+                                    emitSignedReturn(
+                                        mod.f64.add(
+                                            g(q1),
+                                            mod.f64.div(
+                                                mod.f64.sub(
+                                                    mod.f64.sub(mod.f64.sub(mod.f64.const(1.0), g(pH)), g(pL)),
+                                                    mod.f64.mul(g(q1), g(rLo)),
+                                                ),
+                                                g(rHi),
+                                            ),
+                                        ),
+                                    ),
+                                ], binaryen.none),
+                                emitSignedReturn(mod.f64.add(g(rHi), g(rLo))),
+                            ),
+                        ], binaryen.none),
+                    ),
+                ], binaryen.none),
+            ),
+            // 14. General extended-precision exp(y * ln(ax))
+            mod.local.set(mx, g(ax)),
+            mod.local.set(bits, mod.i64.reinterpret.f64(g(mx))),
+            mod.local.set(expBits, mod.i32.wrap.i64(mod.i64.shr_u(gl(bits), mod.i64.const(52, 0)))),
+            mod.if(
+                mod.i32.eqz(gi(expBits)),
+                mod.block(null, [
+                    mod.local.set(mx, mod.f64.mul(g(mx), mod.f64.const(F64_TWO_POW_54))),
+                    mod.local.set(bits, mod.i64.reinterpret.f64(g(mx))),
+                    mod.local.set(
+                        e,
+                        mod.i32.sub(
+                            mod.i32.wrap.i64(mod.i64.shr_u(gl(bits), mod.i64.const(52, 0))),
+                            mod.i32.const(1077),
+                        ),
+                    ),
+                ], binaryen.none),
+                mod.local.set(e, mod.i32.sub(gi(expBits), mod.i32.const(1023))),
+            ),
+            mod.local.set(
+                m,
+                mod.f64.reinterpret.i64(
+                    mod.i64.or(
+                        mod.i64.and(gl(bits), i64ConstBig(mod, 0x000fffffffffffffn)),
+                        i64ConstBig(mod, 0x3ff0000000000000n),
+                    ),
+                ),
+            ),
+            mod.if(
+                mod.f64.gt(g(m), mod.f64.const(F64_SQRT2)),
+                mod.block(null, [
+                    mod.local.set(m, mod.f64.mul(g(m), mod.f64.const(0.5))),
+                    mod.local.set(e, mod.i32.add(gi(e), mod.i32.const(1))),
+                ], binaryen.none),
+            ),
+            // Double-double s = (m - 1) / (m + 1)
+            mod.local.set(f, mod.f64.sub(g(m), mod.f64.const(1.0))),
+            emitTwoSum(vHi, vLo, mod.f64.const(1.0), g(m)),
+            mod.local.set(sHi, mod.f64.div(g(f), g(vHi))),
+            emitTwoProd(pH, pL, g(sHi), g(vHi)),
+            mod.local.set(
+                sLo,
+                mod.f64.div(
+                    mod.f64.sub(
+                        mod.f64.sub(mod.f64.sub(g(f), g(pH)), g(pL)),
+                        mod.f64.mul(g(sHi), g(vLo)),
+                    ),
+                    g(vHi),
+                ),
+            ),
+            // z = s^2 (double-double)
+            emitTwoProd(zH, zL, g(sHi), g(sHi)),
+            mod.local.set(zL, mod.f64.add(g(zL), mod.f64.mul(mod.f64.const(2.0), mod.f64.mul(g(sHi), g(sLo))))),
+            // s^3 = s * z (double-double)
+            emitTwoProd(s3H, s3L, g(sHi), g(zH)),
+            mod.local.set(
+                s3L,
+                mod.f64.add(mod.f64.add(g(s3L), mod.f64.mul(g(sHi), g(zL))), mod.f64.mul(g(sLo), g(zH))),
+            ),
+            // t3 = (2/3) * s^3 (double-double)
+            emitTwoProd(t3H, t3L, mod.f64.const(F64_C2_3_HI), g(s3H)),
+            mod.local.set(
+                t3L,
+                mod.f64.add(
+                    mod.f64.add(g(t3L), mod.f64.mul(mod.f64.const(F64_C2_3_HI), g(s3L))),
+                    mod.f64.mul(mod.f64.const(F64_C2_3_LO), g(s3H)),
+                ),
+            ),
+            // Remaining odd series terms 2 * s * z^2 * (1/5 + ... + z^10/25)
+            mod.local.set(
+                polyRest,
+                mod.f64.mul(
+                    mod.f64.mul(mod.f64.mul(mod.f64.const(2.0), g(sHi)), mod.f64.mul(g(zH), g(zH))),
+                    polyHorner,
+                ),
+            ),
+            // ln(m) = (2*sHi, 2*sLo) + (t3H, t3L + polyRest)
+            emitTwoSum(lmH, lmL, mod.f64.mul(mod.f64.const(2.0), g(sHi)), g(t3H)),
+            emitTwoSum(
+                lmH,
+                lmL,
+                g(lmH),
+                mod.f64.add(
+                    mod.f64.add(g(lmL), mod.f64.mul(mod.f64.const(2.0), g(sLo))),
+                    mod.f64.add(g(t3L), g(polyRest)),
+                ),
+            ),
+            // Add e * ln(2) in double-double precision
+            mod.local.set(ef, mod.f64.convert_s.i32(gi(e))),
+            emitTwoProd(elH, elL, g(ef), mod.f64.const(F64_LN2_FULL_HI)),
+            mod.local.set(elL, mod.f64.add(g(elL), mod.f64.mul(g(ef), mod.f64.const(F64_LN2_FULL_LO)))),
+            emitTwoSum(logH, logL, g(elH), g(lmH)),
+            emitTwoSum(logH, logL, g(logH), mod.f64.add(g(logL), mod.f64.add(g(elL), g(lmL)))),
+            // Multiply y * (logH + logL) -> (wH, wL)
+            emitTwoProd(wH, wL, g(y), g(logH)),
+            emitTwoSum(wH, wL, g(wH), mod.f64.add(g(wL), mod.f64.mul(g(y), g(logL)))),
+            // Overflow / underflow check on wH
+            mod.if(
+                mod.f64.gt(g(wH), mod.f64.const(F64_EXP_OVF)),
+                emitSignedReturn(mod.f64.const(Infinity)),
+            ),
+            mod.if(
+                mod.f64.lt(g(wH), mod.f64.const(F64_EXP_UNF)),
+                emitSignedReturn(mod.f64.const(0.0)),
+            ),
+            // exp(wH + wL) using FDLIBM rational minimax + two-step 2^k scaling
+            mod.local.set(kf, mod.f64.nearest(mod.f64.mul(g(wH), mod.f64.const(F64_INV_LN2)))),
+            mod.local.set(k, mod.i32.trunc_s_sat.f64(g(kf))),
+            mod.local.set(hi, mod.f64.sub(g(wH), mod.f64.mul(g(kf), mod.f64.const(F64_LN2_CODY_HI)))),
+            mod.local.set(lo, mod.f64.sub(mod.f64.mul(g(kf), mod.f64.const(F64_LN2_CODY_LO)), g(wL))),
+            mod.local.set(r, mod.f64.sub(g(hi), g(lo))),
+            mod.local.set(t, mod.f64.mul(g(r), g(r))),
+            mod.local.set(
+                c,
+                mod.f64.sub(
+                    g(r),
+                    mod.f64.mul(
+                        g(t),
+                        mod.f64.add(
+                            mod.f64.const(EXP_P1),
+                            mod.f64.mul(
+                                g(t),
+                                mod.f64.add(
+                                    mod.f64.const(EXP_P2),
+                                    mod.f64.mul(
+                                        g(t),
+                                        mod.f64.add(
+                                            mod.f64.const(EXP_P3),
+                                            mod.f64.mul(
+                                                g(t),
+                                                mod.f64.add(
+                                                    mod.f64.const(EXP_P4),
+                                                    mod.f64.mul(g(t), mod.f64.const(EXP_P5)),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+            mod.local.set(
+                ey,
+                mod.f64.sub(
+                    mod.f64.const(1.0),
+                    mod.f64.sub(
+                        mod.f64.sub(
+                            g(lo),
+                            mod.f64.div(mod.f64.mul(g(r), g(c)), mod.f64.sub(mod.f64.const(2.0), g(c))),
+                        ),
+                        g(hi),
+                    ),
+                ),
+            ),
+            mod.if(
+                mod.i32.gt_s(gi(k), mod.i32.const(1023)),
+                mod.local.set(
+                    res,
+                    mod.f64.mul(
+                        mod.f64.mul(g(ey), emitPow2F64(mod, mod.i32.const(512))),
+                        emitPow2F64(mod, mod.i32.sub(gi(k), mod.i32.const(512))),
+                    ),
+                ),
+                mod.if(
+                    mod.i32.lt_s(gi(k), mod.i32.const(-1022)),
+                    mod.local.set(
+                        res,
+                        mod.f64.mul(
+                            mod.f64.mul(g(ey), emitPow2F64(mod, mod.i32.const(-512))),
+                            emitPow2F64(mod, mod.i32.add(gi(k), mod.i32.const(512))),
+                        ),
+                    ),
+                    mod.local.set(res, mod.f64.mul(g(ey), emitPow2F64(mod, gi(k)))),
+                ),
+            ),
+            mod.if(gi(negRes), mod.local.set(res, mod.f64.neg(g(res)))),
+        ], binaryen.none),
+        g(res),
+    ], f64);
+
+    mod.addFunction("float_pow", binaryen.createType([f64, f64]), f64, locals, body);
+}
+
+/**
+ * bytes_is_valid_base64(sPtr: i32) -> i32 (Bool)
+ * Zero-import, zero-allocation pure-WASM RFC 4648 standard Base64 validator matching
+ * `isSome(bytes_decode_base64(s))` identically on every input: ignores ASCII whitespace
+ * (` `, `\t`, `\n`, `\r`), validates `[A-Za-z0-9+/]` alphabet and trailing `=` / `==` padding
+ * alignment, and rejects invalid characters, embedded padding, or `dataCount % 4 === 1`.
+ */
+export function generateBytesIsValidBase64(mod: binaryen.Module): void {
+    const i32 = binaryen.i32;
+    const sPtr = 0;
+    const locals: binaryen.Type[] = [];
+    const alloc = (t: binaryen.Type): number => 1 + (locals.push(t) - 1);
+
+    const inLen = alloc(i32);
+    const ptr = alloc(i32);
+    const end = alloc(i32);
+    const dataCount = alloc(i32);
+    const padCount = alloc(i32);
+    const valid = alloc(i32);
+    const ch = alloc(i32);
+
+    const gi = (idx: number): binaryen.ExpressionRef => mod.local.get(idx, i32);
+
+    // Branchless check for RFC 4648 Base64 data alphabet [A-Za-z0-9+/]:
+    //   [A-Za-z]: ((ch | 32) - 97) <=u 25
+    //   [0-9]:    (ch - 48) <=u 9
+    //   '+' | '/': ((ch ^ 43) & -5) == 0  (43 = 0x2B, 47 = 0x2F differ only in bit 2)
+    const isB64Data = (): binaryen.ExpressionRef =>
+        mod.i32.or(
+            mod.i32.le_u(mod.i32.sub(mod.i32.or(gi(ch), mod.i32.const(32)), mod.i32.const(97)), mod.i32.const(25)),
+            mod.i32.or(
+                mod.i32.le_u(mod.i32.sub(gi(ch), mod.i32.const(48)), mod.i32.const(9)),
+                mod.i32.eqz(mod.i32.and(mod.i32.xor(gi(ch), mod.i32.const(43)), mod.i32.const(-5))),
+            ),
+        );
+
+    const isAsciiWs = (): binaryen.ExpressionRef =>
+        mod.i32.or(
+            mod.i32.or(
+                mod.i32.eq(gi(ch), mod.i32.const(32)), // ' '
+                mod.i32.eq(gi(ch), mod.i32.const(10)), // '\n'
+            ),
+            mod.i32.or(
+                mod.i32.eq(gi(ch), mod.i32.const(13)), // '\r'
+                mod.i32.eq(gi(ch), mod.i32.const(9)),  // '\t'
+            ),
+        );
+
+    const body = mod.block(null, [
+        mod.local.set(inLen, mod.i32.load(0, 0, gi(sPtr))),
+        mod.local.set(dataCount, mod.i32.const(0)),
+        mod.local.set(padCount, mod.i32.const(0)),
+        mod.local.set(valid, mod.i32.const(1)),
+        mod.if(
+            mod.i32.gt_s(gi(inLen), mod.i32.const(0)),
+            mod.block("__b64v_done", [
+                mod.local.set(ptr, mod.i32.add(gi(sPtr), mod.i32.const(4))),
+                mod.local.set(end, mod.i32.add(gi(ptr), gi(inLen))),
+                mod.loop("__b64v_loop", mod.block(null, [
+                    mod.local.set(ch, mod.i32.load8_u(0, 0, gi(ptr))),
+                    mod.if(
+                        isB64Data(),
+                        mod.block(null, [
+                            mod.if(
+                                mod.i32.gt_s(gi(padCount), mod.i32.const(0)),
+                                mod.block(null, [
+                                    mod.local.set(valid, mod.i32.const(0)),
+                                    mod.br("__b64v_done"),
+                                ], binaryen.none),
+                            ),
+                            mod.local.set(dataCount, mod.i32.add(gi(dataCount), mod.i32.const(1))),
+                        ], binaryen.none),
+                        mod.if(
+                            mod.i32.eq(gi(ch), mod.i32.const(61)), // '='
+                            mod.block(null, [
+                                mod.local.set(padCount, mod.i32.add(gi(padCount), mod.i32.const(1))),
+                                mod.if(
+                                    mod.i32.gt_s(gi(padCount), mod.i32.const(2)),
+                                    mod.block(null, [
+                                        mod.local.set(valid, mod.i32.const(0)),
+                                        mod.br("__b64v_done"),
+                                    ], binaryen.none),
+                                ),
+                            ], binaryen.none),
+                            mod.if(
+                                isAsciiWs(),
+                                mod.nop(),
+                                mod.block(null, [
+                                    mod.local.set(valid, mod.i32.const(0)),
+                                    mod.br("__b64v_done"),
+                                ], binaryen.none),
+                            ),
+                        ),
+                    ),
+                    mod.local.set(ptr, mod.i32.add(gi(ptr), mod.i32.const(1))),
+                    mod.br("__b64v_loop", mod.i32.lt_u(gi(ptr), gi(end))),
+                ], binaryen.none)),
+            ], binaryen.none),
+        ),
+        // Validate dataCount % 4 !== 1 and padding alignment (matches bytes_decode_base64)
+        mod.if(
+            gi(valid),
+            mod.if(
+                mod.i32.or(
+                    mod.i32.eq(mod.i32.and(gi(dataCount), mod.i32.const(3)), mod.i32.const(1)),
+                    mod.i32.and(
+                        mod.i32.gt_s(gi(padCount), mod.i32.const(0)),
+                        mod.i32.ne(
+                            mod.i32.and(mod.i32.add(gi(dataCount), gi(padCount)), mod.i32.const(3)),
+                            mod.i32.const(0),
+                        ),
+                    ),
+                ),
+                mod.local.set(valid, mod.i32.const(0)),
+            ),
+        ),
+        gi(valid),
+    ], i32);
+
+    mod.addFunction("bytes_is_valid_base64", binaryen.createType([i32]), i32, locals, body);
+}
+
 /**
  * Registry of all WASM-native string runtime builtin generators exported by this module.
  * Useful for wiring into src/builtins/domains/* and Stage 2 extraction.
@@ -9170,6 +10311,9 @@ export const WASM_NATIVE_MATH_GENERATORS: Readonly<Record<string, (mod: binaryen
     floorFloat: generateFloorFloat,
     ceilFloat: generateCeilFloat,
     roundFloat: generateRoundFloat,
+    float_exp: generateFloatExp,
+    float_log: generateFloatLog,
+    float_pow: generateFloatPow,
 };
 
 /**
@@ -9373,4 +10517,16 @@ export const WASM_NATIVE_ROUND9_BYTES_GENERATORS: ReadonlyMap<string, (mod: bina
     ["bytes_u32_le_at", generateBytesU32LeAt],
     ["bytes_u16_be_at", generateBytesU16BeAt],
     ["bytes_u32_be_at", generateBytesU32BeAt],
+]);
+
+/**
+ * Registry of Round 15 zero-import, zero-allocation pure-WASM leaf builtin generators:
+ * IEEE-754 `f64` math (`float_exp`, `float_log`, `float_pow`) and RFC 4648 Base64 validation
+ * (`bytes_is_valid_base64`), Stage 2 single-body sentinel extractable with 0 calls.
+ */
+export const WASM_NATIVE_ROUND15_GENERATORS: ReadonlyMap<string, (mod: binaryen.Module) => void> = new Map([
+    ["float_exp", generateFloatExp],
+    ["float_log", generateFloatLog],
+    ["float_pow", generateFloatPow],
+    ["bytes_is_valid_base64", generateBytesIsValidBase64],
 ]);
