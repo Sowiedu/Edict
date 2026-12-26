@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.49.0](https://github.com/Sowiedu/Edict/compare/v1.48.0...v1.49.0) (2026-12-26)
+
+
+### Features
+
+* **bootstrap,wasi:** add Stage 2 short-circuit/inlining parity and zero-Node WASI self-hosted compiler ([71ad0b2](https://github.com/Sowiedu/Edict/commit/71ad0b2c3d6b3879ef314bc2cc62b106728e805f))
+
+
+### Bug Fixes
+
+* **contracts:** allow pure string/bytes predicates directly in branches without skipping contracts ([8fd0fec](https://github.com/Sowiedu/Edict/commit/8fd0fec9c0706731dcfea3adb0994b67b035e2b2))
+
+
+### Performance Improvements
+
+* **codegen:** add branchless ASCII writes, hoisted scratchLimit, and single-sync small-output decode to TS bridge ([074ffc1](https://github.com/Sowiedu/Edict/commit/074ffc167785aadc5eb4b4451c1f455b5d88389e))
+* **codegen:** short-circuit boolean and/or, inline string_byte_length, raise pure scalar leaf-inline cap to 32 ([095bcbf](https://github.com/Sowiedu/Edict/commit/095bcbf47139da7a7508655a84cc820c06155c4a))
+
 ## [1.48.0](https://github.com/Sowiedu/Edict/compare/v1.47.1...v1.48.0) (2026-12-26)
 
 
