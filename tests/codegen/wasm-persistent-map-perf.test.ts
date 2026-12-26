@@ -389,8 +389,9 @@ describe("Pure-WASM Persistent 16-Way Radix Hash Trie Map", () => {
         expect(collectedVals[0]).toBe(0);
         expect(collectedVals[1_999]).toBe(3_998);
 
-        // Generous upper bounds to catch O(N^2) regressions while remaining CI-safe
-        expect(setMs + getMs).toBeLessThan(150);
+        // Generous upper bounds to catch O(N^2) regressions (old flat 64-bucket map took >270ms unloaded, >1s under load)
+        const isCoverage = Boolean((globalThis as { __vitest_worker__?: { config?: { coverage?: { enabled?: boolean } } } }).__vitest_worker__?.config?.coverage?.enabled);
+        expect(setMs + getMs).toBeLessThan(isCoverage ? 500 : 150);
         expect(heapDeltaMb).toBeLessThan(20);
     });
 

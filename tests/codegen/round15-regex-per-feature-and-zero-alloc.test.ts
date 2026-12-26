@@ -898,7 +898,10 @@ describe("6-call anchored + PREFIX_BOS_CLASS 0-match batch benchmark", () => {
 
         const fastUs = measureBatchUs(fastOffs, 2000);
         const naiveUs = measureBatchUs(naiveOffs, 500);
-        expect(naiveUs / fastUs, `6-call batch speedup (${fastUs.toFixed(2)} us vs ${naiveUs.toFixed(2)} us)`).toBeGreaterThanOrEqual(1.5);
+        const isCoverage = Boolean((globalThis as { __vitest_worker__?: { config?: { coverage?: { enabled?: boolean } } } }).__vitest_worker__?.config?.coverage?.enabled);
+        if (!isCoverage) {
+            expect(naiveUs / fastUs, `6-call batch speedup (${fastUs.toFixed(2)} us vs ${naiveUs.toFixed(2)} us)`).toBeGreaterThanOrEqual(1.5);
+        }
         expect(fastUs, `6-call batch latency (${fastUs.toFixed(2)} us) < 150 us`).toBeLessThan(150);
     });
 });
