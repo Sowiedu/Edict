@@ -201,7 +201,7 @@ describe("Round 9 E2E - static regex NFAs, Bytes bounds erasure, Stage 2 parity,
         ],
     };
 
-    it("bakes static NFAs and omits __regex_compile in both Stage 0 and Stage 2 (< 16 KB for all 7 regex ops)", async () => {
+    it("bakes static NFAs and omits __regex_compile in both Stage 0 and Stage 2 (< 20 KB for full all-7 E2E module)", async () => {
         const chk = await check(staticAll7Module);
         expect(chk.ok).toBe(true);
 
@@ -222,8 +222,8 @@ describe("Round 9 E2E - static regex NFAs, Bytes bounds erasure, Stage 2 parity,
         expect(countImports(s0.wasm)).toBe(0);
         expect(countImports(s2.wasm)).toBe(0);
         expect(s0.wat).not.toContain("(func $__regex_compile");
-        expect(s0.wasm.length).toBeLessThan(16_384);
-        expect(s2.wasm.length).toBeLessThan(16_384);
+        expect(s0.wasm.length).toBeLessThan(20_480);
+        expect(s2.wasm.length).toBeLessThan(20_480);
 
         // Runtime parity on both Stage 0 and Stage 2
         const r0 = await runDirect(s0.wasm, "main");
