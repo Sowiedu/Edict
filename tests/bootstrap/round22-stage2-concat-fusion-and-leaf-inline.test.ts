@@ -778,7 +778,7 @@ describe("Round 22 Stage 2: Tiny pure leaf-helper inlining", () => {
         expect(interpCaller(3, 5)).toBe(1090);
     });
 
-    it("does NOT inline recursive, non-leaf, impure, oversized (>15 nodes), or first-class closure helpers", async () => {
+    it("does NOT inline recursive, non-leaf, impure, oversized (>32 scalar nodes), or first-class closure helpers", async () => {
         const recFn: FunctionDef = {
             kind: "fn", id: uid("fn"), name: "countdown",
             params: [param("n", TInt)], effects: ["pure"], returnType: TInt, contracts: [],
@@ -789,15 +789,18 @@ describe("Round 22 Stage 2: Tiny pure leaf-helper inlining", () => {
             params: [param("x", TInt)], effects: ["io"], returnType: TInt, contracts: [],
             body: [call("print", [lit(".")]), bin("*", id("x"), lit(2))],
         };
-        // 17 AST nodes (> 15 limit)
+        // 37 AST nodes (> 32 pure scalar limit): (x+1)+...+(x+9)+x = 10x + 45
         const bigFn: FunctionDef = {
             kind: "fn", id: uid("fn"), name: "bigPure",
             params: [param("x", TInt)], effects: ["pure"], returnType: TInt, contracts: [],
             body: [
                 bin("+",
-                    bin("+", bin("+", bin("+", id("x"), lit(1)), bin("+", id("x"), lit(2))),
-                        bin("+", bin("+", id("x"), lit(3)), bin("+", id("x"), lit(4)))),
-                    id("x"),
+                    bin("+",
+                        bin("+", bin("+", bin("+", id("x"), lit(1)), bin("+", id("x"), lit(2))),
+                            bin("+", bin("+", id("x"), lit(3)), bin("+", id("x"), lit(4)))),
+                        bin("+", bin("+", bin("+", id("x"), lit(5)), bin("+", id("x"), lit(6))),
+                            bin("+", bin("+", id("x"), lit(7)), bin("+", id("x"), lit(8))))),
+                    bin("+", bin("+", id("x"), lit(9)), id("x")),
                 ),
             ],
         };
@@ -857,8 +860,8 @@ describe("Round 22 Stage 2: Tiny pure leaf-helper inlining", () => {
 
         const r0 = await runDirect(s0.wasm, "main");
         const r2 = await runDirect(s2.wasm, "main");
-        // a=0, b=8, c=20, d=21, e=10, f=6, g=12 => 57
-        expect(r2.returnValue).toBe(57);
+        // a=0, b=8, c=65, d=66, e=10, f=6, g=12 => 102
+        expect(r2.returnValue).toBe(102);
         expect(r2.returnValue).toBe(r0.returnValue);
         expect(r2.output).toBe(".");
     });
