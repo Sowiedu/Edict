@@ -30,6 +30,7 @@ import {
     applyLetBinding,
     assertRecordInvariants,
     createParamVariables,
+    decomposeAssumedCondition,
     findEnumDef,
     findRecordDef,
     findUniqueEnumForVariant,
@@ -1452,6 +1453,7 @@ function prepareCallSiteChecks(
         variables: new Map(),
         errors: [],
         module,
+        fnMap: functionDefs,
     };
 
     const callSites = collectCallSites(callerFn.body, module);
@@ -1466,13 +1468,17 @@ function prepareCallSiteChecks(
     // Always create variables for supported scalar/enum params & string lengths
     createParamVariables(tctx, callerFn.params);
 
-    // Translate caller's own preconditions (assumptions)
+    // Translate caller's own preconditions (assumptions), decomposing top-level
+    // conjunctions so modeled conjuncts survive alongside unmodeled ones.
     const callerPres: any[] = [];
     tctx.inContractPredicate = true;
     for (const c of callerFn.contracts) {
         if (c.kind === "pre" && c.condition) {
-            const z3Pre = translateExpr(tctx, c.condition, c.id, callerFn.name);
-            if (z3Pre !== null && isBoolSort(z3Pre)) callerPres.push(z3Pre);
+            for (const conjunct of decomposeAssumedCondition(c.condition)) {
+                const z3Pre = translateExpr(tctx, conjunct, c.id, callerFn.name);
+                tctx.errors = [];
+                if (z3Pre !== null && isBoolSort(z3Pre)) callerPres.push(z3Pre);
+            }
         }
     }
     tctx.errors = [];
@@ -1507,18 +1513,24 @@ function prepareCallSiteChecks(
             }
         }
 
-        // Translate call-site path conditions in caller's scoped context
+        // Translate call-site path conditions in caller's scoped context.
+        // Soundly decompose top-level `and` conjuncts and De Morgan `not(a || b)`
+        // so modeled linear guards survive when another conjunct/disjunct is unmodeled,
+        // while keeping `inContractPredicate = true` so `not(a && b)` is ONLY asserted
+        // when the entire conjunction translates (never falsely assuming `!a`).
         tctx.inContractPredicate = true;
         for (const pathCond of site.pathConditions) {
-            const beforeLen = tctx.paramConstraints?.length ?? 0;
-            const z3PathCond = translateExpr(tctx, pathCond, "callsite", callerFn.name);
-            tctx.errors = [];
-            if (tctx.paramConstraints && tctx.paramConstraints.length > beforeLen) {
-                z3PathConds.push(...tctx.paramConstraints.slice(beforeLen));
-                tctx.paramConstraints.length = beforeLen;
-            }
-            if (z3PathCond !== null && isBoolSort(z3PathCond)) {
-                z3PathConds.push(z3PathCond);
+            for (const conjunct of decomposeAssumedCondition(pathCond)) {
+                const beforeLen = tctx.paramConstraints?.length ?? 0;
+                const z3PathCond = translateExpr(tctx, conjunct, "callsite", callerFn.name);
+                tctx.errors = [];
+                if (tctx.paramConstraints && tctx.paramConstraints.length > beforeLen) {
+                    z3PathConds.push(...tctx.paramConstraints.slice(beforeLen));
+                    tctx.paramConstraints.length = beforeLen;
+                }
+                if (z3PathCond !== null && isBoolSort(z3PathCond)) {
+                    z3PathConds.push(z3PathCond);
+                }
             }
         }
         tctx.inContractPredicate = false;

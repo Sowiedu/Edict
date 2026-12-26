@@ -25,6 +25,7 @@ import type {
     RecordDef,
     TypeExpr,
 } from "../ast/nodes.js";
+import { walkExpression } from "../ast/walk.js";
 import type { StructuredError } from "../errors/structured-errors.js";
 import { terminationNotProven } from "../errors/structured-errors.js";
 import { BUILTIN_FUNCTIONS } from "../builtins/builtin-meta.js";
@@ -32,6 +33,7 @@ import { createSoundBuiltinSolver } from "./solver/sound-solver.js";
 import {
     applyLetBinding,
     createParamVariables,
+    decomposeAssumedCondition,
     findUniqueEnumForVariant,
     isBoolSort,
     resolveParamType,
@@ -78,6 +80,8 @@ interface RecursiveCallSite {
     args: Expression[];
     pathConditions: PathCondition[];
     letBindings: LetBindingInput[];
+    /** Function parameter names shadowed by an enclosing `let` or `match` binding at this site. */
+    shadowedParams: Set<string>;
 }
 
 // =============================================================================
@@ -333,21 +337,27 @@ function computeSCCs(nodes: string[], edges: Map<string, Set<string>>): string[]
  */
 function collectRecursiveCallSites(fn: FunctionDef, module: EdictModule): RecursiveCallSite[] {
     const sites: RecursiveCallSite[] = [];
-    const initialLocals = new Set<string>(fn.params.map(p => p.name));
+    const paramNames = new Set<string>(fn.params.map(p => p.name));
+    const initialLocals = new Set<string>(paramNames);
 
     function walkList(
         list: Expression[],
         conditions: PathCondition[],
         letBindings: LetBindingInput[],
         locals: Set<string>,
+        shadowedParams: Set<string>,
     ): void {
         const currentLets = [...letBindings];
         const currentLocals = new Set(locals);
+        const currentShadowed = new Set(shadowedParams);
         for (const expr of list) {
-            walk(expr, conditions, currentLets, currentLocals);
+            walk(expr, conditions, currentLets, currentLocals, currentShadowed);
             if (expr.kind === "let") {
                 currentLets.push({ name: expr.name, type: expr.type, value: expr.value });
                 currentLocals.add(expr.name);
+                if (paramNames.has(expr.name)) {
+                    currentShadowed.add(expr.name);
+                }
             }
         }
     }
@@ -357,31 +367,34 @@ function collectRecursiveCallSites(fn: FunctionDef, module: EdictModule): Recurs
         conditions: PathCondition[],
         letBindings: LetBindingInput[],
         locals: Set<string>,
+        shadowedParams: Set<string>,
     ): void {
         switch (expr.kind) {
             case "call":
-                for (const arg of expr.args) walk(arg, conditions, letBindings, locals);
+                for (const arg of expr.args) walk(arg, conditions, letBindings, locals, shadowedParams);
                 if (expr.fn.kind === "ident") {
                     if (expr.fn.name === fn.name && !locals.has(fn.name)) {
                         sites.push({
                             args: expr.args,
                             pathConditions: [...conditions],
                             letBindings: [...letBindings],
+                            shadowedParams: new Set(shadowedParams),
                         });
                     }
                 } else {
-                    walk(expr.fn, conditions, letBindings, locals);
+                    walk(expr.fn, conditions, letBindings, locals, shadowedParams);
                 }
                 break;
 
             case "if": {
-                walk(expr.condition, conditions, letBindings, locals);
+                walk(expr.condition, conditions, letBindings, locals, shadowedParams);
                 const letCount = letBindings.length;
                 walkList(
                     expr.then,
                     [...conditions, { expr: expr.condition, letCount }],
                     letBindings,
                     locals,
+                    shadowedParams,
                 );
                 if (expr.else) {
                     const negated: Expression = {
@@ -395,17 +408,18 @@ function collectRecursiveCallSites(fn: FunctionDef, module: EdictModule): Recurs
                         [...conditions, { expr: negated, letCount }],
                         letBindings,
                         locals,
+                        shadowedParams,
                     );
                 }
                 break;
             }
 
             case "let":
-                walk(expr.value, conditions, letBindings, locals);
+                walk(expr.value, conditions, letBindings, locals, shadowedParams);
                 break;
 
             case "match": {
-                walk(expr.target, conditions, letBindings, locals);
+                walk(expr.target, conditions, letBindings, locals, shadowedParams);
                 const letCount = letBindings.length;
                 const negatedPrev: PathCondition[] = [];
 
@@ -442,9 +456,15 @@ function collectRecursiveCallSites(fn: FunctionDef, module: EdictModule): Recurs
                     if (armMatchCond) {
                         armConds.push({ expr: armMatchCond, letCount });
                     }
+                    const armBindings = new Set<string>();
+                    collectPatternBindings(arm.pattern, armBindings);
                     const armLocals = new Set(locals);
-                    collectPatternBindings(arm.pattern, armLocals);
-                    walkList(arm.body, armConds, letBindings, armLocals);
+                    const armShadowed = new Set(shadowedParams);
+                    for (const b of armBindings) {
+                        armLocals.add(b);
+                        if (paramNames.has(b)) armShadowed.add(b);
+                    }
+                    walkList(arm.body, armConds, letBindings, armLocals, armShadowed);
 
                     if (armMatchCond) {
                         negatedPrev.push({
@@ -462,46 +482,46 @@ function collectRecursiveCallSites(fn: FunctionDef, module: EdictModule): Recurs
             }
 
             case "block":
-                walkList(expr.body, conditions, letBindings, locals);
+                walkList(expr.body, conditions, letBindings, locals, shadowedParams);
                 break;
 
             case "binop":
-                walk(expr.left, conditions, letBindings, locals);
-                walk(expr.right, conditions, letBindings, locals);
+                walk(expr.left, conditions, letBindings, locals, shadowedParams);
+                walk(expr.right, conditions, letBindings, locals, shadowedParams);
                 break;
 
             case "unop":
-                walk(expr.operand, conditions, letBindings, locals);
+                walk(expr.operand, conditions, letBindings, locals, shadowedParams);
                 break;
 
             case "array":
             case "tuple_expr":
-                for (const el of expr.elements) walk(el, conditions, letBindings, locals);
+                for (const el of expr.elements) walk(el, conditions, letBindings, locals, shadowedParams);
                 break;
 
             case "record_expr":
             case "enum_constructor":
-                for (const f of expr.fields) walk(f.value, conditions, letBindings, locals);
+                for (const f of expr.fields) walk(f.value, conditions, letBindings, locals, shadowedParams);
                 break;
 
             case "access":
-                walk(expr.target, conditions, letBindings, locals);
+                walk(expr.target, conditions, letBindings, locals, shadowedParams);
                 break;
 
             case "string_interp":
-                for (const part of expr.parts) walk(part, conditions, letBindings, locals);
+                for (const part of expr.parts) walk(part, conditions, letBindings, locals, shadowedParams);
                 break;
 
             case "forall":
             case "exists":
-                walk(expr.range.from, conditions, letBindings, locals);
-                walk(expr.range.to, conditions, letBindings, locals);
-                walk(expr.body, conditions, letBindings, locals);
+                walk(expr.range.from, conditions, letBindings, locals, shadowedParams);
+                walk(expr.range.to, conditions, letBindings, locals, shadowedParams);
+                walk(expr.body, conditions, letBindings, locals, shadowedParams);
                 break;
 
             case "tool_call":
-                for (const arg of expr.args) walk(arg.value, conditions, letBindings, locals);
-                if (expr.fallback) walk(expr.fallback, conditions, letBindings, locals);
+                for (const arg of expr.args) walk(arg.value, conditions, letBindings, locals, shadowedParams);
+                if (expr.fallback) walk(expr.fallback, conditions, letBindings, locals, shadowedParams);
                 break;
 
             case "lambda":
@@ -511,52 +531,79 @@ function collectRecursiveCallSites(fn: FunctionDef, module: EdictModule): Recurs
         }
     }
 
-    walkList(fn.body, [], [], initialLocals);
+    walkList(fn.body, [], [], initialLocals, new Set());
     return sites;
 }
 
+function collectReferencedIdents(expr: Expression, out: Set<string>): void {
+    walkExpression(expr, {
+        enter(node) {
+            if (node.kind === "ident") {
+                out.add(node.name);
+            }
+        },
+    });
+}
+
+function isSyntacticallyUnchangedArg(
+    site: { rawArgs: Expression[]; shadowedParams: Set<string> } | RecursiveCallSite,
+    paramIdx: number,
+    paramName: string,
+): boolean {
+    const rawArg = "rawArgs" in site ? site.rawArgs[paramIdx] : site.args[paramIdx];
+    return rawArg?.kind === "ident" && rawArg.name === paramName && !site.shadowedParams.has(paramName);
+}
+
 /**
- * Soundly decompose an assumed boolean condition into independent conjuncts.
- *
- * Splits top-level `and` conjunctions, applies De Morgan's law to `not(A or B)`,
- * and eliminates double negations `not(not(A))`. Translating each conjunct
- * independently lets the termination prover keep translatable guards (such as
- * `not(rem <= 0)`) even when another conjunct in the same branch guard contains
- * an untranslatable expression; dropping untranslatable conjuncts strictly
- * weakens assumptions and is 100% sound.
+ * Compute backwards-live `let` bindings for a recursive call site.
+ * Dropping dead `let` bindings strictly weakens solver assumptions (100% sound)
+ * while avoiding expensive translation of unrelated record/array/string accumulators.
  */
-function decomposeAssumedCondition(expr: Expression): Expression[] {
-    if (expr.kind === "binop" && expr.op === "and") {
-        return [
-            ...decomposeAssumedCondition(expr.left),
-            ...decomposeAssumedCondition(expr.right),
-        ];
+function computeNeededLets(
+    site: RecursiveCallSite,
+    neededArgIndices: Set<number>,
+    fn: FunctionDef,
+): boolean[] {
+    const L = site.letBindings.length;
+    if (L === 0) return [];
+
+    const neededVars = new Set<string>();
+    for (const idx of neededArgIndices) {
+        const pName = fn.params[idx]!.name;
+        if (isSyntacticallyUnchangedArg(site, idx, pName)) continue;
+        collectReferencedIdents(site.args[idx]!, neededVars);
     }
-    if (expr.kind === "unop" && expr.op === "not") {
-        const inner = expr.operand;
-        if (inner.kind === "binop" && inner.op === "or") {
-            const notLeft: Expression = {
-                kind: "unop",
-                id: "synth-term-demorgan-not-l",
-                op: "not",
-                operand: inner.left,
-            };
-            const notRight: Expression = {
-                kind: "unop",
-                id: "synth-term-demorgan-not-r",
-                op: "not",
-                operand: inner.right,
-            };
-            return [
-                ...decomposeAssumedCondition(notLeft),
-                ...decomposeAssumedCondition(notRight),
-            ];
+
+    const pcsByLetCount = new Map<number, Expression[]>();
+    for (const pc of site.pathConditions) {
+        let bucket = pcsByLetCount.get(pc.letCount);
+        if (!bucket) {
+            bucket = [];
+            pcsByLetCount.set(pc.letCount, bucket);
         }
-        if (inner.kind === "unop" && inner.op === "not") {
-            return decomposeAssumedCondition(inner.operand);
+        bucket.push(pc.expr);
+    }
+
+    const tailPcs = pcsByLetCount.get(L);
+    if (tailPcs) {
+        for (const expr of tailPcs) collectReferencedIdents(expr, neededVars);
+    }
+
+    const needed = new Array<boolean>(L).fill(false);
+    for (let i = L - 1; i >= 0; i--) {
+        const lb = site.letBindings[i]!;
+        if (neededVars.has(lb.name)) {
+            needed[i] = true;
+            neededVars.delete(lb.name);
+            collectReferencedIdents(lb.value, neededVars);
+        }
+        const pcsBefore = pcsByLetCount.get(i);
+        if (pcsBefore) {
+            for (const expr of pcsBefore) collectReferencedIdents(expr, neededVars);
         }
     }
-    return [expr];
+
+    return needed;
 }
 
 /**
@@ -588,36 +635,91 @@ function proveObligationSync(
 
 /**
  * Attempt to prove termination of a directly self-recursive pure function by finding
- * an Int parameter `p_k` such that at every recursive call site, under `fn`'s
- * preconditions and enclosing branch guards, Tier 1 sound solver proves:
- *   1. `p_k >= 0`
- *   2. `arg_k >= 0`
- *   3. `arg_k < p_k`
+ * an Int parameter `p_k` that either:
+ *   1. Strictly decreases toward 0 (`arg_k < p_k`, `p_k >= 0`, and `arg_k >= 0` or
+ *      preconditions hold at recursive calls), OR
+ *   2. Strictly increases toward a loop-invariant upper bound `U` (`arg_k > p_k`,
+ *      `U >= p_k`, and `U >= arg_k` or preconditions hold at recursive calls), where `U`
+ *      is an invariant Int param, `string_length(strParam)`, `array_length(arrParam)`,
+ *      `bytes_length(bytesParam)`, or `json_len(handleParam)`.
  */
-function proveDirectSelfRecursionTermination(fn: FunctionDef, module: EdictModule): boolean {
+function proveDirectSelfRecursionTermination(
+    fn: FunctionDef,
+    module: EdictModule,
+    sharedCtx?: SolverContext,
+    userFns?: Map<string, FunctionDef>,
+    adjacency?: Map<string, Set<string>>,
+): boolean {
     const sites = collectRecursiveCallSites(fn, module);
     if (sites.length === 0) return true;
 
     // Every recursive call must match parameter arity
     if (sites.some(s => s.args.length !== fn.params.length)) return false;
 
-    // Candidate decreasing measures: all Int parameters
+    // Resolve parameter types once
+    const resolvedParamTypes = fn.params.map(p => resolveParamType(p.type, module));
+
+    // Candidate decreasing/increasing measures: all Int parameters
     const intParamIndices: number[] = [];
     for (let i = 0; i < fn.params.length; i++) {
-        const resolved = resolveParamType(fn.params[i]!.type, module);
+        const resolved = resolvedParamTypes[i];
         if (resolved?.kind === "basic" && resolved.name === "Int") {
             intParamIndices.push(i);
         }
     }
     if (intParamIndices.length === 0) return false;
 
-    const ctx = createSoundBuiltinSolver();
+    // Syntactically classify invariant vs varying parameters BEFORE any SMT work:
+    // If at ANY recursive call site, arg[k] is syntactically `ident(paramName)`
+    // (and paramName is not shadowed), param k cannot strictly decrease or increase.
+    const syntacticallyInvariantParams = new Set<number>();
+    for (let j = 0; j < fn.params.length; j++) {
+        const pName = fn.params[j]!.name;
+        if (sites.every(s => isSyntacticallyUnchangedArg(s, j, pName))) {
+            syntacticallyInvariantParams.add(j);
+        }
+    }
+
+    const varyingIntParamIndices: number[] = [];
+    for (const k of intParamIndices) {
+        const pName = fn.params[k]!.name;
+        const unchangedAtAnySite = sites.some(s => isSyntacticallyUnchangedArg(s, k, pName));
+        if (!unchangedAtAnySite) {
+            varyingIntParamIndices.push(k);
+        }
+    }
+    if (varyingIntParamIndices.length === 0) return false;
+
+    const fnPreconds = fn.contracts.filter(c => c.kind === "pre" && c.condition);
+    const neededArgIndices = new Set<number>(varyingIntParamIndices);
+    for (const j of intParamIndices) {
+        if (!syntacticallyInvariantParams.has(j)) {
+            neededArgIndices.add(j);
+        }
+    }
+    if (fnPreconds.length > 0) {
+        const preIdents = new Set<string>();
+        for (const pre of fnPreconds) {
+            collectReferencedIdents(pre.condition!, preIdents);
+        }
+        for (let i = 0; i < fn.params.length; i++) {
+            if (preIdents.has(fn.params[i]!.name)) {
+                neededArgIndices.add(i);
+            }
+        }
+    }
+
+    const ctx = sharedCtx ?? createSoundBuiltinSolver();
     const tctx: TranslationContext = {
         ctx,
         variables: new Map(),
         errors: [],
         module,
+        fnMap: userFns,
+        callGraph: adjacency,
         visitedFunctions: new Set([fn.name]),
+        inContractPredicate: false,
+        preferModularRecursiveCallees: true,
     };
     createParamVariables(tctx, fn.params);
 
@@ -625,38 +727,42 @@ function proveDirectSelfRecursionTermination(fn: FunctionDef, module: EdictModul
     const preAssumptions: any[] = [...(tctx.paramConstraints ?? [])];
     let syncedPreConstraints = tctx.paramConstraints?.length ?? 0;
     tctx.inContractPredicate = true;
-    for (const c of fn.contracts) {
-        if (c.kind === "pre" && c.condition) {
-            for (const conjunct of decomposeAssumedCondition(c.condition)) {
-                const z3Pre = translateExpr(tctx, conjunct, c.id, fn.name);
-                tctx.errors = [];
-                while (syncedPreConstraints < (tctx.paramConstraints?.length ?? 0)) {
-                    preAssumptions.push(tctx.paramConstraints![syncedPreConstraints]!);
-                    syncedPreConstraints++;
-                }
-                if (z3Pre !== null && isBoolSort(z3Pre)) preAssumptions.push(z3Pre);
+    for (const c of fnPreconds) {
+        for (const conjunct of decomposeAssumedCondition(c.condition!)) {
+            const z3Pre = translateExpr(tctx, conjunct, c.id, fn.name);
+            tctx.errors = [];
+            while (syncedPreConstraints < (tctx.paramConstraints?.length ?? 0)) {
+                preAssumptions.push(tctx.paramConstraints![syncedPreConstraints]!);
+                syncedPreConstraints++;
             }
+            if (z3Pre !== null && isBoolSort(z3Pre)) preAssumptions.push(z3Pre);
         }
     }
+    tctx.inContractPredicate = false;
 
     const baseVars = new Map(tctx.variables);
     const baseEnumTypes = tctx.enumVarTypes ? new Map(tctx.enumVarTypes) : new Map<string, EnumDef>();
     const baseRecordTypes = tctx.recordVarTypes ? new Map(tctx.recordVarTypes) : new Map<string, RecordDef>();
+    const baseRecordPrefixes = tctx.recordVarSmtPrefix ? new Map(tctx.recordVarSmtPrefix) : new Map<string, string>();
     const baseArrayElemTypes = tctx.arrayElementTypes ? new Map(tctx.arrayElementTypes) : new Map<string, TypeExpr>();
     const baseParamConstraintCount = tctx.paramConstraints?.length ?? 0;
 
-    // Pre-translate each recursive call site's assumptions and arguments once
+    // Pre-translate each recursive call site's live assumptions and needed arguments once
     const preparedSites: {
         rawArgs: Expression[];
+        shadowedParams: Set<string>;
         assumptions: any[];
         translatedArgs: (any | null)[];
         jsonLenVars: Map<string, any>;
     }[] = [];
 
     for (const site of sites) {
+        const neededLets = computeNeededLets(site, neededArgIndices, fn);
+
         tctx.variables = new Map(baseVars);
         tctx.enumVarTypes = new Map(baseEnumTypes);
         tctx.recordVarTypes = new Map(baseRecordTypes);
+        tctx.recordVarSmtPrefix = new Map(baseRecordPrefixes);
         tctx.arrayElementTypes = new Map(baseArrayElemTypes);
         if (tctx.paramConstraints) tctx.paramConstraints.length = baseParamConstraintCount;
 
@@ -673,10 +779,12 @@ function proveDirectSelfRecursionTermination(fn: FunctionDef, module: EdictModul
 
         for (const pc of site.pathConditions) {
             while (appliedLets < pc.letCount) {
-                tctx.inContractPredicate = false;
-                applyLetBinding(tctx, site.letBindings[appliedLets]!, "termination", fn.name, siteAssumptions);
-                tctx.errors = [];
-                flushSiteConstraints();
+                if (neededLets[appliedLets]) {
+                    tctx.inContractPredicate = false;
+                    applyLetBinding(tctx, site.letBindings[appliedLets]!, "termination", fn.name, siteAssumptions);
+                    tctx.errors = [];
+                    flushSiteConstraints();
+                }
                 appliedLets++;
             }
             tctx.inContractPredicate = true;
@@ -691,20 +799,27 @@ function proveDirectSelfRecursionTermination(fn: FunctionDef, module: EdictModul
         }
 
         while (appliedLets < site.letBindings.length) {
-            tctx.inContractPredicate = false;
-            applyLetBinding(tctx, site.letBindings[appliedLets]!, "termination", fn.name, siteAssumptions);
-            tctx.errors = [];
-            flushSiteConstraints();
+            if (neededLets[appliedLets]) {
+                tctx.inContractPredicate = false;
+                applyLetBinding(tctx, site.letBindings[appliedLets]!, "termination", fn.name, siteAssumptions);
+                tctx.errors = [];
+                flushSiteConstraints();
+            }
             appliedLets++;
         }
 
         tctx.inContractPredicate = false;
-        const translatedArgs: (any | null)[] = [];
-        for (const arg of site.args) {
-            const z3Arg = translateExpr(tctx, arg, "termination", fn.name);
+        const translatedArgs: (any | null)[] = new Array(site.args.length).fill(null);
+        for (const argIdx of neededArgIndices) {
+            const pName = fn.params[argIdx]!.name;
+            if (isSyntacticallyUnchangedArg(site, argIdx, pName)) {
+                translatedArgs[argIdx] = baseVars.get(pName) ?? null;
+                continue;
+            }
+            const z3Arg = translateExpr(tctx, site.args[argIdx]!, "termination", fn.name);
             tctx.errors = [];
             flushSiteConstraints();
-            translatedArgs.push(z3Arg);
+            translatedArgs[argIdx] = z3Arg;
         }
 
         const jsonLenVars = new Map<string, any>();
@@ -714,16 +829,25 @@ function proveDirectSelfRecursionTermination(fn: FunctionDef, module: EdictModul
             }
         }
 
-        preparedSites.push({ rawArgs: site.args, assumptions: siteAssumptions, translatedArgs, jsonLenVars });
+        preparedSites.push({
+            rawArgs: site.args,
+            shadowedParams: site.shadowedParams,
+            assumptions: siteAssumptions,
+            translatedArgs,
+            jsonLenVars,
+        });
     }
 
     const zero = ctx.Int.val(0);
-    const negOne = ctx.Int.val(-1);
-    const fnPreconds = fn.contracts.filter(c => c.kind === "pre" && c.condition);
+    const allPresCache: (boolean | undefined)[] = new Array(preparedSites.length);
 
-    // Helper: check whether all preconditions of `fn` hold for a recursive call site's arguments
-    const allPresHoldAtSite = (site: typeof preparedSites[number]): boolean => {
+    // Helper: check (and cache) whether all preconditions of `fn` hold for a recursive call site
+    const getAllPresHoldAtSite = (siteIdx: number): boolean => {
         if (fnPreconds.length === 0) return true;
+        const cached = allPresCache[siteIdx];
+        if (cached !== undefined) return cached;
+
+        const site = preparedSites[siteIdx]!;
         const callVars = new Map<string, any>();
         const callEnumTypes = new Map<string, EnumDef>();
         const callRecordTypes = new Map<string, RecordDef>();
@@ -735,22 +859,22 @@ function proveDirectSelfRecursionTermination(fn: FunctionDef, module: EdictModul
 
         for (let i = 0; i < fn.params.length; i++) {
             const p = fn.params[i]!;
-            const resolved = resolveParamType(p.type, module);
+            const resolved = resolvedParamTypes[i];
             const rawArg = site.rawArgs[i];
             if (resolved?.kind === "basic" && resolved.name === "String") {
                 callStringParams.add(p.name);
-                if (rawArg?.kind === "ident" && baseVars.has(`__str_len_${rawArg.name}`)) {
+                if (rawArg?.kind === "ident" && !site.shadowedParams.has(rawArg.name) && baseVars.has(`__str_len_${rawArg.name}`)) {
                     callVars.set(`__str_len_${p.name}`, baseVars.get(`__str_len_${rawArg.name}`));
                 }
             } else if (resolved?.kind === "basic" && resolved.name === "Bytes") {
                 callBytesParams.add(p.name);
-                if (rawArg?.kind === "ident" && baseVars.has(`__bytes_len_${rawArg.name}`)) {
+                if (rawArg?.kind === "ident" && !site.shadowedParams.has(rawArg.name) && baseVars.has(`__bytes_len_${rawArg.name}`)) {
                     callVars.set(`__bytes_len_${p.name}`, baseVars.get(`__bytes_len_${rawArg.name}`));
                 }
             } else if (resolved?.kind === "array") {
                 callArrayParams.add(p.name);
                 callArrayElemTypes.set(p.name, resolved.element);
-                if (rawArg?.kind === "ident" && baseVars.has(`__arr_len_${rawArg.name}`)) {
+                if (rawArg?.kind === "ident" && !site.shadowedParams.has(rawArg.name) && baseVars.has(`__arr_len_${rawArg.name}`)) {
                     callVars.set(`__arr_len_${p.name}`, baseVars.get(`__arr_len_${rawArg.name}`));
                 }
             } else if (site.translatedArgs[i] !== null && site.translatedArgs[i] !== undefined) {
@@ -765,6 +889,8 @@ function proveDirectSelfRecursionTermination(fn: FunctionDef, module: EdictModul
             variables: callVars,
             errors: [],
             module,
+            fnMap: userFns,
+            callGraph: adjacency,
             visitedFunctions: new Set([fn.name]),
             paramConstraints: [],
             stringParams: callStringParams,
@@ -777,75 +903,120 @@ function proveDirectSelfRecursionTermination(fn: FunctionDef, module: EdictModul
             inContractPredicate: true,
         };
 
+        let result = true;
         for (const pre of fnPreconds) {
             const z3Pre = translateExpr(preTctx, pre.condition!, pre.id, fn.name);
             preTctx.errors = [];
-            if (z3Pre === null || !isBoolSort(z3Pre)) return false;
-            if (!proveObligationSync(ctx, site.assumptions, z3Pre)) return false;
+            if (z3Pre === null || !isBoolSort(z3Pre)) {
+                result = false;
+                break;
+            }
+            if (!proveObligationSync(ctx, site.assumptions, z3Pre)) {
+                result = false;
+                break;
+            }
         }
-        return true;
+        allPresCache[siteIdx] = result;
+        return result;
     };
 
-    // 1. Search for a single Int parameter p_k that decreases toward 0 (or -1 via shifted
-    //    natural-number measure M = p_k + 1 >= 0 when preconditions hold at recursive sites)
-    for (const k of intParamIndices) {
+    // 1. Search for a single varying Int parameter p_k that strictly decreases toward 0.
+    //    Check the MOST selective obligation (`arg_k < p_k`) FIRST across all sites
+    //    before checking `p_k >= 0` and non-negativity / precondition preservation.
+    for (const k of varyingIntParamIndices) {
         const paramName = fn.params[k]!.name;
         const z3Pk = baseVars.get(paramName);
         if (!z3Pk) continue;
 
-        let allSitesProven = true;
+        let strictlyDecreasesAll = true;
         for (const site of preparedSites) {
             const z3Arg = site.translatedArgs[k];
-            if (z3Arg === null || z3Arg === undefined) {
-                allSitesProven = false;
+            if (z3Arg === null || z3Arg === undefined || z3Arg === z3Pk) {
+                strictlyDecreasesAll = false;
                 break;
             }
-
-            // Prove p_k >= 0 AND arg_k < p_k AND (arg_k >= 0 OR (arg_k >= -1 && pre holds at call))
-            const pkNonNeg = proveObligationSync(ctx, site.assumptions, z3Pk.ge(zero));
-            if (!pkNonNeg) {
-                allSitesProven = false;
+            if (!proveObligationSync(ctx, site.assumptions, z3Arg.lt(z3Pk))) {
+                strictlyDecreasesAll = false;
                 break;
-            }
-            const argStrictlyDecreases = proveObligationSync(ctx, site.assumptions, z3Arg.lt(z3Pk));
-            if (!argStrictlyDecreases) {
-                allSitesProven = false;
-                break;
-            }
-            const argNonNeg = proveObligationSync(ctx, site.assumptions, z3Arg.ge(zero));
-            if (!argNonNeg) {
-                const argShiftedNonNeg =
-                    proveObligationSync(ctx, site.assumptions, z3Arg.ge(negOne)) &&
-                    allPresHoldAtSite(site);
-                if (!argShiftedNonNeg) {
-                    allSitesProven = false;
-                    break;
-                }
             }
         }
+        if (!strictlyDecreasesAll) continue;
 
-        if (allSitesProven) {
+        let boundedBelowAll = true;
+        for (const site of preparedSites) {
+            if (!proveObligationSync(ctx, site.assumptions, z3Pk.ge(zero))) {
+                boundedBelowAll = false;
+                break;
+            }
+        }
+        if (!boundedBelowAll) continue;
+
+        if (fnPreconds.length === 0) {
+            return true;
+        }
+
+        let preservedAll = true;
+        for (let sIdx = 0; sIdx < preparedSites.length; sIdx++) {
+            const site = preparedSites[sIdx]!;
+            const z3Arg = site.translatedArgs[k]!;
+            if (
+                !proveObligationSync(ctx, site.assumptions, z3Arg.ge(zero)) &&
+                !getAllPresHoldAtSite(sIdx)
+            ) {
+                preservedAll = false;
+                break;
+            }
+        }
+        if (preservedAll) {
             return true;
         }
     }
 
     // 2. Search for an increasing Int parameter p_k bounded above by a loop-invariant
-    //    upper bound U (another unchanged Int param, array_length(arrParam),
-    //    bytes_length(bytesParam), or json_len(handleParam)), giving decreasing
-    //    natural measure M = U - p_k >= 0.
+    //    upper bound U (another unchanged Int param, string_length(strParam),
+    //    array_length(arrParam), bytes_length(bytesParam), or json_len(handleParam)),
+    //    giving decreasing natural measure M = U - p_k >= 0.
+    //
+    //    First filter to params that strictly increase (`arg_k > p_k`, equivalent to
+    //    `U - arg_k < U - p_k` for ANY invariant U!) ONCE before building bounds.
+    const strictlyIncreasingParamIndices: number[] = [];
+    for (const k of varyingIntParamIndices) {
+        const paramName = fn.params[k]!.name;
+        const z3Pk = baseVars.get(paramName);
+        if (!z3Pk) continue;
+
+        let strictlyIncreasesAll = true;
+        for (const site of preparedSites) {
+            const z3Arg = site.translatedArgs[k];
+            if (z3Arg === null || z3Arg === undefined || z3Arg === z3Pk) {
+                strictlyIncreasesAll = false;
+                break;
+            }
+            if (!proveObligationSync(ctx, site.assumptions, z3Arg.gt(z3Pk))) {
+                strictlyIncreasesAll = false;
+                break;
+            }
+        }
+        if (strictlyIncreasesAll) {
+            strictlyIncreasingParamIndices.push(k);
+        }
+    }
+    if (strictlyIncreasingParamIndices.length === 0) return false;
+
     const invariantUpperBounds: { z3Bound: any; excludeParamIdx?: number }[] = [];
     for (let j = 0; j < fn.params.length; j++) {
         const pName = fn.params[j]!.name;
-        const resolved = resolveParamType(fn.params[j]!.type, module);
+        const resolved = resolvedParamTypes[j];
         if (resolved?.kind === "basic" && resolved.name === "Int") {
             const z3Pj = baseVars.get(pName);
             if (!z3Pj) continue;
-            const isInvariant = preparedSites.every(site => {
-                const rawArg = site.rawArgs[j];
-                if (rawArg?.kind === "ident" && rawArg.name === pName) return true;
-                const z3Arg = site.translatedArgs[j];
-                return z3Arg !== null && z3Arg !== undefined && proveObligationSync(ctx, site.assumptions, z3Arg.eq(z3Pj));
-            });
+            const isInvariant =
+                syntacticallyInvariantParams.has(j) ||
+                preparedSites.every(site => {
+                    if (isSyntacticallyUnchangedArg(site, j, pName)) return true;
+                    const z3Arg = site.translatedArgs[j];
+                    return z3Arg !== null && z3Arg !== undefined && proveObligationSync(ctx, site.assumptions, z3Arg.eq(z3Pj));
+                });
             if (isInvariant) {
                 invariantUpperBounds.push({ z3Bound: z3Pj, excludeParamIdx: j });
                 const jsonLenKey = `__json_len_${z3Pj.toString()}`;
@@ -856,61 +1027,125 @@ function proveDirectSelfRecursionTermination(fn: FunctionDef, module: EdictModul
                     invariantUpperBounds.push({ z3Bound: jsonLenVar });
                 }
             }
+        } else if (resolved?.kind === "basic" && resolved.name === "String") {
+            if (!syntacticallyInvariantParams.has(j)) continue;
+            const strLenVar = baseVars.get(`__str_len_${pName}`);
+            if (strLenVar) {
+                invariantUpperBounds.push({ z3Bound: strLenVar });
+            }
         } else if (resolved?.kind === "basic" && resolved.name === "Bytes") {
+            if (!syntacticallyInvariantParams.has(j)) continue;
             const bytesLenVar = baseVars.get(`__bytes_len_${pName}`);
-            if (!bytesLenVar) continue;
-            const isInvariant = preparedSites.every(site => {
-                const rawArg = site.rawArgs[j];
-                return rawArg?.kind === "ident" && rawArg.name === pName;
-            });
-            if (isInvariant) {
+            if (bytesLenVar) {
                 invariantUpperBounds.push({ z3Bound: bytesLenVar });
             }
         } else if (resolved?.kind === "array") {
+            if (!syntacticallyInvariantParams.has(j)) continue;
             const arrLenVar = baseVars.get(`__arr_len_${pName}`);
-            if (!arrLenVar) continue;
-            const isInvariant = preparedSites.every(site => {
-                const rawArg = site.rawArgs[j];
-                return rawArg?.kind === "ident" && rawArg.name === pName;
-            });
-            if (isInvariant) {
+            if (arrLenVar) {
                 invariantUpperBounds.push({ z3Bound: arrLenVar });
             }
         }
     }
 
     for (const bound of invariantUpperBounds) {
-        for (const k of intParamIndices) {
+        for (const k of strictlyIncreasingParamIndices) {
             if (k === bound.excludeParamIdx) continue;
             const paramName = fn.params[k]!.name;
             const z3Pk = baseVars.get(paramName);
             if (!z3Pk) continue;
 
-            const measureBefore = bound.z3Bound.sub(z3Pk);
-            let allSitesProven = true;
+            let boundedBeforeAll = true;
             for (const site of preparedSites) {
-                const z3Arg = site.translatedArgs[k];
-                if (z3Arg === null || z3Arg === undefined) {
-                    allSitesProven = false;
-                    break;
-                }
-                const measureAfter = bound.z3Bound.sub(z3Arg);
-                if (
-                    !proveObligationSync(ctx, site.assumptions, measureBefore.ge(zero)) ||
-                    !proveObligationSync(ctx, site.assumptions, measureAfter.ge(zero)) ||
-                    !proveObligationSync(ctx, site.assumptions, measureAfter.lt(measureBefore))
-                ) {
-                    allSitesProven = false;
+                if (!proveObligationSync(ctx, site.assumptions, bound.z3Bound.ge(z3Pk))) {
+                    boundedBeforeAll = false;
                     break;
                 }
             }
-            if (allSitesProven) {
+            if (!boundedBeforeAll) continue;
+
+            if (fnPreconds.length === 0) {
+                return true;
+            }
+
+            let preservedAll = true;
+            for (let sIdx = 0; sIdx < preparedSites.length; sIdx++) {
+                const site = preparedSites[sIdx]!;
+                const z3Arg = site.translatedArgs[k]!;
+                if (
+                    !proveObligationSync(ctx, site.assumptions, bound.z3Bound.ge(z3Arg)) &&
+                    !getAllPresHoldAtSite(sIdx)
+                ) {
+                    preservedAll = false;
+                    break;
+                }
+            }
+            if (preservedAll) {
                 return true;
             }
         }
     }
 
     return false;
+}
+
+// =============================================================================
+// Cached Per-Module Call Graph (avoids O(N^2) AST walks across functions)
+// =============================================================================
+
+interface ModuleCallAnalysisCache {
+    defCount: number;
+    importCount: number;
+    userFns: Map<string, FunctionDef>;
+    importedNames: Set<string>;
+    analyses: Map<string, FunctionCallAnalysis>;
+    adjacency: Map<string, Set<string>>;
+}
+
+const moduleCallCache = new WeakMap<EdictModule["definitions"], ModuleCallAnalysisCache>();
+
+function getModuleCallCache(module: EdictModule): ModuleCallAnalysisCache {
+    const existing = moduleCallCache.get(module.definitions);
+    if (
+        existing &&
+        existing.defCount === module.definitions.length &&
+        existing.importCount === module.imports.length
+    ) {
+        return existing;
+    }
+
+    const userFns = new Map<string, FunctionDef>();
+    for (const def of module.definitions) {
+        if (def.kind === "fn") userFns.set(def.name, def);
+    }
+
+    const importedNames = new Set<string>();
+    for (const imp of module.imports) {
+        for (const name of imp.names) importedNames.add(name);
+    }
+
+    const cache: ModuleCallAnalysisCache = {
+        defCount: module.definitions.length,
+        importCount: module.imports.length,
+        userFns,
+        importedNames,
+        analyses: new Map(),
+        adjacency: new Map(),
+    };
+    moduleCallCache.set(module.definitions, cache);
+    return cache;
+}
+
+function getOrAnalyzeFunction(
+    fn: FunctionDef,
+    cache: ModuleCallAnalysisCache,
+): FunctionCallAnalysis {
+    const existing = cache.analyses.get(fn.name);
+    if (existing) return existing;
+    const analysis = analyzeFunctionCalls(fn, cache.userFns, cache.importedNames);
+    cache.analyses.set(fn.name, analysis);
+    cache.adjacency.set(fn.name, analysis.userCallees);
+    return analysis;
 }
 
 // =============================================================================
@@ -933,17 +1168,8 @@ export function isDirectSelfRecursionProvenTotal(
 ): boolean {
     if (!isPureFunction(fn)) return false;
 
-    const userFns = new Map<string, FunctionDef>();
-    for (const def of module.definitions) {
-        if (def.kind === "fn") userFns.set(def.name, def);
-    }
-
-    const importedNames = new Set<string>();
-    for (const imp of module.imports) {
-        for (const name of imp.names) importedNames.add(name);
-    }
-
-    const analysis = analyzeFunctionCalls(fn, userFns, importedNames);
+    const cache = getModuleCallCache(module);
+    const analysis = getOrAnalyzeFunction(fn, cache);
     if (!analysis.userCallees.has(fn.name) || analysis.hasOpaqueSelfRecursion) {
         return false;
     }
@@ -959,9 +1185,9 @@ export function isDirectSelfRecursionProvenTotal(
     }
     while (queue.length > 0) {
         const cur = queue.shift()!;
-        const curDef = userFns.get(cur);
+        const curDef = cache.userFns.get(cur);
         if (!curDef) continue;
-        const curAnalysis = analyzeFunctionCalls(curDef, userFns, importedNames);
+        const curAnalysis = getOrAnalyzeFunction(curDef, cache);
         if (curAnalysis.userCallees.has(fn.name)) return false;
         for (const next of curAnalysis.userCallees) {
             if (!visited.has(next)) {
@@ -971,7 +1197,7 @@ export function isDirectSelfRecursionProvenTotal(
         }
     }
 
-    return proveDirectSelfRecursionTermination(fn, module);
+    return proveDirectSelfRecursionTermination(fn, module, undefined, cache.userFns, cache.adjacency);
 }
 
 /**
@@ -1024,6 +1250,7 @@ export function verifyTermination(module: EdictModule): TerminationResult {
 
     const provenTotal = new Set<string>();
     const failureReasons = new Map<string, string>();
+    let sharedCtx: SolverContext | undefined;
 
     for (const scc of sccs) {
         if (scc.length > 1) {
@@ -1077,7 +1304,8 @@ export function verifyTermination(module: EdictModule): TerminationResult {
             continue;
         }
 
-        if (proveDirectSelfRecursionTermination(fn, module)) {
+        if (!sharedCtx) sharedCtx = createSoundBuiltinSolver();
+        if (proveDirectSelfRecursionTermination(fn, module, sharedCtx, userFns, adjacency)) {
             provenTotal.add(fnName);
         } else {
             failureReasons.set(fnName, "no_decreasing_measure");
