@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.39.1](https://github.com/Sowiedu/Edict/compare/v1.39.0...v1.39.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **tests:** stabilize regex benchmark wall-clock ceilings on throttled CI runners ([d23cff4](https://github.com/Sowiedu/Edict/commit/d23cff4e2f8cee75b054ae4d2b12e91e55d2a2ab))
+
 ## [1.39.0](https://github.com/Sowiedu/Edict/compare/v1.38.0...v1.39.0) (2026-12-26)
 
 
