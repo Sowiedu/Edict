@@ -46,7 +46,7 @@ export const JSON_TAG_OBJECT = 5;
 
 const MAX_JSON_DEPTH = 2048;
 const INITIAL_STACK_CAP = 32;
-const INITIAL_CONTAINER_CAP = 4;
+const INITIAL_CONTAINER_CAP = 8;
 const MAX_FINITE_F64 = 1.7976931348623157e+308;
 
 // =============================================================================
@@ -90,16 +90,16 @@ const SWAR_QUOTE = 0x2222222222222222n;
 const SWAR_BSLASH = 0x5C5C5C5C5C5C5C5Cn;
 
 /**
- * Emit a carry-free 8-byte `i64` SWAR predicate returning `1` (`i32`) iff any
- * byte in `wLocal` is NOT an unescaped RFC 8259 ASCII byte (`0x20..0x7F` minus
- * `"` `0x22` and `\` `0x5C`):
+ * Emit a carry-free 8-byte `i64` SWAR mask whose byte high-bit (`0x80` in lane `k`)
+ * is set iff byte `k` in `wLocal` is NOT an unescaped RFC 8259 ASCII byte
+ * (`0x20..0x7F` minus `"` `0x22` and `\` `0x5C`):
  *   1. All 8 bytes `< 0x80` (ASCII): `(w & 0x8080...) === 0`
  *   2. All 8 bytes `>= 0x20` (no control chars, carry-free given 1):
  *      `(((w + 0x6060...) ^ -1) & 0x8080...) === 0`
  *   3. No byte `0x22` (`"`): `(((w ^ 0x2222...) - 0x0101...) & 0x8080...) === 0` (given 1)
  *   4. No byte `0x5C` (`\`): `(((w ^ 0x5C5C...) - 0x0101...) & 0x8080...) === 0` (given 1)
  */
-function emitSwarHasBadAscii(
+function emitSwarBadAsciiMask(
     mod: binaryen.Module,
     wLocal: number,
 ): binaryen.ExpressionRef {
@@ -111,11 +111,10 @@ function emitSwarHasBadAscii(
     );
     const hasQuote = mod.i64.sub(mod.i64.xor(w(), i64Const(mod, SWAR_QUOTE)), i64Const(mod, SWAR_LO_ONE));
     const hasBslash = mod.i64.sub(mod.i64.xor(w(), i64Const(mod, SWAR_BSLASH)), i64Const(mod, SWAR_LO_ONE));
-    const bad = mod.i64.and(
+    return mod.i64.and(
         mod.i64.or(nonAsciiOrCtrl, mod.i64.or(hasQuote, hasBslash)),
         i64Const(mod, SWAR_HI_BIT),
     );
-    return mod.i64.ne(bad, i64Const(mod, 0n));
 }
 
 /** Allocate an Edict `[len:i32][ascii bytes...]` string on the heap into `dstLocal`. */
@@ -155,51 +154,119 @@ function emitAllocJsonNode(
 }
 
 /**
- * Compare two Edict `[len:i32][utf8...]` strings for byte-for-byte equality.
- * Sets `eqLocal = 1` if equal, `0` otherwise.
+ * Preload a search key's byte length and first 4 bytes (when `len >= 4`, else `0`)
+ * outside an object key scan loop so non-matching keys reject in 1-2 `i32.load`s.
  */
-function emitStringEquals(
+function emitHoistKeyHeader(
     mod: binaryen.Module,
-    ptrA: number,
-    ptrB: number,
-    eqLocal: number,
-    lenLocal: number,
-    idxLocal: number,
-    pfx: string,
+    keyPtr: number,
+    keyLenLocal: number,
+    keyW0Local: number,
 ): binaryen.ExpressionRef {
     const i32 = binaryen.i32;
-    const doneLbl = `${pfx}_eq_done`;
-    const loopLbl = `${pfx}_eq_lp`;
-    return mod.if(
-        mod.i32.eq(mod.local.get(ptrA, i32), mod.local.get(ptrB, i32)),
-        mod.local.set(eqLocal, mod.i32.const(1)),
-        mod.block(null, [
-            mod.local.set(eqLocal, mod.i32.const(0)),
-            mod.local.set(lenLocal, mod.i32.load(0, 0, mod.local.get(ptrA, i32))),
+    return mod.block(null, [
+        mod.local.set(keyLenLocal, mod.i32.load(0, 0, mod.local.get(keyPtr, i32))),
+        mod.local.set(
+            keyW0Local,
             mod.if(
-                mod.i32.eq(mod.local.get(lenLocal, i32), mod.i32.load(0, 0, mod.local.get(ptrB, i32))),
+                mod.i32.ge_s(mod.local.get(keyLenLocal, i32), mod.i32.const(4)),
+                mod.i32.load(4, 0, mod.local.get(keyPtr, i32)),
+                mod.i32.const(0),
+            ),
+        ),
+    ], binaryen.none);
+}
+
+/**
+ * Compare Edict `[len:i32][utf8...]` string `entryPtr` against search key `keyPtr`
+ * whose length (`keyLenLocal`) and first 4 bytes (`keyW0Local`, when `len >= 4`)
+ * were hoisted outside the scan loop via `emitHoistKeyHeader`, executing `onMatch`
+ * iff the two strings are byte-for-byte equal.
+ *
+ * Non-matching keys exit with zero extra branches via `br_if`: 1 `i32.load` on
+ * length mismatch, 2 `i32.load`s on first-4-byte mismatch. Matching prefixes use
+ * word-parallel `i64.load` / overlapping `i32.load` for `len >= 4` and a 0..3
+ * byte loop for `len < 4`.
+ */
+function emitIfKeyEquals(
+    mod: binaryen.Module,
+    entryPtr: number,
+    keyPtr: number,
+    keyLenLocal: number,
+    keyW0Local: number,
+    endLocal: number,
+    idxLocal: number,
+    pfx: string,
+    onMatch: binaryen.ExpressionRef,
+): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    const matchDone = `${pfx}_eq_done`;
+    const lpDone = `${pfx}_eq_lp_done`;
+    const lpLong = `${pfx}_eq_long_lp`;
+    const lpShortDone = `${pfx}_eq_short_done`;
+    const lpShort = `${pfx}_eq_short_lp`;
+    return mod.if(
+        mod.i32.eq(mod.i32.load(0, 0, mod.local.get(entryPtr, i32)), mod.local.get(keyLenLocal, i32)),
+        mod.block(matchDone, [
+            mod.if(
+                mod.i32.ge_s(mod.local.get(keyLenLocal, i32), mod.i32.const(4)),
                 mod.block(null, [
-                    mod.local.set(eqLocal, mod.i32.const(1)),
-                    mod.local.set(idxLocal, mod.i32.const(0)),
-                    mod.block(doneLbl, [
-                        mod.loop(loopLbl, mod.block(null, [
-                            mod.br(doneLbl, mod.i32.ge_s(mod.local.get(idxLocal, i32), mod.local.get(lenLocal, i32))),
-                            mod.if(
-                                mod.i32.ne(
-                                    mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(ptrA, i32), mod.local.get(idxLocal, i32))),
-                                    mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(ptrB, i32), mod.local.get(idxLocal, i32))),
+                    mod.br(matchDone, mod.i32.ne(mod.i32.load(4, 0, mod.local.get(entryPtr, i32)), mod.local.get(keyW0Local, i32))),
+                    mod.if(
+                        mod.i32.le_s(mod.local.get(keyLenLocal, i32), mod.i32.const(8)),
+                        mod.br(
+                            matchDone,
+                            mod.i32.ne(
+                                mod.i32.load(0, 0, mod.i32.add(mod.local.get(entryPtr, i32), mod.local.get(keyLenLocal, i32))),
+                                mod.i32.load(0, 0, mod.i32.add(mod.local.get(keyPtr, i32), mod.local.get(keyLenLocal, i32))),
+                            ),
+                        ),
+                        mod.block(null, [
+                            mod.local.set(endLocal, mod.i32.sub(mod.local.get(keyLenLocal, i32), mod.i32.const(8))),
+                            mod.local.set(idxLocal, mod.i32.const(4)),
+                            mod.block(lpDone, [
+                                mod.loop(lpLong, mod.block(null, [
+                                    mod.br(lpDone, mod.i32.ge_s(mod.local.get(idxLocal, i32), mod.local.get(endLocal, i32))),
+                                    mod.br(
+                                        matchDone,
+                                        mod.i64.ne(
+                                            mod.i64.load(4, 0, mod.i32.add(mod.local.get(entryPtr, i32), mod.local.get(idxLocal, i32))),
+                                            mod.i64.load(4, 0, mod.i32.add(mod.local.get(keyPtr, i32), mod.local.get(idxLocal, i32))),
+                                        ),
+                                    ),
+                                    mod.local.set(idxLocal, mod.i32.add(mod.local.get(idxLocal, i32), mod.i32.const(8))),
+                                    mod.br(lpLong),
+                                ], binaryen.none)),
+                            ], binaryen.none),
+                            mod.br(
+                                matchDone,
+                                mod.i64.ne(
+                                    mod.i64.load(4, 0, mod.i32.add(mod.local.get(entryPtr, i32), mod.local.get(endLocal, i32))),
+                                    mod.i64.load(4, 0, mod.i32.add(mod.local.get(keyPtr, i32), mod.local.get(endLocal, i32))),
                                 ),
-                                mod.block(null, [
-                                    mod.local.set(eqLocal, mod.i32.const(0)),
-                                    mod.br(doneLbl),
-                                ], binaryen.none),
+                            ),
+                        ], binaryen.none),
+                    ),
+                ], binaryen.none),
+                mod.block(null, [
+                    mod.local.set(idxLocal, mod.i32.const(0)),
+                    mod.block(lpShortDone, [
+                        mod.loop(lpShort, mod.block(null, [
+                            mod.br(lpShortDone, mod.i32.ge_s(mod.local.get(idxLocal, i32), mod.local.get(keyLenLocal, i32))),
+                            mod.br(
+                                matchDone,
+                                mod.i32.ne(
+                                    mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(entryPtr, i32), mod.local.get(idxLocal, i32))),
+                                    mod.i32.load8_u(4, 0, mod.i32.add(mod.local.get(keyPtr, i32), mod.local.get(idxLocal, i32))),
+                                ),
                             ),
                             mod.local.set(idxLocal, mod.i32.add(mod.local.get(idxLocal, i32), mod.i32.const(1))),
-                            mod.br(loopLbl),
+                            mod.br(lpShort),
                         ], binaryen.none)),
                     ], binaryen.none),
                 ], binaryen.none),
             ),
+            onMatch,
         ], binaryen.none),
     );
 }
@@ -318,11 +385,13 @@ function emitJsonParserCore(
     const newCap = isDom ? L.i32() : 0;
     const newBuf = isDom ? L.i32() : 0;
     const keyPtr = isDom ? L.i32() : 0;
+    const keyLen = isDom ? L.i32() : 0;
+    const keyW0 = isDom ? L.i32() : 0;
     const entryKey = isDom ? L.i32() : 0;
-    const scanIdx = isDom ? L.i32() : 0;
+    const scanPtr = isDom ? L.i32() : 0;
+    const scanEnd = isDom ? L.i32() : 0;
     const foundDup = isDom ? L.i32() : 0;
-    const eqTmp = isDom ? L.i32() : 0;
-    const eqLen = isDom ? L.i32() : 0;
+    const eqEnd = isDom ? L.i32() : 0;
     const eqIdx = isDom ? L.i32() : 0;
     const mant = isDom ? L.i64() : 0;
     const sigDigits = isDom ? L.i32() : 0;
@@ -350,15 +419,17 @@ function emitJsonParserCore(
             mod.loop(lp, mod.block(null, [
                 mod.br(done, mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(len, i32))),
                 mod.local.set(ch, loadByteAt(mod.local.get(pos, i32))),
+                // Fast-exit in a single branch for compact JSON (all printable non-space & UTF-8 bytes > 0x20)
+                mod.br(done, mod.i32.gt_u(mod.local.get(ch, i32), mod.i32.const(0x20))),
                 mod.if(
                     mod.i32.or(
-                        mod.i32.or(
-                            mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(0x20)),
-                            mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(0x09)),
-                        ),
+                        mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(0x20)),
                         mod.i32.or(
                             mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(0x0A)),
-                            mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(0x0D)),
+                            mod.i32.or(
+                                mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(0x0D)),
+                                mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(0x09)),
+                            ),
                         ),
                     ),
                     mod.block(null, [
@@ -691,15 +762,70 @@ function emitJsonParserCore(
         const fastPathBranch: binaryen.ExpressionRef = isDom
             ? mod.block(null, [
                 mod.local.set(byteLen, mod.i32.sub(mod.local.get(rawEnd, i32), mod.local.get(strStart, i32))),
-                mod.local.set(strOutPtr, mod.call("__alloc", [mod.i32.add(mod.i32.const(4), mod.local.get(byteLen, i32))], i32)),
+                // For string values (parsingKey === 0), fuse the 16-byte DOM node and string buffer into one __alloc call
+                mod.if(
+                    mod.local.get(parsingKey, i32),
+                    mod.local.set(strOutPtr, mod.call("__alloc", [mod.i32.add(mod.i32.const(4), mod.local.get(byteLen, i32))], i32)),
+                    mod.block(null, [
+                        mod.local.set(nodePtr, mod.call("__alloc", [mod.i32.add(mod.i32.const(20), mod.local.get(byteLen, i32))], i32)),
+                        mod.local.set(strOutPtr, mod.i32.add(mod.local.get(nodePtr, i32), mod.i32.const(16))),
+                        mod.i32.store(0, 0, mod.local.get(nodePtr, i32), mod.i32.const(JSON_TAG_STRING)),
+                        mod.i32.store(4, 0, mod.local.get(nodePtr, i32), mod.local.get(strOutPtr, i32)),
+                        mod.f64.store(8, 0, mod.local.get(nodePtr, i32), mod.f64.const(0.0)),
+                    ], binaryen.none),
+                ),
                 mod.i32.store(0, 0, mod.local.get(strOutPtr, i32), mod.local.get(byteLen, i32)),
                 mod.if(
                     mod.i32.gt_s(mod.local.get(byteLen, i32), mod.i32.const(0)),
-                    mod.mem.copy(
-                        mod.i32.add(mod.local.get(strOutPtr, i32), mod.i32.const(4)),
-                        mod.i32.add(mod.local.get(base, i32), mod.local.get(strStart, i32)),
-                        mod.local.get(byteLen, i32),
-                    ),
+                    mod.block(null, [
+                        mod.local.set(decPos, mod.i32.add(mod.local.get(base, i32), mod.local.get(strStart, i32))),
+                        mod.if(
+                            mod.i32.le_s(mod.local.get(byteLen, i32), mod.i32.const(16)),
+                            // Inline short-string copy (byteLen <= 16) avoids memory.copy setup overhead
+                            mod.if(
+                                mod.i32.ge_s(mod.local.get(byteLen, i32), mod.i32.const(8)),
+                                mod.block(null, [
+                                    mod.i64.store(4, 0, mod.local.get(strOutPtr, i32), mod.i64.load(0, 0, mod.local.get(decPos, i32))),
+                                    mod.local.set(strOutPos, mod.i32.sub(mod.local.get(byteLen, i32), mod.i32.const(8))),
+                                    mod.i64.store(
+                                        4, 0,
+                                        mod.i32.add(mod.local.get(strOutPtr, i32), mod.local.get(strOutPos, i32)),
+                                        mod.i64.load(0, 0, mod.i32.add(mod.local.get(decPos, i32), mod.local.get(strOutPos, i32))),
+                                    ),
+                                ], binaryen.none),
+                                mod.if(
+                                    mod.i32.ge_s(mod.local.get(byteLen, i32), mod.i32.const(4)),
+                                    mod.block(null, [
+                                        mod.i32.store(4, 0, mod.local.get(strOutPtr, i32), mod.i32.load(0, 0, mod.local.get(decPos, i32))),
+                                        mod.local.set(strOutPos, mod.i32.sub(mod.local.get(byteLen, i32), mod.i32.const(4))),
+                                        mod.i32.store(
+                                            4, 0,
+                                            mod.i32.add(mod.local.get(strOutPtr, i32), mod.local.get(strOutPos, i32)),
+                                            mod.i32.load(0, 0, mod.i32.add(mod.local.get(decPos, i32), mod.local.get(strOutPos, i32))),
+                                        ),
+                                    ], binaryen.none),
+                                    mod.block(null, [
+                                        mod.i32.store8(4, 0, mod.local.get(strOutPtr, i32), mod.i32.load8_u(0, 0, mod.local.get(decPos, i32))),
+                                        mod.if(
+                                            mod.i32.gt_s(mod.local.get(byteLen, i32), mod.i32.const(1)),
+                                            mod.block(null, [
+                                                mod.i32.store8(5, 0, mod.local.get(strOutPtr, i32), mod.i32.load8_u(1, 0, mod.local.get(decPos, i32))),
+                                                mod.if(
+                                                    mod.i32.gt_s(mod.local.get(byteLen, i32), mod.i32.const(2)),
+                                                    mod.i32.store8(6, 0, mod.local.get(strOutPtr, i32), mod.i32.load8_u(2, 0, mod.local.get(decPos, i32))),
+                                                ),
+                                            ], binaryen.none),
+                                        ),
+                                    ], binaryen.none),
+                                ),
+                            ),
+                            mod.mem.copy(
+                                mod.i32.add(mod.local.get(strOutPtr, i32), mod.i32.const(4)),
+                                mod.local.get(decPos, i32),
+                                mod.local.get(byteLen, i32),
+                            ),
+                        ),
+                    ], binaryen.none),
                 ),
             ], binaryen.none)
             : mod.nop();
@@ -709,7 +835,7 @@ function emitJsonParserCore(
             mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
             mod.local.set(strStart, mod.local.get(pos, i32)),
             mod.local.set(hasEsc, mod.i32.const(0)),
-            // Fast-scan to closing '"' using 8-byte i64 SWAR + scalar tail/UTF-8/escape
+            // Fast-scan to closing '"' using 8-byte i64 SWAR + 4-byte skip + scalar tail/UTF-8/escape
             mod.block(scanDone, [
                 mod.loop(scanOuter, mod.block(null, [
                     // 8-byte i64 SWAR fast path: zero byte copies during scan
@@ -720,7 +846,18 @@ function emitJsonParserCore(
                                 swarW,
                                 mod.i64.load(0, 0, mod.i32.add(mod.local.get(base, i32), mod.local.get(pos, i32))),
                             ),
-                            mod.br(swarDone, emitSwarHasBadAscii(mod, swarW)),
+                            mod.local.set(swarW, emitSwarBadAsciiMask(mod, swarW)),
+                            mod.if(
+                                mod.i64.ne(mod.local.get(swarW, i64), i64Const(mod, 0n)),
+                                mod.block(null, [
+                                    // If low 4 bytes have no bad bit, skip them immediately before scalar scan
+                                    mod.if(
+                                        mod.i32.eqz(mod.i32.wrap.i64(mod.local.get(swarW, i64))),
+                                        mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(4))),
+                                    ),
+                                    mod.br(swarDone),
+                                ], binaryen.none),
+                            ),
                             mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(8))),
                             mod.br(swarLp),
                         ], binaryen.none)),
@@ -781,14 +918,18 @@ function emitJsonParserCore(
                         : []),
                     emitSkipWs("colon"),
                     mod.br(failLbl, mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(len, i32))),
-                    mod.br(failLbl, mod.i32.ne(loadByteAt(mod.local.get(pos, i32)), mod.i32.const(0x3A))), // ':'
+                    mod.br(failLbl, mod.i32.ne(mod.local.get(ch, i32), mod.i32.const(0x3A))), // ':'
                     mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
                     mod.local.set(state, mod.i32.const(0)), // EXPECT_VALUE
                 ], binaryen.none),
                 mod.block(null, [
                     ...(isDom
                         ? [
-                            emitAllocNode(JSON_TAG_STRING, mod.local.get(strOutPtr, i32), mod.f64.const(0.0)),
+                            // fastPathBranch already allocated & initialized nodePtr; escDecodeBranch still needs emitAllocNode
+                            mod.if(
+                                mod.local.get(hasEsc, i32),
+                                emitAllocNode(JSON_TAG_STRING, mod.local.get(strOutPtr, i32), mod.f64.const(0.0)),
+                            ),
                             mod.local.set(curVal, mod.local.get(nodePtr, i32)),
                         ]
                         : []),
@@ -846,91 +987,102 @@ function emitJsonParserCore(
                         mod.i32.ge_s(mod.local.get(ch, i32), mod.i32.const(49)),
                         mod.i32.le_s(mod.local.get(ch, i32), mod.i32.const(57)),
                     ),
-                    mod.block(intDone, [
-                        mod.loop(intLp, mod.block(null, [
-                            mod.br(intDone, mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(len, i32))),
-                            mod.local.set(digit, mod.i32.sub(loadByteAt(mod.local.get(pos, i32)), mod.i32.const(48))),
-                            mod.br(intDone, mod.i32.gt_u(mod.local.get(digit, i32), mod.i32.const(9))),
-                            ...(isDom
-                                ? [
-                                    mod.if(
-                                        mod.i32.lt_s(mod.local.get(sigDigits, i32), mod.i32.const(18)),
-                                        mod.block(null, [
-                                            mod.local.set(
-                                                mant,
-                                                mod.i64.add(
-                                                    mod.i64.mul(mod.local.get(mant, i64), i64Const(mod, 10n)),
-                                                    mod.i64.extend_u.i32(mod.local.get(digit, i32)),
-                                                ),
-                                            ),
-                                            mod.local.set(sigDigits, mod.i32.add(mod.local.get(sigDigits, i32), mod.i32.const(1))),
-                                        ], binaryen.none),
-                                        mod.local.set(decExp, mod.i32.add(mod.local.get(decExp, i32), mod.i32.const(1))),
-                                    ),
-                                ]
-                                : []),
-                            mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
-                            mod.br(intLp),
-                        ], binaryen.none)),
-                    ], binaryen.none),
-                    mod.br(failLbl),
-                ),
-            ),
-            // Fractional part
-            mod.if(
-                mod.i32.lt_s(mod.local.get(pos, i32), mod.local.get(len, i32)),
-                mod.if(
-                    mod.i32.eq(loadByteAt(mod.local.get(pos, i32)), mod.i32.const(46)), // '.'
                     mod.block(null, [
+                        ...(isDom
+                            ? [
+                                mod.local.set(mant, mod.i64.extend_u.i32(mod.i32.sub(mod.local.get(ch, i32), mod.i32.const(48)))),
+                                mod.local.set(sigDigits, mod.i32.const(1)),
+                            ]
+                            : []),
                         mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
-                        mod.br(failLbl, mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(len, i32))),
-                        mod.local.set(digit, mod.i32.sub(loadByteAt(mod.local.get(pos, i32)), mod.i32.const(48))),
-                        mod.br(failLbl, mod.i32.gt_u(mod.local.get(digit, i32), mod.i32.const(9))),
-                        mod.block(fracDone, [
-                            mod.loop(fracLp, mod.block(null, [
-                                mod.br(fracDone, mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(len, i32))),
+                        mod.block(intDone, [
+                            mod.loop(intLp, mod.block(null, [
+                                mod.br(intDone, mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(len, i32))),
                                 mod.local.set(digit, mod.i32.sub(loadByteAt(mod.local.get(pos, i32)), mod.i32.const(48))),
-                                mod.br(fracDone, mod.i32.gt_u(mod.local.get(digit, i32), mod.i32.const(9))),
+                                mod.br(intDone, mod.i32.gt_u(mod.local.get(digit, i32), mod.i32.const(9))),
                                 ...(isDom
                                     ? [
                                         mod.if(
-                                            mod.i32.and(mod.i32.eqz(mod.local.get(sigDigits, i32)), mod.i32.eqz(mod.local.get(digit, i32))),
-                                            mod.local.set(decExp, mod.i32.sub(mod.local.get(decExp, i32), mod.i32.const(1))),
-                                            mod.if(
-                                                mod.i32.lt_s(mod.local.get(sigDigits, i32), mod.i32.const(18)),
-                                                mod.block(null, [
-                                                    mod.local.set(
-                                                        mant,
-                                                        mod.i64.add(
-                                                            mod.i64.mul(mod.local.get(mant, i64), i64Const(mod, 10n)),
-                                                            mod.i64.extend_u.i32(mod.local.get(digit, i32)),
-                                                        ),
+                                            mod.i32.lt_s(mod.local.get(sigDigits, i32), mod.i32.const(18)),
+                                            mod.block(null, [
+                                                mod.local.set(
+                                                    mant,
+                                                    mod.i64.add(
+                                                        mod.i64.mul(mod.local.get(mant, i64), i64Const(mod, 10n)),
+                                                        mod.i64.extend_u.i32(mod.local.get(digit, i32)),
                                                     ),
-                                                    mod.local.set(sigDigits, mod.i32.add(mod.local.get(sigDigits, i32), mod.i32.const(1))),
-                                                    mod.local.set(decExp, mod.i32.sub(mod.local.get(decExp, i32), mod.i32.const(1))),
-                                                ], binaryen.none),
-                                            ),
+                                                ),
+                                                mod.local.set(sigDigits, mod.i32.add(mod.local.get(sigDigits, i32), mod.i32.const(1))),
+                                            ], binaryen.none),
+                                            mod.local.set(decExp, mod.i32.add(mod.local.get(decExp, i32), mod.i32.const(1))),
                                         ),
                                     ]
                                     : []),
                                 mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
-                                mod.br(fracLp),
+                                mod.br(intLp),
                             ], binaryen.none)),
                         ], binaryen.none),
                     ], binaryen.none),
+                    mod.br(failLbl),
                 ),
             ),
-            // Exponent part
+            // Fractional & exponent parts (single lookahead load for integers)
             mod.local.set(expVal, mod.i32.const(0)),
             mod.if(
                 mod.i32.lt_s(mod.local.get(pos, i32), mod.local.get(len, i32)),
                 mod.block(null, [
                     mod.local.set(ch, loadByteAt(mod.local.get(pos, i32))),
                     mod.if(
-                        mod.i32.or(
-                            mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(101)), // 'e'
-                            mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(69)),  // 'E'
-                        ),
+                        mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(46)), // '.'
+                        mod.block(null, [
+                            mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                            mod.br(failLbl, mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(len, i32))),
+                            mod.local.set(digit, mod.i32.sub(loadByteAt(mod.local.get(pos, i32)), mod.i32.const(48))),
+                            mod.br(failLbl, mod.i32.gt_u(mod.local.get(digit, i32), mod.i32.const(9))),
+                            mod.block(fracDone, [
+                                mod.loop(fracLp, mod.block(null, [
+                                    mod.br(fracDone, mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(len, i32))),
+                                    mod.local.set(digit, mod.i32.sub(loadByteAt(mod.local.get(pos, i32)), mod.i32.const(48))),
+                                    mod.br(fracDone, mod.i32.gt_u(mod.local.get(digit, i32), mod.i32.const(9))),
+                                    ...(isDom
+                                        ? [
+                                            mod.if(
+                                                mod.i32.and(mod.i32.eqz(mod.local.get(sigDigits, i32)), mod.i32.eqz(mod.local.get(digit, i32))),
+                                                mod.local.set(decExp, mod.i32.sub(mod.local.get(decExp, i32), mod.i32.const(1))),
+                                                mod.if(
+                                                    mod.i32.lt_s(mod.local.get(sigDigits, i32), mod.i32.const(18)),
+                                                    mod.block(null, [
+                                                        mod.local.set(
+                                                            mant,
+                                                            mod.i64.add(
+                                                                mod.i64.mul(mod.local.get(mant, i64), i64Const(mod, 10n)),
+                                                                mod.i64.extend_u.i32(mod.local.get(digit, i32)),
+                                                            ),
+                                                        ),
+                                                        mod.local.set(sigDigits, mod.i32.add(mod.local.get(sigDigits, i32), mod.i32.const(1))),
+                                                        mod.local.set(decExp, mod.i32.sub(mod.local.get(decExp, i32), mod.i32.const(1))),
+                                                    ], binaryen.none),
+                                                ),
+                                            ),
+                                        ]
+                                        : []),
+                                    mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
+                                    mod.br(fracLp),
+                                ], binaryen.none)),
+                            ], binaryen.none),
+                            mod.local.set(
+                                ch,
+                                mod.if(
+                                    mod.i32.lt_s(mod.local.get(pos, i32), mod.local.get(len, i32)),
+                                    loadByteAt(mod.local.get(pos, i32)),
+                                    mod.i32.const(0),
+                                ),
+                            ),
+                        ], binaryen.none),
+                    ),
+                    // Exponent part ('e' = 0x65, 'E' = 0x45 -> (ch | 0x20) === 0x65)
+                    mod.if(
+                        mod.i32.eq(mod.i32.or(mod.local.get(ch, i32), mod.i32.const(32)), mod.i32.const(101)),
                         mod.block(null, [
                             mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
                             mod.local.set(expNeg, mod.i32.const(0)),
@@ -987,76 +1139,89 @@ function emitJsonParserCore(
             stmts.push(
                 mod.if(
                     mod.i64.eqz(mod.local.get(mant, i64)),
-                    mod.local.set(
-                        numVal,
-                        mod.if(mod.local.get(numNeg, i32), mod.f64.const(-0.0), mod.f64.const(0.0)),
-                    ),
+                    mod.block(null, [
+                        mod.local.set(
+                            numVal,
+                            mod.if(mod.local.get(numNeg, i32), mod.f64.const(-0.0), mod.f64.const(0.0)),
+                        ),
+                        mod.local.set(isInt, mod.i32.const(1)),
+                    ], binaryen.none),
                     mod.block(null, [
                         mod.local.set(numVal, mod.f64.convert_s.i64(mod.local.get(mant, i64))),
                         mod.local.set(totalExp, mod.i32.add(mod.local.get(decExp, i32), mod.local.get(expVal, i32))),
                         mod.if(
-                            mod.i32.gt_s(mod.local.get(totalExp, i32), mod.i32.const(0)),
-                            mod.if(
-                                mod.i32.gt_s(mod.local.get(totalExp, i32), mod.i32.const(325)),
-                                mod.local.set(numVal, mod.f64.const(Infinity)),
-                                mod.block(null, [
+                            mod.i32.eqz(mod.local.get(totalExp, i32)),
+                            // Integer fast path (<= 18 digits, totalExp === 0): skip pow10, abs, floor, eq
+                            mod.block(null, [
+                                mod.if(
+                                    mod.local.get(numNeg, i32),
+                                    mod.local.set(numVal, mod.f64.neg(mod.local.get(numVal, f64))),
+                                ),
+                                mod.local.set(isInt, mod.i32.const(1)),
+                            ], binaryen.none),
+                            mod.block(null, [
+                                mod.if(
+                                    mod.i32.gt_s(mod.local.get(totalExp, i32), mod.i32.const(0)),
                                     mod.if(
-                                        mod.i32.ge_s(mod.local.get(totalExp, i32), mod.i32.const(22)),
-                                        mod.loop(posScaleLp, mod.block(null, [
-                                            mod.local.set(numVal, mod.f64.mul(mod.local.get(numVal, f64), mod.f64.const(1e22))),
-                                            mod.local.set(totalExp, mod.i32.sub(mod.local.get(totalExp, i32), mod.i32.const(22))),
-                                            mod.br(posScaleLp, mod.i32.ge_s(mod.local.get(totalExp, i32), mod.i32.const(22))),
-                                        ], binaryen.none)),
-                                    ),
-                                    mod.if(
-                                        mod.i32.gt_s(mod.local.get(totalExp, i32), mod.i32.const(0)),
-                                        mod.block(null, [
-                                            emitPow10(mod, mod.local.get(totalExp, i32), p10, pBase, pExp, `${pfx}_p10_pos`),
-                                            mod.local.set(numVal, mod.f64.mul(mod.local.get(numVal, f64), mod.local.get(p10, f64))),
-                                        ], binaryen.none),
-                                    ),
-                                ], binaryen.none),
-                            ),
-                            mod.if(
-                                mod.i32.lt_s(mod.local.get(totalExp, i32), mod.i32.const(0)),
-                                mod.block(null, [
-                                    mod.local.set(absExp, mod.i32.sub(mod.i32.const(0), mod.local.get(totalExp, i32))),
-                                    mod.if(
-                                        mod.i32.gt_s(mod.local.get(absExp, i32), mod.i32.const(345)),
-                                        mod.local.set(numVal, mod.f64.const(0.0)),
+                                        mod.i32.gt_s(mod.local.get(totalExp, i32), mod.i32.const(325)),
+                                        mod.local.set(numVal, mod.f64.const(Infinity)),
                                         mod.block(null, [
                                             mod.if(
-                                                mod.i32.ge_s(mod.local.get(absExp, i32), mod.i32.const(22)),
-                                                mod.loop(negScaleLp, mod.block(null, [
-                                                    mod.local.set(numVal, mod.f64.div(mod.local.get(numVal, f64), mod.f64.const(1e22))),
-                                                    mod.local.set(absExp, mod.i32.sub(mod.local.get(absExp, i32), mod.i32.const(22))),
-                                                    mod.br(negScaleLp, mod.i32.ge_s(mod.local.get(absExp, i32), mod.i32.const(22))),
+                                                mod.i32.ge_s(mod.local.get(totalExp, i32), mod.i32.const(22)),
+                                                mod.loop(posScaleLp, mod.block(null, [
+                                                    mod.local.set(numVal, mod.f64.mul(mod.local.get(numVal, f64), mod.f64.const(1e22))),
+                                                    mod.local.set(totalExp, mod.i32.sub(mod.local.get(totalExp, i32), mod.i32.const(22))),
+                                                    mod.br(posScaleLp, mod.i32.ge_s(mod.local.get(totalExp, i32), mod.i32.const(22))),
                                                 ], binaryen.none)),
                                             ),
                                             mod.if(
-                                                mod.i32.gt_s(mod.local.get(absExp, i32), mod.i32.const(0)),
+                                                mod.i32.gt_s(mod.local.get(totalExp, i32), mod.i32.const(0)),
                                                 mod.block(null, [
-                                                    emitPow10(mod, mod.local.get(absExp, i32), p10, pBase, pExp, `${pfx}_p10_neg`),
-                                                    mod.local.set(numVal, mod.f64.div(mod.local.get(numVal, f64), mod.local.get(p10, f64))),
+                                                    emitPow10(mod, mod.local.get(totalExp, i32), p10, pBase, pExp, `${pfx}_p10_pos`),
+                                                    mod.local.set(numVal, mod.f64.mul(mod.local.get(numVal, f64), mod.local.get(p10, f64))),
                                                 ], binaryen.none),
                                             ),
                                         ], binaryen.none),
                                     ),
-                                ], binaryen.none),
-                            ),
-                        ),
-                        mod.if(
-                            mod.local.get(numNeg, i32),
-                            mod.local.set(numVal, mod.f64.neg(mod.local.get(numVal, f64))),
+                                    mod.block(null, [
+                                        mod.local.set(absExp, mod.i32.sub(mod.i32.const(0), mod.local.get(totalExp, i32))),
+                                        mod.if(
+                                            mod.i32.gt_s(mod.local.get(absExp, i32), mod.i32.const(345)),
+                                            mod.local.set(numVal, mod.f64.const(0.0)),
+                                            mod.block(null, [
+                                                mod.if(
+                                                    mod.i32.ge_s(mod.local.get(absExp, i32), mod.i32.const(22)),
+                                                    mod.loop(negScaleLp, mod.block(null, [
+                                                        mod.local.set(numVal, mod.f64.div(mod.local.get(numVal, f64), mod.f64.const(1e22))),
+                                                        mod.local.set(absExp, mod.i32.sub(mod.local.get(absExp, i32), mod.i32.const(22))),
+                                                        mod.br(negScaleLp, mod.i32.ge_s(mod.local.get(absExp, i32), mod.i32.const(22))),
+                                                    ], binaryen.none)),
+                                                ),
+                                                mod.if(
+                                                    mod.i32.gt_s(mod.local.get(absExp, i32), mod.i32.const(0)),
+                                                    mod.block(null, [
+                                                        emitPow10(mod, mod.local.get(absExp, i32), p10, pBase, pExp, `${pfx}_p10_neg`),
+                                                        mod.local.set(numVal, mod.f64.div(mod.local.get(numVal, f64), mod.local.get(p10, f64))),
+                                                    ], binaryen.none),
+                                                ),
+                                            ], binaryen.none),
+                                        ),
+                                    ], binaryen.none),
+                                ),
+                                mod.if(
+                                    mod.local.get(numNeg, i32),
+                                    mod.local.set(numVal, mod.f64.neg(mod.local.get(numVal, f64))),
+                                ),
+                                mod.local.set(
+                                    isInt,
+                                    mod.i32.and(
+                                        mod.f64.le(mod.f64.abs(mod.local.get(numVal, f64)), mod.f64.const(MAX_FINITE_F64)),
+                                        mod.f64.eq(mod.f64.floor(mod.local.get(numVal, f64)), mod.local.get(numVal, f64)),
+                                    ),
+                                ),
+                            ], binaryen.none),
                         ),
                     ], binaryen.none),
-                ),
-                mod.local.set(
-                    isInt,
-                    mod.i32.and(
-                        mod.f64.le(mod.f64.abs(mod.local.get(numVal, f64)), mod.f64.const(MAX_FINITE_F64)),
-                        mod.f64.eq(mod.f64.floor(mod.local.get(numVal, f64)), mod.local.get(numVal, f64)),
-                    ),
                 ),
                 emitAllocNode(JSON_TAG_NUMBER, mod.local.get(isInt, i32), mod.local.get(numVal, f64)),
                 mod.local.set(curVal, mod.local.get(nodePtr, i32)),
@@ -1130,34 +1295,37 @@ function emitJsonParserCore(
             mod.local.set(keyPtr, mod.i32.load(20, 0, mod.local.get(framePtr, i32))),
             // Deduplicate: if key already exists, overwrite value in place (last-key-wins, preserving insertion order)
             mod.local.set(foundDup, mod.i32.const(0)),
-            mod.local.set(scanIdx, mod.i32.const(0)),
-            mod.block(dupDone, [
-                mod.loop(dupLp, mod.block(null, [
-                    mod.br(dupDone, mod.i32.ge_s(mod.local.get(scanIdx, i32), mod.local.get(count, i32))),
-                    mod.local.set(
-                        entryKey,
-                        mod.i32.load(
-                            4, 0,
-                            mod.i32.add(mod.local.get(bufPtr, i32), mod.i32.shl(mod.local.get(scanIdx, i32), mod.i32.const(3))),
-                        ),
-                    ),
-                    emitStringEquals(mod, entryKey, keyPtr, eqTmp, eqLen, eqIdx, `${pfx}_dup`),
-                    mod.if(
-                        mod.local.get(eqTmp, i32),
-                        mod.block(null, [
-                            mod.i32.store(
-                                8, 0,
-                                mod.i32.add(mod.local.get(bufPtr, i32), mod.i32.shl(mod.local.get(scanIdx, i32), mod.i32.const(3))),
-                                mod.local.get(curVal, i32),
+            mod.if(
+                mod.i32.gt_s(mod.local.get(count, i32), mod.i32.const(0)),
+                mod.block(null, [
+                    emitHoistKeyHeader(mod, keyPtr, keyLen, keyW0),
+                    mod.local.set(scanPtr, mod.i32.add(mod.local.get(bufPtr, i32), mod.i32.const(4))),
+                    mod.local.set(scanEnd, mod.i32.add(mod.local.get(scanPtr, i32), mod.i32.shl(mod.local.get(count, i32), mod.i32.const(3)))),
+                    mod.block(dupDone, [
+                        mod.loop(dupLp, mod.block(null, [
+                            mod.br(dupDone, mod.i32.ge_u(mod.local.get(scanPtr, i32), mod.local.get(scanEnd, i32))),
+                            mod.local.set(entryKey, mod.i32.load(0, 0, mod.local.get(scanPtr, i32))),
+                            emitIfKeyEquals(
+                                mod,
+                                entryKey,
+                                keyPtr,
+                                keyLen,
+                                keyW0,
+                                eqEnd,
+                                eqIdx,
+                                `${pfx}_dup`,
+                                mod.block(null, [
+                                    mod.i32.store(4, 0, mod.local.get(scanPtr, i32), mod.local.get(curVal, i32)),
+                                    mod.local.set(foundDup, mod.i32.const(1)),
+                                    mod.br(dupDone),
+                                ], binaryen.none),
                             ),
-                            mod.local.set(foundDup, mod.i32.const(1)),
-                            mod.br(dupDone),
-                        ], binaryen.none),
-                    ),
-                    mod.local.set(scanIdx, mod.i32.add(mod.local.get(scanIdx, i32), mod.i32.const(1))),
-                    mod.br(dupLp),
-                ], binaryen.none)),
-            ], binaryen.none),
+                            mod.local.set(scanPtr, mod.i32.add(mod.local.get(scanPtr, i32), mod.i32.const(8))),
+                            mod.br(dupLp),
+                        ], binaryen.none)),
+                    ], binaryen.none),
+                ], binaryen.none),
+            ),
             mod.if(
                 mod.i32.eqz(mod.local.get(foundDup, i32)),
                 mod.block(null, [
@@ -1215,8 +1383,7 @@ function emitJsonParserCore(
     const expectValueBranch = mod.block(null, [
         emitSkipWs("val"),
         mod.br(failLbl, mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(len, i32))),
-        mod.local.set(ch, loadByteAt(mod.local.get(pos, i32))),
-        // '"' - string value
+        // '"' - string value (ch already holds loadByteAt(pos) from emitSkipWs)
         mod.if(
             mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(0x22)),
             mod.block(null, [
@@ -1232,7 +1399,7 @@ function emitJsonParserCore(
                     emitSkipWs("obj_open"),
                     mod.br(failLbl, mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(len, i32))),
                     mod.if(
-                        mod.i32.eq(loadByteAt(mod.local.get(pos, i32)), mod.i32.const(0x7D)), // '}'
+                        mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(0x7D)), // '}'
                         mod.block(null, [
                             mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
                             ...(isDom ? [mod.local.set(curVal, mod.local.get(nodePtr, i32))] : []),
@@ -1253,7 +1420,7 @@ function emitJsonParserCore(
                         emitSkipWs("arr_open"),
                         mod.br(failLbl, mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(len, i32))),
                         mod.if(
-                            mod.i32.eq(loadByteAt(mod.local.get(pos, i32)), mod.i32.const(0x5D)), // ']'
+                            mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(0x5D)), // ']'
                             mod.block(null, [
                                 mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))),
                                 ...(isDom ? [mod.local.set(curVal, mod.local.get(nodePtr, i32))] : []),
@@ -1265,14 +1432,18 @@ function emitJsonParserCore(
                             ], binaryen.none),
                         ),
                     ], binaryen.none),
-                    // 't' - true
+                    // 't' - true (1-load match: "true" LE = 0x65757274)
                     mod.if(
                         mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(116)),
                         mod.block(null, [
                             mod.br(failLbl, mod.i32.gt_s(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(4)), mod.local.get(len, i32))),
-                            mod.br(failLbl, mod.i32.ne(loadByteAt(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))), mod.i32.const(114))), // 'r'
-                            mod.br(failLbl, mod.i32.ne(loadByteAt(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(2))), mod.i32.const(117))), // 'u'
-                            mod.br(failLbl, mod.i32.ne(loadByteAt(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(3))), mod.i32.const(101))), // 'e'
+                            mod.br(
+                                failLbl,
+                                mod.i32.ne(
+                                    mod.i32.load(0, 0, mod.i32.add(mod.local.get(base, i32), mod.local.get(pos, i32))),
+                                    mod.i32.const(0x65757274),
+                                ),
+                            ),
                             mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(4))),
                             ...(isDom
                                 ? [
@@ -1282,15 +1453,18 @@ function emitJsonParserCore(
                                 : []),
                             mod.local.set(state, mod.i32.const(1)),
                         ], binaryen.none),
-                        // 'f' - false
+                        // 'f' - false (1-load match: "alse" LE = 0x65736C61)
                         mod.if(
                             mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(102)),
                             mod.block(null, [
                                 mod.br(failLbl, mod.i32.gt_s(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(5)), mod.local.get(len, i32))),
-                                mod.br(failLbl, mod.i32.ne(loadByteAt(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))), mod.i32.const(97))),  // 'a'
-                                mod.br(failLbl, mod.i32.ne(loadByteAt(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(2))), mod.i32.const(108))), // 'l'
-                                mod.br(failLbl, mod.i32.ne(loadByteAt(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(3))), mod.i32.const(115))), // 's'
-                                mod.br(failLbl, mod.i32.ne(loadByteAt(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(4))), mod.i32.const(101))), // 'e'
+                                mod.br(
+                                    failLbl,
+                                    mod.i32.ne(
+                                        mod.i32.load(1, 0, mod.i32.add(mod.local.get(base, i32), mod.local.get(pos, i32))),
+                                        mod.i32.const(0x65736C61),
+                                    ),
+                                ),
                                 mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(5))),
                                 ...(isDom
                                     ? [
@@ -1300,14 +1474,18 @@ function emitJsonParserCore(
                                     : []),
                                 mod.local.set(state, mod.i32.const(1)),
                             ], binaryen.none),
-                            // 'n' - null
+                            // 'n' - null (1-load match: "null" LE = 0x6C6C756E)
                             mod.if(
                                 mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(110)),
                                 mod.block(null, [
                                     mod.br(failLbl, mod.i32.gt_s(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(4)), mod.local.get(len, i32))),
-                                    mod.br(failLbl, mod.i32.ne(loadByteAt(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(1))), mod.i32.const(117))), // 'u'
-                                    mod.br(failLbl, mod.i32.ne(loadByteAt(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(2))), mod.i32.const(108))), // 'l'
-                                    mod.br(failLbl, mod.i32.ne(loadByteAt(mod.i32.add(mod.local.get(pos, i32), mod.i32.const(3))), mod.i32.const(108))), // 'l'
+                                    mod.br(
+                                        failLbl,
+                                        mod.i32.ne(
+                                            mod.i32.load(0, 0, mod.i32.add(mod.local.get(base, i32), mod.local.get(pos, i32))),
+                                            mod.i32.const(0x6C6C756E),
+                                        ),
+                                    ),
                                     mod.local.set(pos, mod.i32.add(mod.local.get(pos, i32), mod.i32.const(4))),
                                     ...(isDom
                                         ? [
@@ -1349,7 +1527,6 @@ function emitJsonParserCore(
                 emitAttachToArray(),
                 emitSkipWs("arr_sep"),
                 mod.br(failLbl, mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(len, i32))),
-                mod.local.set(ch, loadByteAt(mod.local.get(pos, i32))),
                 mod.if(
                     mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(0x2C)), // ','
                     mod.block(null, [
@@ -1373,7 +1550,6 @@ function emitJsonParserCore(
                 emitAttachToObject(),
                 emitSkipWs("obj_sep"),
                 mod.br(failLbl, mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(len, i32))),
-                mod.local.set(ch, loadByteAt(mod.local.get(pos, i32))),
                 mod.if(
                     mod.i32.eq(mod.local.get(ch, i32), mod.i32.const(0x2C)), // ','
                     mod.block(null, [
@@ -1398,7 +1574,7 @@ function emitJsonParserCore(
     const expectKeyBranch = mod.block(null, [
         emitSkipWs("key"),
         mod.br(failLbl, mod.i32.ge_s(mod.local.get(pos, i32), mod.local.get(len, i32))),
-        mod.br(failLbl, mod.i32.ne(loadByteAt(mod.local.get(pos, i32)), mod.i32.const(0x22))), // '"'
+        mod.br(failLbl, mod.i32.ne(mod.local.get(ch, i32), mod.i32.const(0x22))), // '"'
         mod.local.set(parsingKey, mod.i32.const(1)),
         mod.local.set(state, mod.i32.const(3)), // DO_STRING
     ], binaryen.none);
@@ -1416,17 +1592,23 @@ function emitJsonParserCore(
         mod.block(mainDoneLbl, [
             mod.loop(mainLoopLbl, mod.block(null, [
                 mod.if(
-                    mod.i32.eqz(mod.local.get(state, i32)),
-                    expectValueBranch,
-                    mod.if(
-                        mod.i32.eq(mod.local.get(state, i32), mod.i32.const(1)),
-                        afterValueBranch,
+                    mod.i32.eq(mod.local.get(state, i32), mod.i32.const(1)),
+                    afterValueBranch,
+                    mod.block(null, [
                         mod.if(
-                            mod.i32.eq(mod.local.get(state, i32), mod.i32.const(2)),
-                            expectKeyBranch,
+                            mod.i32.eqz(mod.local.get(state, i32)),
+                            expectValueBranch,
+                            mod.if(
+                                mod.i32.eq(mod.local.get(state, i32), mod.i32.const(2)),
+                                expectKeyBranch,
+                            ),
+                        ),
+                        // Fall straight through into string parsing in the same iteration (saves ~40% of loop dispatches)
+                        mod.if(
+                            mod.i32.eq(mod.local.get(state, i32), mod.i32.const(3)),
                             emitParseStringAndDispatch(),
                         ),
-                    ),
+                    ], binaryen.none),
                 ),
                 mod.br(mainLoopLbl),
             ], binaryen.none)),
@@ -2029,7 +2211,17 @@ function emitJsonSerializerCore(
                                     escSwarW,
                                     mod.i64.load(4, 0, mod.i32.add(mod.local.get(escStrPtr, i32), mod.local.get(escIdx, i32))),
                                 ),
-                                mod.br("__js_esc_swar_done", emitSwarHasBadAscii(mod, escSwarW)),
+                                mod.local.set(escSwarW, emitSwarBadAsciiMask(mod, escSwarW)),
+                                mod.if(
+                                    mod.i64.ne(mod.local.get(escSwarW, i64), i64Const(mod, 0n)),
+                                    mod.block(null, [
+                                        mod.if(
+                                            mod.i32.eqz(mod.i32.wrap.i64(mod.local.get(escSwarW, i64))),
+                                            mod.local.set(escIdx, mod.i32.add(mod.local.get(escIdx, i32), mod.i32.const(4))),
+                                        ),
+                                        mod.br("__js_esc_swar_done"),
+                                    ], binaryen.none),
+                                ),
                                 mod.local.set(escIdx, mod.i32.add(mod.local.get(escIdx, i32), mod.i32.const(8))),
                                 mod.br("__js_esc_swar_lp"),
                             ], binaryen.none)),
@@ -2648,10 +2840,12 @@ function emitObjectFieldLookup(
     const i32 = binaryen.i32;
     const aux = L.i32();
     const count = L.i32();
-    const i = L.i32();
+    const scanPtr = L.i32();
+    const scanEnd = L.i32();
     const entryKey = L.i32();
-    const eq = L.i32();
-    const eqLen = L.i32();
+    const keyLen = L.i32();
+    const keyW0 = L.i32();
+    const eqEnd = L.i32();
     const eqIdx = L.i32();
     const foundNode = L.i32();
 
@@ -2670,29 +2864,36 @@ function emitObjectFieldLookup(
                         mod.i32.gt_s(mod.local.get(aux, i32), mod.i32.const(0)),
                         mod.block(null, [
                             mod.local.set(count, mod.i32.load(0, 0, mod.local.get(aux, i32))),
-                            mod.local.set(i, mod.i32.const(0)),
-                            mod.block(doneLbl, [
-                                mod.loop(lpLbl, mod.block(null, [
-                                    mod.br(doneLbl, mod.i32.ge_s(mod.local.get(i, i32), mod.local.get(count, i32))),
-                                    mod.local.set(
-                                        entryKey,
-                                        mod.i32.load(4, 0, mod.i32.add(mod.local.get(aux, i32), mod.i32.shl(mod.local.get(i, i32), mod.i32.const(3)))),
-                                    ),
-                                    emitStringEquals(mod, entryKey, keyParam, eq, eqLen, eqIdx, pfx),
-                                    mod.if(
-                                        mod.local.get(eq, i32),
-                                        mod.block(null, [
-                                            mod.local.set(
-                                                foundNode,
-                                                mod.i32.load(8, 0, mod.i32.add(mod.local.get(aux, i32), mod.i32.shl(mod.local.get(i, i32), mod.i32.const(3)))),
+                            mod.if(
+                                mod.i32.gt_s(mod.local.get(count, i32), mod.i32.const(0)),
+                                mod.block(null, [
+                                    emitHoistKeyHeader(mod, keyParam, keyLen, keyW0),
+                                    mod.local.set(scanPtr, mod.i32.add(mod.local.get(aux, i32), mod.i32.const(4))),
+                                    mod.local.set(scanEnd, mod.i32.add(mod.local.get(scanPtr, i32), mod.i32.shl(mod.local.get(count, i32), mod.i32.const(3)))),
+                                    mod.block(doneLbl, [
+                                        mod.loop(lpLbl, mod.block(null, [
+                                            mod.br(doneLbl, mod.i32.ge_u(mod.local.get(scanPtr, i32), mod.local.get(scanEnd, i32))),
+                                            mod.local.set(entryKey, mod.i32.load(0, 0, mod.local.get(scanPtr, i32))),
+                                            emitIfKeyEquals(
+                                                mod,
+                                                entryKey,
+                                                keyParam,
+                                                keyLen,
+                                                keyW0,
+                                                eqEnd,
+                                                eqIdx,
+                                                pfx,
+                                                mod.block(null, [
+                                                    mod.local.set(foundNode, mod.i32.load(4, 0, mod.local.get(scanPtr, i32))),
+                                                    mod.br(doneLbl),
+                                                ], binaryen.none),
                                             ),
-                                            mod.br(doneLbl),
-                                        ], binaryen.none),
-                                    ),
-                                    mod.local.set(i, mod.i32.add(mod.local.get(i, i32), mod.i32.const(1))),
-                                    mod.br(lpLbl),
-                                ], binaryen.none)),
-                            ], binaryen.none),
+                                            mod.local.set(scanPtr, mod.i32.add(mod.local.get(scanPtr, i32), mod.i32.const(8))),
+                                            mod.br(lpLbl),
+                                        ], binaryen.none)),
+                                    ], binaryen.none),
+                                ], binaryen.none),
+                            ),
                         ], binaryen.none),
                     ),
                 ], binaryen.none),
@@ -3150,13 +3351,15 @@ export function generateJsonObjSet(mod: binaryen.Module): void {
     const objNode = 0, keyPtr = 1, valNode = 2;
     const L = new LocalAlloc(3);
     const safeKeyPtr = L.i32();
+    const keyLen = L.i32();
+    const keyW0 = L.i32();
     const oldAux = L.i32();
     const oldCount = L.i32();
-    const foundIdx = L.i32();
-    const scanIdx = L.i32();
+    const foundOff = L.i32();
+    const scanPtr = L.i32();
+    const scanEnd = L.i32();
     const entryKey = L.i32();
-    const eq = L.i32();
-    const eqLen = L.i32();
+    const eqEnd = L.i32();
     const eqIdx = L.i32();
     const newCount = L.i32();
     const newBuf = L.i32();
@@ -3173,7 +3376,7 @@ export function generateJsonObjSet(mod: binaryen.Module): void {
         ),
         mod.local.set(oldAux, mod.i32.const(0)),
         mod.local.set(oldCount, mod.i32.const(0)),
-        mod.local.set(foundIdx, mod.i32.const(-1)),
+        mod.local.set(foundOff, mod.i32.const(-1)),
         mod.if(
             mod.i32.gt_s(mod.local.get(objNode, i32), mod.i32.const(0)),
             mod.if(
@@ -3188,36 +3391,43 @@ export function generateJsonObjSet(mod: binaryen.Module): void {
                                 mod.i32.lt_s(mod.local.get(oldCount, i32), mod.i32.const(0)),
                                 mod.local.set(oldCount, mod.i32.const(0)),
                             ),
-                            mod.local.set(scanIdx, mod.i32.const(0)),
-                            mod.block("__jos_scan_done", [
-                                mod.loop("__jos_scan_lp", mod.block(null, [
-                                    mod.br("__jos_scan_done", mod.i32.ge_s(mod.local.get(scanIdx, i32), mod.local.get(oldCount, i32))),
-                                    mod.local.set(
-                                        entryKey,
-                                        mod.i32.load(
-                                            4, 0,
-                                            mod.i32.add(mod.local.get(oldAux, i32), mod.i32.shl(mod.local.get(scanIdx, i32), mod.i32.const(3))),
-                                        ),
-                                    ),
-                                    emitStringEquals(mod, entryKey, safeKeyPtr, eq, eqLen, eqIdx, "jos"),
-                                    mod.if(
-                                        mod.local.get(eq, i32),
-                                        mod.block(null, [
-                                            mod.local.set(foundIdx, mod.local.get(scanIdx, i32)),
-                                            mod.br("__jos_scan_done"),
-                                        ], binaryen.none),
-                                    ),
-                                    mod.local.set(scanIdx, mod.i32.add(mod.local.get(scanIdx, i32), mod.i32.const(1))),
-                                    mod.br("__jos_scan_lp"),
-                                ], binaryen.none)),
-                            ], binaryen.none),
+                            mod.if(
+                                mod.i32.gt_s(mod.local.get(oldCount, i32), mod.i32.const(0)),
+                                mod.block(null, [
+                                    emitHoistKeyHeader(mod, safeKeyPtr, keyLen, keyW0),
+                                    mod.local.set(scanPtr, mod.i32.add(mod.local.get(oldAux, i32), mod.i32.const(4))),
+                                    mod.local.set(scanEnd, mod.i32.add(mod.local.get(scanPtr, i32), mod.i32.shl(mod.local.get(oldCount, i32), mod.i32.const(3)))),
+                                    mod.block("__jos_scan_done", [
+                                        mod.loop("__jos_scan_lp", mod.block(null, [
+                                            mod.br("__jos_scan_done", mod.i32.ge_u(mod.local.get(scanPtr, i32), mod.local.get(scanEnd, i32))),
+                                            mod.local.set(entryKey, mod.i32.load(0, 0, mod.local.get(scanPtr, i32))),
+                                            emitIfKeyEquals(
+                                                mod,
+                                                entryKey,
+                                                safeKeyPtr,
+                                                keyLen,
+                                                keyW0,
+                                                eqEnd,
+                                                eqIdx,
+                                                "jos",
+                                                mod.block(null, [
+                                                    mod.local.set(foundOff, mod.i32.sub(mod.local.get(scanPtr, i32), mod.local.get(oldAux, i32))),
+                                                    mod.br("__jos_scan_done"),
+                                                ], binaryen.none),
+                                            ),
+                                            mod.local.set(scanPtr, mod.i32.add(mod.local.get(scanPtr, i32), mod.i32.const(8))),
+                                            mod.br("__jos_scan_lp"),
+                                        ], binaryen.none)),
+                                    ], binaryen.none),
+                                ], binaryen.none),
+                            ),
                         ], binaryen.none),
                     ),
                 ], binaryen.none),
             ),
         ),
         mod.if(
-            mod.i32.ge_s(mod.local.get(foundIdx, i32), mod.i32.const(0)),
+            mod.i32.ge_s(mod.local.get(foundOff, i32), mod.i32.const(0)),
             // Overwrite existing key in fresh copied buffer (preserving insertion order)
             mod.block(null, [
                 mod.local.set(
@@ -3233,8 +3443,8 @@ export function generateJsonObjSet(mod: binaryen.Module): void {
                     mod.i32.shl(mod.local.get(oldCount, i32), mod.i32.const(3)),
                 ),
                 mod.i32.store(
-                    8, 0,
-                    mod.i32.add(mod.local.get(newBuf, i32), mod.i32.shl(mod.local.get(foundIdx, i32), mod.i32.const(3))),
+                    4, 0,
+                    mod.i32.add(mod.local.get(newBuf, i32), mod.local.get(foundOff, i32)),
                     mod.local.get(valNode, i32),
                 ),
             ], binaryen.none),
