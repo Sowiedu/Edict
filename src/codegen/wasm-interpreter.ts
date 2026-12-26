@@ -77,7 +77,7 @@ class BinaryReader {
             shift += 7n;
             if ((byte & 0x80) === 0) {
                 if (shift < 64n && (byte & 0x40) !== 0) result |= -(1n << shift);
-                return result;
+                return BigInt.asIntN(64, result);
             }
             if (shift >= 70n) throw new Error("wasm_invalid: i64 LEB128 overflow");
         }
@@ -493,7 +493,7 @@ function execute(
             shift += 7n;
             if ((byte & 0x80) === 0) {
                 if (shift < 64n && (byte & 0x40) !== 0) result |= -(1n << shift);
-                return result;
+                return BigInt.asIntN(64, result);
             }
         }
     }

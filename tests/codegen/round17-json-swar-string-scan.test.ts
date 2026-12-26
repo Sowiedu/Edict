@@ -619,4 +619,28 @@ describe("Round 17 8-byte i64 SWAR JSON string scanner - Stage 2 & 4 KB benchmar
         expect(parseUs).toBeLessThan(50);
         expect(serUs).toBeLessThan(50);
     });
+
+    it("decodes 10-byte negative SLEB128 i64.const (0x8080808080808080n) identically in wasm-interpreter", async () => {
+        const mod = new binaryen.Module();
+        // 0x8080808080808080n has bit 63 set (signed -9187201950435737472n, 10-byte SLEB128)
+        const hi = 0x80808080 | 0;
+        const lo = 0x80808080 | 0;
+        mod.addFunction(
+            "check_const_eq",
+            binaryen.createType([binaryen.i64]),
+            binaryen.i32,
+            [],
+            mod.i64.eq(mod.local.get(0, binaryen.i64), mod.i64.const(lo, hi)),
+        );
+        mod.addFunctionExport("check_const_eq", "check_const_eq");
+        const bytes = mod.emitBinary();
+
+        const nativeInst = await WebAssembly.instantiate(bytes as BufferSource, {});
+        const interpInst = wasmInstantiate(bytes, {});
+        const val = BigInt.asIntN(64, 0x8080808080808080n);
+
+        expect((nativeInst.instance.exports.check_const_eq as (x: bigint) => number)(val)).toBe(1);
+        expect((interpInst.instance.exports.check_const_eq as (x: bigint) => number)(val)).toBe(1);
+        expect((interpInst.instance.exports.check_const_eq as (x: bigint) => number)(0n)).toBe(0);
+    });
 });
