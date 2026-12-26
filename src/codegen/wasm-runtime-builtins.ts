@@ -5077,25 +5077,48 @@ export function generateDatetimeFormatTz(mod: binaryen.Module): void {
 // =============================================================================
 // Round 3e: Pure-WASM Persistent Map<String, T> (Zero Host Imports)
 // =============================================================================
-// Memory layout:
-//   Map header (264 bytes):
-//     [0]        : size (i32)
-//     [4]        : nextSeq (i32, monotonically increasing insertion counter)
-//     [8 .. 263] : 64 bucket head pointers (64 * i32, 0 = empty chain)
-//   Node (20 bytes):
-//     [0]  : next (i32, next node pointer or 0)
-//     [4]  : hash (i32, FNV-1a 32-bit hash of key bytes)
+// Persistent 16-way lazy radix hash trie (HAMT-style adaptive tree):
+//   Map header (16 bytes, 8-byte aligned by __alloc):
+//     [0]  : size (i32) — entry count
+//     [4]  : nextSeq (i32) — monotonically increasing insertion counter
+//     [8]  : root (i32) — tagged tree pointer:
+//              0             = empty
+//              ptr (even)    = leaf EntryNode chain head
+//              ptr | 1 (odd) = internal 16-way BranchNode (ptr & -2)
+//     [12] : reserved padding (i32, 0)
+//
+//   BranchNode (64 bytes = 16 * i32, 8-byte aligned):
+//     [0 .. 63] : 16 child tagged pointers indexed by `(hash >>> shift) & 15`,
+//                 where `shift = depth * 4` (`depth` in 0..7; max 8 levels = 32 bits).
+//
+//   EntryNode (20 bytes):
+//     [0]  : next (i32, next EntryNode in same leaf chain or 0)
+//     [4]  : hash (i32, avalanche-mixed 32-bit FNV-1a hash of key bytes)
 //     [8]  : keyPtr (i32, pointer to [len:i32][utf8 bytes])
 //     [12] : val (i32, stored value / pointer)
 //     [16] : seq (i32, insertion order counter for deterministic keys/values)
+//
+// Performance properties:
+//   - Small maps (0..4 entries): 0 branch nodes; 16B header + direct leaf chain.
+//   - Medium maps (5..1024): 1-2 branch hops; 104-168B per persistent update.
+//   - Large maps (50k-60k entries): 3-4 hops (O(log_16 N)) instead of 898-node chains.
+//   - Full 32-bit hash collisions settle into a leaf chain at shift == 32.
+//   - Every builtin is iterative, calls only `__alloc` (or 0 calls), and uses only
+//     opcodes supported by both native WebAssembly and the pure-JS wasm-interpreter.
 
-const MAP_HEADER_BYTES = 264;
-const MAP_BUCKETS_OFFSET = 8;
-const MAP_BUCKET_COUNT = 64;
+const MAP_HEADER_BYTES = 16;
+const MAP_BRANCH_BYTES = 64;
+const MAP_BRANCH_TAG = 1;
 const MAP_NODE_BYTES = 20;
+const MAP_LEAF_MAX = 4;
+const MAP_TRAVERSE_STACK_BYTES = 64; // 8 max trie levels * (branchPtr:i32 + slot:i32)
 
-/** Emit FNV-1a 32-bit hash of string `[len][bytes]` at `keyPtrLocal` into `hashLocal`. */
-function emitMapFnv1aHash(
+/**
+ * Emit avalanche-mixed FNV-1a 32-bit hash of string `[len][bytes]` at `keyPtrLocal`
+ * into `hashLocal`. The finalizer is a bijection on uint32, preserving exact 32-bit
+ * FNV-1a collisions while distributing entropy uniformly across all 8 4-bit nibbles.
+ */
+function emitMapHash(
     mod: binaryen.Module,
     keyPtrLocal: number,
     hashLocal: number,
@@ -5125,14 +5148,103 @@ function emitMapFnv1aHash(
                 mod.br(loopLabel, mod.i32.lt_s(mod.local.get(idxLocal, i32), mod.local.get(lenLocal, i32))),
             ], binaryen.none)),
         ),
+        // Bijective Murmur3 avalanche mix so every 4-bit nibble has full entropy
+        mod.local.set(
+            hashLocal,
+            mod.i32.xor(mod.local.get(hashLocal, i32), mod.i32.shr_u(mod.local.get(hashLocal, i32), mod.i32.const(16))),
+        ),
+        mod.local.set(hashLocal, mod.i32.mul(mod.local.get(hashLocal, i32), mod.i32.const(-2048144789))), // 0x85ebca6b
+        mod.local.set(
+            hashLocal,
+            mod.i32.xor(mod.local.get(hashLocal, i32), mod.i32.shr_u(mod.local.get(hashLocal, i32), mod.i32.const(13))),
+        ),
+    ], binaryen.none);
+}
+
+/** Emit zero-initialized 16-byte map header allocation into `mapPtrLocal`. */
+function emitAllocEmptyMap(
+    mod: binaryen.Module,
+    mapPtrLocal: number,
+): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    return mod.block(null, [
+        mod.local.set(mapPtrLocal, mod.call("__alloc", [mod.i32.const(MAP_HEADER_BYTES)], i32)),
+        mod.i64.store(0, 0, mod.local.get(mapPtrLocal, i32), i64Const(mod, 0n)),
+        mod.i64.store(8, 0, mod.local.get(mapPtrLocal, i32), i64Const(mod, 0n)),
+    ], binaryen.none);
+}
+
+/** Emit unrolled 64-byte zero initialization of a newly allocated BranchNode. */
+function emitZeroBranchNode(
+    mod: binaryen.Module,
+    brPtrLocal: number,
+): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    const z = i64Const(mod, 0n);
+    return mod.block(null, [
+        mod.i64.store(0, 0, mod.local.get(brPtrLocal, i32), z),
+        mod.i64.store(8, 0, mod.local.get(brPtrLocal, i32), z),
+        mod.i64.store(16, 0, mod.local.get(brPtrLocal, i32), z),
+        mod.i64.store(24, 0, mod.local.get(brPtrLocal, i32), z),
+        mod.i64.store(32, 0, mod.local.get(brPtrLocal, i32), z),
+        mod.i64.store(40, 0, mod.local.get(brPtrLocal, i32), z),
+        mod.i64.store(48, 0, mod.local.get(brPtrLocal, i32), z),
+        mod.i64.store(56, 0, mod.local.get(brPtrLocal, i32), z),
     ], binaryen.none);
 }
 
 /**
- * Emit inline lookup in bucket chain `headLocal` for `(hashLocal, keyPtrLocal, keyLenLocal)`,
- * storing matching node pointer in `foundNodeLocal` (or `0` if not found).
+ * Emit read-only descent from `rootExpr` through tagged 16-way BranchNodes using
+ * 4-bit nibbles of `hashLocal`. Leaves leaf chain head (or 0) in `headLocal`
+ * and reached bit shift (`depth * 4`, in 0..32) in `shiftLocal`.
  */
-function emitMapBucketFind(
+function emitMapTrieDescend(
+    mod: binaryen.Module,
+    rootExpr: binaryen.ExpressionRef,
+    hashLocal: number,
+    headLocal: number,
+    shiftLocal: number,
+    prefix: string,
+): binaryen.ExpressionRef {
+    const i32 = binaryen.i32;
+    return mod.block(null, [
+        mod.local.set(headLocal, rootExpr),
+        mod.local.set(shiftLocal, mod.i32.const(0)),
+        mod.if(
+            mod.i32.and(mod.local.get(headLocal, i32), mod.i32.const(MAP_BRANCH_TAG)),
+            mod.loop(`${prefix}_desc`, mod.block(null, [
+                mod.local.set(
+                    headLocal,
+                    mod.i32.load(
+                        0, 0,
+                        mod.i32.add(
+                            mod.i32.xor(mod.local.get(headLocal, i32), mod.i32.const(MAP_BRANCH_TAG)),
+                            mod.i32.shl(
+                                mod.i32.and(
+                                    mod.i32.shr_u(mod.local.get(hashLocal, i32), mod.local.get(shiftLocal, i32)),
+                                    mod.i32.const(15),
+                                ),
+                                mod.i32.const(2),
+                            ),
+                        ),
+                    ),
+                ),
+                mod.local.set(shiftLocal, mod.i32.add(mod.local.get(shiftLocal, i32), mod.i32.const(4))),
+                mod.br(
+                    `${prefix}_desc`,
+                    mod.i32.and(mod.local.get(headLocal, i32), mod.i32.const(MAP_BRANCH_TAG)),
+                ),
+            ], binaryen.none)),
+        ),
+    ], binaryen.none);
+}
+
+/**
+ * Emit inline lookup in leaf chain `headLocal` for `(hashLocal, keyPtrLocal, keyLenLocal)`,
+ * storing matching EntryNode pointer in `foundNodeLocal` (or `0` if not found).
+ * When `leafLenLocal !== null`, counts visited nodes so callers know the chain length on miss.
+ */
+function emitMapLeafFind(
     mod: binaryen.Module,
     headLocal: number,
     hashLocal: number,
@@ -5143,19 +5255,36 @@ function emitMapBucketFind(
     idxLocal: number,
     eqLocal: number,
     foundNodeLocal: number,
+    leafLenLocal: number | null,
     prefix: string,
 ): binaryen.ExpressionRef {
     const i32 = binaryen.i32;
+    const initLen: binaryen.ExpressionRef[] = leafLenLocal !== null
+        ? [mod.local.set(leafLenLocal, mod.i32.const(0))]
+        : [];
+    const incLen: binaryen.ExpressionRef[] = leafLenLocal !== null
+        ? [mod.local.set(leafLenLocal, mod.i32.add(mod.local.get(leafLenLocal, i32), mod.i32.const(1)))]
+        : [];
+
     return mod.block(null, [
         mod.local.set(foundNodeLocal, mod.i32.const(0)),
+        ...initLen,
         mod.local.set(curLocal, mod.local.get(headLocal, i32)),
         mod.block(`${prefix}_find_done`, [
             mod.br(`${prefix}_find_done`, mod.i32.eqz(mod.local.get(curLocal, i32))),
             mod.loop(`${prefix}_find_loop`, mod.block(null, [
+                ...incLen,
                 mod.if(
                     mod.i32.eq(mod.i32.load(4, 0, mod.local.get(curLocal, i32)), mod.local.get(hashLocal, i32)),
                     mod.block(null, [
                         mod.local.set(candKeyLocal, mod.i32.load(8, 0, mod.local.get(curLocal, i32))),
+                        mod.if(
+                            mod.i32.eq(mod.local.get(candKeyLocal, i32), mod.local.get(keyPtrLocal, i32)),
+                            mod.block(null, [
+                                mod.local.set(foundNodeLocal, mod.local.get(curLocal, i32)),
+                                mod.br(`${prefix}_find_done`),
+                            ], binaryen.none),
+                        ),
                         mod.if(
                             mod.i32.eq(mod.i32.load(0, 0, mod.local.get(candKeyLocal, i32)), mod.local.get(keyLenLocal, i32)),
                             mod.block(null, [
@@ -5198,40 +5327,112 @@ function emitMapBucketFind(
     ], binaryen.none);
 }
 
-/** Emit zero-initialized 264-byte map header allocation into `mapPtrLocal`. */
-function emitAllocEmptyMap(
+/**
+ * Emit iterative top-down persistent path copy from `oldRootLocal` down to `targetShiftLocal`
+ * (`depth * 4`, in 0..32), installing `newSubtreeLocal` at the leaf slot without mutating
+ * any existing BranchNode. Stores the resulting tagged root in `newRootLocal`.
+ */
+function emitMapPathCopy(
     mod: binaryen.Module,
-    mapPtrLocal: number,
-    offLocal: number,
-    loopLabel: string,
+    oldRootLocal: number,
+    hashLocal: number,
+    targetShiftLocal: number,
+    newSubtreeLocal: number,
+    newRootLocal: number,
+    oldBrLocal: number,
+    newBrLocal: number,
+    curShiftLocal: number,
+    slotOffLocal: number,
+    childOldLocal: number,
+    childNewLocal: number,
+    prefix: string,
 ): binaryen.ExpressionRef {
     const i32 = binaryen.i32;
-    return mod.block(null, [
-        mod.local.set(mapPtrLocal, mod.call("__alloc", [mod.i32.const(MAP_HEADER_BYTES)], i32)),
-        mod.local.set(offLocal, mod.i32.const(0)),
-        mod.loop(loopLabel, mod.block(null, [
-            mod.i32.store(0, 0, mod.i32.add(mod.local.get(mapPtrLocal, i32), mod.local.get(offLocal, i32)), mod.i32.const(0)),
-            mod.local.set(offLocal, mod.i32.add(mod.local.get(offLocal, i32), mod.i32.const(4))),
-            mod.br(loopLabel, mod.i32.lt_s(mod.local.get(offLocal, i32), mod.i32.const(MAP_HEADER_BYTES))),
-        ], binaryen.none)),
-    ], binaryen.none);
+    return mod.if(
+        mod.i32.eqz(mod.local.get(targetShiftLocal, i32)),
+        mod.local.set(newRootLocal, mod.local.get(newSubtreeLocal, i32)),
+        mod.block(null, [
+            // Copy root BranchNode (depth 0)
+            mod.local.set(oldBrLocal, mod.i32.xor(mod.local.get(oldRootLocal, i32), mod.i32.const(MAP_BRANCH_TAG))),
+            mod.local.set(newBrLocal, mod.call("__alloc", [mod.i32.const(MAP_BRANCH_BYTES)], i32)),
+            mod.mem.copy(mod.local.get(newBrLocal, i32), mod.local.get(oldBrLocal, i32), mod.i32.const(MAP_BRANCH_BYTES)),
+            mod.local.set(newRootLocal, mod.i32.or(mod.local.get(newBrLocal, i32), mod.i32.const(MAP_BRANCH_TAG))),
+            mod.local.set(curShiftLocal, mod.i32.const(0)),
+            // Copy intermediate BranchNodes for levels 1 .. depth - 1
+            mod.if(
+                mod.i32.lt_s(mod.i32.const(4), mod.local.get(targetShiftLocal, i32)),
+                mod.loop(`${prefix}_pcopy`, mod.block(null, [
+                    mod.local.set(
+                        slotOffLocal,
+                        mod.i32.shl(
+                            mod.i32.and(
+                                mod.i32.shr_u(mod.local.get(hashLocal, i32), mod.local.get(curShiftLocal, i32)),
+                                mod.i32.const(15),
+                            ),
+                            mod.i32.const(2),
+                        ),
+                    ),
+                    mod.local.set(
+                        childOldLocal,
+                        mod.i32.xor(
+                            mod.i32.load(0, 0, mod.i32.add(mod.local.get(oldBrLocal, i32), mod.local.get(slotOffLocal, i32))),
+                            mod.i32.const(MAP_BRANCH_TAG),
+                        ),
+                    ),
+                    mod.local.set(childNewLocal, mod.call("__alloc", [mod.i32.const(MAP_BRANCH_BYTES)], i32)),
+                    mod.mem.copy(mod.local.get(childNewLocal, i32), mod.local.get(childOldLocal, i32), mod.i32.const(MAP_BRANCH_BYTES)),
+                    mod.i32.store(
+                        0, 0,
+                        mod.i32.add(mod.local.get(newBrLocal, i32), mod.local.get(slotOffLocal, i32)),
+                        mod.i32.or(mod.local.get(childNewLocal, i32), mod.i32.const(MAP_BRANCH_TAG)),
+                    ),
+                    mod.local.set(oldBrLocal, mod.local.get(childOldLocal, i32)),
+                    mod.local.set(newBrLocal, mod.local.get(childNewLocal, i32)),
+                    mod.local.set(curShiftLocal, mod.i32.add(mod.local.get(curShiftLocal, i32), mod.i32.const(4))),
+                    mod.br(
+                        `${prefix}_pcopy`,
+                        mod.i32.lt_s(
+                            mod.i32.add(mod.local.get(curShiftLocal, i32), mod.i32.const(4)),
+                            mod.local.get(targetShiftLocal, i32),
+                        ),
+                    ),
+                ], binaryen.none)),
+            ),
+            // Install updated leaf/branch at the deepest copied BranchNode
+            mod.local.set(
+                slotOffLocal,
+                mod.i32.shl(
+                    mod.i32.and(
+                        mod.i32.shr_u(mod.local.get(hashLocal, i32), mod.local.get(curShiftLocal, i32)),
+                        mod.i32.const(15),
+                    ),
+                    mod.i32.const(2),
+                ),
+            ),
+            mod.i32.store(
+                0, 0,
+                mod.i32.add(mod.local.get(newBrLocal, i32), mod.local.get(slotOffLocal, i32)),
+                mod.local.get(newSubtreeLocal, i32),
+            ),
+        ], binaryen.none),
+    );
 }
 
 /**
  * map_new() -> i32
- * Allocates an empty 64-bucket persistent hash map in linear memory.
+ * Allocates an empty persistent hash-trie map header (16 bytes) in linear memory.
  */
 export function generateMapNew(mod: binaryen.Module): void {
-    // Locals: mapPtr=0, off=1
-    const mapPtr = 0, off = 1;
+    // Locals: mapPtr=0
+    const mapPtr = 0;
     const i32 = binaryen.i32;
 
     const body = mod.block(null, [
-        emitAllocEmptyMap(mod, mapPtr, off, "__mn_zero"),
+        emitAllocEmptyMap(mod, mapPtr),
         mod.local.get(mapPtr, i32),
     ], i32);
 
-    mod.addFunction("map_new", binaryen.none, i32, [i32, i32], body);
+    mod.addFunction("map_new", binaryen.none, i32, [i32], body);
 }
 
 /**
@@ -5257,9 +5458,9 @@ export function generateMapSize(mod: binaryen.Module): void {
  */
 export function generateMapGet(mod: binaryen.Module): void {
     // Params: mapPtr=0, keyPtr=1, defaultVal=2
-    // Locals: hash=3, keyLen=4, idx=5, head=6, cur=7, candKey=8, eq=9, found=10, res=11
+    // Locals: hash=3, keyLen=4, idx=5, head=6, shift=7, cur=8, candKey=9, eq=10, found=11, res=12
     const mapPtr = 0, keyPtr = 1, defaultVal = 2;
-    const hash = 3, keyLen = 4, idx = 5, head = 6, cur = 7, candKey = 8, eq = 9, found = 10, res = 11;
+    const hash = 3, keyLen = 4, idx = 5, head = 6, shift = 7, cur = 8, candKey = 9, eq = 10, found = 11, res = 12;
     const i32 = binaryen.i32;
 
     const body = mod.block(null, [
@@ -5267,18 +5468,9 @@ export function generateMapGet(mod: binaryen.Module): void {
         mod.block("__mg_done", [
             mod.br("__mg_done", mod.i32.le_s(mod.local.get(mapPtr, i32), mod.i32.const(0))),
             mod.br("__mg_done", mod.i32.eqz(mod.i32.load(0, 0, mod.local.get(mapPtr, i32)))),
-            emitMapFnv1aHash(mod, keyPtr, hash, keyLen, idx, "__mg_hash"),
-            mod.local.set(
-                head,
-                mod.i32.load(
-                    MAP_BUCKETS_OFFSET, 0,
-                    mod.i32.add(
-                        mod.local.get(mapPtr, i32),
-                        mod.i32.shl(mod.i32.and(mod.local.get(hash, i32), mod.i32.const(MAP_BUCKET_COUNT - 1)), mod.i32.const(2)),
-                    ),
-                ),
-            ),
-            emitMapBucketFind(mod, head, hash, keyPtr, keyLen, cur, candKey, idx, eq, found, "__mg"),
+            emitMapHash(mod, keyPtr, hash, keyLen, idx, "__mg_hash"),
+            emitMapTrieDescend(mod, mod.i32.load(8, 0, mod.local.get(mapPtr, i32)), hash, head, shift, "__mg"),
+            emitMapLeafFind(mod, head, hash, keyPtr, keyLen, cur, candKey, idx, eq, found, null, "__mg"),
             mod.if(
                 mod.i32.ne(mod.local.get(found, i32), mod.i32.const(0)),
                 mod.local.set(res, mod.i32.load(12, 0, mod.local.get(found, i32))),
@@ -5291,7 +5483,7 @@ export function generateMapGet(mod: binaryen.Module): void {
         "map_get",
         binaryen.createType([i32, i32, i32]),
         i32,
-        [i32, i32, i32, i32, i32, i32, i32, i32, i32],
+        [i32, i32, i32, i32, i32, i32, i32, i32, i32, i32],
         body,
     );
 }
@@ -5301,9 +5493,9 @@ export function generateMapGet(mod: binaryen.Module): void {
  */
 export function generateMapHas(mod: binaryen.Module): void {
     // Params: mapPtr=0, keyPtr=1
-    // Locals: hash=2, keyLen=3, idx=4, head=5, cur=6, candKey=7, eq=8, found=9, res=10
+    // Locals: hash=2, keyLen=3, idx=4, head=5, shift=6, cur=7, candKey=8, eq=9, found=10, res=11
     const mapPtr = 0, keyPtr = 1;
-    const hash = 2, keyLen = 3, idx = 4, head = 5, cur = 6, candKey = 7, eq = 8, found = 9, res = 10;
+    const hash = 2, keyLen = 3, idx = 4, head = 5, shift = 6, cur = 7, candKey = 8, eq = 9, found = 10, res = 11;
     const i32 = binaryen.i32;
 
     const body = mod.block(null, [
@@ -5311,18 +5503,9 @@ export function generateMapHas(mod: binaryen.Module): void {
         mod.block("__mh_done", [
             mod.br("__mh_done", mod.i32.le_s(mod.local.get(mapPtr, i32), mod.i32.const(0))),
             mod.br("__mh_done", mod.i32.eqz(mod.i32.load(0, 0, mod.local.get(mapPtr, i32)))),
-            emitMapFnv1aHash(mod, keyPtr, hash, keyLen, idx, "__mh_hash"),
-            mod.local.set(
-                head,
-                mod.i32.load(
-                    MAP_BUCKETS_OFFSET, 0,
-                    mod.i32.add(
-                        mod.local.get(mapPtr, i32),
-                        mod.i32.shl(mod.i32.and(mod.local.get(hash, i32), mod.i32.const(MAP_BUCKET_COUNT - 1)), mod.i32.const(2)),
-                    ),
-                ),
-            ),
-            emitMapBucketFind(mod, head, hash, keyPtr, keyLen, cur, candKey, idx, eq, found, "__mh"),
+            emitMapHash(mod, keyPtr, hash, keyLen, idx, "__mh_hash"),
+            emitMapTrieDescend(mod, mod.i32.load(8, 0, mod.local.get(mapPtr, i32)), hash, head, shift, "__mh"),
+            emitMapLeafFind(mod, head, hash, keyPtr, keyLen, cur, candKey, idx, eq, found, null, "__mh"),
             mod.local.set(res, mod.i32.ne(mod.local.get(found, i32), mod.i32.const(0))),
         ], binaryen.none),
         mod.local.get(res, i32),
@@ -5332,42 +5515,39 @@ export function generateMapHas(mod: binaryen.Module): void {
         "map_has",
         binaryen.createType([i32, i32]),
         i32,
-        [i32, i32, i32, i32, i32, i32, i32, i32, i32],
+        [i32, i32, i32, i32, i32, i32, i32, i32, i32, i32],
         body,
     );
 }
 
 /**
  * map_set(mapPtr: i32, keyPtr: i32, val: i32) -> i32
- * Pure immutable persistent update: copies the 264-byte header and updates
- * ONLY the single affected bucket chain, leaving `mapPtr` untouched.
+ * Pure immutable persistent update using O(log_16 N) path copying across a lazy
+ * 16-way radix hash trie, leaving `mapPtr` and all prior snapshots untouched.
  */
 export function generateMapSet(mod: binaryen.Module): void {
     // Params: mapPtr=0, keyPtr=1, val=2
-    // Locals: hash=3, keyLen=4, idx=5, bucketOff=6, head=7, cur=8, candKey=9,
-    //         eq=10, found=11, newMap=12, newHead=13, node=14, oldSize=15, oldSeq=16
+    // Locals:
+    //   hash=3, keyLen=4, idx=5, head=6, shift=7, cur=8, candKey=9, eq=10, found=11, leafLen=12,
+    //   newMap=13, newSubtree=14, node=15, oldSize=16, oldSeq=17, oldRoot=18, newRoot=19,
+    //   oldBr=20, newBr=21, curShift=22, slotOff=23, childOld=24, childNew=25
     const mapPtr = 0, keyPtr = 1, val = 2;
-    const hash = 3, keyLen = 4, idx = 5, bucketOff = 6, head = 7, cur = 8, candKey = 9;
-    const eq = 10, found = 11, newMap = 12, newHead = 13, node = 14, oldSize = 15, oldSeq = 16;
+    const hash = 3, keyLen = 4, idx = 5, head = 6, shift = 7, cur = 8, candKey = 9;
+    const eq = 10, found = 11, leafLen = 12;
+    const newMap = 13, newSubtree = 14, node = 15, oldSize = 16, oldSeq = 17, oldRoot = 18, newRoot = 19;
+    const oldBr = 20, newBr = 21, curShift = 22, slotOff = 23, childOld = 24, childNew = 25;
     const i32 = binaryen.i32;
 
     const body = mod.block(null, [
         mod.local.set(newMap, mod.local.get(mapPtr, i32)),
         mod.block("__ms_done", [
-            emitMapFnv1aHash(mod, keyPtr, hash, keyLen, idx, "__ms_hash"),
-            mod.local.set(
-                bucketOff,
-                mod.i32.add(
-                    mod.i32.const(MAP_BUCKETS_OFFSET),
-                    mod.i32.shl(mod.i32.and(mod.local.get(hash, i32), mod.i32.const(MAP_BUCKET_COUNT - 1)), mod.i32.const(2)),
-                ),
-            ),
+            emitMapHash(mod, keyPtr, hash, keyLen, idx, "__ms_hash"),
 
-            // Invalid/null map handle -> create fresh map with 1 entry
+            // Invalid/null map handle -> create fresh 1-entry map (depth 0 leaf)
             mod.if(
                 mod.i32.le_s(mod.local.get(mapPtr, i32), mod.i32.const(0)),
                 mod.block(null, [
-                    emitAllocEmptyMap(mod, newMap, idx, "__ms_z0"),
+                    emitAllocEmptyMap(mod, newMap),
                     mod.local.set(node, mod.call("__alloc", [mod.i32.const(MAP_NODE_BYTES)], i32)),
                     mod.i32.store(0, 0, mod.local.get(node, i32), mod.i32.const(0)),
                     mod.i32.store(4, 0, mod.local.get(node, i32), mod.local.get(hash, i32)),
@@ -5376,13 +5556,17 @@ export function generateMapSet(mod: binaryen.Module): void {
                     mod.i32.store(16, 0, mod.local.get(node, i32), mod.i32.const(0)),
                     mod.i32.store(0, 0, mod.local.get(newMap, i32), mod.i32.const(1)),
                     mod.i32.store(4, 0, mod.local.get(newMap, i32), mod.i32.const(1)),
-                    mod.i32.store(0, 0, mod.i32.add(mod.local.get(newMap, i32), mod.local.get(bucketOff, i32)), mod.local.get(node, i32)),
+                    mod.i32.store(8, 0, mod.local.get(newMap, i32), mod.local.get(node, i32)),
                     mod.br("__ms_done"),
                 ], binaryen.none),
             ),
 
-            mod.local.set(head, mod.i32.load(0, 0, mod.i32.add(mod.local.get(mapPtr, i32), mod.local.get(bucketOff, i32)))),
-            emitMapBucketFind(mod, head, hash, keyPtr, keyLen, cur, candKey, idx, eq, found, "__ms"),
+            mod.local.set(oldSize, mod.i32.load(0, 0, mod.local.get(mapPtr, i32))),
+            mod.local.set(oldSeq, mod.i32.load(4, 0, mod.local.get(mapPtr, i32))),
+            mod.local.set(oldRoot, mod.i32.load(8, 0, mod.local.get(mapPtr, i32))),
+
+            emitMapTrieDescend(mod, mod.local.get(oldRoot, i32), hash, head, shift, "__ms"),
+            emitMapLeafFind(mod, head, hash, keyPtr, keyLen, cur, candKey, idx, eq, found, leafLen, "__ms"),
 
             // No-op fast path: key already present with identical value
             mod.if(
@@ -5390,50 +5574,134 @@ export function generateMapSet(mod: binaryen.Module): void {
                 mod.br("__ms_done", mod.i32.eq(mod.i32.load(12, 0, mod.local.get(found, i32)), mod.local.get(val, i32))),
             ),
 
-            // Copy 264-byte header immutably
-            mod.local.set(oldSize, mod.i32.load(0, 0, mod.local.get(mapPtr, i32))),
-            mod.local.set(oldSeq, mod.i32.load(4, 0, mod.local.get(mapPtr, i32))),
-            mod.local.set(newMap, mod.call("__alloc", [mod.i32.const(MAP_HEADER_BYTES)], i32)),
-            mod.mem.copy(mod.local.get(newMap, i32), mod.local.get(mapPtr, i32), mod.i32.const(MAP_HEADER_BYTES)),
-
             mod.if(
                 mod.i32.eqz(mod.local.get(found, i32)),
-                // Insert new key: prepend 1 node sharing the existing bucket tail
+                // Insert new key
                 mod.block(null, [
-                    mod.local.set(node, mod.call("__alloc", [mod.i32.const(MAP_NODE_BYTES)], i32)),
-                    mod.i32.store(0, 0, mod.local.get(node, i32), mod.local.get(head, i32)),
-                    mod.i32.store(4, 0, mod.local.get(node, i32), mod.local.get(hash, i32)),
-                    mod.i32.store(8, 0, mod.local.get(node, i32), mod.local.get(keyPtr, i32)),
-                    mod.i32.store(12, 0, mod.local.get(node, i32), mod.local.get(val, i32)),
-                    mod.i32.store(16, 0, mod.local.get(node, i32), mod.local.get(oldSeq, i32)),
+                    mod.if(
+                        mod.i32.or(
+                            mod.i32.lt_s(mod.local.get(leafLen, i32), mod.i32.const(MAP_LEAF_MAX)),
+                            mod.i32.ge_s(mod.local.get(shift, i32), mod.i32.const(32)),
+                        ),
+                        // Prepend single EntryNode sharing existing leaf tail
+                        mod.block(null, [
+                            mod.local.set(node, mod.call("__alloc", [mod.i32.const(MAP_NODE_BYTES)], i32)),
+                            mod.i32.store(0, 0, mod.local.get(node, i32), mod.local.get(head, i32)),
+                            mod.i32.store(4, 0, mod.local.get(node, i32), mod.local.get(hash, i32)),
+                            mod.i32.store(8, 0, mod.local.get(node, i32), mod.local.get(keyPtr, i32)),
+                            mod.i32.store(12, 0, mod.local.get(node, i32), mod.local.get(val, i32)),
+                            mod.i32.store(16, 0, mod.local.get(node, i32), mod.local.get(oldSeq, i32)),
+                            mod.local.set(newSubtree, mod.local.get(node, i32)),
+                        ], binaryen.none),
+                        // Leaf reached MAP_LEAF_MAX and hash bits remain: split into 16-way BranchNode
+                        mod.block(null, [
+                            mod.local.set(newBr, mod.call("__alloc", [mod.i32.const(MAP_BRANCH_BYTES)], i32)),
+                            emitZeroBranchNode(mod, newBr),
+                            // Insert the new key into its nibble slot
+                            mod.local.set(node, mod.call("__alloc", [mod.i32.const(MAP_NODE_BYTES)], i32)),
+                            mod.i32.store(0, 0, mod.local.get(node, i32), mod.i32.const(0)),
+                            mod.i32.store(4, 0, mod.local.get(node, i32), mod.local.get(hash, i32)),
+                            mod.i32.store(8, 0, mod.local.get(node, i32), mod.local.get(keyPtr, i32)),
+                            mod.i32.store(12, 0, mod.local.get(node, i32), mod.local.get(val, i32)),
+                            mod.i32.store(16, 0, mod.local.get(node, i32), mod.local.get(oldSeq, i32)),
+                            mod.local.set(
+                                slotOff,
+                                mod.i32.shl(
+                                    mod.i32.and(
+                                        mod.i32.shr_u(mod.local.get(hash, i32), mod.local.get(shift, i32)),
+                                        mod.i32.const(15),
+                                    ),
+                                    mod.i32.const(2),
+                                ),
+                            ),
+                            mod.i32.store(
+                                0, 0,
+                                mod.i32.add(mod.local.get(newBr, i32), mod.local.get(slotOff, i32)),
+                                mod.local.get(node, i32),
+                            ),
+                            // Copy existing leaf entries immutably into their respective nibble slots
+                            mod.local.set(cur, mod.local.get(head, i32)),
+                            mod.if(
+                                mod.i32.ne(mod.local.get(cur, i32), mod.i32.const(0)),
+                                mod.loop("__ms_split_loop", mod.block(null, [
+                                    mod.local.set(
+                                        slotOff,
+                                        mod.i32.shl(
+                                            mod.i32.and(
+                                                mod.i32.shr_u(
+                                                    mod.i32.load(4, 0, mod.local.get(cur, i32)),
+                                                    mod.local.get(shift, i32),
+                                                ),
+                                                mod.i32.const(15),
+                                            ),
+                                            mod.i32.const(2),
+                                        ),
+                                    ),
+                                    mod.local.set(node, mod.call("__alloc", [mod.i32.const(MAP_NODE_BYTES)], i32)),
+                                    mod.i32.store(
+                                        0, 0,
+                                        mod.local.get(node, i32),
+                                        mod.i32.load(0, 0, mod.i32.add(mod.local.get(newBr, i32), mod.local.get(slotOff, i32))),
+                                    ),
+                                    mod.i32.store(4, 0, mod.local.get(node, i32), mod.i32.load(4, 0, mod.local.get(cur, i32))),
+                                    mod.i32.store(8, 0, mod.local.get(node, i32), mod.i32.load(8, 0, mod.local.get(cur, i32))),
+                                    mod.i32.store(12, 0, mod.local.get(node, i32), mod.i32.load(12, 0, mod.local.get(cur, i32))),
+                                    mod.i32.store(16, 0, mod.local.get(node, i32), mod.i32.load(16, 0, mod.local.get(cur, i32))),
+                                    mod.i32.store(
+                                        0, 0,
+                                        mod.i32.add(mod.local.get(newBr, i32), mod.local.get(slotOff, i32)),
+                                        mod.local.get(node, i32),
+                                    ),
+                                    mod.local.set(cur, mod.i32.load(0, 0, mod.local.get(cur, i32))),
+                                    mod.br("__ms_split_loop", mod.i32.ne(mod.local.get(cur, i32), mod.i32.const(0))),
+                                ], binaryen.none)),
+                            ),
+                            mod.local.set(newSubtree, mod.i32.or(mod.local.get(newBr, i32), mod.i32.const(MAP_BRANCH_TAG))),
+                        ], binaryen.none),
+                    ),
+                    emitMapPathCopy(
+                        mod, oldRoot, hash, shift, newSubtree, newRoot,
+                        oldBr, newBr, curShift, slotOff, childOld, childNew, "__ms_ins",
+                    ),
+                    mod.local.set(newMap, mod.call("__alloc", [mod.i32.const(MAP_HEADER_BYTES)], i32)),
                     mod.i32.store(0, 0, mod.local.get(newMap, i32), mod.i32.add(mod.local.get(oldSize, i32), mod.i32.const(1))),
                     mod.i32.store(4, 0, mod.local.get(newMap, i32), mod.i32.add(mod.local.get(oldSeq, i32), mod.i32.const(1))),
-                    mod.i32.store(0, 0, mod.i32.add(mod.local.get(newMap, i32), mod.local.get(bucketOff, i32)), mod.local.get(node, i32)),
+                    mod.i32.store(8, 0, mod.local.get(newMap, i32), mod.local.get(newRoot, i32)),
+                    mod.i32.store(12, 0, mod.local.get(newMap, i32), mod.i32.const(0)),
                 ], binaryen.none),
-                // Overwrite existing key: rebuild only this single bucket chain immutably (preserving seq)
+                // Overwrite existing key: copy only nodes before `found` + updated `found` (preserving seq and sharing tail)
                 mod.block(null, [
-                    mod.local.set(newHead, mod.i32.const(0)),
+                    mod.local.set(node, mod.call("__alloc", [mod.i32.const(MAP_NODE_BYTES)], i32)),
+                    mod.i32.store(0, 0, mod.local.get(node, i32), mod.i32.load(0, 0, mod.local.get(found, i32))),
+                    mod.i32.store(4, 0, mod.local.get(node, i32), mod.i32.load(4, 0, mod.local.get(found, i32))),
+                    mod.i32.store(8, 0, mod.local.get(node, i32), mod.i32.load(8, 0, mod.local.get(found, i32))),
+                    mod.i32.store(12, 0, mod.local.get(node, i32), mod.local.get(val, i32)),
+                    mod.i32.store(16, 0, mod.local.get(node, i32), mod.i32.load(16, 0, mod.local.get(found, i32))),
+                    mod.local.set(newSubtree, mod.local.get(node, i32)),
                     mod.local.set(cur, mod.local.get(head, i32)),
-                    mod.loop("__ms_reb_loop", mod.block(null, [
-                        mod.local.set(node, mod.call("__alloc", [mod.i32.const(MAP_NODE_BYTES)], i32)),
-                        mod.i32.store(0, 0, mod.local.get(node, i32), mod.local.get(newHead, i32)),
-                        mod.i32.store(4, 0, mod.local.get(node, i32), mod.i32.load(4, 0, mod.local.get(cur, i32))),
-                        mod.i32.store(8, 0, mod.local.get(node, i32), mod.i32.load(8, 0, mod.local.get(cur, i32))),
-                        mod.i32.store(
-                            12, 0,
-                            mod.local.get(node, i32),
-                            mod.if(
-                                mod.i32.eq(mod.local.get(cur, i32), mod.local.get(found, i32)),
-                                mod.local.get(val, i32),
-                                mod.i32.load(12, 0, mod.local.get(cur, i32)),
-                            ),
-                        ),
-                        mod.i32.store(16, 0, mod.local.get(node, i32), mod.i32.load(16, 0, mod.local.get(cur, i32))),
-                        mod.local.set(newHead, mod.local.get(node, i32)),
-                        mod.local.set(cur, mod.i32.load(0, 0, mod.local.get(cur, i32))),
-                        mod.br("__ms_reb_loop", mod.i32.ne(mod.local.get(cur, i32), mod.i32.const(0))),
-                    ], binaryen.none)),
-                    mod.i32.store(0, 0, mod.i32.add(mod.local.get(newMap, i32), mod.local.get(bucketOff, i32)), mod.local.get(newHead, i32)),
+                    mod.if(
+                        mod.i32.ne(mod.local.get(cur, i32), mod.local.get(found, i32)),
+                        mod.loop("__ms_reb_loop", mod.block(null, [
+                            mod.local.set(node, mod.call("__alloc", [mod.i32.const(MAP_NODE_BYTES)], i32)),
+                            mod.i32.store(0, 0, mod.local.get(node, i32), mod.local.get(newSubtree, i32)),
+                            mod.i32.store(4, 0, mod.local.get(node, i32), mod.i32.load(4, 0, mod.local.get(cur, i32))),
+                            mod.i32.store(8, 0, mod.local.get(node, i32), mod.i32.load(8, 0, mod.local.get(cur, i32))),
+                            mod.i32.store(12, 0, mod.local.get(node, i32), mod.i32.load(12, 0, mod.local.get(cur, i32))),
+                            mod.i32.store(16, 0, mod.local.get(node, i32), mod.i32.load(16, 0, mod.local.get(cur, i32))),
+                            mod.local.set(newSubtree, mod.local.get(node, i32)),
+                            mod.local.set(cur, mod.i32.load(0, 0, mod.local.get(cur, i32))),
+                            mod.br("__ms_reb_loop", mod.i32.ne(mod.local.get(cur, i32), mod.local.get(found, i32))),
+                        ], binaryen.none)),
+                    ),
+                    emitMapPathCopy(
+                        mod, oldRoot, hash, shift, newSubtree, newRoot,
+                        oldBr, newBr, curShift, slotOff, childOld, childNew, "__ms_upd",
+                    ),
+                    mod.local.set(newMap, mod.call("__alloc", [mod.i32.const(MAP_HEADER_BYTES)], i32)),
+                    mod.i32.store(0, 0, mod.local.get(newMap, i32), mod.local.get(oldSize, i32)),
+                    mod.i32.store(4, 0, mod.local.get(newMap, i32), mod.local.get(oldSeq, i32)),
+                    mod.i32.store(8, 0, mod.local.get(newMap, i32), mod.local.get(newRoot, i32)),
+                    mod.i32.store(12, 0, mod.local.get(newMap, i32), mod.i32.const(0)),
                 ], binaryen.none),
             ),
         ], binaryen.none),
@@ -5444,7 +5712,11 @@ export function generateMapSet(mod: binaryen.Module): void {
         "map_set",
         binaryen.createType([i32, i32, i32]),
         i32,
-        [i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32],
+        [
+            i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, // 3..12
+            i32, i32, i32, i32, i32, i32, i32,                // 13..19
+            i32, i32, i32, i32, i32, i32,                     // 20..25
+        ],
         body,
     );
 }
@@ -5452,15 +5724,19 @@ export function generateMapSet(mod: binaryen.Module): void {
 /**
  * map_delete(mapPtr: i32, keyPtr: i32) -> i32
  * Pure immutable persistent delete: returns `mapPtr` unchanged if key is absent;
- * otherwise copies header and filters ONLY the single affected bucket chain.
+ * otherwise removes `found` from its leaf (sharing untouched tail) and path-copies
+ * only the affected BranchNodes.
  */
 export function generateMapDelete(mod: binaryen.Module): void {
     // Params: mapPtr=0, keyPtr=1
-    // Locals: hash=2, keyLen=3, idx=4, bucketOff=5, head=6, cur=7, candKey=8,
-    //         eq=9, found=10, newMap=11, newHead=12, node=13, oldSize=14
+    // Locals:
+    //   hash=2, keyLen=3, idx=4, head=5, shift=6, cur=7, candKey=8, eq=9, found=10,
+    //   newMap=11, newSubtree=12, node=13, oldSize=14, oldSeq=15, oldRoot=16, newRoot=17,
+    //   oldBr=18, newBr=19, curShift=20, slotOff=21, childOld=22, childNew=23
     const mapPtr = 0, keyPtr = 1;
-    const hash = 2, keyLen = 3, idx = 4, bucketOff = 5, head = 6, cur = 7, candKey = 8;
-    const eq = 9, found = 10, newMap = 11, newHead = 12, node = 13, oldSize = 14;
+    const hash = 2, keyLen = 3, idx = 4, head = 5, shift = 6, cur = 7, candKey = 8, eq = 9, found = 10;
+    const newMap = 11, newSubtree = 12, node = 13, oldSize = 14, oldSeq = 15, oldRoot = 16, newRoot = 17;
+    const oldBr = 18, newBr = 19, curShift = 20, slotOff = 21, childOld = 22, childNew = 23;
     const i32 = binaryen.i32;
 
     const body = mod.block(null, [
@@ -5469,50 +5745,61 @@ export function generateMapDelete(mod: binaryen.Module): void {
             mod.if(
                 mod.i32.le_s(mod.local.get(mapPtr, i32), mod.i32.const(0)),
                 mod.block(null, [
-                    emitAllocEmptyMap(mod, newMap, idx, "__md_z0"),
+                    emitAllocEmptyMap(mod, newMap),
                     mod.br("__md_done"),
                 ], binaryen.none),
             ),
             mod.local.set(oldSize, mod.i32.load(0, 0, mod.local.get(mapPtr, i32))),
             mod.br("__md_done", mod.i32.eqz(mod.local.get(oldSize, i32))),
+            mod.local.set(oldSeq, mod.i32.load(4, 0, mod.local.get(mapPtr, i32))),
+            mod.local.set(oldRoot, mod.i32.load(8, 0, mod.local.get(mapPtr, i32))),
 
-            emitMapFnv1aHash(mod, keyPtr, hash, keyLen, idx, "__md_hash"),
-            mod.local.set(
-                bucketOff,
-                mod.i32.add(
-                    mod.i32.const(MAP_BUCKETS_OFFSET),
-                    mod.i32.shl(mod.i32.and(mod.local.get(hash, i32), mod.i32.const(MAP_BUCKET_COUNT - 1)), mod.i32.const(2)),
-                ),
-            ),
-            mod.local.set(head, mod.i32.load(0, 0, mod.i32.add(mod.local.get(mapPtr, i32), mod.local.get(bucketOff, i32)))),
-            emitMapBucketFind(mod, head, hash, keyPtr, keyLen, cur, candKey, idx, eq, found, "__md"),
+            emitMapHash(mod, keyPtr, hash, keyLen, idx, "__md_hash"),
+            emitMapTrieDescend(mod, mod.local.get(oldRoot, i32), hash, head, shift, "__md"),
+            emitMapLeafFind(mod, head, hash, keyPtr, keyLen, cur, candKey, idx, eq, found, null, "__md"),
             // Key absent -> return original handle unchanged
             mod.br("__md_done", mod.i32.eqz(mod.local.get(found, i32))),
 
-            // Copy header and filter out `found` from this bucket chain
-            mod.local.set(newMap, mod.call("__alloc", [mod.i32.const(MAP_HEADER_BYTES)], i32)),
-            mod.mem.copy(mod.local.get(newMap, i32), mod.local.get(mapPtr, i32), mod.i32.const(MAP_HEADER_BYTES)),
-            mod.i32.store(0, 0, mod.local.get(newMap, i32), mod.i32.sub(mod.local.get(oldSize, i32), mod.i32.const(1))),
+            // Deleting the sole remaining entry yields a clean empty root
+            mod.if(
+                mod.i32.eq(mod.local.get(oldSize, i32), mod.i32.const(1)),
+                mod.block(null, [
+                    mod.local.set(newMap, mod.call("__alloc", [mod.i32.const(MAP_HEADER_BYTES)], i32)),
+                    mod.i32.store(0, 0, mod.local.get(newMap, i32), mod.i32.const(0)),
+                    mod.i32.store(4, 0, mod.local.get(newMap, i32), mod.local.get(oldSeq, i32)),
+                    mod.i32.store(8, 0, mod.local.get(newMap, i32), mod.i32.const(0)),
+                    mod.i32.store(12, 0, mod.local.get(newMap, i32), mod.i32.const(0)),
+                    mod.br("__md_done"),
+                ], binaryen.none),
+            ),
 
-            mod.local.set(newHead, mod.i32.const(0)),
+            // Remove `found` from leaf chain (sharing untouched tail `found.next`)
+            mod.local.set(newSubtree, mod.i32.load(0, 0, mod.local.get(found, i32))),
             mod.local.set(cur, mod.local.get(head, i32)),
-            mod.loop("__md_reb_loop", mod.block(null, [
-                mod.if(
-                    mod.i32.ne(mod.local.get(cur, i32), mod.local.get(found, i32)),
-                    mod.block(null, [
-                        mod.local.set(node, mod.call("__alloc", [mod.i32.const(MAP_NODE_BYTES)], i32)),
-                        mod.i32.store(0, 0, mod.local.get(node, i32), mod.local.get(newHead, i32)),
-                        mod.i32.store(4, 0, mod.local.get(node, i32), mod.i32.load(4, 0, mod.local.get(cur, i32))),
-                        mod.i32.store(8, 0, mod.local.get(node, i32), mod.i32.load(8, 0, mod.local.get(cur, i32))),
-                        mod.i32.store(12, 0, mod.local.get(node, i32), mod.i32.load(12, 0, mod.local.get(cur, i32))),
-                        mod.i32.store(16, 0, mod.local.get(node, i32), mod.i32.load(16, 0, mod.local.get(cur, i32))),
-                        mod.local.set(newHead, mod.local.get(node, i32)),
-                    ], binaryen.none),
-                ),
-                mod.local.set(cur, mod.i32.load(0, 0, mod.local.get(cur, i32))),
-                mod.br("__md_reb_loop", mod.i32.ne(mod.local.get(cur, i32), mod.i32.const(0))),
-            ], binaryen.none)),
-            mod.i32.store(0, 0, mod.i32.add(mod.local.get(newMap, i32), mod.local.get(bucketOff, i32)), mod.local.get(newHead, i32)),
+            mod.if(
+                mod.i32.ne(mod.local.get(cur, i32), mod.local.get(found, i32)),
+                mod.loop("__md_reb_loop", mod.block(null, [
+                    mod.local.set(node, mod.call("__alloc", [mod.i32.const(MAP_NODE_BYTES)], i32)),
+                    mod.i32.store(0, 0, mod.local.get(node, i32), mod.local.get(newSubtree, i32)),
+                    mod.i32.store(4, 0, mod.local.get(node, i32), mod.i32.load(4, 0, mod.local.get(cur, i32))),
+                    mod.i32.store(8, 0, mod.local.get(node, i32), mod.i32.load(8, 0, mod.local.get(cur, i32))),
+                    mod.i32.store(12, 0, mod.local.get(node, i32), mod.i32.load(12, 0, mod.local.get(cur, i32))),
+                    mod.i32.store(16, 0, mod.local.get(node, i32), mod.i32.load(16, 0, mod.local.get(cur, i32))),
+                    mod.local.set(newSubtree, mod.local.get(node, i32)),
+                    mod.local.set(cur, mod.i32.load(0, 0, mod.local.get(cur, i32))),
+                    mod.br("__md_reb_loop", mod.i32.ne(mod.local.get(cur, i32), mod.local.get(found, i32))),
+                ], binaryen.none)),
+            ),
+
+            emitMapPathCopy(
+                mod, oldRoot, hash, shift, newSubtree, newRoot,
+                oldBr, newBr, curShift, slotOff, childOld, childNew, "__md",
+            ),
+            mod.local.set(newMap, mod.call("__alloc", [mod.i32.const(MAP_HEADER_BYTES)], i32)),
+            mod.i32.store(0, 0, mod.local.get(newMap, i32), mod.i32.sub(mod.local.get(oldSize, i32), mod.i32.const(1))),
+            mod.i32.store(4, 0, mod.local.get(newMap, i32), mod.local.get(oldSeq, i32)),
+            mod.i32.store(8, 0, mod.local.get(newMap, i32), mod.local.get(newRoot, i32)),
+            mod.i32.store(12, 0, mod.local.get(newMap, i32), mod.i32.const(0)),
         ], binaryen.none),
         mod.local.get(newMap, i32),
     ], i32);
@@ -5521,7 +5808,11 @@ export function generateMapDelete(mod: binaryen.Module): void {
         "map_delete",
         binaryen.createType([i32, i32]),
         i32,
-        [i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32],
+        [
+            i32, i32, i32, i32, i32, i32, i32, i32, i32, // 2..10
+            i32, i32, i32, i32, i32, i32, i32,           // 11..17
+            i32, i32, i32, i32, i32, i32,                // 18..23
+        ],
         body,
     );
 }
@@ -5529,8 +5820,9 @@ export function generateMapDelete(mod: binaryen.Module): void {
 /**
  * Shared generator for `map_keys` (fieldOffset = 8) and `map_values` (fieldOffset = 12).
  * Allocates a standard growable array (`[ARRAY_MAGIC][cap][len][elems...]`),
- * gathers all bucket nodes, Shell-sorts them in-place by insertion sequence `seq`,
- * and projects each node to its key pointer or value.
+ * iteratively traverses the 16-way hash trie (using an 8-frame scratch stack when
+ * root is a branch node), Shell-sorts all EntryNode pointers in-place by insertion
+ * sequence `seq`, and projects each node to its key pointer or value.
  */
 function generateMapCollect(
     mod: binaryen.Module,
@@ -5538,10 +5830,14 @@ function generateMapCollect(
     fieldOffset: 8 | 12,
 ): void {
     // Params: mapPtr=0
-    // Locals: sz=1, base=2, arrPtr=3, b=4, cur=5, count=6, gap=7, i=8, j=9, tmpNode=10, tmpSeq=11, prevNode=12
+    // Locals:
+    //   sz=1, base=2, arrPtr=3, root=4, cur=5, count=6,
+    //   gap=7, i=8, j=9, tmpNode=10, tmpSeq=11, prevNode=12,
+    //   stackPtr=13, sp=14, frameAddr=15, brPtr=16, slot=17, child=18
     const mapPtr = 0;
-    const sz = 1, base = 2, arrPtr = 3, b = 4, cur = 5, count = 6;
+    const sz = 1, base = 2, arrPtr = 3, root = 4, cur = 5, count = 6;
     const gap = 7, i = 8, j = 9, tmpNode = 10, tmpSeq = 11, prevNode = 12;
+    const stackPtr = 13, sp = 14, frameAddr = 15, brPtr = 16, slot = 17, child = 18;
     const i32 = binaryen.i32;
 
     const elemAddr = (idxExpr: binaryen.ExpressionRef): binaryen.ExpressionRef =>
@@ -5568,29 +5864,90 @@ function generateMapCollect(
         mod.if(
             mod.i32.gt_s(mod.local.get(sz, i32), mod.i32.const(0)),
             mod.block(null, [
-                // Gather all node pointers across 64 buckets
                 mod.local.set(count, mod.i32.const(0)),
-                mod.local.set(b, mod.i32.const(0)),
-                mod.loop(`__${name}_bloop`, mod.block(null, [
-                    mod.local.set(
-                        cur,
-                        mod.i32.load(
-                            MAP_BUCKETS_OFFSET, 0,
-                            mod.i32.add(mod.local.get(mapPtr, i32), mod.i32.shl(mod.local.get(b, i32), mod.i32.const(2))),
-                        ),
-                    ),
+                mod.local.set(root, mod.i32.load(8, 0, mod.local.get(mapPtr, i32))),
+                mod.if(
+                    mod.i32.eqz(mod.i32.and(mod.local.get(root, i32), mod.i32.const(MAP_BRANCH_TAG))),
+                    // Depth-0 fast path: root is directly a leaf EntryNode chain
                     mod.if(
-                        mod.i32.ne(mod.local.get(cur, i32), mod.i32.const(0)),
-                        mod.loop(`__${name}_cloop`, mod.block(null, [
-                            mod.i32.store(4, 0, elemAddr(mod.local.get(count, i32)), mod.local.get(cur, i32)),
-                            mod.local.set(count, mod.i32.add(mod.local.get(count, i32), mod.i32.const(1))),
-                            mod.local.set(cur, mod.i32.load(0, 0, mod.local.get(cur, i32))),
-                            mod.br(`__${name}_cloop`, mod.i32.ne(mod.local.get(cur, i32), mod.i32.const(0))),
-                        ], binaryen.none)),
+                        mod.i32.ne(mod.local.get(root, i32), mod.i32.const(0)),
+                        mod.block(null, [
+                            mod.local.set(cur, mod.local.get(root, i32)),
+                            mod.loop(`__${name}_leaf0`, mod.block(null, [
+                                mod.i32.store(4, 0, elemAddr(mod.local.get(count, i32)), mod.local.get(cur, i32)),
+                                mod.local.set(count, mod.i32.add(mod.local.get(count, i32), mod.i32.const(1))),
+                                mod.local.set(cur, mod.i32.load(0, 0, mod.local.get(cur, i32))),
+                                mod.br(`__${name}_leaf0`, mod.i32.ne(mod.local.get(cur, i32), mod.i32.const(0))),
+                            ], binaryen.none)),
+                        ], binaryen.none),
                     ),
-                    mod.local.set(b, mod.i32.add(mod.local.get(b, i32), mod.i32.const(1))),
-                    mod.br(`__${name}_bloop`, mod.i32.lt_s(mod.local.get(b, i32), mod.i32.const(MAP_BUCKET_COUNT))),
-                ], binaryen.none)),
+                    // Iterative DFS over 16-way BranchNodes using an 8-frame (64B) explicit stack
+                    mod.block(null, [
+                        mod.local.set(stackPtr, mod.call("__alloc", [mod.i32.const(MAP_TRAVERSE_STACK_BYTES)], i32)),
+                        mod.i32.store(0, 0, mod.local.get(stackPtr, i32), mod.i32.xor(mod.local.get(root, i32), mod.i32.const(MAP_BRANCH_TAG))),
+                        mod.i32.store(4, 0, mod.local.get(stackPtr, i32), mod.i32.const(0)),
+                        mod.local.set(sp, mod.i32.const(1)),
+                        mod.loop(`__${name}_dfs`, mod.block(null, [
+                            mod.local.set(
+                                frameAddr,
+                                mod.i32.add(
+                                    mod.local.get(stackPtr, i32),
+                                    mod.i32.shl(mod.i32.sub(mod.local.get(sp, i32), mod.i32.const(1)), mod.i32.const(3)),
+                                ),
+                            ),
+                            mod.local.set(brPtr, mod.i32.load(0, 0, mod.local.get(frameAddr, i32))),
+                            mod.local.set(slot, mod.i32.load(4, 0, mod.local.get(frameAddr, i32))),
+                            mod.if(
+                                mod.i32.ge_s(mod.local.get(slot, i32), mod.i32.const(16)),
+                                mod.local.set(sp, mod.i32.sub(mod.local.get(sp, i32), mod.i32.const(1))),
+                                mod.block(null, [
+                                    mod.i32.store(4, 0, mod.local.get(frameAddr, i32), mod.i32.add(mod.local.get(slot, i32), mod.i32.const(1))),
+                                    mod.local.set(
+                                        child,
+                                        mod.i32.load(
+                                            0, 0,
+                                            mod.i32.add(mod.local.get(brPtr, i32), mod.i32.shl(mod.local.get(slot, i32), mod.i32.const(2))),
+                                        ),
+                                    ),
+                                    mod.if(
+                                        mod.i32.ne(mod.local.get(child, i32), mod.i32.const(0)),
+                                        mod.if(
+                                            mod.i32.and(mod.local.get(child, i32), mod.i32.const(MAP_BRANCH_TAG)),
+                                            // Push child BranchNode frame onto stack
+                                            mod.block(null, [
+                                                mod.local.set(
+                                                    frameAddr,
+                                                    mod.i32.add(
+                                                        mod.local.get(stackPtr, i32),
+                                                        mod.i32.shl(mod.local.get(sp, i32), mod.i32.const(3)),
+                                                    ),
+                                                ),
+                                                mod.i32.store(
+                                                    0, 0,
+                                                    mod.local.get(frameAddr, i32),
+                                                    mod.i32.xor(mod.local.get(child, i32), mod.i32.const(MAP_BRANCH_TAG)),
+                                                ),
+                                                mod.i32.store(4, 0, mod.local.get(frameAddr, i32), mod.i32.const(0)),
+                                                mod.local.set(sp, mod.i32.add(mod.local.get(sp, i32), mod.i32.const(1))),
+                                            ], binaryen.none),
+                                            // Leaf chain: append all EntryNodes to result buffer
+                                            mod.block(null, [
+                                                mod.local.set(cur, mod.local.get(child, i32)),
+                                                mod.loop(`__${name}_cloop`, mod.block(null, [
+                                                    mod.i32.store(4, 0, elemAddr(mod.local.get(count, i32)), mod.local.get(cur, i32)),
+                                                    mod.local.set(count, mod.i32.add(mod.local.get(count, i32), mod.i32.const(1))),
+                                                    mod.local.set(cur, mod.i32.load(0, 0, mod.local.get(cur, i32))),
+                                                    mod.br(`__${name}_cloop`, mod.i32.ne(mod.local.get(cur, i32), mod.i32.const(0))),
+                                                ], binaryen.none)),
+                                            ], binaryen.none),
+                                        ),
+                                    ),
+                                ], binaryen.none),
+                            ),
+                            mod.br(`__${name}_dfs`, mod.i32.gt_s(mod.local.get(sp, i32), mod.i32.const(0))),
+                        ], binaryen.none)),
+                    ], binaryen.none),
+                ),
 
                 // Shell-sort node pointers in place by insertion order `seq` (offset 16)
                 mod.if(
@@ -5656,7 +6013,11 @@ function generateMapCollect(
         name,
         binaryen.createType([i32]),
         i32,
-        [i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32],
+        [
+            i32, i32, i32, i32, i32, i32, // 1..6
+            i32, i32, i32, i32, i32, i32, // 7..12
+            i32, i32, i32, i32, i32, i32, // 13..18
+        ],
         body,
     );
 }
