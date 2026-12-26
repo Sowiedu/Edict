@@ -84,6 +84,16 @@ export interface TsBridgeOptions {
      */
     asyncHostImports?: boolean;
     /**
+     * When `true`, synchronous host import handlers (`createHostImports`) receive
+     * zero-copy borrowed `Uint8Array` views (`subarray` over WASM linear memory)
+     * for `Bytes` parameters instead of independent copies. The view is only
+     * valid for the synchronous duration of the host call (before any WASM
+     * allocation, `memory.grow`, or `__heap_reset`). Async JSPI host imports
+     * (`createAsyncHostImports`) always copy `Bytes` safely across `await`.
+     * Defaults to `false`.
+     */
+    borrowHostImportBytes?: boolean;
+    /**
      * Target runtime environment for the generated TypeScript bridge.
      * - `"default"` (default): works in Node.js, browsers, Deno, Bun, and edge
      *   runtimes; accepts `Uint8Array | WebAssembly.Module` and enables
@@ -235,10 +245,12 @@ interface HelperUsage {
     needsReadString: boolean;
     needsWriteString: boolean;
     needsReadBytes: boolean;
+    needsBorrowBytes: boolean;
     needsWriteBytes: boolean;
     needsResultType: boolean;
     readRecords: Set<string>;
     writeRecords: Set<string>;
+    writeRecordArrays: Set<string>;
     readEnums: Set<string>;
     writeEnums: Set<string>;
 }
@@ -262,10 +274,12 @@ function createEmptyHelperUsage(): HelperUsage {
         needsReadString: false,
         needsWriteString: false,
         needsReadBytes: false,
+        needsBorrowBytes: false,
         needsWriteBytes: false,
         needsResultType: false,
         readRecords: new Set(),
         writeRecords: new Set(),
+        writeRecordArrays: new Set(),
         readEnums: new Set(),
         writeEnums: new Set(),
     };
@@ -279,10 +293,12 @@ function mergeHelperUsage(a: HelperUsage, b: HelperUsage): HelperUsage {
         needsReadString: a.needsReadString || b.needsReadString,
         needsWriteString: a.needsWriteString || b.needsWriteString,
         needsReadBytes: a.needsReadBytes || b.needsReadBytes,
+        needsBorrowBytes: a.needsBorrowBytes || b.needsBorrowBytes,
         needsWriteBytes: a.needsWriteBytes || b.needsWriteBytes,
         needsResultType: a.needsResultType || b.needsResultType,
         readRecords: new Set([...a.readRecords, ...b.readRecords]),
         writeRecords: new Set([...a.writeRecords, ...b.writeRecords]),
+        writeRecordArrays: new Set([...a.writeRecordArrays, ...b.writeRecordArrays]),
         readEnums: new Set([...a.readEnums, ...b.readEnums]),
         writeEnums: new Set([...a.writeEnums, ...b.writeEnums]),
     };
@@ -295,9 +311,11 @@ function hasAnyRuntimeHelper(u: HelperUsage): boolean {
         || u.needsReadString
         || u.needsWriteString
         || u.needsReadBytes
+        || u.needsBorrowBytes
         || u.needsWriteBytes
         || u.readRecords.size > 0
         || u.writeRecords.size > 0
+        || u.writeRecordArrays.size > 0
         || u.readEnums.size > 0
         || u.writeEnums.size > 0;
 }
@@ -313,10 +331,12 @@ function getRuntimeHelperNames(
     if (u.needsReadString) names.push("__readString");
     if (u.needsWriteString) names.push("__writeString");
     if (u.needsReadBytes) names.push("__readBytes");
+    if (u.needsBorrowBytes) names.push("__borrowBytes");
     if (u.needsWriteBytes) names.push("__writeBytes");
     for (const rec of records) {
         if (u.readRecords.has(rec.name)) names.push(`__readRecord_${rec.name}`);
         if (u.writeRecords.has(rec.name)) names.push(`__writeRecord_${rec.name}`);
+        if (u.writeRecordArrays.has(rec.name)) names.push(`__writeRecordArray_${rec.name}`);
     }
     for (const en of enums) {
         if (u.readEnums.has(en.name)) names.push(`__readEnum_${en.name}`);
@@ -326,7 +346,11 @@ function getRuntimeHelperNames(
 }
 
 function needsUint8View(u: HelperUsage): boolean {
-    return u.needsReadString || u.needsWriteString || u.needsReadBytes || u.needsWriteBytes;
+    return u.needsReadString
+        || u.needsWriteString
+        || u.needsReadBytes
+        || u.needsBorrowBytes
+        || u.needsWriteBytes;
 }
 
 function needsNodeBuf(u: HelperUsage, isWorkers: boolean): boolean {
@@ -672,6 +696,11 @@ function isHeapType(type: TypeExpr, index: ModuleTypeIndex): boolean {
     }
 }
 
+function isStringType(type: TypeExpr, index: ModuleTypeIndex): boolean {
+    const rt = resolveRuntimeType(type, index);
+    return rt.kind === "basic" && rt.name === "String";
+}
+
 /**
  * Record all runtime helpers needed for reading (`dir === "read"`) or writing
  * (`dir === "write"`) a value of `type`, traversing nested types transitively.
@@ -681,6 +710,7 @@ function markTypeUsage(
     dir: "read" | "write",
     index: ModuleTypeIndex,
     usage: HelperUsage,
+    borrowBytes = false,
 ): void {
     const rt = resolveRuntimeType(type, index);
     switch (rt.kind) {
@@ -696,7 +726,11 @@ function markTypeUsage(
             } else if ((rt.name as string) === "Bytes") {
                 usage.needsGetViews = true;
                 if (dir === "read") {
-                    usage.needsReadBytes = true;
+                    if (borrowBytes) {
+                        usage.needsBorrowBytes = true;
+                    } else {
+                        usage.needsReadBytes = true;
+                    }
                 } else {
                     usage.needsWriteBytes = true;
                     usage.needsAlloc = true;
@@ -712,7 +746,7 @@ function markTypeUsage(
                 if (rec.fields.length > 0) usage.needsGetViews = true;
                 if (dir === "write") usage.needsAlloc = true;
                 for (const f of rec.fields) {
-                    markTypeUsage(f.type, dir, index, usage);
+                    markTypeUsage(f.type, dir, index, usage, false);
                 }
                 return;
             }
@@ -725,31 +759,46 @@ function markTypeUsage(
                 if (dir === "write") usage.needsAlloc = true;
                 for (const v of en.variants) {
                     for (const f of v.fields) {
-                        markTypeUsage(f.type, dir, index, usage);
+                        markTypeUsage(f.type, dir, index, usage, false);
                     }
                 }
             }
             break;
         }
-        case "array":
+        case "array": {
+            if (dir === "write") {
+                const elemRt = resolveRuntimeType(rt.element, index);
+                const elemRec = elemRt.kind === "named" ? index.records.get(elemRt.name) : undefined;
+                if (elemRec && elemRec.fields.length > 0) {
+                    if (usage.writeRecordArrays.has(elemRec.name)) return;
+                    usage.writeRecordArrays.add(elemRec.name);
+                    usage.needsGetViews = true;
+                    usage.needsAlloc = true;
+                    for (const f of elemRec.fields) {
+                        markTypeUsage(f.type, "write", index, usage, false);
+                    }
+                    return;
+                }
+            }
             usage.needsGetViews = true;
             usage.needsGetDV = true;
             if (dir === "write") usage.needsAlloc = true;
-            markTypeUsage(rt.element, dir, index, usage);
+            markTypeUsage(rt.element, dir, index, usage, borrowBytes);
             break;
+        }
         case "option":
             usage.needsGetViews = true;
             usage.needsGetDV = true;
             if (dir === "write") usage.needsAlloc = true;
-            markTypeUsage(rt.inner, dir, index, usage);
+            markTypeUsage(rt.inner, dir, index, usage, borrowBytes);
             break;
         case "result":
             usage.needsResultType = true;
             usage.needsGetViews = true;
             usage.needsGetDV = true;
             if (dir === "write") usage.needsAlloc = true;
-            markTypeUsage(rt.ok, dir, index, usage);
-            markTypeUsage(rt.err, dir, index, usage);
+            markTypeUsage(rt.ok, dir, index, usage, borrowBytes);
+            markTypeUsage(rt.err, dir, index, usage, borrowBytes);
             break;
         case "tuple":
             if (rt.elements.length > 0) {
@@ -758,7 +807,7 @@ function markTypeUsage(
             }
             if (dir === "write") usage.needsAlloc = true;
             for (const el of rt.elements) {
-                markTypeUsage(el, dir, index, usage);
+                markTypeUsage(el, dir, index, usage, borrowBytes);
             }
             break;
     }
@@ -775,6 +824,7 @@ function markDirectTypeUsage(
     dir: "read" | "write",
     index: ModuleTypeIndex,
     direct: HelperUsage,
+    borrowBytes = false,
 ): void {
     const rt = resolveRuntimeType(type, index);
     switch (rt.kind) {
@@ -783,8 +833,12 @@ function markDirectTypeUsage(
                 if (dir === "read") direct.needsReadString = true;
                 else direct.needsWriteString = true;
             } else if ((rt.name as string) === "Bytes") {
-                if (dir === "read") direct.needsReadBytes = true;
-                else direct.needsWriteBytes = true;
+                if (dir === "read") {
+                    if (borrowBytes) direct.needsBorrowBytes = true;
+                    else direct.needsReadBytes = true;
+                } else {
+                    direct.needsWriteBytes = true;
+                }
             }
             break;
         case "named":
@@ -796,20 +850,29 @@ function markDirectTypeUsage(
                 else direct.writeEnums.add(rt.name);
             }
             break;
-        case "array":
+        case "array": {
+            if (dir === "write") {
+                const elemRt = resolveRuntimeType(rt.element, index);
+                const elemRec = elemRt.kind === "named" ? index.records.get(elemRt.name) : undefined;
+                if (elemRec && elemRec.fields.length > 0) {
+                    direct.writeRecordArrays.add(elemRec.name);
+                    return;
+                }
+            }
             direct.needsGetViews = true;
             direct.needsGetDV = true;
             if (dir === "write") direct.needsAlloc = true;
             if (slotWasmKind(rt.element, index) === "i32") {
-                markDirectTypeUsage(rt.element, dir, index, direct);
+                markDirectTypeUsage(rt.element, dir, index, direct, borrowBytes);
             }
             break;
+        }
         case "option":
             direct.needsGetViews = true;
             direct.needsGetDV = true;
             if (dir === "write") direct.needsAlloc = true;
             if (dir === "write" || slotWasmKind(rt.inner, index) === "i32") {
-                markDirectTypeUsage(rt.inner, dir, index, direct);
+                markDirectTypeUsage(rt.inner, dir, index, direct, borrowBytes);
             }
             break;
         case "result":
@@ -817,10 +880,10 @@ function markDirectTypeUsage(
             direct.needsGetDV = true;
             if (dir === "write") direct.needsAlloc = true;
             if (dir === "write" || slotWasmKind(rt.ok, index) === "i32") {
-                markDirectTypeUsage(rt.ok, dir, index, direct);
+                markDirectTypeUsage(rt.ok, dir, index, direct, borrowBytes);
             }
             if (dir === "write" || slotWasmKind(rt.err, index) === "i32") {
-                markDirectTypeUsage(rt.err, dir, index, direct);
+                markDirectTypeUsage(rt.err, dir, index, direct, borrowBytes);
             }
             break;
         case "tuple":
@@ -832,7 +895,7 @@ function markDirectTypeUsage(
                 if (dir === "write") direct.needsAlloc = true;
                 for (const el of rt.elements) {
                     if (dir === "write" || slotWasmKind(el, index) === "i32") {
-                        markDirectTypeUsage(el, dir, index, direct);
+                        markDirectTypeUsage(el, dir, index, direct, borrowBytes);
                     }
                 }
             }
@@ -885,6 +948,7 @@ function emitDecodeWasmValue(
     rawExpr: string,
     type: TypeExpr,
     index: ModuleTypeIndex,
+    borrowBytes = false,
 ): string {
     const rt = resolveRuntimeType(type, index);
     switch (rt.kind) {
@@ -899,7 +963,7 @@ function emitDecodeWasmValue(
                 case "String":
                     return `__readString(${rawExpr})`;
                 case "Bytes":
-                    return `__readBytes(${rawExpr})`;
+                    return borrowBytes ? `__borrowBytes(${rawExpr})` : `__readBytes(${rawExpr})`;
                 default:
                     return rawExpr;
             }
@@ -931,7 +995,7 @@ function emitDecodeWasmValue(
                     + `__out.push(__dv.getBigInt64(__arrPtr + 4 + __i * 8, true)); `
                     + `} return __out; })(${rawExpr})`;
             }
-            const elemDecode = emitDecodeWasmValue("__elem", rt.element, index);
+            const elemDecode = emitDecodeWasmValue("__elem", rt.element, index, borrowBytes);
             return `((__arrPtr: number): ${typeToTs(rt, index)} => { `
                 + `const __dv = __getDV(); `
                 + `const __len = __dv.getInt32(__arrPtr, true); `
@@ -942,15 +1006,15 @@ function emitDecodeWasmValue(
                 + `} return __out; })(${rawExpr})`;
         }
         case "option": {
-            const innerLoad = emitLoadSlot("__dv", "__optPtr", 8, rt.inner, index);
+            const innerLoad = emitLoadSlot("__dv", "__optPtr", 8, rt.inner, index, borrowBytes);
             return `((__optPtr: number): ${typeToTs(rt, index)} => { `
                 + `const __dv = __getDV(); `
                 + `if (__dv.getInt32(__optPtr, true) === 0) return null; `
                 + `return ${innerLoad}; })(${rawExpr})`;
         }
         case "result": {
-            const okLoad = emitLoadSlot("__dv", "__resPtr", 8, rt.ok, index);
-            const errLoad = emitLoadSlot("__dv", "__resPtr", 8, rt.err, index);
+            const okLoad = emitLoadSlot("__dv", "__resPtr", 8, rt.ok, index, borrowBytes);
+            const errLoad = emitLoadSlot("__dv", "__resPtr", 8, rt.err, index, borrowBytes);
             return `((__resPtr: number): ${typeToTs(rt, index)} => { `
                 + `const __dv = __getDV(); `
                 + `if (__dv.getInt32(__resPtr, true) === 0) { return { ok: true, value: ${okLoad} }; } `
@@ -960,7 +1024,7 @@ function emitDecodeWasmValue(
             if (rt.elements.length === 0) {
                 return `((__tupPtr: number): [] => { void __tupPtr; return []; })(${rawExpr})`;
             }
-            const loads = rt.elements.map((el, i) => emitLoadSlot("__dv", "__tupPtr", i * 8, el, index));
+            const loads = rt.elements.map((el, i) => emitLoadSlot("__dv", "__tupPtr", i * 8, el, index, borrowBytes));
             return `((__tupPtr: number): ${typeToTs(rt, index)} => { `
                 + `const __dv = __getDV(); `
                 + `return [${loads.join(", ")}]; })(${rawExpr})`;
@@ -980,6 +1044,7 @@ function emitLoadSlot(
     offset: number,
     type: TypeExpr,
     index: ModuleTypeIndex,
+    borrowBytes = false,
 ): string {
     const addr = offset === 0 ? ptrExpr : `${ptrExpr} + ${offset}`;
     const kind = slotWasmKind(type, index);
@@ -990,7 +1055,7 @@ function emitLoadSlot(
         return `${dvExpr}.getBigInt64(${addr}, true)`;
     }
     const rawLoad = `${dvExpr}.getInt32(${addr}, true)`;
-    return emitDecodeWasmValue(rawLoad, type, index);
+    return emitDecodeWasmValue(rawLoad, type, index, borrowBytes);
 }
 
 /**
@@ -1029,6 +1094,11 @@ function emitEncodeWasmValue(
             }
             return `(${valExpr} | 0)`;
         case "array": {
+            const elemRt = resolveRuntimeType(rt.element, index);
+            const elemRec = elemRt.kind === "named" ? index.records.get(elemRt.name) : undefined;
+            if (elemRec && elemRec.fields.length > 0) {
+                return `__writeRecordArray_${elemRec.name}(${valExpr})`;
+            }
             const elemKind = slotWasmKind(rt.element, index);
             if (elemKind === "f64") {
                 return `((__items: ${typeToTs(rt, index)}): number => { `
@@ -1198,6 +1268,130 @@ function emitRecordWriter(rec: RecordDef, index: ModuleTypeIndex): string[] {
     return lines;
 }
 
+function emitRecordArrayWriter(rec: RecordDef, index: ModuleTypeIndex): string[] {
+    const lines: string[] = [];
+    const recSize = rec.fields.length * 8;
+    const heapFields: Array<{ fieldIdx: number; heapIdx: number; isStr: boolean }> = [];
+    const scalarFields: Array<{ fieldIdx: number }> = [];
+
+    for (let i = 0; i < rec.fields.length; i++) {
+        const f = rec.fields[i]!;
+        if (isHeapType(f.type, index)) {
+            heapFields.push({ fieldIdx: i, heapIdx: heapFields.length, isStr: isStringType(f.type, index) });
+        } else {
+            scalarFields.push({ fieldIdx: i });
+        }
+    }
+
+    lines.push(`    function __writeRecordArray_${rec.name}(items: Array<${rec.name}>): number {`);
+    lines.push(`        const n = items.length;`);
+
+    if (heapFields.length === 0) {
+        lines.push(`        const arrAligned = (12 + n * 4 + 7) & ~7;`);
+        lines.push(`        const base = __alloc(arrAligned + n * ${recSize});`);
+        lines.push(`        __syncViews();`);
+        lines.push(`        const dv = __cachedDV;`);
+        lines.push(`        dv.setInt32(base, ${ARRAY_MAGIC}, true);`);
+        lines.push(`        dv.setInt32(base + 4, n, true);`);
+        lines.push(`        const ptr = base + 8;`);
+        lines.push(`        dv.setInt32(ptr, n, true);`);
+        lines.push(`        const recBase = base + arrAligned;`);
+        lines.push(`        for (let i = 0; i < n; i++) {`);
+        lines.push(`            const el = items[i] as ${rec.name};`);
+        lines.push(`            const recPtr = recBase + i * ${recSize};`);
+        lines.push(`            dv.setInt32(ptr + 4 + i * 4, recPtr, true);`);
+        for (const sf of scalarFields) {
+            const f = rec.fields[sf.fieldIdx]!;
+            const access = formatPropAccess("el", f.name);
+            const encoded = emitEncodeWasmValue(access, f.type, index);
+            lines.push(`            ${emitStoreSlot("dv", "recPtr", sf.fieldIdx * 8, encoded, f.type, index)};`);
+        }
+        lines.push(`        }`);
+        lines.push(`        return ptr;`);
+    } else {
+        const heapCount = heapFields.length;
+        const hasStringField = heapFields.some((hf) => hf.isStr);
+        lines.push(`        if (n === 0) {`);
+        lines.push(`            const base = __alloc(12);`);
+        lines.push(`            __syncViews();`);
+        lines.push(`            __cachedDV.setInt32(base, ${ARRAY_MAGIC}, true);`);
+        lines.push(`            __cachedDV.setInt32(base + 4, 0, true);`);
+        lines.push(`            const ptr = base + 8;`);
+        lines.push(`            __cachedDV.setInt32(ptr, 0, true);`);
+        lines.push(`            return ptr;`);
+        lines.push(`        }`);
+        if (hasStringField) {
+            lines.push(`        const strCache = n >= 4 ? new Map<string, number>() : null;`);
+        }
+        const heapArrLen = heapCount === 1 ? `n` : `n * ${heapCount}`;
+        lines.push(`        const heapPtrs = new Int32Array(${heapArrLen});`);
+        lines.push(`        for (let i = 0; i < n; i++) {`);
+        lines.push(`            const el = items[i] as ${rec.name};`);
+        const baseIdxExpr = heapCount === 1 ? `i` : `i * ${heapCount}`;
+        for (const hf of heapFields) {
+            const f = rec.fields[hf.fieldIdx]!;
+            const access = formatPropAccess("el", f.name);
+            const slotIdxExpr = hf.heapIdx === 0 ? baseIdxExpr : `${baseIdxExpr} + ${hf.heapIdx}`;
+            if (hf.isStr) {
+                const sv = `__sv${hf.heapIdx}`;
+                const sp = `__sp${hf.heapIdx}`;
+                const sc = `__sc${hf.heapIdx}`;
+                lines.push(`            const ${sv} = ${access};`);
+                lines.push(`            let ${sp}: number;`);
+                lines.push(`            if (strCache !== null) {`);
+                lines.push(`                const ${sc} = strCache.get(${sv});`);
+                lines.push(`                if (${sc} !== undefined) {`);
+                lines.push(`                    ${sp} = ${sc};`);
+                lines.push(`                } else {`);
+                lines.push(`                    ${sp} = __writeString(${sv});`);
+                lines.push(`                    strCache.set(${sv}, ${sp});`);
+                lines.push(`                }`);
+                lines.push(`            } else {`);
+                lines.push(`                ${sp} = __writeString(${sv});`);
+                lines.push(`            }`);
+                lines.push(`            heapPtrs[${slotIdxExpr}] = ${sp};`);
+            } else {
+                const encoded = emitEncodeWasmValue(access, f.type, index);
+                lines.push(`            heapPtrs[${slotIdxExpr}] = ${encoded};`);
+            }
+        }
+        lines.push(`        }`);
+        lines.push(`        const arrAligned = (12 + n * 4 + 7) & ~7;`);
+        lines.push(`        const base = __alloc(arrAligned + n * ${recSize});`);
+        lines.push(`        __syncViews();`);
+        lines.push(`        const dv = __cachedDV;`);
+        lines.push(`        dv.setInt32(base, ${ARRAY_MAGIC}, true);`);
+        lines.push(`        dv.setInt32(base + 4, n, true);`);
+        lines.push(`        const ptr = base + 8;`);
+        lines.push(`        dv.setInt32(ptr, n, true);`);
+        lines.push(`        const recBase = base + arrAligned;`);
+        lines.push(`        for (let i = 0; i < n; i++) {`);
+        if (scalarFields.length > 0) {
+            lines.push(`            const el = items[i] as ${rec.name};`);
+        }
+        lines.push(`            const recPtr = recBase + i * ${recSize};`);
+        lines.push(`            dv.setInt32(ptr + 4 + i * 4, recPtr, true);`);
+        let nextHeapIdx = 0;
+        for (let i = 0; i < rec.fields.length; i++) {
+            const f = rec.fields[i]!;
+            if (isHeapType(f.type, index)) {
+                const slotIdxExpr = nextHeapIdx === 0 ? baseIdxExpr : `${baseIdxExpr} + ${nextHeapIdx}`;
+                lines.push(`            dv.setInt32(${i === 0 ? "recPtr" : `recPtr + ${i * 8}`}, heapPtrs[${slotIdxExpr}] as number, true);`);
+                nextHeapIdx++;
+            } else {
+                const access = formatPropAccess("el", f.name);
+                const encoded = emitEncodeWasmValue(access, f.type, index);
+                lines.push(`            ${emitStoreSlot("dv", "recPtr", i * 8, encoded, f.type, index)};`);
+            }
+        }
+        lines.push(`        }`);
+        lines.push(`        return ptr;`);
+    }
+
+    lines.push(`    }`);
+    return lines;
+}
+
 function emitEnumReader(en: EnumDef, index: ModuleTypeIndex): string[] {
     const lines: string[] = [];
     lines.push(`    function __readEnum_${en.name}(ptr: number): ${en.name} {`);
@@ -1263,6 +1457,7 @@ function emitStringAndTypeHelpers(
     enums: EnumDef[],
     index: ModuleTypeIndex,
     isWorkers: boolean,
+    internMode: "standalone" | "runtime",
 ): string[] {
     const lines: string[] = [];
 
@@ -1300,7 +1495,7 @@ function emitStringAndTypeHelpers(
         lines.push(`        }`);
         lines.push(`    }`);
         lines.push(``);
-        lines.push(`    function __readString(ptr: number): string {`);
+        lines.push(`    function __decodeString(ptr: number): string {`);
         lines.push(`        __syncViews();`);
         lines.push(`        const len = __cachedDV.getInt32(ptr, true);`);
         lines.push(`        if (len === 0) return "";`);
@@ -1346,6 +1541,35 @@ function emitStringAndTypeHelpers(
             lines.push(`        }`);
         }
         lines.push(`        return __textDecoder.decode(__cachedU8.subarray(start, end));`);
+        lines.push(`    }`);
+        lines.push(``);
+        lines.push(`    function __readString(ptr: number): string {`);
+        if (internMode === "runtime") {
+            lines.push(`        if (ptr >= 0 && ptr < __heapStart && __cachedInst === getInstance()) {`);
+            lines.push(`            const cached = __litCache.get(ptr);`);
+            lines.push(`            if (cached !== undefined) return cached;`);
+            lines.push(`        }`);
+            lines.push(`        const s = __decodeString(ptr);`);
+            lines.push(`        if (ptr >= 0 && ptr < __heapStart) {`);
+            lines.push(`            __litCache.set(ptr, s);`);
+            lines.push(`        }`);
+            lines.push(`        return s;`);
+        } else {
+            lines.push(`        if (ptr >= 0 && ptr < __heapStart) {`);
+            lines.push(`            if (__heapStartExact || !__heapResetPending) {`);
+            lines.push(`                const cached = __litCache.get(ptr);`);
+            lines.push(`                if (cached !== undefined) return cached;`);
+            lines.push(`            } else {`);
+            lines.push(`                __litCache.clear();`);
+            lines.push(`                __verifyNextReset = true;`);
+            lines.push(`            }`);
+            lines.push(`        }`);
+            lines.push(`        const s = __decodeString(ptr);`);
+            lines.push(`        if (ptr >= 0 && ptr < __heapStart && (__heapStartExact || !__heapResetPending)) {`);
+            lines.push(`            __litCache.set(ptr, s);`);
+            lines.push(`        }`);
+            lines.push(`        return s;`);
+        }
         lines.push(`    }`);
     }
 
@@ -1485,6 +1709,15 @@ function emitStringAndTypeHelpers(
         lines.push(`    }`);
     }
 
+    if (usage.needsBorrowBytes) {
+        if (lines.length > 0) lines.push(``);
+        lines.push(`    function __borrowBytes(ptr: number): Uint8Array {`);
+        lines.push(`        __syncViews();`);
+        lines.push(`        const len = __cachedDV.getInt32(ptr, true);`);
+        lines.push(`        return len <= 0 ? new Uint8Array(0) : __cachedU8.subarray(ptr + 4, ptr + 4 + len);`);
+        lines.push(`    }`);
+    }
+
     if (usage.needsWriteBytes) {
         if (lines.length > 0) lines.push(``);
         lines.push(`    function __writeBytes(bytes: Uint8Array): number {`);
@@ -1505,6 +1738,10 @@ function emitStringAndTypeHelpers(
         if (usage.writeRecords.has(rec.name)) {
             lines.push(``);
             lines.push(...emitRecordWriter(rec, index));
+        }
+        if (usage.writeRecordArrays.has(rec.name)) {
+            lines.push(``);
+            lines.push(...emitRecordArrayWriter(rec, index));
         }
     }
 
@@ -1541,6 +1778,10 @@ function emitBridgeRuntime(
     } else {
         lines.push(`    let __cachedInst: WebAssembly.Instance | null = null;`);
         lines.push(`    let __cachedMem: WebAssembly.Memory | null = null;`);
+        if (unionUsage.needsReadString) {
+            lines.push(`    let __heapStart = 0;`);
+            lines.push(`    const __litCache = new Map<number, string>();`);
+        }
         if (unionUsage.needsAlloc) {
             lines.push(`    let __wasmAlloc: ((size: number) => number) | null = null;`);
             lines.push(`    let __getHeapPtr: (() => number) | null = null;`);
@@ -1553,6 +1794,12 @@ function emitBridgeRuntime(
         lines.push(`            __cachedInst = inst;`);
         lines.push(`            const exports = inst.exports as Record<string, unknown>;`);
         lines.push(`            __cachedMem = exports.memory as WebAssembly.Memory;`);
+        if (unionUsage.needsReadString) {
+            lines.push(`            __heapStart = typeof exports.__get_heap_start === "function"`);
+            lines.push(`                ? (exports.__get_heap_start as () => number)()`);
+            lines.push(`                : 0;`);
+            lines.push(`            __litCache.clear();`);
+        }
         if (unionUsage.needsAlloc) {
             lines.push(`            __wasmAlloc = typeof exports.__alloc === "function"`);
             lines.push(`                ? (exports.__alloc as (size: number) => number)`);
@@ -1647,7 +1894,7 @@ function emitBridgeRuntime(
         lines.push(`    }`);
     }
 
-    lines.push(...emitStringAndTypeHelpers(unionUsage, records, enums, index, isWorkers));
+    lines.push(...emitStringAndTypeHelpers(unionUsage, records, enums, index, isWorkers, "runtime"));
 
     const exportedHelpers = getRuntimeHelperNames(unionUsage, records, enums);
     lines.push(``);
@@ -1662,6 +1909,7 @@ function emitCreateHostImports(
     groups: HostImportGroup[],
     hostDirectNames: string[],
     index: ModuleTypeIndex,
+    borrowHostImportBytes: boolean,
 ): string[] {
     const lines: string[] = [];
     lines.push(`/**`);
@@ -1698,7 +1946,7 @@ function emitCreateHostImports(
             for (let i = 0; i < entry.fnType.params.length; i++) {
                 const pType = entry.fnType.params[i]!;
                 const pVar = `__p${i}`;
-                lines.push(`                const ${pVar} = ${emitDecodeWasmValue(`arg${i}`, pType, index)};`);
+                lines.push(`                const ${pVar} = ${emitDecodeWasmValue(`arg${i}`, pType, index, borrowHostImportBytes)};`);
                 decodedArgs.push(pVar);
             }
             const callExpr = `${fnAccess}(${decodedArgs.join(", ")})`;
@@ -1978,6 +2226,7 @@ export function generateTsBridge(
             : `${bridgeInterfaceName}HostImports`);
     const hasEmbeddedWasm = options?.embedWasm !== undefined;
     const wantAsyncHostImports = options?.asyncHostImports === true;
+    const borrowHostImportBytes = options?.borrowHostImportBytes === true;
 
     const records: RecordDef[] = [];
     const enums: EnumDef[] = [];
@@ -2023,7 +2272,8 @@ export function generateTsBridge(
     const usage = createEmptyHelperUsage();
     const hostUsage = createEmptyHelperUsage();
     const bridgeDirect = createEmptyHelperUsage();
-    const hostDirect = createEmptyHelperUsage();
+    const syncHostDirect = createEmptyHelperUsage();
+    const asyncHostDirect = createEmptyHelperUsage();
 
     // Detect Result<T, E> inside all declared types so EdictResult is always emitted when referenced
     for (const alias of aliases) markResultTypesInTypeExpr(alias.definition, usage);
@@ -2057,21 +2307,29 @@ export function generateTsBridge(
         for (const entry of group.entries) {
             for (const pType of entry.fnType.params) {
                 markResultTypesInTypeExpr(pType, hostUsage);
-                markTypeUsage(pType, "read", index, hostUsage);
-                markDirectTypeUsage(pType, "read", index, hostDirect);
+                markTypeUsage(pType, "read", index, hostUsage, borrowHostImportBytes);
+                markDirectTypeUsage(pType, "read", index, syncHostDirect, borrowHostImportBytes);
+                if (emitAsyncHost) {
+                    markTypeUsage(pType, "read", index, hostUsage, false);
+                    markDirectTypeUsage(pType, "read", index, asyncHostDirect, false);
+                }
             }
             const retType = entry.fnType.returnType as TypeExpr | undefined;
             if (retType && !isVoidType(retType, index)) {
                 markResultTypesInTypeExpr(retType, hostUsage);
                 markTypeUsage(retType, "write", index, hostUsage);
-                markDirectTypeUsage(retType, "write", index, hostDirect);
+                markDirectTypeUsage(retType, "write", index, syncHostDirect);
+                if (emitAsyncHost) {
+                    markDirectTypeUsage(retType, "write", index, asyncHostDirect);
+                }
             }
         }
     }
 
     const unionUsage = mergeHelperUsage(usage, hostUsage);
     const bridgeDirectNames = getRuntimeHelperNames(bridgeDirect, records, enums);
-    const hostDirectNames = getRuntimeHelperNames(hostDirect, records, enums);
+    const syncHostDirectNames = getRuntimeHelperNames(syncHostDirect, records, enums);
+    const asyncHostDirectNames = getRuntimeHelperNames(asyncHostDirect, records, enums);
 
     const abiManifest = buildAbiManifest(module);
     const lines: string[] = [];
@@ -2272,8 +2530,9 @@ export function generateTsBridge(
             module.name,
             hostImportsInterfaceName,
             hostImportGroups,
-            hostDirectNames,
+            syncHostDirectNames,
             index,
+            borrowHostImportBytes,
         ));
         lines.push(``);
     }
@@ -2283,7 +2542,7 @@ export function generateTsBridge(
             module.name,
             asyncHostImportsName,
             hostImportGroups,
-            hostDirectNames,
+            asyncHostDirectNames,
             index,
         ));
         lines.push(``);
@@ -2373,55 +2632,77 @@ export function generateTsBridge(
             }
         }
 
+        if (usage.needsAlloc || usage.needsReadString) {
+            lines.push(`    const __getHeapPtr = typeof __exports.__get_heap_ptr === "function"`);
+            lines.push(`        ? (__exports.__get_heap_ptr as () => number)`);
+            lines.push(`        : null;`);
+        }
+
+        if (usage.needsReadString) {
+            lines.push(`    const __getHeapStart = typeof __exports.__get_heap_start === "function"`);
+            lines.push(`        ? (__exports.__get_heap_start as () => number)`);
+            lines.push(`        : null;`);
+            lines.push(`    const __litCache = new Map<number, string>();`);
+            lines.push(`    let __heapStart = __getHeapStart ? __getHeapStart() : (__getHeapPtr ? __getHeapPtr() : 0);`);
+            lines.push(`    let __heapStartExact = __getHeapStart !== null || __heapStart === 0;`);
+            lines.push(`    let __heapResetPending = false;`);
+            lines.push(`    let __verifyNextReset = false;`);
+        }
+
         if (usage.needsAlloc) {
             lines.push(`    const __wasmAlloc = typeof __exports.__alloc === "function"`);
             lines.push(`        ? (__exports.__alloc as (size: number) => number)`);
-            lines.push(`        : null;`);
-            lines.push(`    const __getHeapPtr = typeof __exports.__get_heap_ptr === "function"`);
-            lines.push(`        ? (__exports.__get_heap_ptr as () => number)`);
             lines.push(`        : null;`);
             lines.push(`    const __setHeapPtr = typeof __exports.__set_heap_ptr === "function"`);
             lines.push(`        ? (__exports.__set_heap_ptr as (v: number) => void)`);
             lines.push(`        : null;`);
             lines.push(``);
             lines.push(`    function __alloc(size: number): number {`);
+            lines.push(`        let ptr: number;`);
             lines.push(`        if (__wasmAlloc) {`);
-            lines.push(`            return __wasmAlloc(size);`);
-            lines.push(`        }`);
-            lines.push(`        if (!__getHeapPtr || !__setHeapPtr) {`);
-            lines.push(`            throw new Error("WASM module exports neither __alloc nor __get_heap_ptr/__set_heap_ptr");`);
-            lines.push(`        }`);
-            lines.push(`        const ptr = __getHeapPtr();`);
-            lines.push(`        const aligned = (size + 7) & ~7;`);
-            lines.push(`        const newPtr = ptr + aligned;`);
-            lines.push(`        const memSize = __memory.buffer.byteLength;`);
-            lines.push(`        if (newPtr > memSize) {`);
-            lines.push(`            const curPages = memSize >>> 16;`);
-            lines.push(`            const pagesNeeded = ((newPtr - memSize) + 65535) >>> 16;`);
-            lines.push(`            const growPages = pagesNeeded > curPages ? pagesNeeded : curPages;`);
-            lines.push(`            let prev: number;`);
-            lines.push(`            try {`);
-            lines.push(`                prev = __memory.grow(growPages);`);
-            lines.push(`            } catch {`);
-            lines.push(`                prev = -1;`);
+            lines.push(`            ptr = __wasmAlloc(size);`);
+            lines.push(`        } else {`);
+            lines.push(`            if (!__getHeapPtr || !__setHeapPtr) {`);
+            lines.push(`                throw new Error("WASM module exports neither __alloc nor __get_heap_ptr/__set_heap_ptr");`);
             lines.push(`            }`);
-            lines.push(`            if (prev === -1 && growPages > pagesNeeded) {`);
+            lines.push(`            ptr = __getHeapPtr();`);
+            lines.push(`            const aligned = (size + 7) & ~7;`);
+            lines.push(`            const newPtr = ptr + aligned;`);
+            lines.push(`            const memSize = __memory.buffer.byteLength;`);
+            lines.push(`            if (newPtr > memSize) {`);
+            lines.push(`                const curPages = memSize >>> 16;`);
+            lines.push(`                const pagesNeeded = ((newPtr - memSize) + 65535) >>> 16;`);
+            lines.push(`                const growPages = pagesNeeded > curPages ? pagesNeeded : curPages;`);
+            lines.push(`                let prev: number;`);
             lines.push(`                try {`);
-            lines.push(`                    prev = __memory.grow(pagesNeeded);`);
+            lines.push(`                    prev = __memory.grow(growPages);`);
             lines.push(`                } catch {`);
             lines.push(`                    prev = -1;`);
             lines.push(`                }`);
+            lines.push(`                if (prev === -1 && growPages > pagesNeeded) {`);
+            lines.push(`                    try {`);
+            lines.push(`                        prev = __memory.grow(pagesNeeded);`);
+            lines.push(`                    } catch {`);
+            lines.push(`                        prev = -1;`);
+            lines.push(`                    }`);
+            lines.push(`                }`);
+            lines.push(`                if (prev === -1) {`);
+            lines.push(`                    throw new Error(\`WASM out of memory: requested \${size} bytes at offset \${ptr} (limit \${memSize})\`);`);
+            lines.push(`                }`);
             lines.push(`            }`);
-            lines.push(`            if (prev === -1) {`);
-            lines.push(`                throw new Error(\`WASM out of memory: requested \${size} bytes at offset \${ptr} (limit \${memSize})\`);`);
-            lines.push(`            }`);
+            lines.push(`            __setHeapPtr(newPtr);`);
             lines.push(`        }`);
-            lines.push(`        __setHeapPtr(newPtr);`);
+            if (usage.needsReadString) {
+                lines.push(`        if (!__heapStartExact && ptr < __heapStart) {`);
+                lines.push(`            __heapStart = ptr;`);
+                lines.push(`            __litCache.clear();`);
+                lines.push(`        }`);
+            }
             lines.push(`        return ptr;`);
             lines.push(`    }`);
         }
 
-        lines.push(...emitStringAndTypeHelpers(usage, records, enums, index, isWorkers));
+        lines.push(...emitStringAndTypeHelpers(usage, records, enums, index, isWorkers, "standalone"));
     }
 
     // Emit bridge return object
@@ -2474,6 +2755,22 @@ export function generateTsBridge(
             lines.push(`            } finally {`);
             lines.push(`                if (__autoResetHeap && __heapReset) {`);
             lines.push(`                    __heapReset();`);
+            if (!hasHostImports && usage.needsReadString) {
+                lines.push(`                    if (!__heapStartExact) {`);
+                lines.push(`                        if (__verifyNextReset && __getHeapPtr) {`);
+                lines.push(`                            const __h = __getHeapPtr();`);
+                lines.push(`                            if (__h < __heapStart) {`);
+                lines.push(`                                __heapStart = __h;`);
+                lines.push(`                                __litCache.clear();`);
+                lines.push(`                            }`);
+                lines.push(`                            __heapStartExact = true;`);
+                lines.push(`                            __verifyNextReset = false;`);
+                lines.push(`                            __heapResetPending = false;`);
+                lines.push(`                        } else {`);
+                lines.push(`                            __heapResetPending = true;`);
+                lines.push(`                        }`);
+                lines.push(`                    }`);
+            }
             lines.push(`                }`);
             lines.push(`            }`);
         }
@@ -2483,6 +2780,18 @@ export function generateTsBridge(
     lines.push(`        resetHeap(): void {`);
     lines.push(`            if (__heapReset) {`);
     lines.push(`                __heapReset();`);
+    if (!hasHostImports && usage.needsReadString) {
+        lines.push(`                if (!__heapStartExact && __getHeapPtr) {`);
+        lines.push(`                    const __h = __getHeapPtr();`);
+        lines.push(`                    if (__h < __heapStart) {`);
+        lines.push(`                        __heapStart = __h;`);
+        lines.push(`                        __litCache.clear();`);
+        lines.push(`                    }`);
+        lines.push(`                    __heapStartExact = true;`);
+        lines.push(`                    __verifyNextReset = false;`);
+        lines.push(`                    __heapResetPending = false;`);
+        lines.push(`                }`);
+    }
     lines.push(`            }`);
     lines.push(`        },`);
     lines.push(`    };`);

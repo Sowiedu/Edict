@@ -10,12 +10,14 @@ export const emitBridgeTool: EdictMcpTool = {
         defaultAutoResetHeap: z.boolean().optional().describe("Default value for autoResetHeap in generated bridge (default: true)"),
         bridgeInterfaceName: z.string().optional().describe("Name of the generated TypeScript bridge interface (default: EdictBridge)"),
         target: z.enum(["default", "workers"]).optional().describe("Target runtime for generated bridge: 'default' (Node/browser/Deno/Bun) or 'workers' (Cloudflare Workers/workerd, static WebAssembly.Module only)"),
+        borrowHostImportBytes: z.boolean().optional().describe("When true, synchronous host import handlers receive zero-copy borrowed Uint8Array views over WASM linear memory for Bytes parameters instead of independent copies (default: false)"),
     },
-    handler: async ({ ast, defaultAutoResetHeap, bridgeInterfaceName, target }) => {
+    handler: async ({ ast, defaultAutoResetHeap, bridgeInterfaceName, target, borrowHostImportBytes }) => {
         const result = await handleEmitBridge(ast, {
             ...(defaultAutoResetHeap !== undefined ? { defaultAutoResetHeap } : {}),
             ...(bridgeInterfaceName !== undefined ? { bridgeInterfaceName } : {}),
             ...(target !== undefined ? { target } : {}),
+            ...(borrowHostImportBytes !== undefined ? { borrowHostImportBytes } : {}),
         });
         if (result.ok) {
             return {
