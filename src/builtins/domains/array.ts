@@ -3,7 +3,11 @@
 // =============================================================================
 
 import type { BuiltinDef } from "../builtin-types.js";
-import { INT_TYPE, BOOL_TYPE, T_TYPE, U_TYPE, ARRAY_T_TYPE, OPTION_T_TYPE } from "../../ast/type-constants.js";
+import type { TypeExpr } from "../../ast/types.js";
+import { INT_TYPE, FLOAT_TYPE, BOOL_TYPE, T_TYPE, U_TYPE, ARRAY_T_TYPE, OPTION_T_TYPE } from "../../ast/type-constants.js";
+
+const ARRAY_FLOAT_TYPE: TypeExpr = { kind: "array", element: FLOAT_TYPE };
+const ARRAY_INT_TYPE: TypeExpr = { kind: "array", element: INT_TYPE };
 
 // ── WASM-native core array builtins (zero JS boundary crossings) ────────────
 
@@ -56,6 +60,46 @@ const CORE_WASM_ARRAY_BUILTINS: BuiltinDef[] = [
     {
         name: "array_reverse",
         type: { kind: "fn_type", params: [ARRAY_T_TYPE], effects: ["pure"], returnType: ARRAY_T_TYPE },
+        impl: { kind: "wasm" },
+    },
+];
+
+// ── WASM-native v128 SIMD numeric array builtins ────────────────────────────
+
+const SIMD_WASM_ARRAY_BUILTINS: BuiltinDef[] = [
+    {
+        name: "array_dot_float",
+        type: { kind: "fn_type", params: [ARRAY_FLOAT_TYPE, ARRAY_FLOAT_TYPE], effects: ["pure"], returnType: FLOAT_TYPE },
+        impl: { kind: "wasm" },
+    },
+    {
+        name: "array_sum_float",
+        type: { kind: "fn_type", params: [ARRAY_FLOAT_TYPE], effects: ["pure"], returnType: FLOAT_TYPE },
+        impl: { kind: "wasm" },
+    },
+    {
+        name: "array_sum_int",
+        type: { kind: "fn_type", params: [ARRAY_INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: { kind: "wasm" },
+    },
+    {
+        name: "array_min_float",
+        type: { kind: "fn_type", params: [ARRAY_FLOAT_TYPE], effects: ["pure"], returnType: FLOAT_TYPE },
+        impl: { kind: "wasm" },
+    },
+    {
+        name: "array_max_float",
+        type: { kind: "fn_type", params: [ARRAY_FLOAT_TYPE], effects: ["pure"], returnType: FLOAT_TYPE },
+        impl: { kind: "wasm" },
+    },
+    {
+        name: "array_scale_float",
+        type: { kind: "fn_type", params: [ARRAY_FLOAT_TYPE, FLOAT_TYPE], effects: ["pure"], returnType: ARRAY_FLOAT_TYPE },
+        impl: { kind: "wasm" },
+    },
+    {
+        name: "array_add_float",
+        type: { kind: "fn_type", params: [ARRAY_FLOAT_TYPE, ARRAY_FLOAT_TYPE], effects: ["pure"], returnType: ARRAY_FLOAT_TYPE },
         impl: { kind: "wasm" },
     },
 ];
@@ -146,4 +190,8 @@ const HOF_WASM_ARRAY_BUILTINS: BuiltinDef[] = [
 
 // ── Combined export ─────────────────────────────────────────────────────────
 
-export const ARRAY_BUILTINS: BuiltinDef[] = [...CORE_WASM_ARRAY_BUILTINS, ...HOF_WASM_ARRAY_BUILTINS];
+export const ARRAY_BUILTINS: BuiltinDef[] = [
+    ...CORE_WASM_ARRAY_BUILTINS,
+    ...SIMD_WASM_ARRAY_BUILTINS,
+    ...HOF_WASM_ARRAY_BUILTINS,
+];

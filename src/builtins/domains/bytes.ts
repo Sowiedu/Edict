@@ -446,4 +446,9 @@ export const BYTES_BUILTINS: BuiltinDef[] = [
         type: { kind: "fn_type", params: [BYTES_TYPE, BYTES_TYPE], effects: ["pure"], returnType: BOOL_TYPE },
         impl: { kind: "wasm" },
     },
+    {
+        name: "bytes_index_of",
+        type: { kind: "fn_type", params: [BYTES_TYPE, INT_TYPE], effects: ["pure"], returnType: INT_TYPE },
+        impl: { kind: "wasm" },
+    },
 ];
