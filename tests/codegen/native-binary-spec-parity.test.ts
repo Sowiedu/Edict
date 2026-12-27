@@ -523,9 +523,9 @@ describe("WASM 2.0 + SIMD native transpiler spec parity", () => {
     });
 
     // -------------------------------------------------------------------------
-    // Finding #7a: Complete WASM 1.0 SIMD 0xFD opcodes (bit-for-bit vs V8)
+    // Finding #7a: Complete WASM 1.0 SIMD 0xFD opcodes
     // -------------------------------------------------------------------------
-    it("#7a matches V8 bit-for-bit across all WASM 1.0 SIMD 0xFD opcodes with Clang -O3 -Wall -Werror", () => {
+    it("#7a matches V8 across WASM SIMD opcodes except unspecified arithmetic NaN signs with Clang -O3 -Wall -Werror", () => {
         // Build a module returning i64 FNV-1a/splitmix checksum of every SIMD result vector
         // (both 64-bit halves of each v128 result mixed into a 64-bit accumulator).
         // Type 0: () -> i64
@@ -721,6 +721,16 @@ describe("WASM 2.0 + SIMD native transpiler spec parity", () => {
             mixV128();
         }
 
+        // WebAssembly leaves arithmetic NaN signs unspecified. V8 on x86 and
+        // ARM disagrees for 0/0 and min. Clear only the expected NaN sign bits
+        // before hashing. Keep payloads, signed zeros and pmin/pmax exact.
+        const clearNaNSigns = (laneBytes: 4 | 8, count: number) => {
+            const mask = new Array<number>(16).fill(0xff);
+            for (let i = 1; i <= count; i++) mask[i * laneBytes - 1] = 0x7f;
+            vconst(mask);
+            simd(78); // v128.and
+        };
+
         // 7. f32x4 ops: ceil/floor/trunc/nearest, abs/neg/sqrt, add/sub/mul/div/min/max/pmin/pmax (incl. -0.0/+0.0 & NaN),
         //    comparisons (65..70), trunc_sat_f32x4_{s,u} (248, 249), convert_i32x4_{s,u} (250, 251), demote_f64x2_zero (94)
         const vf32a = f32Bytes([-0.0, 2.5, -3.5, 16.0]);
@@ -737,12 +747,14 @@ describe("WASM 2.0 + SIMD native transpiler spec parity", () => {
             vconst(vf32a);
             vconst(vf32b);
             simd(op);
+            if (op === 231) clearNaNSigns(4, 1); // div: -0 / +0 in lane 0
             mixV128();
         }
         for (const op of [232, 233, 234, 235]) {
             vconst(vf32NanA);
             vconst(vf32NanB);
             simd(op);
+            if (op === 232 || op === 233) clearNaNSigns(4, 2); // min/max
             mixV128();
         }
         vconst(v32a); simd(250); mixV128(); // convert_i32x4_s
@@ -765,12 +777,14 @@ describe("WASM 2.0 + SIMD native transpiler spec parity", () => {
             vconst(vf64a);
             vconst(vf64b);
             simd(op);
+            if (op === 243) clearNaNSigns(8, 1); // div: -0 / +0 in lane 0
             mixV128();
         }
         for (const op of [244, 245, 246, 247]) {
             vconst(vf64NanA);
             vconst(vf64NanB);
             simd(op);
+            if (op === 244 || op === 245) clearNaNSigns(8, 2); // min/max
             mixV128();
         }
         vconst(v32a); simd(254); mixV128(); // convert_low_i32x4_s
