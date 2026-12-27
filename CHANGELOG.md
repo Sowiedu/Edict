@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.2.0](https://github.com/Sowiedu/Edict/compare/v2.1.0...v2.2.0) (2026-12-27)
+
+
+### Features
+
+* **mcp:** fetch compact examples by name and generate async host bridges ([ba43336](https://github.com/Sowiedu/Edict/commit/ba43336ecd9780dc4bbb2502d65ac60b5fe6a273))
+
 ## [2.1.0](https://github.com/Sowiedu/Edict/compare/v2.0.0...v2.1.0) (2026-12-27)
 
 
