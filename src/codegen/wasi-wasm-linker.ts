@@ -292,6 +292,14 @@ function skipInitExpr(bytes: Uint8Array, pos: number): number {
             pos += 4;
         } else if (op === 0x44) {
             pos += 8;
+        } else if (op === 0xFD) {
+            const [subOp, p2] = readU32(bytes, pos);
+            pos = p2;
+            if (subOp === 12) {
+                pos += 16; // v128.const (16-byte literal)
+            } else {
+                throw new Error(`Unsupported WASM init expression 0xFD sub-opcode ${subOp}`);
+            }
         } else if (
             op === 0x6A || op === 0x6B || op === 0x6C // i32.add/sub/mul (extended const)
             || op === 0x7C || op === 0x7D || op === 0x7E // i64.add/sub/mul (extended const)
@@ -335,6 +343,14 @@ function rewriteInitExpr(
         } else if (op === 0x44) {
             appendBytes(out, bytes.subarray(pos, pos + 8));
             pos += 8;
+        } else if (op === 0xFD) {
+            const [subOp, p2] = readU32(bytes, pos);
+            appendBytes(out, encodeU32(subOp));
+            pos = p2;
+            if (subOp === 12) {
+                appendBytes(out, bytes.subarray(pos, pos + 16));
+                pos += 16;
+            }
         }
     }
     return out;
@@ -354,6 +370,7 @@ function formatValType(t: number): string {
     if (t === 0x7E) return "i64";
     if (t === 0x7D) return "f32";
     if (t === 0x7C) return "f64";
+    if (t === 0x7B) return "v128";
     if (t === 0x70) return "funcref";
     if (t === 0x6F) return "externref";
     return `0x${t.toString(16)}`;
@@ -745,8 +762,8 @@ export function inspectUserWasm(userWasm: Uint8Array): UserWasmInspection {
 
 /**
  * Rewrite a WASM function body, remapping all function, type, and global
- * indices accurately across MVP, bulk-memory (`0xFC`), reference-type,
- * typed-select, tail-call, and multi-value instructions.
+ * indices accurately across MVP, bulk-memory (`0xFC`), SIMD (`0xFD`),
+ * reference-type, typed-select, tail-call, and multi-value instructions.
  */
 function rewriteCodeBody(
     body: Uint8Array,
@@ -884,6 +901,40 @@ function rewriteCodeBody(
                 pos = skipLeb(body, pos);
                 appendBytes(out, body.subarray(start, pos));
             }
+        } else if (op === 0xFD) {
+            // 0xFD prefix: WASM 1.0 SIMD (v128) instructions
+            const [subOp, p2] = readU32(body, pos);
+            appendBytes(out, encodeU32(subOp));
+            pos = p2;
+            if ((subOp >= 0 && subOp <= 11) || subOp === 92 || subOp === 93) {
+                // v128.load*, v128.store, v128.load32/64_zero: memarg (align [+ memidx if 0x40] + offset)
+                const start = pos;
+                const [rawAlign, pAlign] = readU32(body, pos);
+                let pAfterMem = pAlign;
+                if ((rawAlign & 0x40) !== 0) {
+                    pAfterMem = skipLeb(body, pAlign);
+                }
+                pos = skipLeb(body, pAfterMem); // offset
+                appendBytes(out, body.subarray(start, pos));
+            } else if (subOp >= 84 && subOp <= 91) {
+                // v128.load{8,16,32,64}_lane / v128.store{8,16,32,64}_lane: memarg + 1-byte laneidx
+                const start = pos;
+                const [rawAlign, pAlign] = readU32(body, pos);
+                let pAfterMem = pAlign;
+                if ((rawAlign & 0x40) !== 0) {
+                    pAfterMem = skipLeb(body, pAlign);
+                }
+                pos = skipLeb(body, pAfterMem) + 1; // offset + laneidx
+                appendBytes(out, body.subarray(start, pos));
+            } else if (subOp === 12 || subOp === 13) {
+                // v128.const (16-byte literal) / i8x16.shuffle (16 laneidx bytes)
+                appendBytes(out, body.subarray(pos, pos + 16));
+                pos += 16;
+            } else if (subOp >= 21 && subOp <= 34) {
+                // extract_lane* / replace_lane: 1-byte laneidx
+                out.push(body[pos++]!);
+            }
+            // All other valid WASM SIMD sub-opcodes (14..20, 35..83, 94..255) have 0 immediate bytes.
         }
     }
 
