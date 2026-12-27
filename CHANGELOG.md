@@ -1,5 +1,24 @@
 # Changelog
 
+## [2.1.0](https://github.com/Sowiedu/Edict/compare/v2.0.0...v2.1.0) (2026-12-27)
+
+
+### Features
+
+* **codegen,bootstrap:** add WASM v128 SIMD builtins (5.9x-30x faster) and 16B SIMD string/bytes kernels in Stage 2 ([770d241](https://github.com/Sowiedu/Edict/commit/770d2410db13d1a7dde204ac4b3ced83e89e7247))
+* **native:** add built-in WASM 2.0 to C11 LLVM native machine-code compiler and dist/edict-native CLI ([ac1f51e](https://github.com/Sowiedu/Edict/commit/ac1f51e2f2f8d8e790aeca2fb73866651ee9a9bf))
+* **wasm:** add v128 SIMD 0xFD support to WASI linker, pure-Edict WAT disassembler, and JS interpreter ([c2c35f8](https://github.com/Sowiedu/Edict/commit/c2c35f8c4114e77dcb500b2b83f5bf4fcfa8e5ee))
+
+
+### Bug Fixes
+
+* **bootstrap:** remap 0xFD v128 SIMD memargs in multi-memory build-edict-cli linker ([116bd63](https://github.com/Sowiedu/Edict/commit/116bd635b3a0d7469916c5f47a15c281e2a164b0))
+* **interpreter:** add multi-memory support and all 236 WASM 1.0 SIMD 0xFD opcodes with V8 parity ([6a0bbf0](https://github.com/Sowiedu/Edict/commit/6a0bbf0dc621a4ba9f29fd87e063876e2f805301))
+* **native:** close all 8 WASM 2.0 and v128 SIMD spec parity gaps in wasm-to-c ([f46fb1c](https://github.com/Sowiedu/Edict/commit/f46fb1cbbd265c6ced639f31ef4b540086777c41))
+* **tests:** use per-thread CPU timing for parallel microbenchmark assertions ([#303](https://github.com/Sowiedu/Edict/issues/303)) ([af3ab9e](https://github.com/Sowiedu/Edict/commit/af3ab9eb785c3211647bf8d44bb4be0e7faad851))
+* **tooling:** support fresh git worktrees cleanly for hooks, symlinks, and tests ([#302](https://github.com/Sowiedu/Edict/issues/302)) ([40d2bb8](https://github.com/Sowiedu/Edict/commit/40d2bb8f676206d768bc02314e186c8b5f12d766))
+* **wat:** complete all 236 WASM 1.0 SIMD 0xFD opcodes and fail closed on unknown SIMD ops ([e1f19d1](https://github.com/Sowiedu/Edict/commit/e1f19d12626747f8722a535b63f384d61b9bbe76))
+
 ## [2.0.0](https://github.com/Sowiedu/Edict/compare/v1.53.0...v2.0.0) (2026-12-26)
 
 
