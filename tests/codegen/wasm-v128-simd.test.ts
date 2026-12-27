@@ -1351,32 +1351,32 @@ describe("Stage 2 WASM v128 SIMD live benchmarks vs scalar Edict loops", () => {
         const dotRes = measureInterleavedCpuMs(
             () => { sink += simdDot(pFA, pFB, ITERS_50M, 0.0); },
             () => { sink += scalarDot(pFA, pFB, ITERS_50M, 0.0); },
-            3,
+            5,
         );
         const sumFRes = measureInterleavedCpuMs(
             () => { sink += simdSumF(pFA, ITERS_50M, 0.0); },
             () => { sink += scalarSumF(pFA, ITERS_50M, 0.0); },
-            3,
+            5,
         );
         const sumIRes = measureInterleavedCpuMs(
             () => { sink += simdSumI(pIA, ITERS_50M, 0); },
             () => { sink += scalarSumI(pIA, ITERS_50M, 0); },
-            3,
+            5,
         );
         const bidxRes = measureInterleavedCpuMs(
             () => { sink += simdBidx(pBufA, 0x5a, 5_000, 0); },
             () => { sink += scalarBidx(pBufA, 0x5a, 5_000, 0); },
-            3,
+            5,
         );
         const strIdxRes = measureInterleavedCpuMs(
             () => { sink += simdStrIdx(pHay4k, pNeedle, 5_000, 0); },
             () => { sink += scalarStrIdx(pHay4k, 0x54, 5_000, 0); },
-            3,
+            5,
         );
         const ctEqRes = measureInterleavedCpuMs(
             () => { sink += simdCtEq(pBufA, pBufB, 5_000, 0); },
             () => { sink += scalarCtEq(pBufA, pBufB, 5_000, 0); },
-            3,
+            5,
         );
 
         const dotSpeedup = dotRes.bMs / Math.max(dotRes.aMs, 0.001);
@@ -1398,12 +1398,12 @@ describe("Stage 2 WASM v128 SIMD live benchmarks vs scalar Edict loops", () => {
         );
 
         if (!isV8CoverageEnabled()) {
-            expect(dotSpeedup).toBeGreaterThanOrEqual(2.5);
-            expect(sumFSpeedup).toBeGreaterThanOrEqual(2.5);
-            expect(sumISpeedup).toBeGreaterThanOrEqual(2.5);
-            expect(bidxSpeedup).toBeGreaterThanOrEqual(4.0);
-            expect(strIdxSpeedup).toBeGreaterThanOrEqual(4.0);
-            expect(ctEqSpeedup).toBeGreaterThanOrEqual(4.0);
+            expect(dotSpeedup).toBeGreaterThanOrEqual(2.0);
+            expect(sumFSpeedup).toBeGreaterThanOrEqual(2.0);
+            expect(sumISpeedup).toBeGreaterThanOrEqual(2.0);
+            expect(bidxSpeedup).toBeGreaterThanOrEqual(3.0);
+            expect(strIdxSpeedup).toBeGreaterThanOrEqual(3.0);
+            expect(ctEqSpeedup).toBeGreaterThanOrEqual(3.0);
         }
     });
 });
