@@ -8,7 +8,7 @@ Edict is a programming language designed for AI agents — and contributions fro
 git clone https://github.com/Sowiedu/Edict.git
 cd Edict
 npm install
-npm test          # 3161 tests across 258 files
+npm test          # 3166 tests across 259 files
 ```
 
 **Requirements**: Node.js ≥ 26.0.0

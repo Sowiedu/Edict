@@ -2,6 +2,12 @@
 # Run full local CI before pushing — mirrors the GitHub Actions CI pipeline.
 # This ensures nothing reaches GitHub that hasn't been fully validated locally.
 
+# Ensure linked git worktrees have node_modules before invoking npm/npx tools
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+if [ -f "$REPO_ROOT/scripts/hooks/ensure-worktree-node-modules.mjs" ]; then
+  node "$REPO_ROOT/scripts/hooks/ensure-worktree-node-modules.mjs" || true
+fi
+
 # Skip when the push only deletes remote branches: nothing new is uploaded.
 zero=0000000000000000000000000000000000000000
 only_deletes=true

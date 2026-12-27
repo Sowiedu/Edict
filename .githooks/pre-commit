@@ -1,4 +1,10 @@
 #!/bin/sh
+# Ensure linked git worktrees have node_modules before invoking npm/npx tools
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+if [ -f "$REPO_ROOT/scripts/hooks/ensure-worktree-node-modules.mjs" ]; then
+  node "$REPO_ROOT/scripts/hooks/ensure-worktree-node-modules.mjs" || true
+fi
+
 # Auto-generate schema and stage it if changed
 npm run generate-schema
 
