@@ -1,0 +1,348 @@
+{
+  "kind": "module",
+  "id": "auto_0",
+  "name": "capture_priority",
+  "imports": [],
+  "definitions": [
+    {
+      "kind": "fn",
+      "id": "auto_1",
+      "name": "lastPositive",
+      "params": [
+        {
+          "kind": "param",
+          "id": "auto_2",
+          "name": "matches",
+          "type": {
+            "kind": "array",
+            "element": {
+              "kind": "array",
+              "element": {
+                "kind": "basic",
+                "name": "String"
+              }
+            }
+          }
+        }
+      ],
+      "returnType": {
+        "kind": "basic",
+        "name": "Int"
+      },
+      "body": [
+        {
+          "kind": "call",
+          "id": "auto_3",
+          "fn": {
+            "kind": "ident",
+            "id": "auto_4",
+            "name": "array_reduce"
+          },
+          "args": [
+            {
+              "kind": "ident",
+              "id": "auto_5",
+              "name": "matches"
+            },
+            {
+              "kind": "literal",
+              "id": "auto_6",
+              "value": 0
+            },
+            {
+              "kind": "lambda",
+              "id": "auto_7",
+              "params": [
+                {
+                  "kind": "param",
+                  "id": "auto_8",
+                  "name": "best",
+                  "type": {
+                    "kind": "basic",
+                    "name": "Int"
+                  }
+                },
+                {
+                  "kind": "param",
+                  "id": "auto_9",
+                  "name": "groups",
+                  "type": {
+                    "kind": "array",
+                    "element": {
+                      "kind": "basic",
+                      "name": "String"
+                    }
+                  }
+                }
+              ],
+              "body": [
+                {
+                  "kind": "let",
+                  "id": "auto_10",
+                  "name": "value",
+                  "value": {
+                    "kind": "match",
+                    "id": "auto_11",
+                    "target": {
+                      "kind": "call",
+                      "id": "auto_12",
+                      "fn": {
+                        "kind": "ident",
+                        "id": "auto_13",
+                        "name": "stringToInt"
+                      },
+                      "args": [
+                        {
+                          "kind": "call",
+                          "id": "auto_14",
+                          "fn": {
+                            "kind": "ident",
+                            "id": "auto_15",
+                            "name": "array_get"
+                          },
+                          "args": [
+                            {
+                              "kind": "ident",
+                              "id": "auto_16",
+                              "name": "groups"
+                            },
+                            {
+                              "kind": "literal",
+                              "id": "auto_17",
+                              "value": 1
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "arms": [
+                      {
+                        "kind": "arm",
+                        "id": "auto_18",
+                        "pattern": {
+                          "kind": "constructor",
+                          "name": "Some",
+                          "fields": [
+                            {
+                              "kind": "binding",
+                              "name": "number"
+                            }
+                          ]
+                        },
+                        "body": [
+                          {
+                            "kind": "ident",
+                            "id": "auto_19",
+                            "name": "number"
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "arm",
+                        "id": "auto_20",
+                        "pattern": {
+                          "kind": "wildcard"
+                        },
+                        "body": [
+                          {
+                            "kind": "literal",
+                            "id": "auto_21",
+                            "value": 0
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "kind": "if",
+                  "id": "auto_22",
+                  "condition": {
+                    "kind": "binop",
+                    "id": "auto_23",
+                    "op": ">",
+                    "left": {
+                      "kind": "ident",
+                      "id": "auto_24",
+                      "name": "value"
+                    },
+                    "right": {
+                      "kind": "literal",
+                      "id": "auto_25",
+                      "value": 0
+                    }
+                  },
+                  "then": [
+                    {
+                      "kind": "ident",
+                      "id": "auto_26",
+                      "name": "value"
+                    }
+                  ],
+                  "else": [
+                    {
+                      "kind": "ident",
+                      "id": "auto_27",
+                      "name": "best"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "export": false,
+      "effects": [
+        "pure"
+      ],
+      "contracts": []
+    },
+    {
+      "kind": "fn",
+      "id": "auto_28",
+      "name": "extract",
+      "params": [
+        {
+          "kind": "param",
+          "id": "auto_29",
+          "name": "text",
+          "type": {
+            "kind": "basic",
+            "name": "String"
+          }
+        }
+      ],
+      "returnType": {
+        "kind": "basic",
+        "name": "Int"
+      },
+      "body": [
+        {
+          "kind": "let",
+          "id": "auto_30",
+          "name": "primary",
+          "value": {
+            "kind": "call",
+            "id": "auto_31",
+            "fn": {
+              "kind": "ident",
+              "id": "auto_32",
+              "name": "lastPositive"
+            },
+            "args": [
+              {
+                "kind": "call",
+                "id": "auto_33",
+                "fn": {
+                  "kind": "ident",
+                  "id": "auto_34",
+                  "name": "regexFindAllCaptures"
+                },
+                "args": [
+                  {
+                    "kind": "literal",
+                    "id": "auto_35",
+                    "value": "(?i)revision\\s*=\\s*([0-9]+)"
+                  },
+                  {
+                    "kind": "ident",
+                    "id": "auto_36",
+                    "name": "text"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "kind": "if",
+          "id": "auto_37",
+          "condition": {
+            "kind": "binop",
+            "id": "auto_38",
+            "op": ">",
+            "left": {
+              "kind": "ident",
+              "id": "auto_39",
+              "name": "primary"
+            },
+            "right": {
+              "kind": "literal",
+              "id": "auto_40",
+              "value": 0
+            }
+          },
+          "then": [
+            {
+              "kind": "ident",
+              "id": "auto_41",
+              "name": "primary"
+            }
+          ],
+          "else": [
+            {
+              "kind": "call",
+              "id": "auto_42",
+              "fn": {
+                "kind": "ident",
+                "id": "auto_43",
+                "name": "lastPositive"
+              },
+              "args": [
+                {
+                  "kind": "call",
+                  "id": "auto_44",
+                  "fn": {
+                    "kind": "ident",
+                    "id": "auto_45",
+                    "name": "regexFindAllCaptures"
+                  },
+                  "args": [
+                    {
+                      "kind": "literal",
+                      "id": "auto_46",
+                      "value": "(?i)rev:\\s*([0-9]+)"
+                    },
+                    {
+                      "kind": "ident",
+                      "id": "auto_47",
+                      "name": "text"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "export": true,
+      "effects": [
+        "pure"
+      ],
+      "contracts": []
+    },
+    {
+      "kind": "fn",
+      "id": "auto_48",
+      "name": "main",
+      "params": [],
+      "returnType": {
+        "kind": "basic",
+        "name": "Int"
+      },
+      "body": [
+        {
+          "kind": "literal",
+          "id": "auto_49",
+          "value": 0
+        }
+      ],
+      "export": false,
+      "effects": [
+        "pure"
+      ],
+      "contracts": []
+    }
+  ]
+}

@@ -11,7 +11,7 @@ import { buildErrorCatalog, type ErrorCatalog } from "../../errors/error-catalog
 import { explainError } from "../../errors/explain.js";
 import type { ExplainResult } from "../../errors/explain.js";
 import { stripDescriptions } from "../minimal-schema.js";
-import { compactSchemaReference } from "../../compact/expand.js";
+import { compactAst, compactSchemaReference } from "../../compact/expand.js";
 import { VALID_EFFECTS } from "../../ast/nodes.js";
 import { CURRENT_SCHEMA_VERSION } from "../../migration/migrate.js";
 import { buildAgentGuide } from "../agent-guide.js";
@@ -49,7 +49,8 @@ let cachedSchema: string | null = null;
 let cachedMinimalSchema: unknown | null = null;
 let cachedAgentSchema: unknown | null = null;
 let cachedPatchSchema: unknown | null = null;
-let cachedExamples: { name: string; ast: unknown; isMultiModule?: boolean }[] | null = null;
+let exampleFiles: Set<string> | undefined;
+const exampleCache = new Map<string, ExamplesResult["examples"][number]>();
 let cachedVersion: string | null = null;
 
 function loadSchema(): string {
@@ -59,21 +60,17 @@ function loadSchema(): string {
     return cachedSchema;
 }
 
-function loadExamples(): { name: string; ast: unknown; isMultiModule?: boolean }[] {
-    if (!cachedExamples) {
-        const files = readdirSync(examplesDir)
-            .filter((f) => f.endsWith(".edict.json"))
-            .sort();
-        cachedExamples = files.map((f) => {
-            const parsed = JSON.parse(readFileSync(resolve(examplesDir, f), "utf-8")) as unknown;
-            return {
-                name: f.replace(".edict.json", ""),
-                ast: parsed,
-                isMultiModule: Array.isArray(parsed),
-            };
-        });
-    }
-    return cachedExamples;
+function listExampleFiles(): Set<string> {
+    return exampleFiles ??= new Set(readdirSync(examplesDir).sort());
+}
+
+function loadExample(file: string) {
+    const cached = exampleCache.get(file);
+    if (cached) return cached;
+    const ast: unknown = JSON.parse(readFileSync(resolve(examplesDir, file), "utf-8"));
+    const entry = { name: file.slice(0, -".edict.json".length), ast, isMultiModule: Array.isArray(ast) };
+    exampleCache.set(file, entry);
+    return entry;
 }
 
 // =============================================================================
@@ -164,9 +161,22 @@ export function handleSchema(format: "full" | "minimal" | "compact" | "agent" = 
 }
 
 export function handleExamples(): ExamplesResult {
-    const examples = loadExamples();
+    const examples = [...listExampleFiles()].filter(file => file.endsWith(".edict.json")).map(loadExample);
     const agentSchema = handleSchema("agent");
     return { count: examples.length, examples, schemaSnippet: agentSchema.schema };
+}
+
+/** Return one compact, ready-to-compile AST and its optional host implementation. */
+export function handleNamedExample(name: string) {
+    const file = name + ".edict.json";
+    const files = listExampleFiles();
+    if (!files.has(file)) return { count: 0, examples: [] };
+    const example = loadExample(file);
+    const hostFile = name + ".host.mjs";
+    const host = files.has(hostFile)
+        ? { hostModule: readFileSync(resolve(examplesDir, hostFile), "utf8") }
+        : {};
+    return { count: 1, examples: [{ ...example, ast: compactAst(example.ast), ...host }] };
 }
 
 export function handleVersion(): VersionResult {

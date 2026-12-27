@@ -43,7 +43,10 @@ Start with ⭐ **Beginner** examples to learn the basics, then progress through 
 | [higher-order-functions](higher-order-functions.edict.json) | `fn_type`, `lambda`, `array_map`, `array_filter`, `array_reduce` | Functions as values: map, filter, reduce with lambdas |
 | [result_error_handling](result_error_handling.edict.json) | `Result`, `enum_constructor`, `match`, `unwrapOkOr` | `Result<Ok,Err>` type for error handling with match and unwrap |
 | [mutual-recursion](mutual-recursion.edict.json) | mutual recursion, `pre` contracts, `if` | Two functions (`isEven`/`isOdd`) calling each other recursively |
-| [regex](regex.edict.json) | `regex_match`, `regex_replace`, string builtins | Regular expression matching and replacement |
+| [regex](regex.edict.json) | `regexTest`, `regexReplace` | Regular expression matching and replacement |
+| [capture-priority](capture-priority.edict.json) | `regexFindAllCaptures`, `array_reduce` | Select the last positive integer from the first matching pattern with a valid value. |
+| [string-index](string-index.edict.json) | `map_set`, `map_get` | Look up a batch of keys. Prefer the last exact match, then the first normalized match. |
+| [conditional-get](conditional-get.edict.json) | `asyncHostImports`, [HTTP host](conditional-get.host.mjs) | Pass `conditionalGet(url, timeoutMs)` to `loadAsyncBridge` on a JSPI runtime. Call `refresh(etag, cached)` with empty strings for the first request. Cache successful responses only. |
 | [datetime](datetime.edict.json) | `now`, `formatDate`, `parseDate`, `diffMs` | Date/time operations: timestamps, formatting, parsing, duration |
 | [random](random.edict.json) | `randomInt`, `randomFloat`, `randomUuid` | Random number generation: dice rolls, floats, UUIDs |
 | [io](io.edict.json) | `readFile`, `writeFile`, `env`, `args`, `Result` matching | File I/O with Result error handling, environment access |

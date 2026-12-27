@@ -14,7 +14,7 @@ Edict is a programming language designed **exclusively for AI agents**. Programs
 | Feature Spec | [`FEATURE_SPEC.md`](FEATURE_SPEC.md) | Full language specification |
 | Roadmap | [`ROADMAP.md`](ROADMAP.md) | Development plan and priorities |
 | JSON Schema | [`schema/edict.schema.json`](schema/edict.schema.json) | AST schema (the spec for writing programs) |
-| Examples | [`examples/`](examples/) | 41 example programs — see [`README`](examples/README.md) for difficulty tiers |
+| Examples | [`examples/`](examples/) | 44 example programs — see [`README`](examples/README.md) for difficulty tiers |
 | Contributing | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Setup, coding standards, PR workflow |
 | Changelog | [`CHANGELOG.md`](CHANGELOG.md) | Version history |
 
@@ -82,7 +82,7 @@ src/
 
 dist/              # Built artifacts: compiler.wasm, wat-disassembler.wasm, edict.wasm, edict.cwasm
 tests/             # Vitest suite covering all compiler phases, bootstrap chain, and WASI/AOT
-examples/          # 41 example programs
+examples/          # 44 example programs
 schema/            # Auto-generated JSON Schema
 ```
 

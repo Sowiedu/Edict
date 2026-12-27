@@ -1,0 +1,276 @@
+{
+  "kind": "module",
+  "id": "auto_0",
+  "name": "conditional_get",
+  "imports": [
+    {
+      "kind": "import",
+      "id": "auto_1",
+      "module": "http",
+      "names": [
+        "getText"
+      ],
+      "types": {
+        "getText": {
+          "kind": "fn_type",
+          "params": [
+            {
+              "kind": "basic",
+              "name": "String"
+            }
+          ],
+          "paramNames": [
+            "etag"
+          ],
+          "effects": [
+            "io"
+          ],
+          "returnType": {
+            "kind": "named",
+            "name": "HttpResponse"
+          }
+        }
+      }
+    }
+  ],
+  "definitions": [
+    {
+      "kind": "record",
+      "id": "auto_2",
+      "name": "HttpResponse",
+      "fields": [
+        {
+          "kind": "field",
+          "id": "auto_3",
+          "name": "status",
+          "type": {
+            "kind": "basic",
+            "name": "Int"
+          }
+        },
+        {
+          "kind": "field",
+          "id": "auto_4",
+          "name": "etag",
+          "type": {
+            "kind": "basic",
+            "name": "String"
+          }
+        },
+        {
+          "kind": "field",
+          "id": "auto_5",
+          "name": "body",
+          "type": {
+            "kind": "basic",
+            "name": "String"
+          }
+        }
+      ]
+    },
+    {
+      "kind": "fn",
+      "id": "auto_6",
+      "name": "refresh",
+      "params": [
+        {
+          "kind": "param",
+          "id": "auto_7",
+          "name": "etag",
+          "type": {
+            "kind": "basic",
+            "name": "String"
+          }
+        },
+        {
+          "kind": "param",
+          "id": "auto_8",
+          "name": "cached",
+          "type": {
+            "kind": "basic",
+            "name": "String"
+          }
+        }
+      ],
+      "returnType": {
+        "kind": "named",
+        "name": "HttpResponse"
+      },
+      "body": [
+        {
+          "kind": "let",
+          "id": "auto_9",
+          "name": "reply",
+          "value": {
+            "kind": "call",
+            "id": "auto_10",
+            "fn": {
+              "kind": "ident",
+              "id": "auto_11",
+              "name": "getText"
+            },
+            "args": [
+              {
+                "kind": "ident",
+                "id": "auto_12",
+                "name": "etag"
+              }
+            ]
+          }
+        },
+        {
+          "kind": "if",
+          "id": "auto_13",
+          "condition": {
+            "kind": "binop",
+            "id": "auto_14",
+            "op": "and",
+            "left": {
+              "kind": "binop",
+              "id": "auto_15",
+              "op": "==",
+              "left": {
+                "kind": "access",
+                "id": "auto_16",
+                "target": {
+                  "kind": "ident",
+                  "id": "auto_17",
+                  "name": "reply"
+                },
+                "field": "status"
+              },
+              "right": {
+                "kind": "literal",
+                "id": "auto_18",
+                "value": 304
+              }
+            },
+            "right": {
+              "kind": "binop",
+              "id": "auto_19",
+              "op": "!=",
+              "left": {
+                "kind": "ident",
+                "id": "auto_20",
+                "name": "etag"
+              },
+              "right": {
+                "kind": "literal",
+                "id": "auto_21",
+                "value": ""
+              }
+            }
+          },
+          "then": [
+            {
+              "kind": "record_expr",
+              "id": "auto_22",
+              "name": "HttpResponse",
+              "fields": [
+                {
+                  "kind": "field_init",
+                  "name": "status",
+                  "value": {
+                    "kind": "literal",
+                    "id": "auto_23",
+                    "value": 304
+                  }
+                },
+                {
+                  "kind": "field_init",
+                  "name": "etag",
+                  "value": {
+                    "kind": "if",
+                    "id": "auto_24",
+                    "condition": {
+                      "kind": "binop",
+                      "id": "auto_25",
+                      "op": "==",
+                      "left": {
+                        "kind": "access",
+                        "id": "auto_26",
+                        "target": {
+                          "kind": "ident",
+                          "id": "auto_27",
+                          "name": "reply"
+                        },
+                        "field": "etag"
+                      },
+                      "right": {
+                        "kind": "literal",
+                        "id": "auto_28",
+                        "value": ""
+                      }
+                    },
+                    "then": [
+                      {
+                        "kind": "ident",
+                        "id": "auto_29",
+                        "name": "etag"
+                      }
+                    ],
+                    "else": [
+                      {
+                        "kind": "access",
+                        "id": "auto_30",
+                        "target": {
+                          "kind": "ident",
+                          "id": "auto_31",
+                          "name": "reply"
+                        },
+                        "field": "etag"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "kind": "field_init",
+                  "name": "body",
+                  "value": {
+                    "kind": "ident",
+                    "id": "auto_32",
+                    "name": "cached"
+                  }
+                }
+              ]
+            }
+          ],
+          "else": [
+            {
+              "kind": "ident",
+              "id": "auto_33",
+              "name": "reply"
+            }
+          ]
+        }
+      ],
+      "export": true,
+      "effects": [
+        "io"
+      ],
+      "contracts": []
+    },
+    {
+      "kind": "fn",
+      "id": "auto_34",
+      "name": "main",
+      "params": [],
+      "returnType": {
+        "kind": "basic",
+        "name": "Int"
+      },
+      "body": [
+        {
+          "kind": "literal",
+          "id": "auto_35",
+          "value": 0
+        }
+      ],
+      "export": false,
+      "effects": [
+        "pure"
+      ],
+      "contracts": []
+    }
+  ]
+}

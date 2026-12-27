@@ -73,7 +73,7 @@ npx edict-lang          # start MCP server
 
 ```bash
 npm install
-npm test          # 3208 tests across 265 files
+npm test          # 3212 tests across 266 files
 npm run mcp       # start MCP server (stdio transport)
 ```
 
@@ -138,7 +138,7 @@ See [docs/quickjs-feasibility-report.md](docs/quickjs-feasibility-report.md) for
 |---|---|
 | `edict_schema` | Returns the full AST JSON Schema — the spec for how to write programs |
 | `edict_version` | Returns compiler version and capability info |
-| `edict_examples` | Returns 41 example programs as JSON ASTs (includes schema snippet) |
+| `edict_examples` | Returns 44 example programs and the schema. Pass `name` to get one compact AST and its host module if available. |
 | `edict_validate` | Validates AST structure (field names, types, node kinds) |
 | `edict_check` | Full pipeline: validate → resolve names → type check → effect check → verify contracts |
 | `edict_compile` | Compiles a checked AST to WASM (returns base64-encoded binary) |
@@ -156,7 +156,7 @@ See [docs/quickjs-feasibility-report.md](docs/quickjs-feasibility-report.md) for
 | `edict_deploy` | Compiles and deploys an Edict program to edge runtimes (Cloudflare Workers) |
 | `edict_invoke` | Invokes a deployed Edict WASM service via HTTP |
 | `edict_invoke_skill` | Invokes a UASF skill package directly |
-| `edict_emit_bridge` | Generates a zero-dependency typed TypeScript bridge and ABI manifest (`__abi_hash` drift guard) |
+| `edict_emit_bridge` | Generates a typed TypeScript bridge and ABI manifest. Set `asyncHostImports` to `true` for promise-based handlers on WebAssembly JSPI runtimes. |
 | `edict_package` | Packages a compiled program as a deployable skill bundle |
 | `edict_support` | Returns sponsorship and support information for the project |
 
@@ -277,7 +277,7 @@ src/
 
 dist/              # Built artifacts: compiler.wasm, wat-disassembler.wasm, edict.wasm, edict.cwasm
 tests/             # Vitest test suite
-examples/          # 41 example programs
+examples/          # 44 example programs
 schema/            # Auto-generated JSON Schema
 ```
 

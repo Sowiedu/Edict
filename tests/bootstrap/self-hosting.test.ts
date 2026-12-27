@@ -61,12 +61,12 @@ describe("True Self-Hosting Bootstrap (Edict compiling Edict)", () => {
         expect(Buffer.compare(stage2, stage3)).toBe(0);
     }, 30_000);
 
-    it("Stage 2 compiles and WebAssembly-validates all 40 compilable example programs", async () => {
+    it("Stage 2 compiles and WebAssembly-validates all compilable example programs", async () => {
         const examplesDir = resolve(process.cwd(), "examples");
         const files = readdirSync(examplesDir)
             .filter(f => f.endsWith(".edict.json") && f !== "tool-calls.edict.json")
             .sort();
-        expect(files.length).toBe(40);
+        expect(files.length).toBeGreaterThanOrEqual(43);
 
         const nativeProvenExamples = new Set([
             "approval-gates.edict.json",

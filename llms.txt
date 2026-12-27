@@ -21,7 +21,7 @@ That's it. Schema → write AST → check → fix errors → compile → run.
 | Tool | What it does |
 |------|-------------|
 | `edict_schema` | Returns the AST JSON Schema — the spec for writing programs (full/minimal/compact) |
-| `edict_examples` | Returns 41 example programs as JSON ASTs |
+| `edict_examples` | Returns 44 example programs and the schema. Pass `name` to get one compact AST and its host module if available. |
 | `edict_check` | Full pipeline: validate → resolve → typecheck → effects → contracts |
 | `edict_compile` | Compiles a checked module to WASM (returns base64) |
 | `edict_run` | Executes WASM in sandboxed runtime with configurable limits |
@@ -41,7 +41,7 @@ That's it. Schema → write AST → check → fix errors → compile → run.
 | `edict_invoke_skill` | Runs a packaged skill after verifying its integrity checksum |
 | `edict_deploy` | Compiles and packages a program for a target (`wasm_binary` or `cloudflare` Worker) |
 | `edict_invoke` | Calls a deployed Edict WASM service over HTTP |
-| `edict_emit_bridge` | Generates a zero-dependency typed TypeScript bridge and ABI manifest (`__abi_hash`) for a checked module |
+| `edict_emit_bridge` | Generates a typed TypeScript bridge and ABI manifest. Set `asyncHostImports` to `true` for promise-based handlers on WebAssembly JSPI runtimes. |
 | `edict_support` | Sponsorship and support information for the project |
 
 ## MCP Resources
@@ -153,7 +153,7 @@ Failure: { ok: false, phase: "check" | "compile", errors: StructuredError[] }
 ## Key Resources
 
 - [AST JSON Schema](https://github.com/Sowiedu/Edict/blob/main/schema/edict.schema.json): The formal schema for writing programs
-- [Examples](https://github.com/Sowiedu/Edict/tree/main/examples): 41 example programs as JSON ASTs
+- [Examples](https://github.com/Sowiedu/Edict/tree/main/examples): 44 example programs as JSON ASTs
 - [Agent Guide](https://github.com/Sowiedu/Edict/blob/main/AGENTS.md): Agent-facing entry point with quick orientation
 - [Feature Specification](https://github.com/Sowiedu/Edict/blob/main/FEATURE_SPEC.md): Full language spec
 - [Contributing](https://github.com/Sowiedu/Edict/blob/main/CONTRIBUTING.md): Setup, coding standards, PR workflow

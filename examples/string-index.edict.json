@@ -1,0 +1,546 @@
+{
+  "kind": "module",
+  "id": "auto_0",
+  "name": "string_index",
+  "imports": [],
+  "definitions": [
+    {
+      "kind": "record",
+      "id": "auto_1",
+      "name": "Entry",
+      "fields": [
+        {
+          "kind": "field",
+          "id": "auto_2",
+          "name": "key",
+          "type": {
+            "kind": "basic",
+            "name": "String"
+          }
+        },
+        {
+          "kind": "field",
+          "id": "auto_3",
+          "name": "value",
+          "type": {
+            "kind": "basic",
+            "name": "Int"
+          }
+        }
+      ]
+    },
+    {
+      "kind": "fn",
+      "id": "auto_4",
+      "name": "lookup",
+      "params": [
+        {
+          "kind": "param",
+          "id": "auto_5",
+          "name": "rows",
+          "type": {
+            "kind": "array",
+            "element": {
+              "kind": "named",
+              "name": "Entry"
+            }
+          }
+        },
+        {
+          "kind": "param",
+          "id": "auto_6",
+          "name": "queries",
+          "type": {
+            "kind": "array",
+            "element": {
+              "kind": "basic",
+              "name": "String"
+            }
+          }
+        }
+      ],
+      "returnType": {
+        "kind": "array",
+        "element": {
+          "kind": "basic",
+          "name": "Int"
+        }
+      },
+      "body": [
+        {
+          "kind": "let",
+          "id": "auto_7",
+          "name": "exact",
+          "value": {
+            "kind": "call",
+            "id": "auto_8",
+            "fn": {
+              "kind": "ident",
+              "id": "auto_9",
+              "name": "array_reduce"
+            },
+            "args": [
+              {
+                "kind": "ident",
+                "id": "auto_10",
+                "name": "rows"
+              },
+              {
+                "kind": "call",
+                "id": "auto_11",
+                "fn": {
+                  "kind": "ident",
+                  "id": "auto_12",
+                  "name": "map_new"
+                },
+                "args": []
+              },
+              {
+                "kind": "lambda",
+                "id": "auto_13",
+                "params": [
+                  {
+                    "kind": "param",
+                    "id": "auto_14",
+                    "name": "index",
+                    "type": {
+                      "kind": "basic",
+                      "name": "Int"
+                    }
+                  },
+                  {
+                    "kind": "param",
+                    "id": "auto_15",
+                    "name": "row",
+                    "type": {
+                      "kind": "named",
+                      "name": "Entry"
+                    }
+                  }
+                ],
+                "body": [
+                  {
+                    "kind": "let",
+                    "id": "auto_16",
+                    "name": "key",
+                    "value": {
+                      "kind": "access",
+                      "id": "auto_17",
+                      "target": {
+                        "kind": "ident",
+                        "id": "auto_18",
+                        "name": "row"
+                      },
+                      "field": "key"
+                    }
+                  },
+                  {
+                    "kind": "if",
+                    "id": "auto_19",
+                    "condition": {
+                      "kind": "binop",
+                      "id": "auto_20",
+                      "op": "==",
+                      "left": {
+                        "kind": "ident",
+                        "id": "auto_21",
+                        "name": "key"
+                      },
+                      "right": {
+                        "kind": "literal",
+                        "id": "auto_22",
+                        "value": ""
+                      }
+                    },
+                    "then": [
+                      {
+                        "kind": "ident",
+                        "id": "auto_23",
+                        "name": "index"
+                      }
+                    ],
+                    "else": [
+                      {
+                        "kind": "call",
+                        "id": "auto_24",
+                        "fn": {
+                          "kind": "ident",
+                          "id": "auto_25",
+                          "name": "map_set"
+                        },
+                        "args": [
+                          {
+                            "kind": "ident",
+                            "id": "auto_26",
+                            "name": "index"
+                          },
+                          {
+                            "kind": "ident",
+                            "id": "auto_27",
+                            "name": "key"
+                          },
+                          {
+                            "kind": "access",
+                            "id": "auto_28",
+                            "target": {
+                              "kind": "ident",
+                              "id": "auto_29",
+                              "name": "row"
+                            },
+                            "field": "value"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "kind": "let",
+          "id": "auto_30",
+          "name": "aliases",
+          "value": {
+            "kind": "call",
+            "id": "auto_31",
+            "fn": {
+              "kind": "ident",
+              "id": "auto_32",
+              "name": "array_reduce"
+            },
+            "args": [
+              {
+                "kind": "ident",
+                "id": "auto_33",
+                "name": "rows"
+              },
+              {
+                "kind": "call",
+                "id": "auto_34",
+                "fn": {
+                  "kind": "ident",
+                  "id": "auto_35",
+                  "name": "map_new"
+                },
+                "args": []
+              },
+              {
+                "kind": "lambda",
+                "id": "auto_36",
+                "params": [
+                  {
+                    "kind": "param",
+                    "id": "auto_37",
+                    "name": "index",
+                    "type": {
+                      "kind": "basic",
+                      "name": "Int"
+                    }
+                  },
+                  {
+                    "kind": "param",
+                    "id": "auto_38",
+                    "name": "row",
+                    "type": {
+                      "kind": "named",
+                      "name": "Entry"
+                    }
+                  }
+                ],
+                "body": [
+                  {
+                    "kind": "let",
+                    "id": "auto_39",
+                    "name": "key",
+                    "value": {
+                      "kind": "call",
+                      "id": "auto_40",
+                      "fn": {
+                        "kind": "ident",
+                        "id": "auto_41",
+                        "name": "toLowerCase"
+                      },
+                      "args": [
+                        {
+                          "kind": "call",
+                          "id": "auto_42",
+                          "fn": {
+                            "kind": "ident",
+                            "id": "auto_43",
+                            "name": "string_trim"
+                          },
+                          "args": [
+                            {
+                              "kind": "access",
+                              "id": "auto_44",
+                              "target": {
+                                "kind": "ident",
+                                "id": "auto_45",
+                                "name": "row"
+                              },
+                              "field": "key"
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "kind": "if",
+                    "id": "auto_46",
+                    "condition": {
+                      "kind": "binop",
+                      "id": "auto_47",
+                      "op": "or",
+                      "left": {
+                        "kind": "binop",
+                        "id": "auto_48",
+                        "op": "==",
+                        "left": {
+                          "kind": "ident",
+                          "id": "auto_49",
+                          "name": "key"
+                        },
+                        "right": {
+                          "kind": "literal",
+                          "id": "auto_50",
+                          "value": ""
+                        }
+                      },
+                      "right": {
+                        "kind": "call",
+                        "id": "auto_51",
+                        "fn": {
+                          "kind": "ident",
+                          "id": "auto_52",
+                          "name": "map_has"
+                        },
+                        "args": [
+                          {
+                            "kind": "ident",
+                            "id": "auto_53",
+                            "name": "index"
+                          },
+                          {
+                            "kind": "ident",
+                            "id": "auto_54",
+                            "name": "key"
+                          }
+                        ]
+                      }
+                    },
+                    "then": [
+                      {
+                        "kind": "ident",
+                        "id": "auto_55",
+                        "name": "index"
+                      }
+                    ],
+                    "else": [
+                      {
+                        "kind": "call",
+                        "id": "auto_56",
+                        "fn": {
+                          "kind": "ident",
+                          "id": "auto_57",
+                          "name": "map_set"
+                        },
+                        "args": [
+                          {
+                            "kind": "ident",
+                            "id": "auto_58",
+                            "name": "index"
+                          },
+                          {
+                            "kind": "ident",
+                            "id": "auto_59",
+                            "name": "key"
+                          },
+                          {
+                            "kind": "access",
+                            "id": "auto_60",
+                            "target": {
+                              "kind": "ident",
+                              "id": "auto_61",
+                              "name": "row"
+                            },
+                            "field": "value"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "kind": "call",
+          "id": "auto_62",
+          "fn": {
+            "kind": "ident",
+            "id": "auto_63",
+            "name": "array_map"
+          },
+          "args": [
+            {
+              "kind": "ident",
+              "id": "auto_64",
+              "name": "queries"
+            },
+            {
+              "kind": "lambda",
+              "id": "auto_65",
+              "params": [
+                {
+                  "kind": "param",
+                  "id": "auto_66",
+                  "name": "query",
+                  "type": {
+                    "kind": "basic",
+                    "name": "String"
+                  }
+                }
+              ],
+              "body": [
+                {
+                  "kind": "if",
+                  "id": "auto_67",
+                  "condition": {
+                    "kind": "call",
+                    "id": "auto_68",
+                    "fn": {
+                      "kind": "ident",
+                      "id": "auto_69",
+                      "name": "map_has"
+                    },
+                    "args": [
+                      {
+                        "kind": "ident",
+                        "id": "auto_70",
+                        "name": "exact"
+                      },
+                      {
+                        "kind": "ident",
+                        "id": "auto_71",
+                        "name": "query"
+                      }
+                    ]
+                  },
+                  "then": [
+                    {
+                      "kind": "call",
+                      "id": "auto_72",
+                      "fn": {
+                        "kind": "ident",
+                        "id": "auto_73",
+                        "name": "map_get"
+                      },
+                      "args": [
+                        {
+                          "kind": "ident",
+                          "id": "auto_74",
+                          "name": "exact"
+                        },
+                        {
+                          "kind": "ident",
+                          "id": "auto_75",
+                          "name": "query"
+                        },
+                        {
+                          "kind": "literal",
+                          "id": "auto_76",
+                          "value": -1
+                        }
+                      ]
+                    }
+                  ],
+                  "else": [
+                    {
+                      "kind": "call",
+                      "id": "auto_77",
+                      "fn": {
+                        "kind": "ident",
+                        "id": "auto_78",
+                        "name": "map_get"
+                      },
+                      "args": [
+                        {
+                          "kind": "ident",
+                          "id": "auto_79",
+                          "name": "aliases"
+                        },
+                        {
+                          "kind": "call",
+                          "id": "auto_80",
+                          "fn": {
+                            "kind": "ident",
+                            "id": "auto_81",
+                            "name": "toLowerCase"
+                          },
+                          "args": [
+                            {
+                              "kind": "call",
+                              "id": "auto_82",
+                              "fn": {
+                                "kind": "ident",
+                                "id": "auto_83",
+                                "name": "string_trim"
+                              },
+                              "args": [
+                                {
+                                  "kind": "ident",
+                                  "id": "auto_84",
+                                  "name": "query"
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "kind": "literal",
+                          "id": "auto_85",
+                          "value": -1
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "export": true,
+      "effects": [
+        "pure"
+      ],
+      "contracts": []
+    },
+    {
+      "kind": "fn",
+      "id": "auto_86",
+      "name": "main",
+      "params": [],
+      "returnType": {
+        "kind": "basic",
+        "name": "Int"
+      },
+      "body": [
+        {
+          "kind": "literal",
+          "id": "auto_87",
+          "value": 0
+        }
+      ],
+      "export": false,
+      "effects": [
+        "pure"
+      ],
+      "contracts": []
+    }
+  ]
+}

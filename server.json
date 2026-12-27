@@ -28,7 +28,7 @@
     },
     {
       "name": "edict_examples",
-      "description": "Return example programs as JSON ASTs."
+      "description": "Return all example ASTs and the schema, or select one compact AST by name."
     },
     {
       "name": "edict_validate",
