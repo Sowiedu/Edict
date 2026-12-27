@@ -804,6 +804,9 @@ function compileFunctionBody(
     const body = mod.codeBodies[bodyIdx]!;
 
     const localTypes: ValType[] = [...ft.params, ...body.locals];
+    if (body.locals.includes(VT_V128)) {
+        state.usesSimd = true;
+    }
     const declaredVars = new Map<string, ValType>();
     let nextLabelId = 0;
     let nextAuxVarId = 0;
@@ -863,6 +866,7 @@ function compileFunctionBody(
         if (bt === -64) return { params: [], results: [] }; // 0x40 empty
         if (bt < 0) {
             const vt = (bt & 0x7f) as ValType;
+            if (vt === VT_V128) state.usesSimd = true;
             return { params: [], results: [vt] };
         }
         const t = mod.types[bt];
@@ -1290,7 +1294,9 @@ function compileFunctionBody(
             case 0x1c: { // select / select t*
                 if (op === 0x1c) {
                     const n = r.readU32();
-                    for (let i = 0; i < n; i++) r.readValType();
+                    for (let i = 0; i < n; i++) {
+                        if (r.readValType() === VT_V128) state.usesSimd = true;
+                    }
                 }
                 const c = pop();
                 const v2 = pop();
@@ -1772,7 +1778,7 @@ function compileFunctionBody(
                     case 13: { // elem.drop
                         state.usesTableOps = true;
                         const elemIdx = r.readU32();
-                        out.push(`  (void)${elemIdx}U;`);
+                        out.push(`  wasm_elem_drop(${elemIdx}U);`);
                         break;
                     }
                     case 14: { // table.copy
@@ -2123,15 +2129,17 @@ function compileSimdInstruction(
         case 92: { state.usesMemoryOps = true; const { memIdx, offset } = readMemArg(r); const addr = pop(); push(VT_V128, `wasm_u32_to_v128((v128_u32){wasm_load_u32(&${pfx}_mem_${memIdx}, ${addr.name}, ${u32Lit(offset)}), 0U, 0U, 0U})`); return; }
         case 93: { state.usesMemoryOps = true; const { memIdx, offset } = readMemArg(r); const addr = pop(); push(VT_V128, `wasm_u64_to_v128((v128_u64){wasm_load_u64(&${pfx}_mem_${memIdx}, ${addr.name}, ${u32Lit(offset)}), 0ULL})`); return; }
 
-        // i8x16 arithmetic (96..123)
+        // i8x16 arithmetic (96..127)
         case 96: { const a = pop(); push(VT_V128, `wasm_i8x16_abs(${a.name})`); return; }
-        case 97: { const a = pop(); push(VT_V128, `wasm_u8_to_v128((v128_u8)(0U - wasm_v128_to_u8(${a.name})))`); return; }
+        case 97: { const a = pop(); push(VT_V128, `wasm_i8x16_neg(${a.name})`); return; }
         case 98: { const a = pop(); push(VT_V128, `wasm_i8x16_popcnt(${a.name})`); return; }
         case 99: { const a = pop(); push(VT_I32, `wasm_i8x16_all_true(${a.name})`); return; }
         case 100: { const a = pop(); push(VT_I32, `wasm_i8x16_bitmask(${a.name})`); return; }
-        case 107: { const s = pop(), a = pop(); push(VT_V128, `wasm_u8_to_v128(wasm_v128_to_u8(${a.name}) << (uint8_t)(${s.name} & 7U))`); return; }
-        case 108: { const s = pop(), a = pop(); push(VT_V128, `wasm_i8_to_v128(wasm_v128_to_i8(${a.name}) >> (int8_t)(${s.name} & 7U))`); return; }
-        case 109: { const s = pop(), a = pop(); push(VT_V128, `wasm_u8_to_v128(wasm_v128_to_u8(${a.name}) >> (uint8_t)(${s.name} & 7U))`); return; }
+        case 101: { const b = pop(), a = pop(); push(VT_V128, `wasm_i8x16_narrow_i16x8_s(${a.name}, ${b.name})`); return; }
+        case 102: { const b = pop(), a = pop(); push(VT_V128, `wasm_i8x16_narrow_i16x8_u(${a.name}, ${b.name})`); return; }
+        case 107: { const s = pop(), a = pop(); push(VT_V128, `wasm_i8x16_shl(${a.name}, ${s.name})`); return; }
+        case 108: { const s = pop(), a = pop(); push(VT_V128, `wasm_i8x16_shr_s(${a.name}, ${s.name})`); return; }
+        case 109: { const s = pop(), a = pop(); push(VT_V128, `wasm_i8x16_shr_u(${a.name}, ${s.name})`); return; }
         case 110: { const b = pop(), a = pop(); push(VT_V128, `(${a.name} + ${b.name})`); return; }
         case 111: { const b = pop(), a = pop(); push(VT_V128, `wasm_i8x16_add_sat_s(${a.name}, ${b.name})`); return; }
         case 112: { const b = pop(), a = pop(); push(VT_V128, `wasm_i8x16_add_sat_u(${a.name}, ${b.name})`); return; }
@@ -2143,31 +2151,55 @@ function compileSimdInstruction(
         case 120: { const b = pop(), a = pop(); push(VT_V128, `wasm_i8x16_max_s(${a.name}, ${b.name})`); return; }
         case 121: { const b = pop(), a = pop(); push(VT_V128, `wasm_i8x16_max_u(${a.name}, ${b.name})`); return; }
         case 123: { const b = pop(), a = pop(); push(VT_V128, `wasm_i8x16_avgr_u(${a.name}, ${b.name})`); return; }
+        case 124: { const a = pop(); push(VT_V128, `wasm_i16x8_extadd_pairwise_i8x16_s(${a.name})`); return; }
+        case 125: { const a = pop(); push(VT_V128, `wasm_i16x8_extadd_pairwise_i8x16_u(${a.name})`); return; }
+        case 126: { const a = pop(); push(VT_V128, `wasm_i32x4_extadd_pairwise_i16x8_s(${a.name})`); return; }
+        case 127: { const a = pop(); push(VT_V128, `wasm_i32x4_extadd_pairwise_i16x8_u(${a.name})`); return; }
 
-        // i16x8 arithmetic (128..155)
+        // i16x8 arithmetic (128..159)
         case 128: { const a = pop(); push(VT_V128, `wasm_i16x8_abs(${a.name})`); return; }
-        case 129: { const a = pop(); push(VT_V128, `wasm_u16_to_v128((v128_u16)(0U - wasm_v128_to_u16(${a.name})))`); return; }
+        case 129: { const a = pop(); push(VT_V128, `wasm_i16x8_neg(${a.name})`); return; }
+        case 130: { const b = pop(), a = pop(); push(VT_V128, `wasm_i16x8_q15mulr_sat_s(${a.name}, ${b.name})`); return; }
         case 131: { const a = pop(); push(VT_I32, `wasm_i16x8_all_true(${a.name})`); return; }
         case 132: { const a = pop(); push(VT_I32, `wasm_i16x8_bitmask(${a.name})`); return; }
-        case 139: { const s = pop(), a = pop(); push(VT_V128, `wasm_u16_to_v128(wasm_v128_to_u16(${a.name}) << (uint16_t)(${s.name} & 15U))`); return; }
-        case 140: { const s = pop(), a = pop(); push(VT_V128, `wasm_i16_to_v128(wasm_v128_to_i16(${a.name}) >> (int16_t)(${s.name} & 15U))`); return; }
-        case 141: { const s = pop(), a = pop(); push(VT_V128, `wasm_u16_to_v128(wasm_v128_to_u16(${a.name}) >> (uint16_t)(${s.name} & 15U))`); return; }
+        case 133: { const b = pop(), a = pop(); push(VT_V128, `wasm_i16x8_narrow_i32x4_s(${a.name}, ${b.name})`); return; }
+        case 134: { const b = pop(), a = pop(); push(VT_V128, `wasm_i16x8_narrow_i32x4_u(${a.name}, ${b.name})`); return; }
+        case 135: { const a = pop(); push(VT_V128, `wasm_i16x8_extend_low_i8x16_s(${a.name})`); return; }
+        case 136: { const a = pop(); push(VT_V128, `wasm_i16x8_extend_high_i8x16_s(${a.name})`); return; }
+        case 137: { const a = pop(); push(VT_V128, `wasm_i16x8_extend_low_i8x16_u(${a.name})`); return; }
+        case 138: { const a = pop(); push(VT_V128, `wasm_i16x8_extend_high_i8x16_u(${a.name})`); return; }
+        case 139: { const s = pop(), a = pop(); push(VT_V128, `wasm_i16x8_shl(${a.name}, ${s.name})`); return; }
+        case 140: { const s = pop(), a = pop(); push(VT_V128, `wasm_i16x8_shr_s(${a.name}, ${s.name})`); return; }
+        case 141: { const s = pop(), a = pop(); push(VT_V128, `wasm_i16x8_shr_u(${a.name}, ${s.name})`); return; }
         case 142: { const b = pop(), a = pop(); push(VT_V128, `wasm_u16_to_v128(wasm_v128_to_u16(${a.name}) + wasm_v128_to_u16(${b.name}))`); return; }
+        case 143: { const b = pop(), a = pop(); push(VT_V128, `wasm_i16x8_add_sat_s(${a.name}, ${b.name})`); return; }
+        case 144: { const b = pop(), a = pop(); push(VT_V128, `wasm_i16x8_add_sat_u(${a.name}, ${b.name})`); return; }
         case 145: { const b = pop(), a = pop(); push(VT_V128, `wasm_u16_to_v128(wasm_v128_to_u16(${a.name}) - wasm_v128_to_u16(${b.name}))`); return; }
+        case 146: { const b = pop(), a = pop(); push(VT_V128, `wasm_i16x8_sub_sat_s(${a.name}, ${b.name})`); return; }
+        case 147: { const b = pop(), a = pop(); push(VT_V128, `wasm_i16x8_sub_sat_u(${a.name}, ${b.name})`); return; }
         case 149: { const b = pop(), a = pop(); push(VT_V128, `wasm_u16_to_v128(wasm_v128_to_u16(${a.name}) * wasm_v128_to_u16(${b.name}))`); return; }
         case 150: { const b = pop(), a = pop(); push(VT_V128, `wasm_i16x8_min_s(${a.name}, ${b.name})`); return; }
         case 151: { const b = pop(), a = pop(); push(VT_V128, `wasm_i16x8_min_u(${a.name}, ${b.name})`); return; }
         case 152: { const b = pop(), a = pop(); push(VT_V128, `wasm_i16x8_max_s(${a.name}, ${b.name})`); return; }
         case 153: { const b = pop(), a = pop(); push(VT_V128, `wasm_i16x8_max_u(${a.name}, ${b.name})`); return; }
+        case 155: { const b = pop(), a = pop(); push(VT_V128, `wasm_i16x8_avgr_u(${a.name}, ${b.name})`); return; }
+        case 156: { const b = pop(), a = pop(); push(VT_V128, `wasm_i16x8_extmul_low_i8x16_s(${a.name}, ${b.name})`); return; }
+        case 157: { const b = pop(), a = pop(); push(VT_V128, `wasm_i16x8_extmul_high_i8x16_s(${a.name}, ${b.name})`); return; }
+        case 158: { const b = pop(), a = pop(); push(VT_V128, `wasm_i16x8_extmul_low_i8x16_u(${a.name}, ${b.name})`); return; }
+        case 159: { const b = pop(), a = pop(); push(VT_V128, `wasm_i16x8_extmul_high_i8x16_u(${a.name}, ${b.name})`); return; }
 
         // i32x4 arithmetic (160..191)
         case 160: { const a = pop(); push(VT_V128, `wasm_i32x4_abs(${a.name})`); return; }
-        case 161: { const a = pop(); push(VT_V128, `wasm_u32_to_v128((v128_u32)(0U - wasm_v128_to_u32(${a.name})))`); return; }
+        case 161: { const a = pop(); push(VT_V128, `wasm_i32x4_neg(${a.name})`); return; }
         case 163: { const a = pop(); push(VT_I32, `wasm_i32x4_all_true(${a.name})`); return; }
         case 164: { const a = pop(); push(VT_I32, `wasm_i32x4_bitmask(${a.name})`); return; }
-        case 171: { const s = pop(), a = pop(); push(VT_V128, `wasm_u32_to_v128(wasm_v128_to_u32(${a.name}) << (${s.name} & 31U))`); return; }
-        case 172: { const s = pop(), a = pop(); push(VT_V128, `wasm_i32_to_v128(wasm_v128_to_i32(${a.name}) >> (int32_t)(${s.name} & 31U))`); return; }
-        case 173: { const s = pop(), a = pop(); push(VT_V128, `wasm_u32_to_v128(wasm_v128_to_u32(${a.name}) >> (${s.name} & 31U))`); return; }
+        case 167: { const a = pop(); push(VT_V128, `wasm_i32x4_extend_low_i16x8_s(${a.name})`); return; }
+        case 168: { const a = pop(); push(VT_V128, `wasm_i32x4_extend_high_i16x8_s(${a.name})`); return; }
+        case 169: { const a = pop(); push(VT_V128, `wasm_i32x4_extend_low_i16x8_u(${a.name})`); return; }
+        case 170: { const a = pop(); push(VT_V128, `wasm_i32x4_extend_high_i16x8_u(${a.name})`); return; }
+        case 171: { const s = pop(), a = pop(); push(VT_V128, `wasm_i32x4_shl(${a.name}, ${s.name})`); return; }
+        case 172: { const s = pop(), a = pop(); push(VT_V128, `wasm_i32x4_shr_s(${a.name}, ${s.name})`); return; }
+        case 173: { const s = pop(), a = pop(); push(VT_V128, `wasm_i32x4_shr_u(${a.name}, ${s.name})`); return; }
         case 174: { const b = pop(), a = pop(); push(VT_V128, `wasm_u32_to_v128(wasm_v128_to_u32(${a.name}) + wasm_v128_to_u32(${b.name}))`); return; }
         case 177: { const b = pop(), a = pop(); push(VT_V128, `wasm_u32_to_v128(wasm_v128_to_u32(${a.name}) - wasm_v128_to_u32(${b.name}))`); return; }
         case 181: { const b = pop(), a = pop(); push(VT_V128, `wasm_u32_to_v128(wasm_v128_to_u32(${a.name}) * wasm_v128_to_u32(${b.name}))`); return; }
@@ -2176,15 +2208,23 @@ function compileSimdInstruction(
         case 184: { const b = pop(), a = pop(); push(VT_V128, `wasm_i32x4_max_s(${a.name}, ${b.name})`); return; }
         case 185: { const b = pop(), a = pop(); push(VT_V128, `wasm_i32x4_max_u(${a.name}, ${b.name})`); return; }
         case 186: { const b = pop(), a = pop(); push(VT_V128, `wasm_i32x4_dot_i16x8_s(${a.name}, ${b.name})`); return; }
+        case 188: { const b = pop(), a = pop(); push(VT_V128, `wasm_i32x4_extmul_low_i16x8_s(${a.name}, ${b.name})`); return; }
+        case 189: { const b = pop(), a = pop(); push(VT_V128, `wasm_i32x4_extmul_high_i16x8_s(${a.name}, ${b.name})`); return; }
+        case 190: { const b = pop(), a = pop(); push(VT_V128, `wasm_i32x4_extmul_low_i16x8_u(${a.name}, ${b.name})`); return; }
+        case 191: { const b = pop(), a = pop(); push(VT_V128, `wasm_i32x4_extmul_high_i16x8_u(${a.name}, ${b.name})`); return; }
 
         // i64x2 arithmetic & comparisons (192..223)
         case 192: { const a = pop(); push(VT_V128, `wasm_i64x2_abs(${a.name})`); return; }
-        case 193: { const a = pop(); push(VT_V128, `wasm_u64_to_v128((v128_u64)(0ULL - wasm_v128_to_u64(${a.name})))`); return; }
+        case 193: { const a = pop(); push(VT_V128, `wasm_i64x2_neg(${a.name})`); return; }
         case 195: { const a = pop(); push(VT_I32, `wasm_i64x2_all_true(${a.name})`); return; }
         case 196: { const a = pop(); push(VT_I32, `wasm_i64x2_bitmask(${a.name})`); return; }
-        case 203: { const s = pop(), a = pop(); push(VT_V128, `wasm_u64_to_v128(wasm_v128_to_u64(${a.name}) << (uint64_t)(${s.name} & 63U))`); return; }
-        case 204: { const s = pop(), a = pop(); push(VT_V128, `wasm_i64_to_v128(wasm_v128_to_i64(${a.name}) >> (int64_t)(${s.name} & 63U))`); return; }
-        case 205: { const s = pop(), a = pop(); push(VT_V128, `wasm_u64_to_v128(wasm_v128_to_u64(${a.name}) >> (uint64_t)(${s.name} & 63U))`); return; }
+        case 199: { const a = pop(); push(VT_V128, `wasm_i64x2_extend_low_i32x4_s(${a.name})`); return; }
+        case 200: { const a = pop(); push(VT_V128, `wasm_i64x2_extend_high_i32x4_s(${a.name})`); return; }
+        case 201: { const a = pop(); push(VT_V128, `wasm_i64x2_extend_low_i32x4_u(${a.name})`); return; }
+        case 202: { const a = pop(); push(VT_V128, `wasm_i64x2_extend_high_i32x4_u(${a.name})`); return; }
+        case 203: { const s = pop(), a = pop(); push(VT_V128, `wasm_i64x2_shl(${a.name}, ${s.name})`); return; }
+        case 204: { const s = pop(), a = pop(); push(VT_V128, `wasm_i64x2_shr_s(${a.name}, ${s.name})`); return; }
+        case 205: { const s = pop(), a = pop(); push(VT_V128, `wasm_i64x2_shr_u(${a.name}, ${s.name})`); return; }
         case 206: { const b = pop(), a = pop(); push(VT_V128, `wasm_u64_to_v128(wasm_v128_to_u64(${a.name}) + wasm_v128_to_u64(${b.name}))`); return; }
         case 209: { const b = pop(), a = pop(); push(VT_V128, `wasm_u64_to_v128(wasm_v128_to_u64(${a.name}) - wasm_v128_to_u64(${b.name}))`); return; }
         case 213: { const b = pop(), a = pop(); push(VT_V128, `wasm_u64_to_v128(wasm_v128_to_u64(${a.name}) * wasm_v128_to_u64(${b.name}))`); return; }
@@ -2194,6 +2234,10 @@ function compileSimdInstruction(
         case 217: { const b = pop(), a = pop(); push(VT_V128, `wasm_i64_to_v128((v128_i64)(wasm_v128_to_i64(${a.name}) > wasm_v128_to_i64(${b.name})))`); return; }
         case 218: { const b = pop(), a = pop(); push(VT_V128, `wasm_i64_to_v128((v128_i64)(wasm_v128_to_i64(${a.name}) <= wasm_v128_to_i64(${b.name})))`); return; }
         case 219: { const b = pop(), a = pop(); push(VT_V128, `wasm_i64_to_v128((v128_i64)(wasm_v128_to_i64(${a.name}) >= wasm_v128_to_i64(${b.name})))`); return; }
+        case 220: { const b = pop(), a = pop(); push(VT_V128, `wasm_i64x2_extmul_low_i32x4_s(${a.name}, ${b.name})`); return; }
+        case 221: { const b = pop(), a = pop(); push(VT_V128, `wasm_i64x2_extmul_high_i32x4_s(${a.name}, ${b.name})`); return; }
+        case 222: { const b = pop(), a = pop(); push(VT_V128, `wasm_i64x2_extmul_low_i32x4_u(${a.name}, ${b.name})`); return; }
+        case 223: { const b = pop(), a = pop(); push(VT_V128, `wasm_i64x2_extmul_high_i32x4_u(${a.name}, ${b.name})`); return; }
 
         // f32x4 arithmetic (103..106 rounding, 224..235 ops)
         case 103: { const a = pop(); push(VT_V128, `wasm_f32x4_ceil(${a.name})`); return; }
@@ -2750,13 +2794,55 @@ static inline uint32_t wasm_i8x16_bitmask(v128_t v) {
   return m;
 }
 static inline v128_t wasm_i8x16_abs(v128_t v) {
-  v128_i8 s = wasm_v128_to_i8(v), r;
-  for (int i = 0; i < 16; i++) r[i] = s[i] < 0 ? (int8_t)-(uint8_t)s[i] : s[i];
-  return wasm_i8_to_v128(r);
+  v128_i8 s = wasm_v128_to_i8(v);
+  v128_t r;
+  for (int i = 0; i < 16; i++) r[i] = s[i] < 0 ? (uint8_t)(0U - (uint32_t)(uint8_t)s[i]) : (uint8_t)s[i];
+  return r;
+}
+static inline v128_t wasm_i8x16_neg(v128_t v) {
+  v128_t r;
+  for (int i = 0; i < 16; i++) r[i] = (uint8_t)(0U - (uint32_t)v[i]);
+  return r;
 }
 static inline v128_t wasm_i8x16_popcnt(v128_t v) {
   v128_t r;
   for (int i = 0; i < 16; i++) r[i] = (uint8_t)__builtin_popcount((unsigned)v[i]);
+  return r;
+}
+static inline v128_t wasm_i8x16_narrow_i16x8_s(v128_t a, v128_t b) {
+  v128_i16 sa = wasm_v128_to_i16(a), sb = wasm_v128_to_i16(b);
+  v128_i8 r;
+  for (int i = 0; i < 8; i++) {
+    int16_t va = sa[i]; r[i]     = va > 127 ? 127 : (va < -128 ? -128 : (int8_t)va);
+    int16_t vb = sb[i]; r[i + 8] = vb > 127 ? 127 : (vb < -128 ? -128 : (int8_t)vb);
+  }
+  return wasm_i8_to_v128(r);
+}
+static inline v128_t wasm_i8x16_narrow_i16x8_u(v128_t a, v128_t b) {
+  v128_i16 sa = wasm_v128_to_i16(a), sb = wasm_v128_to_i16(b);
+  v128_t r;
+  for (int i = 0; i < 8; i++) {
+    int16_t va = sa[i]; r[i]     = va < 0 ? 0 : (va > 255 ? 255 : (uint8_t)va);
+    int16_t vb = sb[i]; r[i + 8] = vb < 0 ? 0 : (vb > 255 ? 255 : (uint8_t)vb);
+  }
+  return r;
+}
+static inline v128_t wasm_i8x16_shl(v128_t v, uint32_t s) {
+  uint32_t k = s & 7U;
+  v128_t r;
+  for (int i = 0; i < 16; i++) r[i] = (uint8_t)((uint32_t)v[i] << k);
+  return r;
+}
+static inline v128_t wasm_i8x16_shr_s(v128_t v, uint32_t s) {
+  uint32_t k = s & 7U;
+  v128_i8 sv = wasm_v128_to_i8(v), r;
+  for (int i = 0; i < 16; i++) r[i] = (int8_t)((int32_t)sv[i] >> k);
+  return wasm_i8_to_v128(r);
+}
+static inline v128_t wasm_i8x16_shr_u(v128_t v, uint32_t s) {
+  uint32_t k = s & 7U;
+  v128_t r;
+  for (int i = 0; i < 16; i++) r[i] = (uint8_t)(v[i] >> k);
   return r;
 }
 static inline v128_t wasm_i8x16_add_sat_s(v128_t a, v128_t b) {
@@ -2785,31 +2871,174 @@ static inline v128_t wasm_i8x16_max_s(v128_t a, v128_t b) { v128_i8 sa = wasm_v1
 static inline v128_t wasm_i8x16_max_u(v128_t a, v128_t b) { v128_t r; for (int i = 0; i < 16; i++) r[i] = a[i] > b[i] ? a[i] : b[i]; return r; }
 static inline v128_t wasm_i8x16_avgr_u(v128_t a, v128_t b) { v128_t r; for (int i = 0; i < 16; i++) r[i] = (uint8_t)(((unsigned)a[i] + (unsigned)b[i] + 1U) >> 1); return r; }
 
-static inline v128_t wasm_i16x8_abs(v128_t v) { v128_i16 s = wasm_v128_to_i16(v), r; for (int i = 0; i < 8; i++) r[i] = s[i] < 0 ? (int16_t)-(uint16_t)s[i] : s[i]; return wasm_i16_to_v128(r); }
+static inline v128_t wasm_i16x8_extadd_pairwise_i8x16_s(v128_t a) {
+  v128_i8 sa = wasm_v128_to_i8(a);
+  v128_i16 r;
+  for (int i = 0; i < 8; i++) r[i] = (int16_t)((int16_t)sa[2*i] + (int16_t)sa[2*i+1]);
+  return wasm_i16_to_v128(r);
+}
+static inline v128_t wasm_i16x8_extadd_pairwise_i8x16_u(v128_t a) {
+  v128_u16 r;
+  for (int i = 0; i < 8; i++) r[i] = (uint16_t)((uint16_t)a[2*i] + (uint16_t)a[2*i+1]);
+  return wasm_u16_to_v128(r);
+}
+static inline v128_t wasm_i32x4_extadd_pairwise_i16x8_s(v128_t a) {
+  v128_i16 sa = wasm_v128_to_i16(a);
+  v128_i32 r;
+  for (int i = 0; i < 4; i++) r[i] = (int32_t)sa[2*i] + (int32_t)sa[2*i+1];
+  return wasm_i32_to_v128(r);
+}
+static inline v128_t wasm_i32x4_extadd_pairwise_i16x8_u(v128_t a) {
+  v128_u16 ua = wasm_v128_to_u16(a);
+  v128_u32 r;
+  for (int i = 0; i < 4; i++) r[i] = (uint32_t)ua[2*i] + (uint32_t)ua[2*i+1];
+  return wasm_u32_to_v128(r);
+}
+
+static inline v128_t wasm_i16x8_abs(v128_t v) {
+  v128_i16 s = wasm_v128_to_i16(v);
+  v128_u16 r;
+  for (int i = 0; i < 8; i++) r[i] = s[i] < 0 ? (uint16_t)(0U - (uint32_t)(uint16_t)s[i]) : (uint16_t)s[i];
+  return wasm_u16_to_v128(r);
+}
+static inline v128_t wasm_i16x8_neg(v128_t v) {
+  v128_u16 u = wasm_v128_to_u16(v), r;
+  for (int i = 0; i < 8; i++) r[i] = (uint16_t)(0U - (uint32_t)u[i]);
+  return wasm_u16_to_v128(r);
+}
+static inline v128_t wasm_i16x8_q15mulr_sat_s(v128_t a, v128_t b) {
+  v128_i16 sa = wasm_v128_to_i16(a), sb = wasm_v128_to_i16(b), r;
+  for (int i = 0; i < 8; i++) {
+    int32_t prod = (int32_t)sa[i] * (int32_t)sb[i] + 0x4000;
+    int32_t res = (int32_t)(((uint32_t)prod >> 15) | (prod < 0 ? 0xFFFE0000U : 0U));
+    r[i] = res > 32767 ? 32767 : (res < -32768 ? -32768 : (int16_t)res);
+  }
+  return wasm_i16_to_v128(r);
+}
 static inline uint32_t wasm_i16x8_all_true(v128_t v) { v128_u16 u = wasm_v128_to_u16(v); for (int i = 0; i < 8; i++) if (u[i] == 0) return 0U; return 1U; }
 static inline uint32_t wasm_i16x8_bitmask(v128_t v) { v128_u16 u = wasm_v128_to_u16(v); uint32_t m = 0U; for (int i = 0; i < 8; i++) m |= ((uint32_t)(u[i] >> 15) << i); return m; }
+static inline v128_t wasm_i16x8_narrow_i32x4_s(v128_t a, v128_t b) {
+  v128_i32 sa = wasm_v128_to_i32(a), sb = wasm_v128_to_i32(b);
+  v128_i16 r;
+  for (int i = 0; i < 4; i++) {
+    int32_t va = sa[i]; r[i]     = va > 32767 ? 32767 : (va < -32768 ? -32768 : (int16_t)va);
+    int32_t vb = sb[i]; r[i + 4] = vb > 32767 ? 32767 : (vb < -32768 ? -32768 : (int16_t)vb);
+  }
+  return wasm_i16_to_v128(r);
+}
+static inline v128_t wasm_i16x8_narrow_i32x4_u(v128_t a, v128_t b) {
+  v128_i32 sa = wasm_v128_to_i32(a), sb = wasm_v128_to_i32(b);
+  v128_u16 r;
+  for (int i = 0; i < 4; i++) {
+    int32_t va = sa[i]; r[i]     = va < 0 ? 0U : (va > 65535 ? 65535U : (uint16_t)va);
+    int32_t vb = sb[i]; r[i + 4] = vb < 0 ? 0U : (vb > 65535 ? 65535U : (uint16_t)vb);
+  }
+  return wasm_u16_to_v128(r);
+}
+static inline v128_t wasm_i16x8_extend_low_i8x16_s(v128_t a) { v128_i8 sa = wasm_v128_to_i8(a); v128_i16 r; for (int i = 0; i < 8; i++) r[i] = (int16_t)sa[i]; return wasm_i16_to_v128(r); }
+static inline v128_t wasm_i16x8_extend_high_i8x16_s(v128_t a) { v128_i8 sa = wasm_v128_to_i8(a); v128_i16 r; for (int i = 0; i < 8; i++) r[i] = (int16_t)sa[i + 8]; return wasm_i16_to_v128(r); }
+static inline v128_t wasm_i16x8_extend_low_i8x16_u(v128_t a) { v128_u16 r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)a[i]; return wasm_u16_to_v128(r); }
+static inline v128_t wasm_i16x8_extend_high_i8x16_u(v128_t a) { v128_u16 r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)a[i + 8]; return wasm_u16_to_v128(r); }
+static inline v128_t wasm_i16x8_shl(v128_t v, uint32_t s) { uint32_t k = s & 15U; v128_u16 u = wasm_v128_to_u16(v), r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)((uint32_t)u[i] << k); return wasm_u16_to_v128(r); }
+static inline v128_t wasm_i16x8_shr_s(v128_t v, uint32_t s) { uint32_t k = s & 15U; v128_i16 sv = wasm_v128_to_i16(v), r; for (int i = 0; i < 8; i++) r[i] = (int16_t)((int32_t)sv[i] >> k); return wasm_i16_to_v128(r); }
+static inline v128_t wasm_i16x8_shr_u(v128_t v, uint32_t s) { uint32_t k = s & 15U; v128_u16 u = wasm_v128_to_u16(v), r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)(u[i] >> k); return wasm_u16_to_v128(r); }
+static inline v128_t wasm_i16x8_add_sat_s(v128_t a, v128_t b) {
+  v128_i16 sa = wasm_v128_to_i16(a), sb = wasm_v128_to_i16(b), r;
+  for (int i = 0; i < 8; i++) { int32_t s = (int32_t)sa[i] + (int32_t)sb[i]; r[i] = s > 32767 ? 32767 : (s < -32768 ? -32768 : (int16_t)s); }
+  return wasm_i16_to_v128(r);
+}
+static inline v128_t wasm_i16x8_add_sat_u(v128_t a, v128_t b) {
+  v128_u16 ua = wasm_v128_to_u16(a), ub = wasm_v128_to_u16(b), r;
+  for (int i = 0; i < 8; i++) { uint32_t s = (uint32_t)ua[i] + (uint32_t)ub[i]; r[i] = s > 65535U ? 65535U : (uint16_t)s; }
+  return wasm_u16_to_v128(r);
+}
+static inline v128_t wasm_i16x8_sub_sat_s(v128_t a, v128_t b) {
+  v128_i16 sa = wasm_v128_to_i16(a), sb = wasm_v128_to_i16(b), r;
+  for (int i = 0; i < 8; i++) { int32_t s = (int32_t)sa[i] - (int32_t)sb[i]; r[i] = s > 32767 ? 32767 : (s < -32768 ? -32768 : (int16_t)s); }
+  return wasm_i16_to_v128(r);
+}
+static inline v128_t wasm_i16x8_sub_sat_u(v128_t a, v128_t b) {
+  v128_u16 ua = wasm_v128_to_u16(a), ub = wasm_v128_to_u16(b), r;
+  for (int i = 0; i < 8; i++) r[i] = ua[i] > ub[i] ? (uint16_t)(ua[i] - ub[i]) : 0U;
+  return wasm_u16_to_v128(r);
+}
 static inline v128_t wasm_i16x8_min_s(v128_t a, v128_t b) { v128_i16 sa = wasm_v128_to_i16(a), sb = wasm_v128_to_i16(b), r; for (int i = 0; i < 8; i++) r[i] = sa[i] < sb[i] ? sa[i] : sb[i]; return wasm_i16_to_v128(r); }
 static inline v128_t wasm_i16x8_min_u(v128_t a, v128_t b) { v128_u16 ua = wasm_v128_to_u16(a), ub = wasm_v128_to_u16(b), r; for (int i = 0; i < 8; i++) r[i] = ua[i] < ub[i] ? ua[i] : ub[i]; return wasm_u16_to_v128(r); }
 static inline v128_t wasm_i16x8_max_s(v128_t a, v128_t b) { v128_i16 sa = wasm_v128_to_i16(a), sb = wasm_v128_to_i16(b), r; for (int i = 0; i < 8; i++) r[i] = sa[i] > sb[i] ? sa[i] : sb[i]; return wasm_i16_to_v128(r); }
 static inline v128_t wasm_i16x8_max_u(v128_t a, v128_t b) { v128_u16 ua = wasm_v128_to_u16(a), ub = wasm_v128_to_u16(b), r; for (int i = 0; i < 8; i++) r[i] = ua[i] > ub[i] ? ua[i] : ub[i]; return wasm_u16_to_v128(r); }
+static inline v128_t wasm_i16x8_avgr_u(v128_t a, v128_t b) {
+  v128_u16 ua = wasm_v128_to_u16(a), ub = wasm_v128_to_u16(b), r;
+  for (int i = 0; i < 8; i++) r[i] = (uint16_t)(((uint32_t)ua[i] + (uint32_t)ub[i] + 1U) >> 1);
+  return wasm_u16_to_v128(r);
+}
+static inline v128_t wasm_i16x8_extmul_low_i8x16_s(v128_t a, v128_t b) { v128_i8 sa = wasm_v128_to_i8(a), sb = wasm_v128_to_i8(b); v128_i16 r; for (int i = 0; i < 8; i++) r[i] = (int16_t)((int16_t)sa[i] * (int16_t)sb[i]); return wasm_i16_to_v128(r); }
+static inline v128_t wasm_i16x8_extmul_high_i8x16_s(v128_t a, v128_t b) { v128_i8 sa = wasm_v128_to_i8(a), sb = wasm_v128_to_i8(b); v128_i16 r; for (int i = 0; i < 8; i++) r[i] = (int16_t)((int16_t)sa[i + 8] * (int16_t)sb[i + 8]); return wasm_i16_to_v128(r); }
+static inline v128_t wasm_i16x8_extmul_low_i8x16_u(v128_t a, v128_t b) { v128_u16 r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)((uint16_t)a[i] * (uint16_t)b[i]); return wasm_u16_to_v128(r); }
+static inline v128_t wasm_i16x8_extmul_high_i8x16_u(v128_t a, v128_t b) { v128_u16 r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)((uint16_t)a[i + 8] * (uint16_t)b[i + 8]); return wasm_u16_to_v128(r); }
 
-static inline v128_t wasm_i32x4_abs(v128_t v) { v128_i32 s = wasm_v128_to_i32(v), r; for (int i = 0; i < 4; i++) r[i] = s[i] < 0 ? (int32_t)-(uint32_t)s[i] : s[i]; return wasm_i32_to_v128(r); }
+static inline v128_t wasm_i32x4_abs(v128_t v) {
+  v128_i32 s = wasm_v128_to_i32(v);
+  v128_u32 r;
+  for (int i = 0; i < 4; i++) r[i] = s[i] < 0 ? (0U - (uint32_t)s[i]) : (uint32_t)s[i];
+  return wasm_u32_to_v128(r);
+}
+static inline v128_t wasm_i32x4_neg(v128_t v) {
+  v128_u32 u = wasm_v128_to_u32(v), r;
+  for (int i = 0; i < 4; i++) r[i] = 0U - u[i];
+  return wasm_u32_to_v128(r);
+}
 static inline uint32_t wasm_i32x4_all_true(v128_t v) { v128_u32 u = wasm_v128_to_u32(v); return (u[0] && u[1] && u[2] && u[3]) ? 1U : 0U; }
 static inline uint32_t wasm_i32x4_bitmask(v128_t v) { v128_u32 u = wasm_v128_to_u32(v); return ((u[0] >> 31) | ((u[1] >> 31) << 1) | ((u[2] >> 31) << 2) | ((u[3] >> 31) << 3)); }
+static inline v128_t wasm_i32x4_extend_low_i16x8_s(v128_t a) { v128_i16 sa = wasm_v128_to_i16(a); v128_i32 r; for (int i = 0; i < 4; i++) r[i] = (int32_t)sa[i]; return wasm_i32_to_v128(r); }
+static inline v128_t wasm_i32x4_extend_high_i16x8_s(v128_t a) { v128_i16 sa = wasm_v128_to_i16(a); v128_i32 r; for (int i = 0; i < 4; i++) r[i] = (int32_t)sa[i + 4]; return wasm_i32_to_v128(r); }
+static inline v128_t wasm_i32x4_extend_low_i16x8_u(v128_t a) { v128_u16 ua = wasm_v128_to_u16(a); v128_u32 r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)ua[i]; return wasm_u32_to_v128(r); }
+static inline v128_t wasm_i32x4_extend_high_i16x8_u(v128_t a) { v128_u16 ua = wasm_v128_to_u16(a); v128_u32 r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)ua[i + 4]; return wasm_u32_to_v128(r); }
+static inline v128_t wasm_i32x4_shl(v128_t v, uint32_t s) { uint32_t k = s & 31U; v128_u32 u = wasm_v128_to_u32(v), r; for (int i = 0; i < 4; i++) r[i] = u[i] << k; return wasm_u32_to_v128(r); }
+static inline v128_t wasm_i32x4_shr_s(v128_t v, uint32_t s) { uint32_t k = s & 31U; v128_i32 sv = wasm_v128_to_i32(v), r; for (int i = 0; i < 4; i++) r[i] = sv[i] >> k; return wasm_i32_to_v128(r); }
+static inline v128_t wasm_i32x4_shr_u(v128_t v, uint32_t s) { uint32_t k = s & 31U; v128_u32 u = wasm_v128_to_u32(v), r; for (int i = 0; i < 4; i++) r[i] = u[i] >> k; return wasm_u32_to_v128(r); }
 static inline v128_t wasm_i32x4_min_s(v128_t a, v128_t b) { v128_i32 sa = wasm_v128_to_i32(a), sb = wasm_v128_to_i32(b), r; for (int i = 0; i < 4; i++) r[i] = sa[i] < sb[i] ? sa[i] : sb[i]; return wasm_i32_to_v128(r); }
 static inline v128_t wasm_i32x4_min_u(v128_t a, v128_t b) { v128_u32 ua = wasm_v128_to_u32(a), ub = wasm_v128_to_u32(b), r; for (int i = 0; i < 4; i++) r[i] = ua[i] < ub[i] ? ua[i] : ub[i]; return wasm_u32_to_v128(r); }
 static inline v128_t wasm_i32x4_max_s(v128_t a, v128_t b) { v128_i32 sa = wasm_v128_to_i32(a), sb = wasm_v128_to_i32(b), r; for (int i = 0; i < 4; i++) r[i] = sa[i] > sb[i] ? sa[i] : sb[i]; return wasm_i32_to_v128(r); }
 static inline v128_t wasm_i32x4_max_u(v128_t a, v128_t b) { v128_u32 ua = wasm_v128_to_u32(a), ub = wasm_v128_to_u32(b), r; for (int i = 0; i < 4; i++) r[i] = ua[i] > ub[i] ? ua[i] : ub[i]; return wasm_u32_to_v128(r); }
 static inline v128_t wasm_i32x4_dot_i16x8_s(v128_t a, v128_t b) {
   v128_i16 sa = wasm_v128_to_i16(a), sb = wasm_v128_to_i16(b);
-  v128_i32 r;
-  for (int i = 0; i < 4; i++) r[i] = (int32_t)sa[2*i]*(int32_t)sb[2*i] + (int32_t)sa[2*i+1]*(int32_t)sb[2*i+1];
-  return wasm_i32_to_v128(r);
+  v128_u32 r;
+  for (int i = 0; i < 4; i++) {
+    uint32_t p0 = (uint32_t)((int32_t)sa[2*i] * (int32_t)sb[2*i]);
+    uint32_t p1 = (uint32_t)((int32_t)sa[2*i+1] * (int32_t)sb[2*i+1]);
+    r[i] = p0 + p1;
+  }
+  return wasm_u32_to_v128(r);
 }
+static inline v128_t wasm_i32x4_extmul_low_i16x8_s(v128_t a, v128_t b) { v128_i16 sa = wasm_v128_to_i16(a), sb = wasm_v128_to_i16(b); v128_i32 r; for (int i = 0; i < 4; i++) r[i] = (int32_t)sa[i] * (int32_t)sb[i]; return wasm_i32_to_v128(r); }
+static inline v128_t wasm_i32x4_extmul_high_i16x8_s(v128_t a, v128_t b) { v128_i16 sa = wasm_v128_to_i16(a), sb = wasm_v128_to_i16(b); v128_i32 r; for (int i = 0; i < 4; i++) r[i] = (int32_t)sa[i + 4] * (int32_t)sb[i + 4]; return wasm_i32_to_v128(r); }
+static inline v128_t wasm_i32x4_extmul_low_i16x8_u(v128_t a, v128_t b) { v128_u16 ua = wasm_v128_to_u16(a), ub = wasm_v128_to_u16(b); v128_u32 r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)ua[i] * (uint32_t)ub[i]; return wasm_u32_to_v128(r); }
+static inline v128_t wasm_i32x4_extmul_high_i16x8_u(v128_t a, v128_t b) { v128_u16 ua = wasm_v128_to_u16(a), ub = wasm_v128_to_u16(b); v128_u32 r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)ua[i + 4] * (uint32_t)ub[i + 4]; return wasm_u32_to_v128(r); }
 
-static inline v128_t wasm_i64x2_abs(v128_t v) { v128_i64 s = wasm_v128_to_i64(v), r; for (int i = 0; i < 2; i++) r[i] = s[i] < 0 ? (int64_t)-(uint64_t)s[i] : s[i]; return wasm_i64_to_v128(r); }
+static inline v128_t wasm_i64x2_abs(v128_t v) {
+  v128_i64 s = wasm_v128_to_i64(v);
+  v128_u64 r;
+  for (int i = 0; i < 2; i++) r[i] = s[i] < 0 ? (0ULL - (uint64_t)s[i]) : (uint64_t)s[i];
+  return wasm_u64_to_v128(r);
+}
+static inline v128_t wasm_i64x2_neg(v128_t v) {
+  v128_u64 u = wasm_v128_to_u64(v), r;
+  for (int i = 0; i < 2; i++) r[i] = 0ULL - u[i];
+  return wasm_u64_to_v128(r);
+}
 static inline uint32_t wasm_i64x2_all_true(v128_t v) { v128_u64 u = wasm_v128_to_u64(v); return (u[0] && u[1]) ? 1U : 0U; }
 static inline uint32_t wasm_i64x2_bitmask(v128_t v) { v128_u64 u = wasm_v128_to_u64(v); return (uint32_t)((u[0] >> 63) | ((u[1] >> 63) << 1)); }
+static inline v128_t wasm_i64x2_extend_low_i32x4_s(v128_t a) { v128_i32 sa = wasm_v128_to_i32(a); v128_i64 r = { (int64_t)sa[0], (int64_t)sa[1] }; return wasm_i64_to_v128(r); }
+static inline v128_t wasm_i64x2_extend_high_i32x4_s(v128_t a) { v128_i32 sa = wasm_v128_to_i32(a); v128_i64 r = { (int64_t)sa[2], (int64_t)sa[3] }; return wasm_i64_to_v128(r); }
+static inline v128_t wasm_i64x2_extend_low_i32x4_u(v128_t a) { v128_u32 ua = wasm_v128_to_u32(a); v128_u64 r = { (uint64_t)ua[0], (uint64_t)ua[1] }; return wasm_u64_to_v128(r); }
+static inline v128_t wasm_i64x2_extend_high_i32x4_u(v128_t a) { v128_u32 ua = wasm_v128_to_u32(a); v128_u64 r = { (uint64_t)ua[2], (uint64_t)ua[3] }; return wasm_u64_to_v128(r); }
+static inline v128_t wasm_i64x2_shl(v128_t v, uint32_t s) { uint32_t k = s & 63U; v128_u64 u = wasm_v128_to_u64(v), r = { u[0] << k, u[1] << k }; return wasm_u64_to_v128(r); }
+static inline v128_t wasm_i64x2_shr_s(v128_t v, uint32_t s) { uint32_t k = s & 63U; v128_i64 sv = wasm_v128_to_i64(v), r = { sv[0] >> k, sv[1] >> k }; return wasm_i64_to_v128(r); }
+static inline v128_t wasm_i64x2_shr_u(v128_t v, uint32_t s) { uint32_t k = s & 63U; v128_u64 u = wasm_v128_to_u64(v), r = { u[0] >> k, u[1] >> k }; return wasm_u64_to_v128(r); }
+static inline v128_t wasm_i64x2_extmul_low_i32x4_s(v128_t a, v128_t b) { v128_i32 sa = wasm_v128_to_i32(a), sb = wasm_v128_to_i32(b); v128_i64 r = { (int64_t)sa[0] * (int64_t)sb[0], (int64_t)sa[1] * (int64_t)sb[1] }; return wasm_i64_to_v128(r); }
+static inline v128_t wasm_i64x2_extmul_high_i32x4_s(v128_t a, v128_t b) { v128_i32 sa = wasm_v128_to_i32(a), sb = wasm_v128_to_i32(b); v128_i64 r = { (int64_t)sa[2] * (int64_t)sb[2], (int64_t)sa[3] * (int64_t)sb[3] }; return wasm_i64_to_v128(r); }
+static inline v128_t wasm_i64x2_extmul_low_i32x4_u(v128_t a, v128_t b) { v128_u32 ua = wasm_v128_to_u32(a), ub = wasm_v128_to_u32(b); v128_u64 r = { (uint64_t)ua[0] * (uint64_t)ub[0], (uint64_t)ua[1] * (uint64_t)ub[1] }; return wasm_u64_to_v128(r); }
+static inline v128_t wasm_i64x2_extmul_high_i32x4_u(v128_t a, v128_t b) { v128_u32 ua = wasm_v128_to_u32(a), ub = wasm_v128_to_u32(b); v128_u64 r = { (uint64_t)ua[2] * (uint64_t)ub[2], (uint64_t)ua[3] * (uint64_t)ub[3] }; return wasm_u64_to_v128(r); }
 
 static inline v128_t wasm_f32x4_abs(v128_t v) { v128_f32 f = wasm_v128_to_f32(v), r; for (int i = 0; i < 4; i++) r[i] = fabsf(f[i]); return wasm_f32_to_v128(r); }
 static inline v128_t wasm_f32x4_sqrt(v128_t v) { v128_f32 f = wasm_v128_to_f32(v), r; for (int i = 0; i < 4; i++) r[i] = sqrtf(f[i]); return wasm_f32_to_v128(r); }
@@ -3152,6 +3381,24 @@ export function transpileWasmToC(
 
     const mod = parseWasmModule(wasm);
 
+    for (const imp of mod.imports) {
+        if (imp.kind === 0x01) {
+            throw new Error(
+                `wasm_to_c: unsupported external table import "${imp.module}.${imp.name}"`,
+            );
+        }
+        if (imp.kind === 0x02) {
+            throw new Error(
+                `wasm_to_c: unsupported external memory import "${imp.module}.${imp.name}"`,
+            );
+        }
+        if (imp.kind === 0x03) {
+            throw new Error(
+                `wasm_to_c: unsupported external global import "${imp.module}.${imp.name}"`,
+            );
+        }
+    }
+
     const wasiImportsSet = new Set<string>();
     for (const imp of mod.importedFuncs) {
         if (imp.module === "wasi_snapshot_preview1") {
@@ -3173,12 +3420,15 @@ export function transpileWasmToC(
         usesTableOps: false,
     };
 
-    // Also check types/globals for v128 usage
+    // Also check types/globals/locals for v128 usage
     for (const t of mod.types) {
         if (t.params.includes(VT_V128) || t.results.includes(VT_V128)) compileState.usesSimd = true;
     }
     for (const g of mod.globals) {
         if (g.valType === VT_V128) compileState.usesSimd = true;
+    }
+    for (const body of mod.codeBodies) {
+        if (body.locals.includes(VT_V128)) compileState.usesSimd = true;
     }
 
     const compiledBodies: string[] = [];
@@ -3242,22 +3492,37 @@ export function transpileWasmToC(
         const lenList = mod.dataSegments.map(s => `${s.bytes.length}U`).join(", ");
         dataDecls.push(`static const uint8_t *const wasm_data_ptrs[${nSegs}] = { ${ptrList || "NULL"} };`);
         dataDecls.push(`static const uint32_t wasm_data_lens[${nSegs}] = { ${lenList || "0U"} };`);
-        dataDecls.push(`static void wasm_mem_init(wasm_mem_t *m, uint32_t seg_idx, uint32_t dst, uint32_t src, uint32_t len) {
+        if (mod.dataSegments.length === 0) {
+            dataDecls.push(`static void wasm_mem_init(wasm_mem_t *m, uint32_t seg_idx, uint32_t dst, uint32_t src, uint32_t len) {
+  (void)m; (void)seg_idx; (void)dst; (void)src; (void)len;
+  wasm_trap("out of bounds data segment");
+}`);
+        } else {
+            dataDecls.push(`static void wasm_mem_init(wasm_mem_t *m, uint32_t seg_idx, uint32_t dst, uint32_t src, uint32_t len) {
   if (seg_idx >= ${mod.dataSegments.length}U) wasm_trap("out of bounds data segment");
   uint32_t seg_len = wasm_data_dropped[seg_idx] ? 0U : wasm_data_lens[seg_idx];
   if ((uint64_t)src + (uint64_t)len > (uint64_t)seg_len) wasm_trap("out of bounds memory.init");
   wasm_mem_check(m, (uint64_t)dst, (uint64_t)len);
   if (len > 0U) memcpy(m->data + dst, wasm_data_ptrs[seg_idx] + src, (size_t)len);
 }`);
+        }
     }
     if (dataDecls.length > 0) sections.push(dataDecls.join("\n"));
 
     // 5. Embedded POSIX WASI Preview 1 Runtime Shim + Import Wrappers
     if (usesWasi) {
-        if (mod.memories.length === 0) {
+        const wasiMemExp = mod.exports.find(e => e.kind === "memory" && e.name === "memory");
+        if (wasiMemExp) {
+            if (wasiMemExp.idx >= mod.memories.length) {
+                throw new Error(
+                    `wasm_to_c: WASI exported "memory" index ${wasiMemExp.idx} out of bounds (module declares ${mod.memories.length} memories)`,
+                );
+            }
+        } else if (mod.memories.length === 0) {
             throw new Error("wasm_to_c: WASI module must declare at least one linear memory");
         }
-        sections.push(emitWasiPosixRuntime(`${pfx}_mem_0`));
+        const wasiMemIdx = wasiMemExp ? wasiMemExp.idx : 0;
+        sections.push(emitWasiPosixRuntime(`${pfx}_mem_${wasiMemIdx}`));
 
         const impWrappers: string[] = [];
         for (let i = 0; i < mod.importedFuncs.length; i++) {
@@ -3303,7 +3568,7 @@ export function transpileWasmToC(
     }
     if (fwdDecls.length > 0) sections.push(fwdDecls.join("\n"));
 
-    // 7. Function Table Helper Dispatch (when table.get/set/grow/copy/fill/init used)
+    // 7. Function Table Helper Dispatch (when table.get/set/grow/copy/fill/init/elem.drop used)
     const totalFuncs = mod.importedFuncs.length + mod.funcTypeIndices.length;
     if (compileState.usesTableOps) {
         const entries: string[] = [];
@@ -3316,14 +3581,84 @@ export function transpileWasmToC(
             const canon = mod.types[tidx]!.canonicalId;
             entries.push(`  { (void (*)(void))${fname}, ${canon}U, ${fi}U },`);
         }
-        sections.push(`static const wasm_table_entry_t wasm_all_funcs[${Math.max(1, totalFuncs)}] = {
-${entries.length > 0 ? entries.join("\n") : "  { NULL, 0U, UINT32_MAX }"}
-};
-static inline wasm_table_entry_t wasm_ref_to_entry(uint32_t fidx) {
+
+        const elemDecls: string[] = [];
+        for (let i = 0; i < mod.elemSegments.length; i++) {
+            const seg = mod.elemSegments[i]!;
+            if (seg.mode !== "passive" || seg.funcIndices.length === 0) continue;
+            const segEntries = seg.funcIndices.map(fidx => {
+                if (fidx === null || fidx === undefined) {
+                    return `  { NULL, 0U, UINT32_MAX },`;
+                }
+                const fname = fidx < mod.importedFuncs.length ? `${pfx}_imp_${fidx}` : `${pfx}_f_${fidx}`;
+                const tidx =
+                    fidx < mod.importedFuncs.length
+                        ? mod.importedFuncs[fidx]!.typeIdx
+                        : mod.funcTypeIndices[fidx - mod.importedFuncs.length]!;
+                const canon = mod.types[tidx]!.canonicalId;
+                return `  { (void (*)(void))${fname}, ${canon}U, ${fidx}U },`;
+            });
+            elemDecls.push(
+                `static const wasm_table_entry_t ${pfx}_elem_entries_${i}[${seg.funcIndices.length}] = {\n${segEntries.join("\n")}\n};`,
+            );
+        }
+        const nElemSegs = Math.max(1, mod.elemSegments.length);
+        const elemPtrList = mod.elemSegments
+            .map((s, i) => (s.mode === "passive" && s.funcIndices.length > 0 ? `${pfx}_elem_entries_${i}` : "NULL"))
+            .join(", ");
+        const elemLenList = mod.elemSegments
+            .map(s => (s.mode === "passive" ? `${s.funcIndices.length}U` : "0U"))
+            .join(", ");
+        elemDecls.push(`static uint8_t wasm_elem_dropped[${nElemSegs}];`);
+        elemDecls.push(
+            `static const wasm_table_entry_t *const wasm_elem_ptrs[${nElemSegs}] = { ${elemPtrList || "NULL"} };`,
+        );
+        elemDecls.push(`static const uint32_t wasm_elem_lens[${nElemSegs}] = { ${elemLenList || "0U"} };`);
+
+        const elemDropFn =
+            mod.elemSegments.length === 0
+                ? `static inline void wasm_elem_drop(uint32_t elem_idx) {
+  (void)elem_idx;
+  wasm_trap("out of bounds elem segment");
+}`
+                : `static inline void wasm_elem_drop(uint32_t elem_idx) {
+  if (elem_idx >= ${mod.elemSegments.length}U) wasm_trap("out of bounds elem segment");
+  wasm_elem_dropped[elem_idx] = 1;
+}`;
+
+        const tableInitFn =
+            mod.elemSegments.length === 0
+                ? `static void wasm_table_init(wasm_table_t *t, uint32_t elem_idx, uint32_t dst, uint32_t src, uint32_t len) {
+  (void)t; (void)elem_idx; (void)dst; (void)src; (void)len;
+  wasm_trap("out of bounds elem segment");
+}`
+                : `static void wasm_table_init(wasm_table_t *t, uint32_t elem_idx, uint32_t dst, uint32_t src, uint32_t len) {
+  if (elem_idx >= ${mod.elemSegments.length}U) wasm_trap("out of bounds elem segment");
+  uint32_t seg_len = wasm_elem_dropped[elem_idx] ? 0U : wasm_elem_lens[elem_idx];
+  if ((uint64_t)src + (uint64_t)len > (uint64_t)seg_len) wasm_trap("out of bounds table.init");
+  if ((uint64_t)dst + (uint64_t)len > (uint64_t)t->size) wasm_trap("out of bounds table.init");
+  for (uint32_t i = 0; i < len; i++) {
+    t->entries[dst + i] = wasm_elem_ptrs[elem_idx][src + i];
+  }
+}`;
+
+        const refToEntryFn =
+            totalFuncs === 0
+                ? `static inline wasm_table_entry_t wasm_ref_to_entry(uint32_t fidx) {
+  if (fidx == UINT32_MAX) return (wasm_table_entry_t){ NULL, 0U, UINT32_MAX };
+  wasm_trap("invalid funcref");
+}`
+                : `static inline wasm_table_entry_t wasm_ref_to_entry(uint32_t fidx) {
   if (fidx == UINT32_MAX) return (wasm_table_entry_t){ NULL, 0U, UINT32_MAX };
   if (fidx >= ${totalFuncs}U) wasm_trap("invalid funcref");
   return wasm_all_funcs[fidx];
-}
+}`;
+
+        sections.push(`static const wasm_table_entry_t wasm_all_funcs[${Math.max(1, totalFuncs)}] = {
+${entries.length > 0 ? entries.join("\n") : "  { NULL, 0U, UINT32_MAX }"}
+};
+${elemDecls.join("\n")}
+${refToEntryFn}
 static inline uint32_t wasm_table_get(const wasm_table_t *t, uint32_t idx) {
   if (__builtin_expect(idx >= t->size, 0)) wasm_trap("out of bounds table.get");
   return t->entries[idx].func_idx;
@@ -3355,10 +3690,8 @@ static void wasm_table_copy(wasm_table_t *dst_t, const wasm_table_t *src_t, uint
   }
   if (len > 0U) memmove(dst_t->entries + dst, src_t->entries + src, (size_t)len * sizeof(wasm_table_entry_t));
 }
-static void wasm_table_init(wasm_table_t *t, uint32_t elem_idx, uint32_t dst, uint32_t src, uint32_t len) {
-  (void)t; (void)elem_idx; (void)dst; (void)src; (void)len;
-  wasm_trap("table.init not supported");
-}`);
+${elemDropFn}
+${tableInitFn}`);
     }
 
     // 8. Defined Function Bodies
@@ -3385,42 +3718,57 @@ static void wasm_table_init(wasm_table_t *t, uint32_t elem_idx, uint32_t dst, ui
         const expr = evalConstExprToC(g.initBytes, pfx);
         initLines.push(`  ${pfx}_g_${i} = ${expr};`);
     }
-    // Active Element Segments
+    // Element Segments (active initialization + drop active/declarative segments)
     for (let i = 0; i < mod.elemSegments.length; i++) {
         const seg = mod.elemSegments[i]!;
-        if (seg.mode !== "active") continue;
-        const offExpr = evalConstExprToC(seg.offsetBytes!, pfx);
-        const tblVar = `${pfx}_tbl_${seg.tableIdx}`;
-        initLines.push(`  {`);
-        initLines.push(`    uint32_t off = ${offExpr};`);
-        initLines.push(
-            `    if ((uint64_t)off + ${seg.funcIndices.length}ULL > (uint64_t)${tblVar}.size) wasm_trap("elem segment out of bounds");`,
-        );
-        for (let j = 0; j < seg.funcIndices.length; j++) {
-            const fidx = seg.funcIndices[j];
-            if (fidx === null || fidx === undefined) continue;
-            const fname = fidx < mod.importedFuncs.length ? `${pfx}_imp_${fidx}` : `${pfx}_f_${fidx}`;
-            const tidx =
-                fidx < mod.importedFuncs.length
-                    ? mod.importedFuncs[fidx]!.typeIdx
-                    : mod.funcTypeIndices[fidx - mod.importedFuncs.length]!;
-            const canon = mod.types[tidx]!.canonicalId;
+        if (seg.mode === "passive") continue;
+        if (seg.mode === "active") {
+            const offExpr = evalConstExprToC(seg.offsetBytes!, pfx);
+            const tblVar = `${pfx}_tbl_${seg.tableIdx}`;
+            initLines.push(`  {`);
+            initLines.push(`    uint32_t off = ${offExpr};`);
             initLines.push(
-                `    ${tblVar}.entries[off + ${j}U] = (wasm_table_entry_t){ (void (*)(void))${fname}, ${canon}U, ${fidx}U };`,
+                `    if ((uint64_t)off + ${seg.funcIndices.length}ULL > (uint64_t)${tblVar}.size) wasm_trap("elem segment out of bounds");`,
             );
+            for (let j = 0; j < seg.funcIndices.length; j++) {
+                const fidx = seg.funcIndices[j];
+                if (fidx === null || fidx === undefined) {
+                    initLines.push(
+                        `    ${tblVar}.entries[off + ${j}U] = (wasm_table_entry_t){ NULL, 0U, UINT32_MAX };`,
+                    );
+                    continue;
+                }
+                const fname = fidx < mod.importedFuncs.length ? `${pfx}_imp_${fidx}` : `${pfx}_f_${fidx}`;
+                const tidx =
+                    fidx < mod.importedFuncs.length
+                        ? mod.importedFuncs[fidx]!.typeIdx
+                        : mod.funcTypeIndices[fidx - mod.importedFuncs.length]!;
+                const canon = mod.types[tidx]!.canonicalId;
+                initLines.push(
+                    `    ${tblVar}.entries[off + ${j}U] = (wasm_table_entry_t){ (void (*)(void))${fname}, ${canon}U, ${fidx}U };`,
+                );
+            }
+            initLines.push(`  }`);
         }
-        initLines.push(`  }`);
+        if (compileState.usesTableOps) {
+            initLines.push(`  wasm_elem_dropped[${i}U] = 1;`);
+        }
     }
-    // Active Data Segments
+    // Active Data Segments (bounds-check even empty segments, then mark dropped)
     for (let i = 0; i < mod.dataSegments.length; i++) {
         const seg = mod.dataSegments[i]!;
-        if (seg.mode !== "active" || seg.bytes.length === 0) continue;
+        if (seg.mode !== "active") continue;
         const offExpr = evalConstExprToC(seg.offsetBytes!, pfx);
         const memVar = `${pfx}_mem_${seg.memIdx}`;
         initLines.push(`  {`);
         initLines.push(`    uint32_t off = ${offExpr};`);
         initLines.push(`    wasm_mem_check(&${memVar}, (uint64_t)off, ${seg.bytes.length}ULL);`);
-        initLines.push(`    memcpy(${memVar}.data + off, ${pfx}_data_${i}, ${seg.bytes.length}U);`);
+        if (seg.bytes.length > 0) {
+            initLines.push(`    memcpy(${memVar}.data + off, ${pfx}_data_${i}, ${seg.bytes.length}U);`);
+        }
+        if (compileState.usesPassiveData) {
+            initLines.push(`    wasm_data_dropped[${i}U] = 1;`);
+        }
         initLines.push(`  }`);
     }
     // Start function
@@ -3454,19 +3802,15 @@ static void wasm_table_init(wasm_table_t *t, uint32_t elem_idx, uint32_t dst, ui
                     ? mod.importedFuncs[fidx]!.typeIdx
                     : mod.funcTypeIndices[fidx - mod.importedFuncs.length]!;
             const sig = mod.types[tidx]!;
-            if (sig.params.length > 0) {
-                const zeroArgs = sig.params.map(p => cZeroInit(p)).join(", ");
-                if (sig.results.length === 0) {
-                    mainLines.push(`  ${fname}(${zeroArgs});`);
-                    mainLines.push("  return 0;");
-                } else {
-                    mainLines.push(...emitMainReturnCall(`${fname}(${zeroArgs})`, sig.results[0]!, mainReturnMode));
-                }
-            } else if (sig.results.length === 0) {
-                mainLines.push(`  ${fname}();`);
+            const callArgs = sig.params.map(p => cZeroInit(p)).join(", ");
+            const callExpr = `${fname}(${callArgs})`;
+            if (sig.results.length === 0) {
+                mainLines.push(`  ${callExpr};`);
                 mainLines.push("  return 0;");
+            } else if (sig.results.length === 1) {
+                mainLines.push(...emitMainReturnCall(callExpr, sig.results[0]!, mainReturnMode));
             } else {
-                mainLines.push(...emitMainReturnCall(`${fname}()`, sig.results[0]!, mainReturnMode));
+                mainLines.push(...emitMainMultiValueReturnCall(callExpr, sig, pfx, mainReturnMode));
             }
         } else {
             mainLines.push("  return 0;");
@@ -3494,6 +3838,42 @@ static void wasm_table_init(wasm_table_t *t, uint32_t elem_idx, uint32_t dst, ui
             usesMultiMemory: mod.memories.length > 1,
         },
     };
+}
+
+function emitMainMultiValueReturnCall(
+    callExpr: string,
+    sig: FuncType,
+    pfx: string,
+    mode: "exit_code" | "print_stdout",
+): string[] {
+    const mvType = cReturnType(sig, pfx);
+    const lines: string[] = [`  ${mvType} mv_ret = ${callExpr};`];
+    if (mode === "print_stdout") {
+        for (let i = 0; i < sig.results.length; i++) {
+            const vt = sig.results[i]!;
+            const field = `mv_ret.r${i}`;
+            const sep = i + 1 < sig.results.length ? " " : "\\n";
+            if (vt === VT_I32) {
+                lines.push(`  printf("%" PRId32 "${sep}", (int32_t)${field});`);
+            } else if (vt === VT_I64) {
+                lines.push(`  printf("%" PRId64 "${sep}", (int64_t)${field});`);
+            } else if (vt === VT_F32) {
+                lines.push(`  printf("%.9g${sep}", (double)${field});`);
+            } else if (vt === VT_F64) {
+                lines.push(`  printf("%.17g${sep}", ${field});`);
+            } else if (vt === VT_V128) {
+                lines.push(
+                    `  { v128_u64 v = wasm_v128_to_u64(${field}); printf("v128(0x%016" PRIx64 ",0x%016" PRIx64 ")${sep}", v[0], v[1]); }`,
+                );
+            } else {
+                lines.push(`  printf("%" PRIu32 "${sep}", ${field});`);
+            }
+        }
+        lines.push("  return 0;");
+        return lines;
+    }
+    lines.push(...emitMainReturnCall("mv_ret.r0", sig.results[0]!, mode));
+    return lines;
 }
 
 function emitMainReturnCall(
