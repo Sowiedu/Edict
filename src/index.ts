@@ -497,6 +497,32 @@ export type {
 } from "./skills/types.js";
 
 // ---------------------------------------------------------------------------
+// Native Machine-Code Compilation: WASM 2.0 -> C11 -> LLVM/Clang executables
+// ---------------------------------------------------------------------------
+export {
+    detectNativeToolchain,
+    compileWasmToNativeBinary,
+    compileToNativeBinary,
+    runNativeBinary,
+} from "./codegen/native-binary.js";
+export type {
+    NativeToolchainInfo,
+    NativeBinaryOptions,
+    NativeBinarySuccess,
+    NativeBinaryFailure,
+    NativeBinaryResult,
+    RunNativeBinaryOptions,
+    RunNativeBinaryResult,
+} from "./codegen/native-binary.js";
+export { transpileWasmToC } from "./codegen/wasm-to-c.js";
+export type {
+    WasmToCOptions,
+    TranspiledExportEntry,
+    WasmToCStats,
+    WasmToCResult,
+} from "./codegen/wasm-to-c.js";
+
+// ---------------------------------------------------------------------------
 // MCP Server: factory and Smithery registry integration
 // ---------------------------------------------------------------------------
 export { createEdictServer } from "./mcp/create-server.js";

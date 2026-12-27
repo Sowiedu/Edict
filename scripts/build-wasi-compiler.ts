@@ -1621,6 +1621,32 @@ function rewriteCodeBody(
                 pos = skipLeb(body, pos);
                 appendBytes(out, body.subarray(start, pos));
             }
+        } else if (op === 0xFD) {
+            // 0xFD prefix: WASM v128 SIMD instructions
+            const [subOp, p2] = readU32(body, pos);
+            appendBytes(out, body.subarray(pos, p2));
+            pos = p2;
+            const hasMemArg = (subOp <= 11) || (subOp >= 84 && subOp <= 93);
+            if (hasMemArg) {
+                const start = pos;
+                const [rawAlign, pA] = readU32(body, pos);
+                let pAfterMem = pA;
+                if ((rawAlign & 0x40) !== 0) {
+                    const [, pM] = readU32(body, pA);
+                    pAfterMem = pM;
+                }
+                const [, pO] = readU32(body, pAfterMem);
+                pos = pO;
+                appendBytes(out, body.subarray(start, pos));
+                if (subOp >= 84 && subOp <= 91) {
+                    out.push(body[pos++]!);
+                }
+            } else if (subOp === 12 || subOp === 13) {
+                appendBytes(out, body.subarray(pos, pos + 16));
+                pos += 16;
+            } else if (subOp >= 21 && subOp <= 34) {
+                out.push(body[pos++]!);
+            }
         }
     }
 

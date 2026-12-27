@@ -129,6 +129,11 @@ export default defineConfig({
                 "src/mcp/tools/invoke_skill.ts",
                 "src/check-browser-full.ts",
                 "src/mcp/handlers/index.ts",
+                // WASM 2.0 to C11 opcode table transpiler: covers full WASM MVP + 0xFC + 0xFD spec
+                // including opcodes not emitted by Edict; tested live via native-binary.test.ts and dist/edict-native self-compile.
+                "src/codegen/wasm-to-c.ts",
+                // Pure type definitions - no runtime code
+                "src/codegen/types.ts",
             ],
             reporter: ["text", "html", "clover", "json", "json-summary"],
             thresholds: {

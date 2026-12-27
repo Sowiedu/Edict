@@ -2,58 +2,9 @@
 // Codegen Types - Shared types for WASM code generation
 // =============================================================================
 
-import * as binaryen from "./wasm-encoder.js";
 import type { StructuredError } from "../errors/structured-errors.js";
-import type { TypeExpr } from "../ast/types.js";
 import type { TypedModuleInfo } from "../checker/check.js";
 import type { AbiManifest } from "./ts-bridge.js";
-
-// =============================================================================
-// Edict → WASM type mapping
-// =============================================================================
-
-/** Map an Edict type expression to its runtime WebAssembly scalar type. */
-export function edictTypeToWasm(type: TypeExpr): binaryen.Type {
-    if (type.kind === "basic") {
-        switch (type.name) {
-            case "Int":
-                return binaryen.i32;
-            case "Int64":
-                return binaryen.i64;
-            case "Float":
-                return binaryen.f64;
-            case "Bool":
-                return binaryen.i32;
-            case "String":
-                return binaryen.i32;
-            case "Void":
-                return binaryen.none;
-            case "Bytes":
-                return binaryen.i32;
-        }
-    }
-    if (type.kind === "option") {
-        return binaryen.i32; // heap pointer to tagged union
-    }
-    if (type.kind === "unit_type") {
-        // Unit types erase to their underlying base type at runtime - zero cost
-        return type.base === "Float" ? binaryen.f64 : binaryen.i32;
-    }
-    if (type.kind === "confidence") {
-        return edictTypeToWasm(type.base);
-    }
-    if (type.kind === "provenance") {
-        return edictTypeToWasm(type.base);
-    }
-    if (type.kind === "fresh") {
-        return edictTypeToWasm(type.base);
-    }
-    if (type.kind === "capability") {
-        // Capability tokens erase completely at runtime - phantom i32 param (zero cost)
-        return binaryen.i32;
-    }
-    return binaryen.i32;
-}
 
 // =============================================================================
 // Result types

@@ -2401,6 +2401,40 @@ function rewriteCodeBody(
                 pos = skipLeb(body, pos);
                 appendBytes(out, body.subarray(start, pos));
             }
+        } else if (op === 0xFD) {
+            const [subOp, p2] = readU32(body, pos);
+            appendBytes(out, encodeU32(subOp));
+            pos = p2;
+            const hasMemArg = (subOp <= 11) || (subOp >= 84 && subOp <= 93);
+            if (hasMemArg) {
+                const [rawAlign, pA] = readU32(body, pos);
+                let memIdx = 0;
+                let pAfterMem = pA;
+                if ((rawAlign & 0x40) !== 0) {
+                    const [m, pM] = readU32(body, pA);
+                    memIdx = m;
+                    pAfterMem = pM;
+                }
+                const [offset, pO] = readU32(body, pAfterMem);
+                pos = pO;
+                const finalMem = targetMem > 0 && memIdx === 0 ? targetMem : memIdx;
+                const baseAlign = rawAlign & 0x3F;
+                if (finalMem === 0) {
+                    appendBytes(out, encodeU32(baseAlign));
+                } else {
+                    appendBytes(out, encodeU32(baseAlign | 0x40));
+                    appendBytes(out, encodeU32(finalMem));
+                }
+                appendBytes(out, encodeU32(offset));
+                if (subOp >= 84 && subOp <= 91) {
+                    out.push(body[pos++]!);
+                }
+            } else if (subOp === 12 || subOp === 13) {
+                appendBytes(out, body.subarray(pos, pos + 16));
+                pos += 16;
+            } else if (subOp >= 21 && subOp <= 34) {
+                out.push(body[pos++]!);
+            }
         }
     }
 

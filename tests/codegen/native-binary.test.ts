@@ -1061,4 +1061,46 @@ describe("Native machine-code compiler (WASM 2.0 -> C11 -> Clang -O3)", () => {
         expect(nativeWallBest).toBeLessThan(10_000);
         expect(wasmtimeWallBest).toBeLessThan(10_000);
     }, 30_000);
+
+    it("handles missing toolchain, invalid WASM bytes, fastMath/emitC/unchecked flags, and non-zero exit cleanly", () => {
+        const missing = detectNativeToolchain("__edict_nonexistent_compiler_xyz__");
+        expect(missing.available).toBe(false);
+
+        const missingCompile = compileWasmToNativeBinary(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]), {
+            compilerBin: "__edict_nonexistent_compiler_xyz__",
+        });
+        expect(missingCompile.ok).toBe(false);
+        if (!missingCompile.ok) {
+            expect(missingCompile.error).toBe("toolchain_not_found");
+        }
+
+        const badWasm = compileWasmToNativeBinary(new Uint8Array([1, 2, 3, 4]));
+        expect(badWasm.ok).toBe(false);
+        if (!badWasm.ok) {
+            expect(badWasm.error).toBe("transpile_failed");
+        }
+
+        const tc = detectNativeToolchain();
+        if (!tc.available) return;
+
+        // Minimal valid WASM module exporting main() -> 7
+        const minWasm = new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+            0x03, 0x02, 0x01, 0x00,
+            0x07, 0x08, 0x01, 0x04, 0x6d, 0x61, 0x69, 0x6e, 0x00, 0x00,
+            0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x07, 0x0b,
+        ]);
+        const res = compileWasmToNativeBinary(minWasm, {
+            optLevel: "2",
+            fastMath: true,
+            emitC: true,
+            unsafeUncheckedMemory: true,
+        });
+        expect(res.ok).toBe(true);
+        if (!res.ok) return;
+        expect(res.cSource).toContain("int main(");
+        const run = runNativeBinary(res.binaryPath);
+        expect(run.exitCode).toBe(7);
+    });
 });

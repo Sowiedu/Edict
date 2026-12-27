@@ -322,6 +322,21 @@ function decodeWasmFunctionBody(body: Uint8Array): DecodedInsn[] {
                 break;
             case 0x43: pos += 4; break; // f32.const
             case 0x44: pos += 8; break; // f64.const
+            case 0xfd: { // v128 SIMD prefix
+                const subOp = readU32();
+                imm = subOp;
+                if (subOp <= 11 || (subOp >= 84 && subOp <= 93)) {
+                    const align = readU32();
+                    if ((align & 0x40) !== 0) readU32();
+                    readU32();
+                    if (subOp >= 84 && subOp <= 91) pos++;
+                } else if (subOp === 12 || subOp === 13) {
+                    pos += 16;
+                } else if (subOp >= 21 && subOp <= 34) {
+                    pos++;
+                }
+                break;
+            }
             default:
                 // 0-immediate scalar/control opcodes (nop, return, drop, comparisons, arithmetic, etc.)
                 break;
@@ -619,7 +634,8 @@ describe("Round 21 bytes_ct_eq: parity, zero-alloc & constant-time bytecode audi
         //    conditioned on loop index bound i32.le_s (0x4C) or i32.lt_s (0x48),
         //    NEVER exiting early on a byte/word mismatch!)
         const brIfs = insns.filter(x => x.op === 0x0d);
-        expect(brIfs.length).toBe(2); // 8-byte i64 loop + 1-byte tail loop
+        expect(brIfs.length).toBeGreaterThanOrEqual(2); // 16-byte v128 SIMD loop + 8-byte i64 loop + 1-byte tail loop
+        expect(brIfs.length).toBeLessThanOrEqual(3);
         for (const brIf of brIfs) {
             expect(brIf.insideLoop, "br_if must be inside loop").toBe(true);
             // Loop wraps an inner block (`loop (block ... br_if loop)`): depth=1 targets the loop

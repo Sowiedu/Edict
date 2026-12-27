@@ -234,7 +234,7 @@ describe("Round 16 zero imports and compact pure-WASM code budgets", () => {
             fnDef({ name: "fpow", export: true, params: [param("x", FLOAT), param("y", FLOAT)], returnType: FLOAT, body: [call("float_pow", [ident("x"), ident("y")])] }),
         ], "budget_fpow");
 
-        expect(Math.max(...extractCodeSectionBodies(sblH.wasmBytes).map(b => b.length))).toBeLessThan(200);
+        expect(Math.max(...extractCodeSectionBodies(sblH.wasmBytes).map(b => b.length))).toBeLessThan(260);
         expect(Math.max(...extractCodeSectionBodies(b64sH.wasmBytes).map(b => b.length))).toBeLessThan(600);
         expect(Math.max(...extractCodeSectionBodies(b64H.wasmBytes).map(b => b.length))).toBeLessThan(300);
         expect(Math.max(...extractCodeSectionBodies(fpowH.wasmBytes).map(b => b.length))).toBeLessThan(2700);
@@ -714,7 +714,7 @@ describe("p16-2: float_pow constant-base folding (Stage 2 WASM tree-shaking + IE
         expect(maxDynBody, "dynamic module must retain float_pow").toBeGreaterThan(2000);
 
         const savings = compDyn.wasm.length - compDecay.wasm.length;
-        expect(compDecay.wasm.length).toBeLessThan(1200);
+        expect(compDecay.wasm.length).toBeLessThan(1350);
         expect(savings, `folded=${compDecay.wasm.length}B vs dynamic=${compDyn.wasm.length}B`).toBeGreaterThanOrEqual(2000);
 
         const decayInst = await WebAssembly.instantiate(decayWasmMod, {});

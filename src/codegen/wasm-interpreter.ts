@@ -820,6 +820,19 @@ function execute(
             case 0x66: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push(a >= b ? 1 : 0); break; }
 
             // --- i32 arithmetic ---
+            case 0x67: { const a = valueStack.pop()! as number; valueStack.push(Math.clz32(a)); break; } // i32.clz
+            case 0x68: { // i32.ctz
+                const a = (valueStack.pop()! as number) | 0;
+                valueStack.push(a === 0 ? 32 : 31 - Math.clz32(a & -a));
+                break;
+            }
+            case 0x69: { // i32.popcnt
+                let x = (valueStack.pop()! as number) >>> 0;
+                x = x - ((x >>> 1) & 0x55555555);
+                x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+                valueStack.push((Math.imul((x + (x >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24));
+                break;
+            }
             case 0x6A: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push((a + b) | 0); break; }
             case 0x6B: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push((a - b) | 0); break; }
             case 0x6C: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push(Math.imul(a, b)); break; }

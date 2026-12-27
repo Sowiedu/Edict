@@ -64,6 +64,16 @@ Move Edict to a **zero-TypeScript self-hosted compiler + WASI Preview 2 target +
 - **Stage 0 TypeScript Compiler Backend Deleted (~60,000+ LOC removed):** Completely deleted `src/ir/`, Stage 0 `src/codegen/*` (`compile-ir-*`, `ownership.ts`, `string-table.ts`, `collect-strings.ts`, `closures.ts`, `hof-generators.ts`, `imports.ts`, `loop-inlining.ts`, `wasm-runtime-builtins.ts`, `wasm-json-builtins.ts`, `wasm-regex-builtins.ts`, `wasm-array64-builtins.ts`), TS `wasm-disassembler.ts`, all TS AST builder scripts (`build-self-hosted-compiler.ts`, `self-hosted-checker.ts`, `build-wat-disassembler.ts`, `build-edict-tools.ts`, `build-edict-bridge-gen.ts`, `verify-bootstrap.ts`), `backend: "typescript"`, and `dist/edict-quickjs-full.js`.
 - **Self-Contained Browser Full Bundle:** `dist/browser-full.bundle.js` embeds `dist/compiler.wasm` and `dist/wat-disassembler.wasm` directly and preloads them via `setCompilerWasmBytes` / `setWatDisassemblerWasmBytes` with zero `node:` imports.
 
+### Milestone 5 - WASM `v128` SIMD + Standalone Native Machine-Code Compiler (`v2.1.0`, Shipped)
+
+- **WASM `v128` SIMD inside Stage 2 (`bootstrap/compiler.edict.json` + `bootstrap/compiler.wasm`, `564,395 B`, `sha256=5baa3830d7dc03d3…`):**
+  - Added 8 pure `v128` SIMD builtins (`array_dot_float`, `array_sum_float`, `array_sum_int`, `array_min_float`, `array_max_float`, `array_scale_float`, `array_add_float`, `bytes_index_of`) using 4x unrolled 128-bit vector accumulators (`5.91x` faster `array_dot_float` at `5.28 ms` for 50M ops, `7.10x` `array_sum_float`, `11.08x` `array_sum_int`, `30.08x` `bytes_index_of`).
+  - Upgraded core `__string_eq`, constant-time branchless `bytes_ct_eq` (`21.81x` faster on 4 KB, `5.7 ns` on 32 B MAC), `string_indexOf`, and `string_contains` (`4.65x` faster) to 16-byte `v128` vector loops, benefiting V8, Cloudflare Workers, browsers, and Wasmtime with zero user code changes.
+  - Added full `0xFD` SIMD + `v128` (`0x7B`) support across `wasi-wasm-linker.ts`, `wasm-interpreter.ts`, `scripts/build-edict-cli.ts`, and pure-Edict `bootstrap/wat-disassembler.edict.json` (`dist/wat-disassembler.wasm = 60,670 B`).
+- **Standalone Native Machine-Code Compiler (`src/codegen/wasm-to-c.ts`, `src/codegen/native-binary.ts`, `scripts/build-edict-native.ts`):**
+  - Zero-external-dependency WASM 2.0 (including multi-memory, multi-table, bulk memory `0xFC`, `v128` SIMD `0xFD` via native `vector_size(16)` NEON/SSE, and POSIX WASI Preview 1 shim) -> C11 -> LLVM/Clang `-O3 -mcpu=native` pipeline (`compileToNativeBinary`, `compileWasmToNativeBinary`, `runNativeBinary`).
+  - Compiles `dist/edict.wasm` (`790,503 B`) into standalone native Mach-O/ELF `dist/edict-native` (`2.71 MB`, zero Wasmtime / zero Node.js / zero TS) with **1.2-1.4 ms** cold startup (**2.8-3.2x faster** than Wasmtime AOT) and bit-for-bit compiler self-compilation (`564,395 B === dist/compiler.wasm`).
+
 ## Consequences
 
 - Every Edict program gains direct native execution (`wasmtime run` / Cranelift AOT `.cwasm` native binaries) and WASI Preview 2 HTTP serving with zero Node/JS/TS runtime overhead.

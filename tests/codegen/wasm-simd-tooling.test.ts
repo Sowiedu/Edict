@@ -759,4 +759,87 @@ describe("WASM v128 SIMD tooling (disassembler, WASI linker, pure-JS interpreter
         expect(jsCtrlFn(0, 512)).toBe(v8CtrlFn(0, 512));
         expect(Array.from(jsMem.subarray(512 + 32, 512 + 40))).toEqual(Array.from(v8Mem.subarray(512 + 32, 512 + 40)));
     });
+
+    it("executes extended v128 lane/bitwise/swizzle/f64x2/bitcount ops in wasm-interpreter with exact V8 parity", () => {
+        // Build a compact valid WASM module exercising remaining SIMD + i32 bitcount opcodes
+        const typeSec = section(1, [
+            ...uleb(1),
+            ...funcType([I32], [I32]),
+        ]);
+        const funcSec = section(3, [...uleb(1), 0]);
+        const memSec = section(5, [...uleb(1), 0x00, ...uleb(1)]);
+        const exportSec = section(7, [
+            ...uleb(2),
+            ...strBytes("memory"), 0x02, 0,
+            ...strBytes("ext_simd"), 0x00, 0,
+        ]);
+
+        // Local 0 = ptr: i32, Local 1 = v0: v128, Local 2 = v1: v128, Local 3 = acc: i32
+        const body = funcBody([[2, V128], [1, I32]], [
+            // v0 = v128.load(ptr), v1 = v128.load(ptr + 16)
+            0x20, 0, ...fd(0, 0, 0), 0x21, 1,
+            0x20, 0, ...fd(0, 0, 16), 0x21, 2,
+            // i8x16.swizzle + i8x16.ne + i8x16.replace_lane + extract_lane_s/u
+            0x20, 1, 0x20, 2, ...fd(14), // i8x16.swizzle
+            0x20, 2, ...fd(36),          // i8x16.ne
+            ...i32Const(0xAB), ...fd(23, 5), // i8x16.replace_lane 5
+            0x22, 1, // local.tee 1
+            ...fd(21, 5), // i8x16.extract_lane_s 5
+            0x20, 1, ...fd(22, 5), // i8x16.extract_lane_u 5
+            0x6A,
+            // i16x8.replace_lane + extract_lane_u
+            0x20, 1, ...i32Const(0x1234), ...fd(26, 2), ...fd(25, 2), 0x6A,
+            // i32x4.replace_lane + i32x4.ne + i32x4.all_true + i32x4.bitmask
+            0x20, 1, ...i32Const(-7), ...fd(28, 1), 0x21, 1,
+            0x20, 1, 0x20, 2, ...fd(56), // i32x4.ne
+            0x22, 2,
+            ...fd(163), 0x6A, // i32x4.all_true
+            0x20, 2, ...fd(164), 0x6A, // i32x4.bitmask
+            // i64x2.replace_lane + f32x4.replace_lane
+            0x20, 1, ...i64Const(0x123456789n), ...fd(30, 0), ...fd(29, 0), 0xA7, 0x6A,
+            0x20, 1, ...f32Const(2.5), ...fd(32, 3), ...fd(31, 3), 0x1A,
+            // v128.not, v128.andnot, v128.bitselect
+            0x20, 1, ...fd(77), // v128.not
+            0x20, 2, ...fd(79), // v128.andnot
+            0x20, 1, 0x20, 2, ...fd(82), // v128.bitselect
+            0x21, 1,
+            // v128.load{8,16,32}_lane + v128.store{8,16,32}_lane
+            0x20, 0, 0x20, 1, ...fd(84, 0, 3, 2), 0x21, 1, // load8_lane
+            0x20, 0, 0x20, 1, ...fd(85, 1, 4, 1), 0x21, 1, // load16_lane
+            0x20, 0, 0x20, 1, ...fd(86, 2, 8, 3), 0x21, 1, // load32_lane
+            0x20, 0, 0x20, 1, ...fd(88, 0, 64, 2), // store8_lane
+            0x20, 0, 0x20, 1, ...fd(89, 1, 66, 1), // store16_lane
+            0x20, 0, 0x20, 1, ...fd(90, 2, 68, 3), // store32_lane
+            0x20, 1, ...fd(27, 0), 0x6A,
+            // f64x2.abs, neg, sqrt, pmin, pmax
+            ...f64Const(-9.0), ...fd(20), ...fd(236), ...fd(239), ...fd(237), // -sqrt(|-9|) = -3
+            ...f64Const(4.0), ...fd(20), ...fd(246), // pmin(-3, 4) = -3
+            ...f64Const(-5.0), ...fd(20), ...fd(247), // pmax(-3, -5) = -3
+            ...fd(33, 0), 0xAA, 0x6A, // i32.trunc_f64_s
+            // i32.clz, i32.ctz, i32.popcnt
+            0x21, 3,
+            0x20, 3, 0x67, // i32.clz
+            0x20, 3, 0x68, // i32.ctz
+            0x6A,
+            0x20, 3, 0x69, // i32.popcnt
+            0x6A,
+            0x20, 3, 0x6A,
+        ]);
+        const codeSec = section(10, [...uleb(1), ...body]);
+        const wasm = buildModule([typeSec, funcSec, memSec, exportSec, codeSec]);
+
+        expect(WebAssembly.validate(wasm as BufferSource)).toBe(true);
+        const v8Inst = new WebAssembly.Instance(new WebAssembly.Module(wasm as BufferSource));
+        const jsInst = wasmInstantiate(wasm, {}).instance;
+        const v8Mem = new Uint8Array((v8Inst.exports.memory as WebAssembly.Memory).buffer);
+        const jsMem = new Uint8Array((jsInst.exports.memory as { buffer: ArrayBuffer }).buffer);
+        for (let i = 0; i < 32; i++) {
+            v8Mem[i] = (i * 19 + 7) & 0xFF;
+            jsMem[i] = (i * 19 + 7) & 0xFF;
+        }
+        const v8Fn = v8Inst.exports.ext_simd as (p: number) => number;
+        const jsFn = jsInst.exports.ext_simd as (p: number) => number;
+        expect(jsFn(0)).toBe(v8Fn(0));
+        expect(Array.from(jsMem.subarray(64, 72))).toEqual(Array.from(v8Mem.subarray(64, 72)));
+    });
 });
