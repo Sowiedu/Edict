@@ -6,7 +6,7 @@ export const examplesTool: EdictMcpTool = {
     name: "edict_examples",
     description: "Return all example ASTs and the schema, or select one compact AST by name.",
     schema: {
-        name: z.string().optional().describe("Exact example name without .edict.json, e.g. string-index, capture-priority or conditional-get. Includes hostModule if present."),
+        name: z.string().optional().describe("Exact example name without .edict.json, e.g. string-index, capture-priority or conditional-get. Includes hostModule if present. Unknown names return count 0."),
     },
     handler: async ({ name } = {}) => {
         if (name !== undefined) {
