@@ -12,6 +12,16 @@ import {
 const SCRIPT = resolve("scripts/hooks/pre-push-perf-gate.mjs");
 const tempDirs: string[] = [];
 
+function cleanGitEnv(): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = {};
+    for (const [k, v] of Object.entries(process.env)) {
+        if (!k.startsWith("GIT_")) env[k] = v;
+    }
+    env.GIT_CONFIG_GLOBAL = "/dev/null";
+    env.GIT_CONFIG_SYSTEM = "/dev/null";
+    return env;
+}
+
 function mkTempGitRepo(): { repo: string; remote: string } {
     const base = mkdtempSync(join(tmpdir(), "edict-perf-gate-"));
     tempDirs.push(base);
@@ -19,28 +29,31 @@ function mkTempGitRepo(): { repo: string; remote: string } {
     const repo = join(base, "work");
     mkdirSync(remote, { recursive: true });
     mkdirSync(repo, { recursive: true });
+    const env = cleanGitEnv();
 
-    execFileSync("git", ["init", "--bare", remote], { stdio: "ignore" });
-    execFileSync("git", ["init", "-b", "main", repo], { stdio: "ignore" });
-    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
-    execFileSync("git", ["config", "user.name", "Test"], { cwd: repo });
-    execFileSync("git", ["remote", "add", "origin", remote], { cwd: repo });
+    execFileSync("git", ["init", "--bare", remote], { env, stdio: "ignore" });
+    execFileSync("git", ["init", "-b", "main", repo], { env, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo, env });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: repo, env });
+    execFileSync("git", ["config", "commit.gpgsign", "false"], { cwd: repo, env });
+    execFileSync("git", ["remote", "add", "origin", remote], { cwd: repo, env });
 
     writeFileSync(join(repo, "README.md"), "# test\n", "utf8");
-    execFileSync("git", ["add", "README.md"], { cwd: repo });
-    execFileSync("git", ["commit", "-m", "chore: init"], { cwd: repo, stdio: "ignore" });
-    execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["add", "README.md"], { cwd: repo, env });
+    execFileSync("git", ["commit", "-m", "chore: init"], { cwd: repo, env, stdio: "ignore" });
+    execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repo, env, stdio: "ignore" });
 
     return { repo, remote };
 }
 
 function commitFile(repo: string, relPath: string, content: string, msg: string): string {
+    const env = cleanGitEnv();
     const full = join(repo, relPath);
     mkdirSync(join(full, ".."), { recursive: true });
     writeFileSync(full, content, "utf8");
-    execFileSync("git", ["add", relPath], { cwd: repo });
-    execFileSync("git", ["commit", "-m", msg], { cwd: repo, stdio: "ignore" });
-    return execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+    execFileSync("git", ["add", relPath], { cwd: repo, env });
+    execFileSync("git", ["commit", "-m", msg], { cwd: repo, env, stdio: "ignore" });
+    return execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, env, encoding: "utf8" }).trim();
 }
 
 afterEach(() => {
@@ -86,13 +99,15 @@ describe("pre-push-perf-gate hook", () => {
 
     it("blocks unreviewed code pushes in Antigravity, Claude Code, and git-hook modes, passes after signoff, and re-arms on new commit", () => {
         const { repo } = mkTempGitRepo();
+        const env = cleanGitEnv();
         const sha1 = commitFile(repo, "src/codegen/hot.ts", "export const x = 1;\n", "perf: hot path v1");
-        const baseSha = execFileSync("git", ["rev-parse", "origin/main"], { cwd: repo, encoding: "utf8" }).trim();
+        const baseSha = execFileSync("git", ["rev-parse", "origin/main"], { cwd: repo, env, encoding: "utf8" }).trim();
 
         // 1. Antigravity PreToolUse blocks git push
         const agyBlock = JSON.parse(
             execFileSync("node", [SCRIPT], {
                 cwd: repo,
+                env,
                 input: JSON.stringify({
                     hookEventName: "PreToolUse",
                     cwd: repo,
@@ -109,6 +124,7 @@ describe("pre-push-perf-gate hook", () => {
         const claudeBlock = JSON.parse(
             execFileSync("node", [SCRIPT], {
                 cwd: repo,
+                env,
                 input: JSON.stringify({
                     hook_event_name: "PreToolUse",
                     cwd: repo,
@@ -124,6 +140,7 @@ describe("pre-push-perf-gate hook", () => {
         expect(() =>
             execFileSync("node", [SCRIPT, "--git-hook"], {
                 cwd: repo,
+                env,
                 input: `refs/heads/main ${sha1} refs/heads/main ${baseSha}\n`,
                 encoding: "utf8",
                 stdio: ["pipe", "pipe", "pipe"],
@@ -133,6 +150,7 @@ describe("pre-push-perf-gate hook", () => {
         // 4. Sign off HEAD
         execFileSync("node", [SCRIPT, "--signoff", "Audited src/codegen/hot.ts; single constant export, nothing left"], {
             cwd: repo,
+            env,
             encoding: "utf8",
         });
 
@@ -140,6 +158,7 @@ describe("pre-push-perf-gate hook", () => {
         const agyAllow = JSON.parse(
             execFileSync("node", [SCRIPT], {
                 cwd: repo,
+                env,
                 input: JSON.stringify({
                     hookEventName: "PreToolUse",
                     cwd: repo,
@@ -152,6 +171,7 @@ describe("pre-push-perf-gate hook", () => {
 
         const gitOut = execFileSync("node", [SCRIPT, "--git-hook"], {
             cwd: repo,
+            env,
             input: `refs/heads/main ${sha1} refs/heads/main ${baseSha}\n`,
             encoding: "utf8",
         });

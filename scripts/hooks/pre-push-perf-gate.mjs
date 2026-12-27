@@ -39,8 +39,15 @@ const NON_PERF_SCRIPT_PREFIXES = [
 ];
 
 function git(args, cwd) {
+    const env = {};
+    for (const [k, v] of Object.entries(process.env)) {
+        if (k !== "GIT_DIR" && k !== "GIT_WORK_TREE" && k !== "GIT_COMMON_DIR" && k !== "GIT_INDEX_FILE") {
+            env[k] = v;
+        }
+    }
     return execFileSync("git", args, {
         cwd,
+        env,
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
         timeout: 5000,
