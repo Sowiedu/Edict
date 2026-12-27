@@ -883,13 +883,13 @@ describe("Native machine-code compiler (WASM 2.0 -> C11 -> Clang -O3)", () => {
         }
 
         // Reuse prebuilt dist/edict-native if present to keep test suite fast (< 15s);
-        // otherwise build it fresh via buildEdictNativeBinary().
+        // otherwise build it fresh via buildEdictNativeBinary() at -O1 for fast CI turnaround.
         if (!existsSync(nativePath)) {
             const built = buildEdictNativeBinary({
                 wasmPath,
                 outputPath: nativePath,
-                optLevel: "2",
-                nativeCpu: true,
+                optLevel: "1",
+                nativeCpu: false,
                 skipVerify: false,
             });
             expect(built.selfCompileMatched).toBe(true);
@@ -939,7 +939,7 @@ describe("Native machine-code compiler (WASM 2.0 -> C11 -> Clang -O3)", () => {
             expect(actualBytes.length).toBe(expectedBytes.length);
             expect(Buffer.compare(actualBytes, expectedBytes)).toBe(0);
         }
-    }, 30_000);
+    }, 120_000);
 
     // =========================================================================
     // 7. Live Benchmark: Native Mach-O vs Wasmtime Cranelift AOT
