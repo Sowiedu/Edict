@@ -69,10 +69,10 @@ Move Edict to a **zero-TypeScript self-hosted compiler + WASI Preview 2 target +
 - **WASM `v128` SIMD inside Stage 2 (`bootstrap/compiler.edict.json` + `bootstrap/compiler.wasm`, `564,395 B`, `sha256=5baa3830d7dc03d3…`):**
   - Added 8 pure `v128` SIMD builtins (`array_dot_float`, `array_sum_float`, `array_sum_int`, `array_min_float`, `array_max_float`, `array_scale_float`, `array_add_float`, `bytes_index_of`) using 4x unrolled 128-bit vector accumulators (`5.91x` faster `array_dot_float` at `5.28 ms` for 50M ops, `7.10x` `array_sum_float`, `11.08x` `array_sum_int`, `30.08x` `bytes_index_of`).
   - Upgraded core `__string_eq`, constant-time branchless `bytes_ct_eq` (`21.81x` faster on 4 KB, `5.7 ns` on 32 B MAC), `string_indexOf`, and `string_contains` (`4.65x` faster) to 16-byte `v128` vector loops, benefiting V8, Cloudflare Workers, browsers, and Wasmtime with zero user code changes.
-  - Added full `0xFD` SIMD + `v128` (`0x7B`) support across `wasi-wasm-linker.ts`, `wasm-interpreter.ts`, `scripts/build-edict-cli.ts`, and pure-Edict `bootstrap/wat-disassembler.edict.json` (`dist/wat-disassembler.wasm = 60,670 B`).
+  - Added full `0xFD` SIMD + `v128` (`0x7B`) support across `wasi-wasm-linker.ts`, `wasm-interpreter.ts`, `scripts/build-edict-cli.ts`, and pure-Edict `bootstrap/wat-disassembler.edict.json` (`dist/wat-disassembler.wasm = 63,160 B`).
 - **Standalone Native Machine-Code Compiler (`src/codegen/wasm-to-c.ts`, `src/codegen/native-binary.ts`, `scripts/build-edict-native.ts`):**
   - Zero-external-dependency WASM 2.0 (including multi-memory, multi-table, bulk memory `0xFC`, `v128` SIMD `0xFD` via native `vector_size(16)` NEON/SSE, and POSIX WASI Preview 1 shim) -> C11 -> LLVM/Clang `-O3 -mcpu=native` pipeline (`compileToNativeBinary`, `compileWasmToNativeBinary`, `runNativeBinary`).
-  - Compiles `dist/edict.wasm` (`790,503 B`) into standalone native Mach-O/ELF `dist/edict-native` (`2.71 MB`, zero Wasmtime / zero Node.js / zero TS) with **1.2-1.4 ms** cold startup (**2.8-3.2x faster** than Wasmtime AOT) and bit-for-bit compiler self-compilation (`564,395 B === dist/compiler.wasm`).
+  - Compiles `dist/edict.wasm` (`793,023 B`) into standalone native Mach-O/ELF `dist/edict-native` (`2.71 MB`, zero Wasmtime / zero Node.js / zero TS) with **1.2-1.4 ms** cold startup (**2.8-3.2x faster** than Wasmtime AOT) and bit-for-bit compiler self-compilation (`564,395 B === dist/compiler.wasm`).
 
 ## Consequences
 
