@@ -22,6 +22,7 @@
 //   5. 6-call anchored + `PREFIX_BOS_CLASS` 0-match batch benchmark (speedup >= 1.5x, < 150 us).
 
 import { describe, it, expect } from "vitest";
+import { measureInterleavedCpuMs, isV8CoverageEnabled } from "../helpers/bench-clock.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
@@ -774,30 +775,29 @@ describe("6-call anchored + PREFIX_BOS_CLASS 0-match batch benchmark", () => {
             expect(routeFns[i]!(inPtrCheck)).toBe(0);
         }
 
-        const measureBatchUs = (metas: number[], iters: number): number => {
+        const runBatch = (metas: number[], iters: number): void => {
             setAllMetas(metas);
-            for (let w = 0; w < 50; w++) {
+            for (let it = 0; it < iters; it++) {
                 reset();
                 const s = allocRawBytesString(ex, pathBytes);
                 for (let i = 0; i < routeFns.length; i++) routeFns[i]!(s);
             }
-            const samples: number[] = [];
-            for (let b = 0; b < 5; b++) {
-                const t0 = performance.now();
-                for (let it = 0; it < iters; it++) {
-                    reset();
-                    const s = allocRawBytesString(ex, pathBytes);
-                    for (let i = 0; i < routeFns.length; i++) routeFns[i]!(s);
-                }
-                samples.push(((performance.now() - t0) * 1000) / iters);
-            }
-            samples.sort((a, b) => a - b);
-            return samples[0]!;
         };
 
-        const fastUs = measureBatchUs(origMetas, 2000);
-        const naiveUs = measureBatchUs(nfaInfos.map(() => PREFIX_NONE), 500);
-        const isCoverage = Boolean((globalThis as { __vitest_worker__?: { config?: { coverage?: { enabled?: boolean } } } }).__vitest_worker__?.config?.coverage?.enabled);
+        const naiveMetas = nfaInfos.map(() => PREFIX_NONE);
+        runBatch(origMetas, 50);
+        runBatch(naiveMetas, 50);
+
+        const FAST_ITERS = 2000;
+        const NAIVE_ITERS = 500;
+        const { aMs: fastMs, bMs: naiveMs } = measureInterleavedCpuMs(
+            () => runBatch(origMetas, FAST_ITERS),
+            () => runBatch(naiveMetas, NAIVE_ITERS),
+            5,
+        );
+        const fastUs = (fastMs * 1000) / FAST_ITERS;
+        const naiveUs = (naiveMs * 1000) / NAIVE_ITERS;
+        const isCoverage = isV8CoverageEnabled();
         if (!isCoverage) {
             expect(naiveUs / fastUs, `6-call batch speedup (${fastUs.toFixed(2)} us vs ${naiveUs.toFixed(2)} us)`).toBeGreaterThanOrEqual(1.5);
         }

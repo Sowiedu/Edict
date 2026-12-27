@@ -22,6 +22,7 @@
 //   5. < 16 KB static-NFA-only 7-op WASM binary budget with zero imports.
 
 import { describe, it, expect, beforeAll } from "vitest";
+import { measureInterleavedCpuMs } from "../helpers/bench-clock.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
 import { runDirect } from "../../src/codegen/runner.js";
@@ -907,35 +908,47 @@ describe("Multi-KB unanchored scan prefix-skip speedup", () => {
             const origMeta = new DataView(mem.buffer).getInt32(44, true);
             expect(origMeta & 0xF, `${bp.key} has active prefix`).not.toBe(PREFIX_NONE);
 
-            const measureUs = (metaVal: number): { medianUs: number; items: string[] } => {
+            const runScan = (metaVal: number, iters: number): string[] => {
                 new DataView(mem.buffer).setInt32(44, metaVal, true);
                 let lastItems: string[] = [];
-                for (let i = 0; i < 20; i++) {
+                for (let i = 0; i < iters; i++) {
                     reset();
-                    lastItems = readStringArray(ex, matchAll(allocRawBytesString(ex, docBytes)));
+                    if (i === 0) {
+                        lastItems = readStringArray(ex, matchAll(allocRawBytesString(ex, docBytes)));
+                    } else {
+                        matchAll(allocRawBytesString(ex, docBytes));
+                    }
                 }
-                const samples: number[] = [];
-                for (let b = 0; b < 5; b++) {
-                    const t0 = performance.now();
+                return lastItems;
+            };
+
+            const fastItems = runScan(origMeta, 20);
+            const naiveItems = runScan(PREFIX_NONE, 20);
+
+            // Fast and naive must return 100% identical matches
+            expect(fastItems.length, `${bp.key} match count`).toBe(bp.expectedCount);
+            expect(fastItems, `${bp.key} fast === naive`).toEqual(naiveItems);
+
+            const { aMs: fastMs, bMs: naiveMs } = measureInterleavedCpuMs(
+                () => {
+                    new DataView(mem.buffer).setInt32(44, origMeta, true);
                     for (let i = 0; i < 80; i++) {
                         reset();
                         matchAll(allocRawBytesString(ex, docBytes));
                     }
-                    samples.push(((performance.now() - t0) * 1000) / 80);
-                }
-                samples.sort((a, b) => a - b);
-                return { medianUs: samples[2]!, items: lastItems };
-            };
-
-            const fast = measureUs(origMeta);
-            const naive = measureUs(PREFIX_NONE);
-
-            // Fast and naive must return 100% identical matches
-            expect(fast.items.length, `${bp.key} match count`).toBe(bp.expectedCount);
-            expect(fast.items, `${bp.key} fast === naive`).toEqual(naive.items);
+                },
+                () => {
+                    new DataView(mem.buffer).setInt32(44, PREFIX_NONE, true);
+                    for (let i = 0; i < 80; i++) {
+                        reset();
+                        matchAll(allocRawBytesString(ex, docBytes));
+                    }
+                },
+                5,
+            );
 
             // Fast prefix skip must beat naive by >= 3x (typically 8x-33x)
-            expect(naive.medianUs / fast.medianUs, `${bp.key} speedup`).toBeGreaterThan(3.0);
+            expect(naiveMs / fastMs, `${bp.key} speedup`).toBeGreaterThan(3.0);
         }
     });
 });

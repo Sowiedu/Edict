@@ -22,6 +22,7 @@
 
 import { describe, it, expect } from "vitest";
 import { createHmac, webcrypto } from "node:crypto";
+import { startCpuTimer, elapsedCpuUs } from "../helpers/bench-clock.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
@@ -638,21 +639,21 @@ describe("Round 19 HMAC-SHA256 reusable key benchmark", () => {
             let rawUs = Infinity;
             for (let b = 0; b < 5; b++) {
                 // 1. Reusable-key WASM hmac_sha256_sign
-                const t0 = performance.now();
+                const t0 = startCpuTimer();
                 for (let i = 0; i < BATCH_ITERS; i++) {
                     sign(prepPtr, msgPtr);
                     h.setHeapPtr(exports, resetMark);
                 }
-                const sUs = ((performance.now() - t0) * 1000) / BATCH_ITERS;
+                const sUs = elapsedCpuUs(t0) / BATCH_ITERS;
                 if (sUs < signUs) signUs = sUs;
 
                 // 2. Fresh-key WASM hmac_bytes_raw
-                const t1 = performance.now();
+                const t1 = startCpuTimer();
                 for (let i = 0; i < BATCH_ITERS; i++) {
                     hmacRaw(algoPtr, keyPtr, msgPtr);
                     h.setHeapPtr(exports, resetMark);
                 }
-                const rUs = ((performance.now() - t1) * 1000) / BATCH_ITERS;
+                const rUs = elapsedCpuUs(t1) / BATCH_ITERS;
                 if (rUs < rawUs) rawUs = rUs;
             }
 

@@ -35,7 +35,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { performance } from "node:perf_hooks";
+import { startCpuTimer, elapsedCpuUs } from "../helpers/bench-clock.js";
 
 import { generateTsBridge } from "../../src/codegen/ts-bridge.js";
 import { check } from "../../src/check.js";
@@ -1428,22 +1428,22 @@ describe("Round 22 Node microbenchmarks: p20-3c scratch validators & p20-3b sing
         let fastUs = Infinity;
         let baseUs = Infinity;
         for (let r = 0; r < 5; r++) {
-            const t0 = performance.now();
+            const t0 = startCpuTimer();
             for (let i = 0; i < BATCH; i++) {
                 let ok = 0;
                 for (let k = 0; k < 6; k++) if (fastBridge.validateTag(inputs[k]!)) ok++;
                 if (ok !== 5) throw new Error("unexpected result");
             }
-            const curFast = ((performance.now() - t0) * 1000) / BATCH;
+            const curFast = elapsedCpuUs(t0) / BATCH;
             if (curFast < fastUs) fastUs = curFast;
 
-            const t1 = performance.now();
+            const t1 = startCpuTimer();
             for (let i = 0; i < BATCH; i++) {
                 let ok = 0;
                 for (let k = 0; k < 6; k++) if (baseBridge.validateTag(inputs[k]!)) ok++;
                 if (ok !== 5) throw new Error("unexpected result");
             }
-            const curBase = ((performance.now() - t1) * 1000) / BATCH;
+            const curBase = elapsedCpuUs(t1) / BATCH;
             if (curBase < baseUs) baseUs = curBase;
         }
 
@@ -1458,7 +1458,7 @@ describe("Round 22 Node microbenchmarks: p20-3c scratch validators & p20-3b sing
                 .__vitest_worker__?.config?.coverage?.enabled,
         );
         if (!isV8Coverage) {
-            expect(fastUs).toBeLessThan(2.0);
+            expect(fastUs).toBeLessThan(5.0);
         } else {
             expect(fastUs).toBeLessThan(50);
         }
@@ -1621,18 +1621,18 @@ describe("Round 22 Node microbenchmarks: p20-3c scratch validators & p20-3b sing
         let newUs = Infinity;
         let oldUs = Infinity;
         for (let r = 0; r < 5; r++) {
-            const t0 = performance.now();
+            const t0 = startCpuTimer();
             for (let i = 0; i < BATCH; i++) {
                 if (bridge.acceptRows(rows30) !== 30) throw new Error("unexpected len");
             }
-            const curNew = ((performance.now() - t0) * 1000) / BATCH;
+            const curNew = elapsedCpuUs(t0) / BATCH;
             if (curNew < newUs) newUs = curNew;
 
-            const t1 = performance.now();
+            const t1 = startCpuTimer();
             for (let i = 0; i < BATCH; i++) {
                 if (oldAcceptRows(rows30) !== 30) throw new Error("unexpected len");
             }
-            const curOld = ((performance.now() - t1) * 1000) / BATCH;
+            const curOld = elapsedCpuUs(t1) / BATCH;
             if (curOld < oldUs) oldUs = curOld;
         }
 

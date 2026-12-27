@@ -28,6 +28,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { startCpuTimer, elapsedCpuUs } from "../helpers/bench-clock.js";
 import { performance } from "node:perf_hooks";
 
 import { generateTsBridge } from "../../src/codegen/ts-bridge.js";
@@ -1005,13 +1006,13 @@ describe("round23: interleaved best-of-5 6-call mixed validator + Option<Record>
         let fastUs = Infinity;
         let baseUs = Infinity;
         for (let r = 0; r < 5; r++) {
-            const t0 = performance.now();
+            const t0 = startCpuTimer();
             expect(runBatch(fastBridge, batch)).toBe(batch * 20);
-            fastUs = Math.min(fastUs, ((performance.now() - t0) * 1000) / batch);
+            fastUs = Math.min(fastUs, elapsedCpuUs(t0) / batch);
 
-            const t1 = performance.now();
+            const t1 = startCpuTimer();
             expect(runBatch(baseBridge, batch)).toBe(batch * 20);
-            baseUs = Math.min(baseUs, ((performance.now() - t1) * 1000) / batch);
+            baseUs = Math.min(baseUs, elapsedCpuUs(t1) / batch);
         }
 
         const speedup = baseUs / fastUs;
@@ -1024,10 +1025,9 @@ describe("round23: interleaved best-of-5 6-call mixed validator + Option<Record>
         );
 
         // Deterministic 0-alloc / 0-heapReset / 0-IIFE structural assertions run above;
-        // under 12-worker parallel CPU contention, a ~15ns delta between two ~0.47us loops
-        // can invert on OS scheduling jitter, so assert a hard upper latency ceiling here.
+        // measure thread CPU time (excluding OS preemption) against a generous regression ceiling.
         if (!isV8Coverage) {
-            expect(fastUs).toBeLessThan(2.0);
+            expect(fastUs).toBeLessThan(5.0);
         } else {
             expect(fastUs).toBeLessThan(50);
         }

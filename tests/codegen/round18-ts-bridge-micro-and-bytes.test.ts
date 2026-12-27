@@ -28,6 +28,7 @@
 //    with CI-safe ceilings.
 
 import { describe, it, expect } from "vitest";
+import { measureBestCpuMs } from "../helpers/bench-clock.js";
 import assert from "node:assert";
 import * as esbuild from "esbuild";
 import { execFileSync } from "node:child_process";
@@ -1088,11 +1089,13 @@ describe("p18-1 + p18-3: Microbenchmark for small strings and pooled Bytes reads
 
         const measureUs = (fn: () => number, iters: number): number => {
             for (let i = 0; i < 3000; i++) fn();
-            const t0 = performance.now();
+            const batchIters = Math.max(1000, Math.floor(iters / 5));
             let acc = 0;
-            for (let i = 0; i < iters; i++) acc += fn();
+            const bestMs = measureBestCpuMs(() => {
+                for (let i = 0; i < batchIters; i++) acc += fn();
+            }, 5);
             expect(acc).toBeGreaterThanOrEqual(0);
-            return ((performance.now() - t0) * 1000) / iters;
+            return (bestMs * 1000) / batchIters;
         };
 
         const s4 = makeAscii(4);

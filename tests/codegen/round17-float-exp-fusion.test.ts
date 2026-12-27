@@ -11,7 +11,7 @@
 // =============================================================================
 
 import { describe, it, expect } from "vitest";
-import { performance } from "node:perf_hooks";
+import { startCpuTimer, elapsedCpuMs } from "../helpers/bench-clock.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
@@ -1027,20 +1027,20 @@ describe("p17-3 benchmark: 1M fused decay calls vs unfused 2-call baseline", () 
 
         // Interleave 5 batches inside WASM (0 JS->WASM boundary overhead) and take best-of-5
         for (let batch = 0; batch < 5; batch++) {
-            const t0 = performance.now();
+            const t0 = startCpuTimer();
             accFused = fusedLoop(0, N, 0.0, 0.0, 0.0);
-            fusedMs = Math.min(fusedMs, (performance.now() - t0) * 5);
+            fusedMs = Math.min(fusedMs, elapsedCpuMs(t0) * 5);
 
-            const t1 = performance.now();
+            const t1 = startCpuTimer();
             accUnfused = unfusedLoop(0, N, 0.0, 0.0, 0.0);
-            unfusedMs = Math.min(unfusedMs, (performance.now() - t1) * 5);
+            unfusedMs = Math.min(unfusedMs, elapsedCpuMs(t1) * 5);
 
-            const t2 = performance.now();
+            const t2 = startCpuTimer();
             accV8 = 0.0;
             for (let k = 0; k < N; k++) {
                 accV8 += Math.pow(0.88, k & 31) * Math.pow(0.5, ((k & 63) * 86400000.0) / HALF_LIFE_MS);
             }
-            v8Ms = Math.min(v8Ms, (performance.now() - t2) * 5);
+            v8Ms = Math.min(v8Ms, elapsedCpuMs(t2) * 5);
         }
 
         // Sanity check numerical agreement across all 3 runs

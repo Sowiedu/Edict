@@ -21,6 +21,7 @@
 //        CLASS patterns.
 
 import { describe, it, expect, beforeAll } from "vitest";
+import { measureInterleavedCpuMs } from "../helpers/bench-clock.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
@@ -586,32 +587,36 @@ describe("PREFIX_BOS_CLASS performance microbenchmarks", () => {
         reset();
         expect(testTrav(allocRawBytesString(ex, bytes56k))).toBe(0);
 
-        const measureUs = (metaVal: number, bytes: Uint8Array, iters: number): number => {
-            setMeta(metaVal);
-            for (let i = 0; i < 40; i++) {
-                reset();
-                testTrav(allocRawBytesString(ex, bytes));
-            }
-            const samples: number[] = [];
-            for (let b = 0; b < 5; b++) {
-                const t0 = performance.now();
+        const measurePairUs = (
+            bytes: Uint8Array,
+            fastIters: number,
+            naiveIters: number,
+        ): { fastUs: number; naiveUs: number } => {
+            const run = (metaVal: number, iters: number): void => {
+                setMeta(metaVal);
                 for (let i = 0; i < iters; i++) {
                     reset();
                     testTrav(allocRawBytesString(ex, bytes));
                 }
-                samples.push(((performance.now() - t0) * 1000) / iters);
-            }
-            samples.sort((a, b) => a - b);
-            return samples[0]!;
+            };
+            run(origMeta, 40);
+            run(PREFIX_NONE, 40);
+            const { aMs, bMs } = measureInterleavedCpuMs(
+                () => run(origMeta, fastIters),
+                () => run(PREFIX_NONE, naiveIters),
+                5,
+            );
+            return {
+                fastUs: (aMs * 1000) / fastIters,
+                naiveUs: (bMs * 1000) / naiveIters,
+            };
         };
 
-        const fast256Us = measureUs(origMeta, bytes256, 2000);
-        const naive256Us = measureUs(PREFIX_NONE, bytes256, 400);
+        const { fastUs: fast256Us, naiveUs: naive256Us } = measurePairUs(bytes256, 2000, 400);
         expect(naive256Us / fast256Us, `256B speedup (${fast256Us.toFixed(2)} us vs ${naive256Us.toFixed(2)} us)`).toBeGreaterThanOrEqual(3);
         expect(fast256Us, "256B path traversal 0-match < 150 us").toBeLessThan(150);
 
-        const fast56kUs = measureUs(origMeta, bytes56k, 400);
-        const naive56kUs = measureUs(PREFIX_NONE, bytes56k, 60);
+        const { fastUs: fast56kUs, naiveUs: naive56kUs } = measurePairUs(bytes56k, 400, 60);
         expect(naive56kUs / fast56kUs, `5.6KB speedup (${fast56kUs.toFixed(2)} us vs ${naive56kUs.toFixed(2)} us)`).toBeGreaterThanOrEqual(3);
         expect(fast56kUs, "5.6KB path traversal 0-match < 150 us").toBeLessThan(150);
     });
