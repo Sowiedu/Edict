@@ -11,6 +11,10 @@ on:
       tag:
         description: Existing release tag to publish, such as v1.23.3
         required: true
+      npm_only:
+        description: Publish only to npm when Docker already has this tag
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -60,15 +64,15 @@ jobs:
       - name: Build
         run: npm run build && npm run build:edict-cli && npm run verify:zero-ts-bootstrap
 
-      - name: Test
-        run: npm test
+      - name: Test with the same coverage checks as CI
+        run: npm run test:coverage
 
       - name: Publish to npm
         run: npm publish
 
   docker:
     needs: release-please
-    if: ${{ !cancelled() && (needs.release-please.outputs.releases_created == 'true' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ !cancelled() && !inputs.npm_only && (needs.release-please.outputs.releases_created == 'true' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

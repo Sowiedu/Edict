@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
     startCpuTimer,
     elapsedCpuMs,
@@ -40,37 +40,32 @@ describe("bench-clock per-thread CPU timing helpers (#299)", () => {
         expect(cpuMs).toBeLessThan(wallMs * 0.25);
     });
 
-    it("runs best-of-N and interleaved CPU benchmarks cleanly", () => {
-        let singleCalls = 0;
-        const bestMs = measureBestCpuMs(() => {
-            singleCalls++;
-            let s = 0;
-            for (let i = 0; i < 200_000; i++) s = (s + i) | 0;
-            if (s === -1) throw new Error("unreachable");
-        }, 3);
-        expect(singleCalls).toBe(3);
-        expect(bestMs).toBeGreaterThan(0);
+    it("selects the shortest CPU sample for each interleaved workload, including zero", () => {
+        // Short callbacks can finish within one clock tick. Control the samples
+        // here and exercise the real CPU clock in the two tests above.
+        let user = 0;
+        const clock = vi.spyOn(process, "threadCpuUsage").mockImplementation(previous => ({
+            user: user - (previous?.user ?? 0),
+            system: 0,
+        }));
+        try {
+            const samples = [3000, 0, 2000];
+            const best = measureBestCpuMs(() => { user += samples.shift()!; }, 3);
+            expect(samples).toHaveLength(0);
+            expect(best).toBe(0);
 
-        let aCalls = 0;
-        let bCalls = 0;
-        const { aMs, bMs } = measureInterleavedCpuMs(
-            () => {
-                aCalls++;
-                let s = 0;
-                for (let i = 0; i < 100_000; i++) s = (s + i) | 0;
-                if (s === -1) throw new Error("unreachable");
-            },
-            () => {
-                bCalls++;
-                let s = 0;
-                for (let i = 0; i < 200_000; i++) s = (s + i) | 0;
-                if (s === -1) throw new Error("unreachable");
-            },
-            4,
-        );
-        expect(aCalls).toBe(4);
-        expect(bCalls).toBe(4);
-        expect(aMs).toBeGreaterThan(0);
-        expect(bMs).toBeGreaterThan(0);
+            const order: string[] = [];
+            const a = [3500, 1250, 4000, 2000];
+            const b = [6000, 5000, 2500, 7000];
+            const times = measureInterleavedCpuMs(
+                () => { order.push("a"); user += a.shift()!; },
+                () => { order.push("b"); user += b.shift()!; },
+                4,
+            );
+            expect(order.join("")).toBe("abababab");
+            expect(times).toEqual({ aMs: 1.25, bMs: 2.5 });
+        } finally {
+            clock.mockRestore();
+        }
     });
 });
