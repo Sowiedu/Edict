@@ -39,6 +39,7 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
+import { startCpuTimer, elapsedCpuNs } from "../helpers/bench-clock.js";
 
 import { generateTsBridge } from "../../src/codegen/ts-bridge.js";
 import { check } from "../../src/check.js";
@@ -892,13 +893,13 @@ describe("round24: Node 12 B ASCII write cutoff and 16-24 B validator benchmark"
         let ns12 = Infinity;
         let ns24 = Infinity;
         for (let r = 0; r < 5; r++) {
-            let t0 = performance.now();
+            let t0 = startCpuTimer();
             for (let i = 0; i < bIters; i++) if (b12.isSafePath(pool[i & 3]!)) acc++;
-            ns12 = Math.min(ns12, ((performance.now() - t0) * 1e6) / bIters);
+            ns12 = Math.min(ns12, elapsedCpuNs(t0) / bIters);
 
-            t0 = performance.now();
+            t0 = startCpuTimer();
             for (let i = 0; i < bIters; i++) if (b24.isSafePath(pool[i & 3]!)) acc++;
-            ns24 = Math.min(ns24, ((performance.now() - t0) * 1e6) / bIters);
+            ns24 = Math.min(ns24, elapsedCpuNs(t0) / bIters);
         }
         expect(acc).toBeGreaterThan(0);
         console.log(
@@ -1187,13 +1188,13 @@ describe("round24: single-slab Array<String> (__writeStringArray)", () => {
             let fastNs = Infinity;
             let baseNs = Infinity;
             for (let r = 0; r < 5; r++) {
-                let t0 = performance.now();
+                let t0 = startCpuTimer();
                 for (let i = 0; i < iters; i++) acc += fastBridge.countItems(arr);
-                fastNs = Math.min(fastNs, ((performance.now() - t0) * 1e6) / iters);
+                fastNs = Math.min(fastNs, elapsedCpuNs(t0) / iters);
 
-                t0 = performance.now();
+                t0 = startCpuTimer();
                 for (let i = 0; i < iters; i++) acc += legacyCountItems(arr);
-                baseNs = Math.min(baseNs, ((performance.now() - t0) * 1e6) / iters);
+                baseNs = Math.min(baseNs, elapsedCpuNs(t0) / iters);
             }
             expect(acc).toBeGreaterThan(0);
             console.log(
@@ -1373,13 +1374,13 @@ describe("round24: small-output allocating String/Option/Record exports", () => 
             let newNs = Infinity;
             let baseNs = Infinity;
             for (let r = 0; r < 5; r++) {
-                let t0 = performance.now();
+                let t0 = startCpuTimer();
                 for (let i = 0; i < iters; i++) acc += fnNew(i);
-                newNs = Math.min(newNs, ((performance.now() - t0) * 1e6) / iters);
+                newNs = Math.min(newNs, elapsedCpuNs(t0) / iters);
 
-                t0 = performance.now();
+                t0 = startCpuTimer();
                 for (let i = 0; i < iters; i++) acc += fnBase(i);
-                baseNs = Math.min(baseNs, ((performance.now() - t0) * 1e6) / iters);
+                baseNs = Math.min(baseNs, elapsedCpuNs(t0) / iters);
             }
             expect(acc).toBeGreaterThan(0);
             console.log(

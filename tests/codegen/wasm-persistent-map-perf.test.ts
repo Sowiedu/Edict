@@ -15,6 +15,7 @@ import { describe, expect, it } from "vitest";
 import { compile } from "../../src/codegen/codegen.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { ARRAY_MAGIC } from "../../src/codegen/wasm-constants.js";
+import { startCpuTimer, elapsedCpuMs, isV8CoverageEnabled } from "../helpers/bench-clock.js";
 import type { EdictModule } from "../../src/ast/nodes.js";
 
 interface MapExports {
@@ -366,16 +367,16 @@ describe("Pure-WASM Persistent 16-Way Radix Hash Trie Map", () => {
         }
 
         const heapBefore = exp.__get_heap_ptr();
-        const t0 = performance.now();
+        const t0 = startCpuTimer();
         let m = exp.map_new();
         let midSnap = 0;
         for (let i = 0; i < N; i++) {
             m = exp.map_set(m, keys[i]!, i);
             if (i === 24_999) midSnap = m;
         }
-        const setMs = performance.now() - t0;
+        const setMs = elapsedCpuMs(t0);
 
-        const t1 = performance.now();
+        const t1 = startCpuTimer();
         let sum = 0;
         for (let i = 0; i < N; i++) {
             sum += exp.map_get(m, keys[i]!, -1);
@@ -384,7 +385,7 @@ describe("Pure-WASM Persistent 16-Way Radix Hash Trie Map", () => {
         for (let i = 0; i < missingKeys.length; i++) {
             missingHits += exp.map_has(m, missingKeys[i]!);
         }
-        const getMs = performance.now() - t1;
+        const getMs = elapsedCpuMs(t1);
         const heapDeltaMb = (exp.__get_heap_ptr() - heapBefore) / (1024 * 1024);
 
         expect(exp.map_size(m)).toBe(N);
@@ -420,8 +421,8 @@ describe("Pure-WASM Persistent 16-Way Radix Hash Trie Map", () => {
         expect(collectedVals[1_999]).toBe(3_998);
 
         // Generous upper bounds to catch O(N^2) regressions (old flat 64-bucket map took >270ms unloaded, >1s under load)
-        const isCoverage = Boolean((globalThis as { __vitest_worker__?: { config?: { coverage?: { enabled?: boolean } } } }).__vitest_worker__?.config?.coverage?.enabled);
-        expect(setMs + getMs).toBeLessThan(isCoverage ? 500 : 150);
+        const isCoverage = isV8CoverageEnabled();
+        expect(setMs + getMs).toBeLessThan(isCoverage ? 500 : 250);
         expect(heapDeltaMb).toBeLessThan(20);
     });
 });

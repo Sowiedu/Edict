@@ -51,7 +51,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { performance } from "node:perf_hooks";
+import { startCpuTimer, elapsedCpuNs } from "../helpers/bench-clock.js";
 
 import {
     analyzePassThroughBytes,
@@ -1786,30 +1786,30 @@ describe("round27 benchmark: zero-copy negative handles vs 3-way copy baseline v
         let bestJsNs = Infinity;
 
         for (let r = 0; r < ROUNDS; r++) {
-            const t0 = performance.now();
+            const t0 = startCpuTimer();
             let a = 0;
             for (let i = 0; i < ITERS; i++) {
                 a += copyBaselineBridge.compress_http_payload(input3441).body.byteLength;
             }
-            const copyNs = ((performance.now() - t0) * 1e6) / ITERS;
+            const copyNs = elapsedCpuNs(t0) / ITERS;
             if (copyNs < bestCopyNs) bestCopyNs = copyNs;
             expect(a).toBe(ITERS * 170);
 
-            const t1 = performance.now();
+            const t1 = startCpuTimer();
             let b = 0;
             for (let i = 0; i < ITERS; i++) {
                 b += zeroCopyBridge.compress_http_payload(input3441).body.byteLength;
             }
-            const zeroNs = ((performance.now() - t1) * 1e6) / ITERS;
+            const zeroNs = elapsedCpuNs(t1) / ITERS;
             if (zeroNs < bestZeroNs) bestZeroNs = zeroNs;
             expect(b).toBe(ITERS * 170);
 
-            const t2 = performance.now();
+            const t2 = startCpuTimer();
             let c = 0;
             for (let i = 0; i < ITERS; i++) {
                 c += compressHttpPayloadJs(input3441).body.byteLength;
             }
-            const jsNs = ((performance.now() - t2) * 1e6) / ITERS;
+            const jsNs = elapsedCpuNs(t2) / ITERS;
             if (jsNs < bestJsNs) bestJsNs = jsNs;
             expect(c).toBe(ITERS * 170);
         }

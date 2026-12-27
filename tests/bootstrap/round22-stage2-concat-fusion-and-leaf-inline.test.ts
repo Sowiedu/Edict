@@ -4,6 +4,7 @@
 // =============================================================================
 
 import { describe, it, expect } from "vitest";
+import { startCpuTimer, elapsedCpuMs } from "../helpers/bench-clock.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
 import {
@@ -973,26 +974,26 @@ describe("Round 22 Stage 2: 6-part string formatting benchmark", () => {
         let s2Ms = Number.POSITIVE_INFINITY;
         let unfusedMs = Number.POSITIVE_INFINITY;
         for (let r = 0; r < 5; r++) {
-            const t0 = performance.now();
+            const t0 = startCpuTimer();
             for (let i = 0; i < BATCH; i++) {
                 h0.fused6(h0.a, h0.b, h0.c);
                 h0.setHeap(h0.baseHeap);
             }
-            s0Ms = Math.min(s0Ms, performance.now() - t0);
+            s0Ms = Math.min(s0Ms, elapsedCpuMs(t0));
 
-            const t1 = performance.now();
+            const t1 = startCpuTimer();
             for (let i = 0; i < BATCH; i++) {
                 h2.fused6(h2.a, h2.b, h2.c);
                 h2.setHeap(h2.baseHeap);
             }
-            s2Ms = Math.min(s2Ms, performance.now() - t1);
+            s2Ms = Math.min(s2Ms, elapsedCpuMs(t1));
 
-            const t2 = performance.now();
+            const t2 = startCpuTimer();
             for (let i = 0; i < BATCH; i++) {
                 h2.unfused6(h2.a, h2.b, h2.c);
                 h2.setHeap(h2.baseHeap);
             }
-            unfusedMs = Math.min(unfusedMs, performance.now() - t2);
+            unfusedMs = Math.min(unfusedMs, elapsedCpuMs(t2));
         }
 
         const ratioVsS0 = s2Ms / Math.max(s0Ms, 0.001);

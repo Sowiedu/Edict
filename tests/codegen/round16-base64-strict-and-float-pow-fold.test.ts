@@ -9,7 +9,7 @@
 // =============================================================================
 
 import { describe, it, expect, beforeEach } from "vitest";
-import { performance } from "node:perf_hooks";
+import { measureBestCpuMs } from "../helpers/bench-clock.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
@@ -582,14 +582,15 @@ describe("p16-1: bytes_is_valid_base64_strict (100% strict RFC 4648 parity, dual
             expect((payload4kPad2.length & 3) === 0 && rx.test(payload4kPad2)).toBe(true);
         }
 
-        const iters = 10000;
-        const t0 = performance.now();
+        const batchIters = 2000;
         let acc = 0;
-        for (let i = 0; i < iters; i++) {
-            acc += isValidStrictNative(p4kPtr);
-        }
-        const wasmUs = ((performance.now() - t0) * 1000) / iters;
-        expect(acc).toBe(iters);
+        const bestMs = measureBestCpuMs(() => {
+            for (let i = 0; i < batchIters; i++) {
+                acc += isValidStrictNative(p4kPtr);
+            }
+        }, 5);
+        const wasmUs = (bestMs * 1000) / batchIters;
+        expect(acc).toBe(batchIters * 5);
         expect(wasmUs, `4 KB strict base64 WASM latency ${wasmUs.toFixed(3)} us`).toBeLessThan(50);
     });
 });

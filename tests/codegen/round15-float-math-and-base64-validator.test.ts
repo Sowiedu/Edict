@@ -8,7 +8,7 @@
 // =============================================================================
 
 import { describe, it, expect } from "vitest";
-import { performance } from "node:perf_hooks";
+import { measureBestCpuMs } from "../helpers/bench-clock.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
@@ -596,13 +596,14 @@ describe("bytes_is_valid_base64 (100% parity with bytes_decode_base64, dual-runt
             expect(isValidNative(p4kPtr)).toBe(1);
         }
         const iters = 2000;
-        const t0 = performance.now();
         let acc = 0;
-        for (let i = 0; i < iters; i++) {
-            acc += isValidNative(p4kPtr);
-        }
-        const elapsedUsPerCall = ((performance.now() - t0) * 1000) / iters;
-        expect(acc).toBe(iters);
+        const bestMs = measureBestCpuMs(() => {
+            for (let i = 0; i < iters; i++) {
+                acc += isValidNative(p4kPtr);
+            }
+        }, 5);
+        const elapsedUsPerCall = (bestMs * 1000) / iters;
+        expect(acc).toBe(iters * 5);
         expect(elapsedUsPerCall, `4 KB base64 validation latency ${elapsedUsPerCall.toFixed(2)} us`).toBeLessThan(50);
     });
 });
