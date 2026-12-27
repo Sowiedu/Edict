@@ -1,5 +1,5 @@
-# Dependencies
-node_modules/
+# Dependencies (omit trailing slash so node_modules symlinks in git worktrees are also ignored)
+node_modules
 
 # Build output
 dist/

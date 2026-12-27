@@ -6,6 +6,7 @@ const UNIT_MAX_WORKERS = Math.max(2, Math.min(os.availableParallelism(), 12));
 export default defineConfig({
     test: {
         globals: true,
+        globalSetup: ["./tests/global-setup.ts"],
         testTimeout: 30_000,
         reporters: ["default", "json"],
         outputFile: "test-results.json",

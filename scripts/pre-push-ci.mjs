@@ -52,13 +52,13 @@ function runCmd(label, cmd, args) {
     });
 }
 
-function runInherited(label, cmd, args) {
+function runInherited(label, cmd, args, env = process.env) {
     return new Promise((resolvePromise, rejectPromise) => {
         const t0 = performance.now();
         const child = spawn(cmd, args, {
             cwd: ROOT,
             stdio: "inherit",
-            env: process.env,
+            env,
         });
         child.on("close", (code) => {
             const sec = ((performance.now() - t0) / 1000).toFixed(2);
@@ -113,7 +113,13 @@ async function main() {
 
     // Phase 3: Full Vitest suite (uninstrumented for speed & accurate microbenchmarks;
     // V8 --coverage runs in GitHub Actions CI and `npm run ci:local`).
-    await runInherited("vitest (full suite)", "npx", ["vitest", "run", "--reporter=dot"]);
+    // Strip Git hook environment variables (GIT_DIR, GIT_WORK_TREE, etc.) that Git
+    // exports when invoking .githooks/pre-push in a linked worktree, so tests creating
+    // temporary git repositories never operate on the developer's real repo.
+    const cleanTestEnv = Object.fromEntries(
+        Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")),
+    );
+    await runInherited("vitest (full suite)", "npx", ["vitest", "run", "--reporter=dot"], cleanTestEnv);
 
     const totalSec = ((performance.now() - tAll) / 1000).toFixed(2);
     console.log(`✅ Fast pre-push CI passed in ${totalSec}s.`);

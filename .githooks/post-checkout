@@ -1,0 +1,10 @@
+#!/bin/sh
+# Automatically populate node_modules from the primary checkout when creating or
+# checking out a branch in a linked git worktree.
+[ "${3:-1}" = "0" ] && exit 0
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+if [ -n "$REPO_ROOT" ] && [ -f "$REPO_ROOT/scripts/hooks/ensure-worktree-node-modules.mjs" ]; then
+  node "$REPO_ROOT/scripts/hooks/ensure-worktree-node-modules.mjs" || true
+fi
+exit 0
