@@ -125,17 +125,16 @@ interface FuncBody { locals: number[]; code: Uint8Array }
 interface ExportEntry { name: string; kind: number; index: number }
 interface GlobalEntry { type: number; mutable: boolean; initExpr: Uint8Array }
 interface ElemEntry { tableIdx: number; offsetExpr: Uint8Array; funcIndices: number[] }
-interface DataEntry { memIdx: number; offsetExpr: Uint8Array; data: Uint8Array }
+interface DataEntry { memIdx: number; offsetExpr: Uint8Array | null; data: Uint8Array }
 interface TableEntry { initial: number; max: number }
+interface MemoryEntry { initial: number; max?: number }
 
 interface ParsedModule {
     types: FuncType[];
     imports: ImportEntry[];
     funcTypeIndices: number[];
     tables: TableEntry[];
-    memoryInitial: number;
-    memoryMax: number;
-    hasMemory: boolean;
+    memories: MemoryEntry[];
     globals: GlobalEntry[];
     exports: ExportEntry[];
     elements: ElemEntry[];
@@ -160,7 +159,7 @@ function parseModule(bytes: Uint8Array): ParsedModule {
 
     const mod: ParsedModule = {
         types: [], imports: [], funcTypeIndices: [], tables: [],
-        memoryInitial: 0, memoryMax: 0, hasMemory: false,
+        memories: [],
         globals: [], exports: [], elements: [], bodies: [],
         dataSegments: [], importFuncCount: 0, importMemCount: 0,
     };
@@ -218,7 +217,7 @@ function parseImportSection(r: BinaryReader, mod: ParsedModule): void {
         } else if (kind === 2) { // memory
             const limitsFlag = r.readByte();
             entry.memInitial = r.readU32();
-            entry.memMax = limitsFlag === 1 ? r.readU32() : undefined;
+            entry.memMax = (limitsFlag & 1) !== 0 ? r.readU32() : undefined;
             mod.importMemCount++;
         } else {
             throw new Error("wasm_invalid: unsupported import kind " + kind);
@@ -245,11 +244,11 @@ function parseTableSection(r: BinaryReader, mod: ParsedModule): void {
 
 function parseMemorySection(r: BinaryReader, mod: ParsedModule): void {
     const count = r.readU32();
-    if (count > 0) {
+    for (let i = 0; i < count; i++) {
         const limitsFlag = r.readByte();
-        mod.memoryInitial = r.readU32();
-        mod.memoryMax = limitsFlag === 1 ? r.readU32() : mod.memoryInitial;
-        mod.hasMemory = true;
+        const initial = r.readU32();
+        const max = (limitsFlag & 1) !== 0 ? r.readU32() : undefined;
+        mod.memories.push({ initial, max });
     }
 }
 
@@ -344,11 +343,25 @@ function parseCodeSection(r: BinaryReader, mod: ParsedModule): void {
 function parseDataSection(r: BinaryReader, mod: ParsedModule): void {
     const count = r.readU32();
     for (let i = 0; i < count; i++) {
-        const memIdx = r.readU32(); // always 0
-        const offsetExpr = readInitExpr(r);
-        const dataLen = r.readU32();
-        const data = r.readBytes(dataLen);
-        mod.dataSegments.push({ memIdx, offsetExpr, data });
+        const flags = r.readU32();
+        if (flags === 0) {
+            const offsetExpr = readInitExpr(r);
+            const dataLen = r.readU32();
+            const data = r.readBytes(dataLen);
+            mod.dataSegments.push({ memIdx: 0, offsetExpr, data });
+        } else if (flags === 1) {
+            const dataLen = r.readU32();
+            const data = r.readBytes(dataLen);
+            mod.dataSegments.push({ memIdx: 0, offsetExpr: null, data });
+        } else if (flags === 2) {
+            const memIdx = r.readU32();
+            const offsetExpr = readInitExpr(r);
+            const dataLen = r.readU32();
+            const data = r.readBytes(dataLen);
+            mod.dataSegments.push({ memIdx, offsetExpr, data });
+        } else {
+            throw new Error("wasm_invalid: unsupported data segment flags " + flags);
+        }
     }
 }
 
@@ -412,12 +425,771 @@ interface RuntimeGlobal {
     mutable: boolean;
 }
 
+interface RuntimeMemory {
+    buffer: ArrayBuffer;
+    grow?: (delta: number) => number;
+}
+
+// =============================================================================
+// Shared Numeric & WASM 1.0 SIMD Helpers
+// =============================================================================
+
+function dvOf(v: Uint8Array): DataView {
+    return new DataView(v.buffer, v.byteOffset, 16);
+}
+
+function clamp(v: number, lo: number, hi: number): number {
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+function roundNearestEven(v: number): number {
+    if (!Number.isFinite(v) || v === 0) return v;
+    const fl = Math.floor(v);
+    const diff = v - fl;
+    let res = diff < 0.5 ? fl : diff > 0.5 ? fl + 1 : (fl % 2 === 0 ? fl : fl + 1);
+    if (res === 0 && v < 0) res = -0;
+    return res;
+}
+
+function truncSatI32S(v: number): number {
+    if (Number.isNaN(v)) return 0;
+    if (v <= -2147483648) return -2147483648;
+    if (v >= 2147483647) return 2147483647;
+    return Math.trunc(v) | 0;
+}
+
+function truncSatI32U(v: number): number {
+    if (Number.isNaN(v) || v <= 0) return 0;
+    if (v >= 4294967295) return 0xFFFFFFFF;
+    return Math.trunc(v) >>> 0;
+}
+
+function popcnt8(x: number): number {
+    x = x - ((x >>> 1) & 0x55);
+    x = (x & 0x33) + ((x >>> 2) & 0x33);
+    return (x + (x >>> 4)) & 0x0F;
+}
+
+function readI64Lane(dv: DataView, byteOffset: number): bigint {
+    const lo = dv.getUint32(byteOffset, true);
+    const hi = dv.getInt32(byteOffset + 4, true);
+    return (BigInt(hi) << 32n) | BigInt(lo);
+}
+
+function writeI64Lane(dv: DataView, byteOffset: number, val: bigint): void {
+    dv.setUint32(byteOffset, Number(val & 0xFFFFFFFFn), true);
+    dv.setInt32(byteOffset + 4, Number((val >> 32n) & 0xFFFFFFFFn), true);
+}
+
+function cmpOrdered(a: number, b: number, op: number): boolean {
+    switch (op) {
+        case 0: return a === b;
+        case 1: return a !== b;
+        case 2: return a < b;
+        case 3: return a > b;
+        case 4: return a <= b;
+        default: return a >= b;
+    }
+}
+
+function simdIntCmp(a: Uint8Array, b: Uint8Array, width: 1 | 2 | 4, k: number): Uint8Array {
+    const dvA = dvOf(a), dvB = dvOf(b);
+    const out = new Uint8Array(16);
+    const dvO = new DataView(out.buffer);
+    const unsigned = k >= 2 && (k & 1) === 1;
+    const op = k < 2 ? k : 2 + ((k - 2) >> 1);
+    const lanes = 16 / width;
+    for (let i = 0; i < lanes; i++) {
+        const off = i * width;
+        let x: number, y: number;
+        if (width === 1) {
+            x = unsigned ? a[off]! : dvA.getInt8(off);
+            y = unsigned ? b[off]! : dvB.getInt8(off);
+            out[off] = cmpOrdered(x, y, op) ? 0xFF : 0;
+        } else if (width === 2) {
+            x = unsigned ? dvA.getUint16(off, true) : dvA.getInt16(off, true);
+            y = unsigned ? dvB.getUint16(off, true) : dvB.getInt16(off, true);
+            dvO.setInt16(off, cmpOrdered(x, y, op) ? -1 : 0, true);
+        } else {
+            x = unsigned ? dvA.getUint32(off, true) : dvA.getInt32(off, true);
+            y = unsigned ? dvB.getUint32(off, true) : dvB.getInt32(off, true);
+            dvO.setInt32(off, cmpOrdered(x, y, op) ? -1 : 0, true);
+        }
+    }
+    return out;
+}
+
+function simdFloatCmp(a: Uint8Array, b: Uint8Array, isF64: boolean, op: number): Uint8Array {
+    const dvA = dvOf(a), dvB = dvOf(b);
+    const out = new Uint8Array(16);
+    const dvO = new DataView(out.buffer);
+    if (isF64) {
+        for (let i = 0; i < 2; i++) {
+            const cond = cmpOrdered(dvA.getFloat64(i * 8, true), dvB.getFloat64(i * 8, true), op);
+            const w = cond ? 0xFFFFFFFF : 0;
+            dvO.setUint32(i * 8, w, true);
+            dvO.setUint32(i * 8 + 4, w, true);
+        }
+    } else {
+        for (let i = 0; i < 4; i++) {
+            const cond = cmpOrdered(dvA.getFloat32(i * 4, true), dvB.getFloat32(i * 4, true), op);
+            dvO.setInt32(i * 4, cond ? -1 : 0, true);
+        }
+    }
+    return out;
+}
+
+function simdFloatUnary(a: Uint8Array, isF64: boolean, fn: (x: number) => number): Uint8Array {
+    const dvA = dvOf(a);
+    const out = new Uint8Array(16);
+    const dvO = new DataView(out.buffer);
+    if (isF64) {
+        for (let i = 0; i < 2; i++) dvO.setFloat64(i * 8, fn(dvA.getFloat64(i * 8, true)), true);
+    } else {
+        for (let i = 0; i < 4; i++) dvO.setFloat32(i * 4, fn(dvA.getFloat32(i * 4, true)), true);
+    }
+    return out;
+}
+
+function simdFloatBin(a: Uint8Array, b: Uint8Array, isF64: boolean, k: number): Uint8Array {
+    const dvA = dvOf(a), dvB = dvOf(b);
+    const out = new Uint8Array(16);
+    const dvO = new DataView(out.buffer);
+    const lanes = isF64 ? 2 : 4;
+    const step = isF64 ? 8 : 4;
+    for (let i = 0; i < lanes; i++) {
+        const off = i * step;
+        const x = isF64 ? dvA.getFloat64(off, true) : dvA.getFloat32(off, true);
+        const y = isF64 ? dvB.getFloat64(off, true) : dvB.getFloat32(off, true);
+        let r: number;
+        if (k === 0) r = x + y;
+        else if (k === 1) r = x - y;
+        else if (k === 2) r = x * y;
+        else if (k === 3) r = x / y;
+        else if (k === 4) r = Math.min(x, y);
+        else if (k === 5) r = Math.max(x, y);
+        else if (k === 6) r = y < x ? y : x;
+        else r = x < y ? y : x;
+        if (isF64) dvO.setFloat64(off, r, true);
+        else dvO.setFloat32(off, r, true);
+    }
+    return out;
+}
+
+function execSimdPureOp(subOp: number, valueStack: WasmValue[]): void {
+    // --- Comparisons ---
+    if (subOp >= 35 && subOp <= 44) {
+        const b = valueStack.pop()! as Uint8Array, a = valueStack.pop()! as Uint8Array;
+        valueStack.push(simdIntCmp(a, b, 1, subOp - 35));
+        return;
+    }
+    if (subOp >= 45 && subOp <= 54) {
+        const b = valueStack.pop()! as Uint8Array, a = valueStack.pop()! as Uint8Array;
+        valueStack.push(simdIntCmp(a, b, 2, subOp - 45));
+        return;
+    }
+    if (subOp >= 55 && subOp <= 64) {
+        const b = valueStack.pop()! as Uint8Array, a = valueStack.pop()! as Uint8Array;
+        valueStack.push(simdIntCmp(a, b, 4, subOp - 55));
+        return;
+    }
+    if (subOp >= 65 && subOp <= 70) {
+        const b = valueStack.pop()! as Uint8Array, a = valueStack.pop()! as Uint8Array;
+        valueStack.push(simdFloatCmp(a, b, false, subOp - 65));
+        return;
+    }
+    if (subOp >= 71 && subOp <= 76) {
+        const b = valueStack.pop()! as Uint8Array, a = valueStack.pop()! as Uint8Array;
+        valueStack.push(simdFloatCmp(a, b, true, subOp - 71));
+        return;
+    }
+    if (subOp >= 214 && subOp <= 219) { // i64x2.{eq,ne,lt_s,gt_s,le_s,ge_s}
+        const b = valueStack.pop()! as Uint8Array, a = valueStack.pop()! as Uint8Array;
+        const dvA = dvOf(a), dvB = dvOf(b);
+        const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+        const k = subOp - 214;
+        for (let i = 0; i < 2; i++) {
+            const x = readI64Lane(dvA, i * 8), y = readI64Lane(dvB, i * 8);
+            const cond = k === 0 ? x === y : k === 1 ? x !== y : k === 2 ? x < y : k === 3 ? x > y : k === 4 ? x <= y : x >= y;
+            const w = cond ? 0xFFFFFFFF : 0;
+            dvO.setUint32(i * 8, w, true);
+            dvO.setUint32(i * 8 + 4, w, true);
+        }
+        valueStack.push(out);
+        return;
+    }
+
+    // --- Float binary ops ---
+    if (subOp >= 228 && subOp <= 235) {
+        const b = valueStack.pop()! as Uint8Array, a = valueStack.pop()! as Uint8Array;
+        valueStack.push(simdFloatBin(a, b, false, subOp - 228));
+        return;
+    }
+    if (subOp >= 240 && subOp <= 247) {
+        const b = valueStack.pop()! as Uint8Array, a = valueStack.pop()! as Uint8Array;
+        valueStack.push(simdFloatBin(a, b, true, subOp - 240));
+        return;
+    }
+
+    // --- Extending & extmul ops (uniform 4-op pattern: low_s, high_s, low_u, high_u) ---
+    if (subOp >= 135 && subOp <= 138) { // i16x8.extend_{low,high}_i8x16_{s,u}
+        const a = valueStack.pop()! as Uint8Array, dvA = dvOf(a);
+        const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+        const base = (subOp - 135) & 1 ? 8 : 0;
+        const unsigned = subOp >= 137;
+        for (let i = 0; i < 8; i++) {
+            if (unsigned) dvO.setUint16(i * 2, a[base + i]!, true);
+            else dvO.setInt16(i * 2, dvA.getInt8(base + i), true);
+        }
+        valueStack.push(out);
+        return;
+    }
+    if (subOp >= 156 && subOp <= 159) { // i16x8.extmul_{low,high}_i8x16_{s,u}
+        const b = valueStack.pop()! as Uint8Array, a = valueStack.pop()! as Uint8Array;
+        const dvA = dvOf(a), dvB = dvOf(b);
+        const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+        const base = (subOp - 156) & 1 ? 8 : 0;
+        const unsigned = subOp >= 158;
+        for (let i = 0; i < 8; i++) {
+            if (unsigned) dvO.setUint16(i * 2, a[base + i]! * b[base + i]!, true);
+            else dvO.setInt16(i * 2, dvA.getInt8(base + i) * dvB.getInt8(base + i), true);
+        }
+        valueStack.push(out);
+        return;
+    }
+    if (subOp >= 167 && subOp <= 170) { // i32x4.extend_{low,high}_i16x8_{s,u}
+        const a = valueStack.pop()! as Uint8Array, dvA = dvOf(a);
+        const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+        const base = (subOp - 167) & 1 ? 4 : 0;
+        const unsigned = subOp >= 169;
+        for (let i = 0; i < 4; i++) {
+            const off = (base + i) * 2;
+            if (unsigned) dvO.setUint32(i * 4, dvA.getUint16(off, true), true);
+            else dvO.setInt32(i * 4, dvA.getInt16(off, true), true);
+        }
+        valueStack.push(out);
+        return;
+    }
+    if (subOp >= 188 && subOp <= 191) { // i32x4.extmul_{low,high}_i16x8_{s,u}
+        const b = valueStack.pop()! as Uint8Array, a = valueStack.pop()! as Uint8Array;
+        const dvA = dvOf(a), dvB = dvOf(b);
+        const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+        const base = (subOp - 188) & 1 ? 4 : 0;
+        const unsigned = subOp >= 190;
+        for (let i = 0; i < 4; i++) {
+            const off = (base + i) * 2;
+            if (unsigned) dvO.setUint32(i * 4, dvA.getUint16(off, true) * dvB.getUint16(off, true), true);
+            else dvO.setInt32(i * 4, dvA.getInt16(off, true) * dvB.getInt16(off, true), true);
+        }
+        valueStack.push(out);
+        return;
+    }
+    if (subOp >= 199 && subOp <= 202) { // i64x2.extend_{low,high}_i32x4_{s,u}
+        const a = valueStack.pop()! as Uint8Array, dvA = dvOf(a);
+        const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+        const base = (subOp - 199) & 1 ? 2 : 0;
+        const unsigned = subOp >= 201;
+        for (let i = 0; i < 2; i++) {
+            const off = (base + i) * 4;
+            writeI64Lane(dvO, i * 8, BigInt(unsigned ? dvA.getUint32(off, true) : dvA.getInt32(off, true)));
+        }
+        valueStack.push(out);
+        return;
+    }
+    if (subOp >= 220 && subOp <= 223) { // i64x2.extmul_{low,high}_i32x4_{s,u}
+        const b = valueStack.pop()! as Uint8Array, a = valueStack.pop()! as Uint8Array;
+        const dvA = dvOf(a), dvB = dvOf(b);
+        const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+        const base = (subOp - 220) & 1 ? 2 : 0;
+        const unsigned = subOp >= 222;
+        for (let i = 0; i < 2; i++) {
+            const off = (base + i) * 4;
+            const x = BigInt(unsigned ? dvA.getUint32(off, true) : dvA.getInt32(off, true));
+            const y = BigInt(unsigned ? dvB.getUint32(off, true) : dvB.getInt32(off, true));
+            writeI64Lane(dvO, i * 8, x * y);
+        }
+        valueStack.push(out);
+        return;
+    }
+
+    switch (subOp) {
+        // --- Swizzle & Splats ---
+        case 14: { // i8x16.swizzle
+            const s = valueStack.pop()! as Uint8Array, a = valueStack.pop()! as Uint8Array;
+            const out = new Uint8Array(16);
+            for (let i = 0; i < 16; i++) { const idx = s[i]!; out[i] = idx < 16 ? a[idx]! : 0; }
+            valueStack.push(out);
+            return;
+        }
+        case 15: { // i8x16.splat
+            const out = new Uint8Array(16);
+            out.fill((valueStack.pop()! as number) & 0xFF);
+            valueStack.push(out);
+            return;
+        }
+        case 16: { // i16x8.splat
+            const v = valueStack.pop()! as number, out = new Uint8Array(16), dv = new DataView(out.buffer);
+            for (let i = 0; i < 8; i++) dv.setInt16(i * 2, v, true);
+            valueStack.push(out);
+            return;
+        }
+        case 17: { // i32x4.splat
+            const v = valueStack.pop()! as number, out = new Uint8Array(16), dv = new DataView(out.buffer);
+            for (let i = 0; i < 4; i++) dv.setInt32(i * 4, v, true);
+            valueStack.push(out);
+            return;
+        }
+        case 18: { // i64x2.splat
+            const v = valueStack.pop()! as bigint, out = new Uint8Array(16), dv = new DataView(out.buffer);
+            writeI64Lane(dv, 0, v); writeI64Lane(dv, 8, v);
+            valueStack.push(out);
+            return;
+        }
+        case 19: { // f32x4.splat
+            const v = valueStack.pop()! as number, out = new Uint8Array(16), dv = new DataView(out.buffer);
+            for (let i = 0; i < 4; i++) dv.setFloat32(i * 4, v, true);
+            valueStack.push(out);
+            return;
+        }
+        case 20: { // f64x2.splat
+            const v = valueStack.pop()! as number, out = new Uint8Array(16), dv = new DataView(out.buffer);
+            dv.setFloat64(0, v, true); dv.setFloat64(8, v, true);
+            valueStack.push(out);
+            return;
+        }
+
+        // --- Bitwise & v128.any_true ---
+        case 77: { // v128.not
+            const a = valueStack.pop()! as Uint8Array, out = new Uint8Array(16);
+            for (let i = 0; i < 16; i++) out[i] = (~a[i]!) & 0xFF;
+            valueStack.push(out);
+            return;
+        }
+        case 78: case 79: case 80: case 81: { // v128.{and,andnot,or,xor}
+            const b = valueStack.pop()! as Uint8Array, a = valueStack.pop()! as Uint8Array;
+            const out = new Uint8Array(16);
+            for (let i = 0; i < 16; i++) {
+                out[i] = subOp === 78 ? (a[i]! & b[i]!)
+                    : subOp === 79 ? (a[i]! & ((~b[i]!) & 0xFF))
+                    : subOp === 80 ? (a[i]! | b[i]!)
+                    : (a[i]! ^ b[i]!);
+            }
+            valueStack.push(out);
+            return;
+        }
+        case 82: { // v128.bitselect
+            const c = valueStack.pop()! as Uint8Array;
+            const v2 = valueStack.pop()! as Uint8Array;
+            const v1 = valueStack.pop()! as Uint8Array;
+            const out = new Uint8Array(16);
+            for (let i = 0; i < 16; i++) out[i] = (v1[i]! & c[i]!) | (v2[i]! & ((~c[i]!) & 0xFF));
+            valueStack.push(out);
+            return;
+        }
+        case 83: { // v128.any_true
+            const a = valueStack.pop()! as Uint8Array;
+            let any = 0;
+            for (let i = 0; i < 16; i++) if (a[i] !== 0) { any = 1; break; }
+            valueStack.push(any);
+            return;
+        }
+
+        // --- Float demote / promote ---
+        case 94: { // f32x4.demote_f64x2_zero
+            const dvA = dvOf(valueStack.pop()! as Uint8Array);
+            const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+            dvO.setFloat32(0, dvA.getFloat64(0, true), true);
+            dvO.setFloat32(4, dvA.getFloat64(8, true), true);
+            valueStack.push(out);
+            return;
+        }
+        case 95: { // f64x2.promote_low_f32x4
+            const dvA = dvOf(valueStack.pop()! as Uint8Array);
+            const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+            dvO.setFloat64(0, dvA.getFloat32(0, true), true);
+            dvO.setFloat64(8, dvA.getFloat32(4, true), true);
+            valueStack.push(out);
+            return;
+        }
+
+        // --- i8x16 unary, narrow, shifts, arithmetic ---
+        case 96: case 97: case 98: { // i8x16.{abs,neg,popcnt}
+            const a = valueStack.pop()! as Uint8Array, dvA = dvOf(a), out = new Uint8Array(16);
+            for (let i = 0; i < 16; i++) {
+                if (subOp === 96) { const x = dvA.getInt8(i); out[i] = (x < 0 ? -x : x) & 0xFF; }
+                else if (subOp === 97) out[i] = (-a[i]!) & 0xFF;
+                else out[i] = popcnt8(a[i]!);
+            }
+            valueStack.push(out);
+            return;
+        }
+        case 99: { // i8x16.all_true
+            const a = valueStack.pop()! as Uint8Array;
+            let all = 1;
+            for (let i = 0; i < 16; i++) if (a[i] === 0) { all = 0; break; }
+            valueStack.push(all);
+            return;
+        }
+        case 100: { // i8x16.bitmask
+            const a = valueStack.pop()! as Uint8Array;
+            let mask = 0;
+            for (let i = 0; i < 16; i++) if ((a[i]! & 0x80) !== 0) mask |= (1 << i);
+            valueStack.push(mask);
+            return;
+        }
+        case 101: case 102: { // i8x16.narrow_i16x8_{s,u}
+            const b = valueStack.pop()! as Uint8Array, a = valueStack.pop()! as Uint8Array;
+            const dvA = dvOf(a), dvB = dvOf(b), out = new Uint8Array(16);
+            const lo = subOp === 101 ? -128 : 0, hi = subOp === 101 ? 127 : 255;
+            for (let i = 0; i < 8; i++) {
+                out[i] = clamp(dvA.getInt16(i * 2, true), lo, hi) & 0xFF;
+                out[i + 8] = clamp(dvB.getInt16(i * 2, true), lo, hi) & 0xFF;
+            }
+            valueStack.push(out);
+            return;
+        }
+        case 103: valueStack.push(simdFloatUnary(valueStack.pop()! as Uint8Array, false, Math.ceil)); return;
+        case 104: valueStack.push(simdFloatUnary(valueStack.pop()! as Uint8Array, false, Math.floor)); return;
+        case 105: valueStack.push(simdFloatUnary(valueStack.pop()! as Uint8Array, false, Math.trunc)); return;
+        case 106: valueStack.push(simdFloatUnary(valueStack.pop()! as Uint8Array, false, roundNearestEven)); return;
+        case 107: case 108: case 109: { // i8x16.{shl,shr_s,shr_u}
+            const s = (valueStack.pop()! as number) & 7;
+            const a = valueStack.pop()! as Uint8Array, dvA = dvOf(a), out = new Uint8Array(16);
+            for (let i = 0; i < 16; i++) {
+                out[i] = subOp === 107 ? ((a[i]! << s) & 0xFF)
+                    : subOp === 108 ? ((dvA.getInt8(i) >> s) & 0xFF)
+                    : (a[i]! >>> s);
+            }
+            valueStack.push(out);
+            return;
+        }
+        case 110: case 111: case 112: case 113: case 114: case 115:
+        case 118: case 119: case 120: case 121: case 123: { // i8x16 binary arithmetic
+            const b = valueStack.pop()! as Uint8Array, a = valueStack.pop()! as Uint8Array;
+            const dvA = dvOf(a), dvB = dvOf(b), out = new Uint8Array(16);
+            for (let i = 0; i < 16; i++) {
+                if (subOp === 110) out[i] = (a[i]! + b[i]!) & 0xFF;
+                else if (subOp === 111) out[i] = clamp(dvA.getInt8(i) + dvB.getInt8(i), -128, 127) & 0xFF;
+                else if (subOp === 112) out[i] = clamp(a[i]! + b[i]!, 0, 255);
+                else if (subOp === 113) out[i] = (a[i]! - b[i]!) & 0xFF;
+                else if (subOp === 114) out[i] = clamp(dvA.getInt8(i) - dvB.getInt8(i), -128, 127) & 0xFF;
+                else if (subOp === 115) out[i] = clamp(a[i]! - b[i]!, 0, 255);
+                else if (subOp === 118) out[i] = Math.min(dvA.getInt8(i), dvB.getInt8(i)) & 0xFF;
+                else if (subOp === 119) out[i] = Math.min(a[i]!, b[i]!);
+                else if (subOp === 120) out[i] = Math.max(dvA.getInt8(i), dvB.getInt8(i)) & 0xFF;
+                else if (subOp === 121) out[i] = Math.max(a[i]!, b[i]!);
+                else out[i] = (a[i]! + b[i]! + 1) >> 1; // 123: avgr_u
+            }
+            valueStack.push(out);
+            return;
+        }
+        case 116: valueStack.push(simdFloatUnary(valueStack.pop()! as Uint8Array, true, Math.ceil)); return;
+        case 117: valueStack.push(simdFloatUnary(valueStack.pop()! as Uint8Array, true, Math.floor)); return;
+        case 122: valueStack.push(simdFloatUnary(valueStack.pop()! as Uint8Array, true, Math.trunc)); return;
+        case 148: valueStack.push(simdFloatUnary(valueStack.pop()! as Uint8Array, true, roundNearestEven)); return;
+
+        // --- Pairwise extadd ---
+        case 124: case 125: { // i16x8.extadd_pairwise_i8x16_{s,u}
+            const a = valueStack.pop()! as Uint8Array, dvA = dvOf(a);
+            const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+            for (let i = 0; i < 8; i++) {
+                if (subOp === 124) dvO.setInt16(i * 2, dvA.getInt8(i * 2) + dvA.getInt8(i * 2 + 1), true);
+                else dvO.setUint16(i * 2, a[i * 2]! + a[i * 2 + 1]!, true);
+            }
+            valueStack.push(out);
+            return;
+        }
+        case 126: case 127: { // i32x4.extadd_pairwise_i16x8_{s,u}
+            const a = valueStack.pop()! as Uint8Array, dvA = dvOf(a);
+            const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+            for (let i = 0; i < 4; i++) {
+                if (subOp === 126) dvO.setInt32(i * 4, dvA.getInt16(i * 4, true) + dvA.getInt16(i * 4 + 2, true), true);
+                else dvO.setUint32(i * 4, dvA.getUint16(i * 4, true) + dvA.getUint16(i * 4 + 2, true), true);
+            }
+            valueStack.push(out);
+            return;
+        }
+
+        // --- i16x8 unary, narrow, shifts, arithmetic ---
+        case 128: case 129: { // i16x8.{abs,neg}
+            const dvA = dvOf(valueStack.pop()! as Uint8Array);
+            const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+            for (let i = 0; i < 8; i++) {
+                const x = dvA.getInt16(i * 2, true);
+                dvO.setInt16(i * 2, subOp === 128 ? (x < 0 ? -x : x) : -x, true);
+            }
+            valueStack.push(out);
+            return;
+        }
+        case 131: { // i16x8.all_true
+            const dv = dvOf(valueStack.pop()! as Uint8Array);
+            let all = 1;
+            for (let i = 0; i < 8; i++) if (dv.getUint16(i * 2, true) === 0) { all = 0; break; }
+            valueStack.push(all);
+            return;
+        }
+        case 132: { // i16x8.bitmask
+            const dv = dvOf(valueStack.pop()! as Uint8Array);
+            let mask = 0;
+            for (let i = 0; i < 8; i++) if (dv.getInt16(i * 2, true) < 0) mask |= (1 << i);
+            valueStack.push(mask);
+            return;
+        }
+        case 133: case 134: { // i16x8.narrow_i32x4_{s,u}
+            const b = valueStack.pop()! as Uint8Array, a = valueStack.pop()! as Uint8Array;
+            const dvA = dvOf(a), dvB = dvOf(b);
+            const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+            const signed = subOp === 133;
+            const lo = signed ? -32768 : 0, hi = signed ? 32767 : 65535;
+            for (let i = 0; i < 4; i++) {
+                const va = clamp(dvA.getInt32(i * 4, true), lo, hi);
+                const vb = clamp(dvB.getInt32(i * 4, true), lo, hi);
+                if (signed) {
+                    dvO.setInt16(i * 2, va, true);
+                    dvO.setInt16((i + 4) * 2, vb, true);
+                } else {
+                    dvO.setUint16(i * 2, va, true);
+                    dvO.setUint16((i + 4) * 2, vb, true);
+                }
+            }
+            valueStack.push(out);
+            return;
+        }
+        case 139: case 140: case 141: { // i16x8.{shl,shr_s,shr_u}
+            const s = (valueStack.pop()! as number) & 15;
+            const dvA = dvOf(valueStack.pop()! as Uint8Array);
+            const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+            for (let i = 0; i < 8; i++) {
+                if (subOp === 139) dvO.setUint16(i * 2, (dvA.getUint16(i * 2, true) << s) & 0xFFFF, true);
+                else if (subOp === 140) dvO.setInt16(i * 2, dvA.getInt16(i * 2, true) >> s, true);
+                else dvO.setUint16(i * 2, dvA.getUint16(i * 2, true) >>> s, true);
+            }
+            valueStack.push(out);
+            return;
+        }
+        case 130: case 142: case 143: case 144: case 145: case 146: case 147:
+        case 149: case 150: case 151: case 152: case 153: case 155: { // i16x8 binary arithmetic
+            const b = valueStack.pop()! as Uint8Array, a = valueStack.pop()! as Uint8Array;
+            const dvA = dvOf(a), dvB = dvOf(b);
+            const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+            for (let i = 0; i < 8; i++) {
+                const off = i * 2;
+                if (subOp === 130) { // q15mulr_sat_s
+                    dvO.setInt16(off, clamp((dvA.getInt16(off, true) * dvB.getInt16(off, true) + 0x4000) >> 15, -32768, 32767), true);
+                } else if (subOp === 142) dvO.setInt16(off, dvA.getInt16(off, true) + dvB.getInt16(off, true), true);
+                else if (subOp === 143) dvO.setInt16(off, clamp(dvA.getInt16(off, true) + dvB.getInt16(off, true), -32768, 32767), true);
+                else if (subOp === 144) dvO.setUint16(off, clamp(dvA.getUint16(off, true) + dvB.getUint16(off, true), 0, 65535), true);
+                else if (subOp === 145) dvO.setInt16(off, dvA.getInt16(off, true) - dvB.getInt16(off, true), true);
+                else if (subOp === 146) dvO.setInt16(off, clamp(dvA.getInt16(off, true) - dvB.getInt16(off, true), -32768, 32767), true);
+                else if (subOp === 147) dvO.setUint16(off, clamp(dvA.getUint16(off, true) - dvB.getUint16(off, true), 0, 65535), true);
+                else if (subOp === 149) dvO.setInt16(off, dvA.getInt16(off, true) * dvB.getInt16(off, true), true);
+                else if (subOp === 150) dvO.setInt16(off, Math.min(dvA.getInt16(off, true), dvB.getInt16(off, true)), true);
+                else if (subOp === 151) dvO.setUint16(off, Math.min(dvA.getUint16(off, true), dvB.getUint16(off, true)), true);
+                else if (subOp === 152) dvO.setInt16(off, Math.max(dvA.getInt16(off, true), dvB.getInt16(off, true)), true);
+                else if (subOp === 153) dvO.setUint16(off, Math.max(dvA.getUint16(off, true), dvB.getUint16(off, true)), true);
+                else dvO.setUint16(off, (dvA.getUint16(off, true) + dvB.getUint16(off, true) + 1) >> 1, true); // 155: avgr_u
+            }
+            valueStack.push(out);
+            return;
+        }
+
+        // --- i32x4 unary, shifts, arithmetic, dot ---
+        case 160: case 161: { // i32x4.{abs,neg}
+            const dvA = dvOf(valueStack.pop()! as Uint8Array);
+            const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+            for (let i = 0; i < 4; i++) {
+                const x = dvA.getInt32(i * 4, true);
+                dvO.setInt32(i * 4, (subOp === 160 ? (x < 0 ? -x : x) : -x) | 0, true);
+            }
+            valueStack.push(out);
+            return;
+        }
+        case 163: { // i32x4.all_true
+            const dv = dvOf(valueStack.pop()! as Uint8Array);
+            let all = 1;
+            for (let i = 0; i < 4; i++) if (dv.getInt32(i * 4, true) === 0) { all = 0; break; }
+            valueStack.push(all);
+            return;
+        }
+        case 164: { // i32x4.bitmask
+            const dv = dvOf(valueStack.pop()! as Uint8Array);
+            let mask = 0;
+            for (let i = 0; i < 4; i++) if (dv.getInt32(i * 4, true) < 0) mask |= (1 << i);
+            valueStack.push(mask);
+            return;
+        }
+        case 171: case 172: case 173: { // i32x4.{shl,shr_s,shr_u}
+            const s = (valueStack.pop()! as number) & 31;
+            const dvA = dvOf(valueStack.pop()! as Uint8Array);
+            const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+            for (let i = 0; i < 4; i++) {
+                if (subOp === 171) dvO.setInt32(i * 4, dvA.getInt32(i * 4, true) << s, true);
+                else if (subOp === 172) dvO.setInt32(i * 4, dvA.getInt32(i * 4, true) >> s, true);
+                else dvO.setUint32(i * 4, dvA.getUint32(i * 4, true) >>> s, true);
+            }
+            valueStack.push(out);
+            return;
+        }
+        case 174: case 177: case 181: case 182: case 183: case 184: case 185: { // i32x4 binary
+            const b = valueStack.pop()! as Uint8Array, a = valueStack.pop()! as Uint8Array;
+            const dvA = dvOf(a), dvB = dvOf(b);
+            const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+            for (let i = 0; i < 4; i++) {
+                const off = i * 4;
+                if (subOp === 174) dvO.setInt32(off, (dvA.getInt32(off, true) + dvB.getInt32(off, true)) | 0, true);
+                else if (subOp === 177) dvO.setInt32(off, (dvA.getInt32(off, true) - dvB.getInt32(off, true)) | 0, true);
+                else if (subOp === 181) dvO.setInt32(off, Math.imul(dvA.getInt32(off, true), dvB.getInt32(off, true)), true);
+                else if (subOp === 182) dvO.setInt32(off, Math.min(dvA.getInt32(off, true), dvB.getInt32(off, true)), true);
+                else if (subOp === 183) dvO.setUint32(off, Math.min(dvA.getUint32(off, true), dvB.getUint32(off, true)), true);
+                else if (subOp === 184) dvO.setInt32(off, Math.max(dvA.getInt32(off, true), dvB.getInt32(off, true)), true);
+                else dvO.setUint32(off, Math.max(dvA.getUint32(off, true), dvB.getUint32(off, true)), true);
+            }
+            valueStack.push(out);
+            return;
+        }
+        case 186: { // i32x4.dot_i16x8_s
+            const b = valueStack.pop()! as Uint8Array, a = valueStack.pop()! as Uint8Array;
+            const dvA = dvOf(a), dvB = dvOf(b);
+            const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+            for (let i = 0; i < 4; i++) {
+                const p0 = dvA.getInt16(i * 4, true) * dvB.getInt16(i * 4, true);
+                const p1 = dvA.getInt16(i * 4 + 2, true) * dvB.getInt16(i * 4 + 2, true);
+                dvO.setInt32(i * 4, (p0 + p1) | 0, true);
+            }
+            valueStack.push(out);
+            return;
+        }
+
+        // --- i64x2 unary, shifts, arithmetic ---
+        case 192: case 193: { // i64x2.{abs,neg}
+            const dvA = dvOf(valueStack.pop()! as Uint8Array);
+            const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+            for (let i = 0; i < 2; i++) {
+                const x = readI64Lane(dvA, i * 8);
+                writeI64Lane(dvO, i * 8, BigInt.asIntN(64, subOp === 192 ? (x < 0n ? -x : x) : -x));
+            }
+            valueStack.push(out);
+            return;
+        }
+        case 195: { // i64x2.all_true
+            const dv = dvOf(valueStack.pop()! as Uint8Array);
+            const nz0 = (dv.getUint32(0, true) | dv.getUint32(4, true)) !== 0;
+            const nz1 = (dv.getUint32(8, true) | dv.getUint32(12, true)) !== 0;
+            valueStack.push(nz0 && nz1 ? 1 : 0);
+            return;
+        }
+        case 196: { // i64x2.bitmask
+            const dv = dvOf(valueStack.pop()! as Uint8Array);
+            let mask = 0;
+            if (dv.getInt32(4, true) < 0) mask |= 1;
+            if (dv.getInt32(12, true) < 0) mask |= 2;
+            valueStack.push(mask);
+            return;
+        }
+        case 203: case 204: case 205: { // i64x2.{shl,shr_s,shr_u}
+            const s = BigInt((valueStack.pop()! as number) & 63);
+            const dvA = dvOf(valueStack.pop()! as Uint8Array);
+            const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+            for (let i = 0; i < 2; i++) {
+                const x = readI64Lane(dvA, i * 8);
+                const r = subOp === 203 ? BigInt.asIntN(64, x << s)
+                    : subOp === 204 ? (x >> s)
+                    : BigInt.asIntN(64, BigInt.asUintN(64, x) >> s);
+                writeI64Lane(dvO, i * 8, r);
+            }
+            valueStack.push(out);
+            return;
+        }
+        case 206: case 209: case 213: { // i64x2.{add,sub,mul}
+            const b = valueStack.pop()! as Uint8Array, a = valueStack.pop()! as Uint8Array;
+            const dvA = dvOf(a), dvB = dvOf(b);
+            const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+            for (let i = 0; i < 2; i++) {
+                const x = readI64Lane(dvA, i * 8), y = readI64Lane(dvB, i * 8);
+                const r = subOp === 206 ? x + y : subOp === 209 ? x - y : x * y;
+                writeI64Lane(dvO, i * 8, BigInt.asIntN(64, r));
+            }
+            valueStack.push(out);
+            return;
+        }
+
+        // --- f32x4 & f64x2 sign-bit abs/neg & sqrt ---
+        case 224: case 225: { // f32x4.{abs,neg} (bit-exact on NaNs)
+            const dvA = dvOf(valueStack.pop()! as Uint8Array);
+            const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+            for (let i = 0; i < 4; i++) {
+                const bits = dvA.getUint32(i * 4, true);
+                dvO.setUint32(i * 4, subOp === 224 ? (bits & 0x7FFFFFFF) : ((bits ^ 0x80000000) >>> 0), true);
+            }
+            valueStack.push(out);
+            return;
+        }
+        case 227: valueStack.push(simdFloatUnary(valueStack.pop()! as Uint8Array, false, Math.sqrt)); return;
+        case 236: case 237: { // f64x2.{abs,neg} (bit-exact on NaNs)
+            const dvA = dvOf(valueStack.pop()! as Uint8Array);
+            const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+            for (let i = 0; i < 2; i++) {
+                dvO.setUint32(i * 8, dvA.getUint32(i * 8, true), true);
+                const hi = dvA.getUint32(i * 8 + 4, true);
+                dvO.setUint32(i * 8 + 4, subOp === 236 ? (hi & 0x7FFFFFFF) : ((hi ^ 0x80000000) >>> 0), true);
+            }
+            valueStack.push(out);
+            return;
+        }
+        case 239: valueStack.push(simdFloatUnary(valueStack.pop()! as Uint8Array, true, Math.sqrt)); return;
+
+        // --- Int <-> Float conversions ---
+        case 248: case 249: { // i32x4.trunc_sat_f32x4_{s,u}
+            const dvA = dvOf(valueStack.pop()! as Uint8Array);
+            const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+            for (let i = 0; i < 4; i++) {
+                const v = dvA.getFloat32(i * 4, true);
+                if (subOp === 248) dvO.setInt32(i * 4, truncSatI32S(v), true);
+                else dvO.setUint32(i * 4, truncSatI32U(v), true);
+            }
+            valueStack.push(out);
+            return;
+        }
+        case 250: case 251: { // f32x4.convert_i32x4_{s,u}
+            const dvA = dvOf(valueStack.pop()! as Uint8Array);
+            const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+            for (let i = 0; i < 4; i++) {
+                dvO.setFloat32(i * 4, subOp === 250 ? dvA.getInt32(i * 4, true) : dvA.getUint32(i * 4, true), true);
+            }
+            valueStack.push(out);
+            return;
+        }
+        case 252: case 253: { // i32x4.trunc_sat_f64x2_{s,u}_zero
+            const dvA = dvOf(valueStack.pop()! as Uint8Array);
+            const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+            for (let i = 0; i < 2; i++) {
+                const v = dvA.getFloat64(i * 8, true);
+                if (subOp === 252) dvO.setInt32(i * 4, truncSatI32S(v), true);
+                else dvO.setUint32(i * 4, truncSatI32U(v), true);
+            }
+            valueStack.push(out);
+            return;
+        }
+        case 254: case 255: { // f64x2.convert_low_i32x4_{s,u}
+            const dvA = dvOf(valueStack.pop()! as Uint8Array);
+            const out = new Uint8Array(16), dvO = new DataView(out.buffer);
+            for (let i = 0; i < 2; i++) {
+                dvO.setFloat64(i * 8, subOp === 254 ? dvA.getInt32(i * 4, true) : dvA.getUint32(i * 4, true), true);
+            }
+            valueStack.push(out);
+            return;
+        }
+
+        default:
+            throw new Error("wasm_trap: unimplemented 0xfd sub-opcode " + subOp);
+    }
+}
+
 function execute(
     func: RuntimeFunc,
     args: WasmValue[],
     allFuncs: RuntimeFunc[],
-    memory: ArrayBuffer | null,
-    memoryObj: { buffer: ArrayBuffer; grow?: (delta: number) => number } | null,
+    memories: RuntimeMemory[],
     globals: RuntimeGlobal[],
     table: (RuntimeFunc | null)[],
     types: FuncType[],
@@ -446,17 +1218,28 @@ function execute(
     const controlStack: ControlFrame[] = [];
     let pc = 0;
 
-    // Helper to get memory view (lazily, since buffer may be reassigned)
-    function getMemBuf(): DataView {
-        const buf = memoryObj ? memoryObj.buffer : memory;
-        if (!buf) throw new Error("wasm_trap: no memory");
-        return new DataView(buf);
+    // Helpers to access memories by index (lazily, since buffer may grow)
+    function getMemBuf(memIdx: number): DataView {
+        const mem = memories[memIdx];
+        if (!mem || !mem.buffer) throw new Error("wasm_trap: no memory");
+        return new DataView(mem.buffer);
     }
 
-    function getMemU8(): Uint8Array {
-        const buf = memoryObj ? memoryObj.buffer : memory;
-        if (!buf) throw new Error("wasm_trap: no memory");
-        return new Uint8Array(buf);
+    function getMemU8(memIdx: number): Uint8Array {
+        const mem = memories[memIdx];
+        if (!mem || !mem.buffer) throw new Error("wasm_trap: no memory");
+        return new Uint8Array(mem.buffer);
+    }
+
+    function growMem(memIdx: number, delta: number): number {
+        const mem = memories[memIdx];
+        if (!mem || !mem.buffer) throw new Error("wasm_trap: no memory");
+        if (typeof mem.grow !== "function") return -1;
+        try {
+            return mem.grow(delta >>> 0);
+        } catch {
+            return -1;
+        }
     }
 
     // Pre-scan for block structure: find matching END/ELSE for each block-starting opcode
@@ -534,23 +1317,11 @@ function execute(
         return new Float64Array(bytes.buffer, bytes.byteOffset, 1)[0]!;
     }
 
-    function readSimdMemOffset(): number {
+    function readMemArg(): { memIdx: number; offset: number } {
         const rawAlign = readCodeU32();
-        if ((rawAlign & 0x40) !== 0) {
-            void readCodeU32(); // multi-memory index
-        }
-        return readCodeU32();
-    }
-
-    function readV128I64Lane(dv: DataView, byteOffset: number): bigint {
-        const lo = dv.getUint32(byteOffset, true);
-        const hi = dv.getInt32(byteOffset + 4, true);
-        return (BigInt(hi) << 32n) | BigInt(lo);
-    }
-
-    function writeV128I64Lane(dv: DataView, byteOffset: number, val: bigint): void {
-        dv.setUint32(byteOffset, Number(val & 0xFFFFFFFFn), true);
-        dv.setInt32(byteOffset + 4, Number((val >> 32n) & 0xFFFFFFFFn), true);
+        const memIdx = (rawAlign & 0x40) !== 0 ? readCodeU32() : 0;
+        const offset = readCodeU32();
+        return { memIdx, offset };
     }
 
     // Push the implicit function body block
@@ -648,7 +1419,7 @@ function execute(
                 const target = allFuncs[funcIdx]!;
                 const callArgs: WasmValue[] = [];
                 for (let i = 0; i < target.type.params.length; i++) callArgs.unshift(valueStack.pop()!);
-                const result = execute(target, callArgs, allFuncs, memory, memoryObj, globals, table, types, stepsRemaining);
+                const result = execute(target, callArgs, allFuncs, memories, globals, table, types, stepsRemaining);
                 if (target.type.results.length > 0 && result !== undefined) valueStack.push(result);
                 break;
             }
@@ -661,7 +1432,7 @@ function execute(
                 if (!target) throw new Error("wasm_trap: undefined element " + tableIdx);
                 const callArgs: WasmValue[] = [];
                 for (let i = 0; i < target.type.params.length; i++) callArgs.unshift(valueStack.pop()!);
-                const result = execute(target, callArgs, allFuncs, memory, memoryObj, globals, table, types, stepsRemaining);
+                const result = execute(target, callArgs, allFuncs, memories, globals, table, types, stepsRemaining);
                 if (target.type.results.length > 0 && result !== undefined) valueStack.push(result);
                 break;
             }
@@ -685,98 +1456,64 @@ function execute(
             case 0x23: valueStack.push(globals[readCodeU32()]!.value); break; // global.get
             case 0x24: globals[readCodeU32()]!.value = valueStack.pop()!; break; // global.set
 
-            // --- Memory ---
-            case 0x28: { // i32.load
-                const align = readCodeU32(); void align;
-                const offset = readCodeU32();
-                const addr = (valueStack.pop()! as number) + offset;
-                try { valueStack.push(getMemBuf().getInt32(addr, true)); }
-                catch { throw new Error("wasm_trap: out of bounds memory access"); }
-                break;
-            }
-            case 0x29: { // i64.load
-                const align = readCodeU32(); void align;
-                const offset = readCodeU32();
-                const addr = (valueStack.pop()! as number) + offset;
+            // --- Memory (multi-memory aware 0x28..0x3E) ---
+            case 0x28: case 0x29: case 0x2A: case 0x2B:
+            case 0x2C: case 0x2D: case 0x2E: case 0x2F:
+            case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: {
+                const { memIdx, offset } = readMemArg();
+                const addr = ((valueStack.pop()! as number) >>> 0) + offset;
                 try {
-                    const view = getMemBuf();
-                    const lo = view.getUint32(addr, true);
-                    const hi = view.getInt32(addr + 4, true);
-                    valueStack.push((BigInt(hi) << 32n) | BigInt(lo));
+                    const view = getMemBuf(memIdx);
+                    switch (op) {
+                        case 0x28: valueStack.push(view.getInt32(addr, true)); break;
+                        case 0x29: valueStack.push(readI64Lane(view, addr)); break;
+                        case 0x2A: valueStack.push(view.getFloat32(addr, true)); break;
+                        case 0x2B: valueStack.push(view.getFloat64(addr, true)); break;
+                        case 0x2C: valueStack.push(view.getInt8(addr)); break;
+                        case 0x2D: valueStack.push(view.getUint8(addr)); break;
+                        case 0x2E: valueStack.push(view.getInt16(addr, true)); break;
+                        case 0x2F: valueStack.push(view.getUint16(addr, true)); break;
+                        case 0x30: valueStack.push(BigInt(view.getInt8(addr))); break;
+                        case 0x31: valueStack.push(BigInt(view.getUint8(addr))); break;
+                        case 0x32: valueStack.push(BigInt(view.getInt16(addr, true))); break;
+                        case 0x33: valueStack.push(BigInt(view.getUint16(addr, true))); break;
+                        case 0x34: valueStack.push(BigInt(view.getInt32(addr, true))); break;
+                        case 0x35: valueStack.push(BigInt(view.getUint32(addr, true))); break;
+                    }
                 } catch { throw new Error("wasm_trap: out of bounds memory access"); }
                 break;
             }
-            case 0x2B: { // f64.load
-                const align = readCodeU32(); void align;
-                const offset = readCodeU32();
-                const addr = (valueStack.pop()! as number) + offset;
-                try { valueStack.push(getMemBuf().getFloat64(addr, true)); }
-                catch { throw new Error("wasm_trap: out of bounds memory access"); }
-                break;
-            }
-            case 0x2D: { // i32.load8_u
-                const align = readCodeU32(); void align;
-                const offset = readCodeU32();
-                const addr = (valueStack.pop()! as number) + offset;
-                try { valueStack.push(getMemU8()[addr]!); }
-                catch { throw new Error("wasm_trap: out of bounds memory access"); }
-                break;
-            }
-            case 0x36: { // i32.store
-                const align = readCodeU32(); void align;
-                const offset = readCodeU32();
-                const val = valueStack.pop()! as number;
-                const addr = (valueStack.pop()! as number) + offset;
-                try { getMemBuf().setInt32(addr, val, true); }
-                catch { throw new Error("wasm_trap: out of bounds memory access"); }
-                break;
-            }
-            case 0x37: { // i64.store
-                const align = readCodeU32(); void align;
-                const offset = readCodeU32();
-                const val = valueStack.pop()! as bigint;
-                const addr = (valueStack.pop()! as number) + offset;
+            case 0x36: case 0x37: case 0x38: case 0x39:
+            case 0x3A: case 0x3B: case 0x3C: case 0x3D: case 0x3E: {
+                const { memIdx, offset } = readMemArg();
+                const val = valueStack.pop()!;
+                const addr = ((valueStack.pop()! as number) >>> 0) + offset;
                 try {
-                    const view = getMemBuf();
-                    view.setUint32(addr, Number(val & 0xFFFFFFFFn), true);
-                    view.setInt32(addr + 4, Number(val >> 32n), true);
+                    const view = getMemBuf(memIdx);
+                    switch (op) {
+                        case 0x36: view.setInt32(addr, val as number, true); break;
+                        case 0x37: writeI64Lane(view, addr, val as bigint); break;
+                        case 0x38: view.setFloat32(addr, val as number, true); break;
+                        case 0x39: view.setFloat64(addr, val as number, true); break;
+                        case 0x3A: view.setUint8(addr, (val as number) & 0xFF); break;
+                        case 0x3B: view.setUint16(addr, (val as number) & 0xFFFF, true); break;
+                        case 0x3C: view.setUint8(addr, Number((val as bigint) & 0xFFn)); break;
+                        case 0x3D: view.setUint16(addr, Number((val as bigint) & 0xFFFFn), true); break;
+                        case 0x3E: view.setUint32(addr, Number((val as bigint) & 0xFFFFFFFFn), true); break;
+                    }
                 } catch { throw new Error("wasm_trap: out of bounds memory access"); }
-                break;
-            }
-            case 0x39: { // f64.store
-                const align = readCodeU32(); void align;
-                const offset = readCodeU32();
-                const val = valueStack.pop()! as number;
-                const addr = (valueStack.pop()! as number) + offset;
-                try { getMemBuf().setFloat64(addr, val, true); }
-                catch { throw new Error("wasm_trap: out of bounds memory access"); }
-                break;
-            }
-            case 0x3A: { // i32.store8
-                const align = readCodeU32(); void align;
-                const offset = readCodeU32();
-                const val = valueStack.pop()! as number;
-                const addr = (valueStack.pop()! as number) + offset;
-                try { getMemU8()[addr] = val & 0xFF; }
-                catch { throw new Error("wasm_trap: out of bounds memory access"); }
                 break;
             }
 
             case 0x3F: { // memory.size
-                readCodeU32(); // reserved 0x00
-                const buf = memoryObj ? memoryObj.buffer : memory;
-                if (!buf) throw new Error("wasm_trap: no memory");
-                valueStack.push((buf.byteLength / 65536) | 0);
+                const memIdx = readCodeU32();
+                valueStack.push((getMemU8(memIdx).byteLength / 65536) | 0);
                 break;
             }
             case 0x40: { // memory.grow
-                readCodeU32(); // reserved 0x00
+                const memIdx = readCodeU32();
                 const delta = valueStack.pop()! as number;
-                if (memoryObj?.grow) {
-                    valueStack.push(memoryObj.grow(delta));
-                } else {
-                    valueStack.push(-1);
-                }
+                valueStack.push(growMem(memIdx, delta));
                 break;
             }
             // --- Constants ---
@@ -897,19 +1634,7 @@ function execute(
             case 0x9B: valueStack.push(Math.ceil(valueStack.pop()! as number)); break; // f64.ceil
             case 0x9C: valueStack.push(Math.floor(valueStack.pop()! as number)); break; // f64.floor
             case 0x9D: valueStack.push(Math.trunc(valueStack.pop()! as number)); break; // f64.trunc
-            case 0x9E: { // f64.nearest (IEEE 754 round-to-nearest-even)
-                const v = valueStack.pop()! as number;
-                if (!Number.isFinite(v) || v === 0) {
-                    valueStack.push(v);
-                } else {
-                    const fl = Math.floor(v);
-                    const diff = v - fl;
-                    let res = diff < 0.5 ? fl : diff > 0.5 ? fl + 1 : (fl % 2 === 0 ? fl : fl + 1);
-                    if (res === 0 && v < 0) res = -0;
-                    valueStack.push(res);
-                }
-                break;
-            }
+            case 0x9E: valueStack.push(roundNearestEven(valueStack.pop()! as number)); break; // f64.nearest
             case 0x9F: valueStack.push(Math.sqrt(valueStack.pop()! as number)); break; // f64.sqrt
             case 0xA0: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push(a + b); break; }
             case 0xA1: { const b = valueStack.pop()! as number, a = valueStack.pop()! as number; valueStack.push(a - b); break; }
@@ -954,16 +1679,7 @@ function execute(
             case 0xFC: {
                 const subOp = readCodeU32();
                 if (subOp === 0x02) { // i32.trunc_sat_f64_s
-                    const v = valueStack.pop()! as number;
-                    if (Number.isNaN(v)) {
-                        valueStack.push(0);
-                    } else if (v <= -2147483648) {
-                        valueStack.push(-2147483648);
-                    } else if (v >= 2147483647) {
-                        valueStack.push(2147483647);
-                    } else {
-                        valueStack.push(Math.trunc(v) | 0);
-                    }
+                    valueStack.push(truncSatI32S(valueStack.pop()! as number));
                     break;
                 }
                 if (subOp === 0x06) { // i64.trunc_sat_f64_s
@@ -980,17 +1696,36 @@ function execute(
                     break;
                 }
                 if (subOp === 0x0A) { // memory.copy
-                    void code[pc++]; // dest mem idx (0x00)
-                    void code[pc++]; // src mem idx (0x00)
+                    const dstMemIdx = readCodeU32();
+                    const srcMemIdx = readCodeU32();
                     const len = (valueStack.pop()! as number) >>> 0;
                     const src = (valueStack.pop()! as number) >>> 0;
                     const dest = (valueStack.pop()! as number) >>> 0;
-                    const buf = memoryObj?.buffer;
-                    if (!buf || src + len > buf.byteLength || dest + len > buf.byteLength) {
+                    const dstU8 = getMemU8(dstMemIdx);
+                    const srcU8 = getMemU8(srcMemIdx);
+                    if (src + len > srcU8.length || dest + len > dstU8.length) {
                         throw new Error("wasm_trap: out of bounds memory access");
                     }
                     if (len > 0) {
-                        new Uint8Array(buf).copyWithin(dest, src, src + len);
+                        if (dstU8.buffer === srcU8.buffer) {
+                            dstU8.copyWithin(dest, src, src + len);
+                        } else {
+                            dstU8.set(srcU8.subarray(src, src + len), dest);
+                        }
+                    }
+                    break;
+                }
+                if (subOp === 0x0B) { // memory.fill
+                    const dstMemIdx = readCodeU32();
+                    const len = (valueStack.pop()! as number) >>> 0;
+                    const val = (valueStack.pop()! as number) & 0xFF;
+                    const dest = (valueStack.pop()! as number) >>> 0;
+                    const dstU8 = getMemU8(dstMemIdx);
+                    if (dest + len > dstU8.length) {
+                        throw new Error("wasm_trap: out of bounds memory access");
+                    }
+                    if (len > 0) {
+                        dstU8.fill(val, dest, dest + len);
                     }
                     break;
                 }
@@ -1002,10 +1737,9 @@ function execute(
                 const subOp = readCodeU32();
                 switch (subOp) {
                     case 0: { // v128.load
-                        const offset = readSimdMemOffset();
-                        const base = (valueStack.pop()! as number) >>> 0;
-                        const addr = base + offset;
-                        const mem = getMemU8();
+                        const { memIdx, offset } = readMemArg();
+                        const addr = ((valueStack.pop()! as number) >>> 0) + offset;
+                        const mem = getMemU8(memIdx);
                         if (addr + 16 > mem.length) throw new Error("wasm_trap: out of bounds memory access");
                         const out = new Uint8Array(16);
                         out.set(mem.subarray(addr, addr + 16));
@@ -1013,10 +1747,9 @@ function execute(
                         break;
                     }
                     case 1: case 2: case 3: case 4: case 5: case 6: { // v128.load{8x8,16x4,32x2}_{s,u}
-                        const offset = readSimdMemOffset();
-                        const base = (valueStack.pop()! as number) >>> 0;
-                        const addr = base + offset;
-                        const view = getMemBuf();
+                        const { memIdx, offset } = readMemArg();
+                        const addr = ((valueStack.pop()! as number) >>> 0) + offset;
+                        const view = getMemBuf(memIdx);
                         if (addr + 8 > view.byteLength) throw new Error("wasm_trap: out of bounds memory access");
                         const out = new Uint8Array(16);
                         const dv = new DataView(out.buffer);
@@ -1029,19 +1762,18 @@ function execute(
                         } else if (subOp === 4) {
                             for (let i = 0; i < 4; i++) dv.setUint32(i * 4, view.getUint16(addr + i * 2, true), true);
                         } else if (subOp === 5) {
-                            for (let i = 0; i < 2; i++) writeV128I64Lane(dv, i * 8, BigInt(view.getInt32(addr + i * 4, true)));
+                            for (let i = 0; i < 2; i++) writeI64Lane(dv, i * 8, BigInt(view.getInt32(addr + i * 4, true)));
                         } else {
-                            for (let i = 0; i < 2; i++) writeV128I64Lane(dv, i * 8, BigInt(view.getUint32(addr + i * 4, true)));
+                            for (let i = 0; i < 2; i++) writeI64Lane(dv, i * 8, BigInt(view.getUint32(addr + i * 4, true)));
                         }
                         valueStack.push(out);
                         break;
                     }
                     case 7: case 8: case 9: case 10: { // v128.load{8,16,32,64}_splat
-                        const offset = readSimdMemOffset();
-                        const base = (valueStack.pop()! as number) >>> 0;
-                        const addr = base + offset;
+                        const { memIdx, offset } = readMemArg();
+                        const addr = ((valueStack.pop()! as number) >>> 0) + offset;
                         const width = 1 << (subOp - 7);
-                        const mem = getMemU8();
+                        const mem = getMemU8(memIdx);
                         if (addr + width > mem.length) throw new Error("wasm_trap: out of bounds memory access");
                         const out = new Uint8Array(16);
                         for (let i = 0; i < 16; i += width) {
@@ -1051,11 +1783,10 @@ function execute(
                         break;
                     }
                     case 11: { // v128.store
-                        const offset = readSimdMemOffset();
+                        const { memIdx, offset } = readMemArg();
                         const val = valueStack.pop()! as Uint8Array;
-                        const base = (valueStack.pop()! as number) >>> 0;
-                        const addr = base + offset;
-                        const mem = getMemU8();
+                        const addr = ((valueStack.pop()! as number) >>> 0) + offset;
+                        const mem = getMemU8(memIdx);
                         if (addr + 16 > mem.length) throw new Error("wasm_trap: out of bounds memory access");
                         mem.set(val, addr);
                         break;
@@ -1080,277 +1811,101 @@ function execute(
                         valueStack.push(out);
                         break;
                     }
-                    case 14: { // i8x16.swizzle
-                        const s = valueStack.pop()! as Uint8Array;
-                        const a = valueStack.pop()! as Uint8Array;
-                        const out = new Uint8Array(16);
-                        for (let i = 0; i < 16; i++) {
-                            const idx = s[i]!;
-                            out[i] = idx < 16 ? a[idx]! : 0;
-                        }
-                        valueStack.push(out);
-                        break;
-                    }
-                    case 15: { // i8x16.splat
-                        const v = (valueStack.pop()! as number) & 0xFF;
-                        const out = new Uint8Array(16);
-                        out.fill(v);
-                        valueStack.push(out);
-                        break;
-                    }
-                    case 16: { // i16x8.splat
-                        const v = valueStack.pop()! as number;
-                        const out = new Uint8Array(16);
-                        const dv = new DataView(out.buffer);
-                        for (let i = 0; i < 8; i++) dv.setInt16(i * 2, v, true);
-                        valueStack.push(out);
-                        break;
-                    }
-                    case 17: { // i32x4.splat
-                        const v = valueStack.pop()! as number;
-                        const out = new Uint8Array(16);
-                        const dv = new DataView(out.buffer);
-                        for (let i = 0; i < 4; i++) dv.setInt32(i * 4, v, true);
-                        valueStack.push(out);
-                        break;
-                    }
-                    case 18: { // i64x2.splat
-                        const v = valueStack.pop()! as bigint;
-                        const out = new Uint8Array(16);
-                        const dv = new DataView(out.buffer);
-                        writeV128I64Lane(dv, 0, v);
-                        writeV128I64Lane(dv, 8, v);
-                        valueStack.push(out);
-                        break;
-                    }
-                    case 19: { // f32x4.splat
-                        const v = valueStack.pop()! as number;
-                        const out = new Uint8Array(16);
-                        const dv = new DataView(out.buffer);
-                        for (let i = 0; i < 4; i++) dv.setFloat32(i * 4, v, true);
-                        valueStack.push(out);
-                        break;
-                    }
-                    case 20: { // f64x2.splat
-                        const v = valueStack.pop()! as number;
-                        const out = new Uint8Array(16);
-                        const dv = new DataView(out.buffer);
-                        dv.setFloat64(0, v, true);
-                        dv.setFloat64(8, v, true);
-                        valueStack.push(out);
-                        break;
-                    }
                     case 21: { // i8x16.extract_lane_s
                         const lane = code[pc++]!;
-                        const v = valueStack.pop()! as Uint8Array;
-                        valueStack.push(new DataView(v.buffer, v.byteOffset, 16).getInt8(lane));
+                        valueStack.push(dvOf(valueStack.pop()! as Uint8Array).getInt8(lane));
                         break;
                     }
                     case 22: { // i8x16.extract_lane_u
                         const lane = code[pc++]!;
-                        const v = valueStack.pop()! as Uint8Array;
-                        valueStack.push(v[lane]!);
+                        valueStack.push((valueStack.pop()! as Uint8Array)[lane]!);
                         break;
                     }
                     case 23: { // i8x16.replace_lane
                         const lane = code[pc++]!;
                         const x = valueStack.pop()! as number;
-                        const v = valueStack.pop()! as Uint8Array;
-                        const out = new Uint8Array(v);
+                        const out = new Uint8Array(valueStack.pop()! as Uint8Array);
                         out[lane] = x & 0xFF;
                         valueStack.push(out);
                         break;
                     }
                     case 24: { // i16x8.extract_lane_s
                         const lane = code[pc++]!;
-                        const v = valueStack.pop()! as Uint8Array;
-                        valueStack.push(new DataView(v.buffer, v.byteOffset, 16).getInt16(lane * 2, true));
+                        valueStack.push(dvOf(valueStack.pop()! as Uint8Array).getInt16(lane * 2, true));
                         break;
                     }
                     case 25: { // i16x8.extract_lane_u
                         const lane = code[pc++]!;
-                        const v = valueStack.pop()! as Uint8Array;
-                        valueStack.push(new DataView(v.buffer, v.byteOffset, 16).getUint16(lane * 2, true));
+                        valueStack.push(dvOf(valueStack.pop()! as Uint8Array).getUint16(lane * 2, true));
                         break;
                     }
                     case 26: { // i16x8.replace_lane
                         const lane = code[pc++]!;
                         const x = valueStack.pop()! as number;
-                        const v = valueStack.pop()! as Uint8Array;
-                        const out = new Uint8Array(v);
+                        const out = new Uint8Array(valueStack.pop()! as Uint8Array);
                         new DataView(out.buffer).setInt16(lane * 2, x, true);
                         valueStack.push(out);
                         break;
                     }
                     case 27: { // i32x4.extract_lane
                         const lane = code[pc++]!;
-                        const v = valueStack.pop()! as Uint8Array;
-                        valueStack.push(new DataView(v.buffer, v.byteOffset, 16).getInt32(lane * 4, true));
+                        valueStack.push(dvOf(valueStack.pop()! as Uint8Array).getInt32(lane * 4, true));
                         break;
                     }
                     case 28: { // i32x4.replace_lane
                         const lane = code[pc++]!;
                         const x = valueStack.pop()! as number;
-                        const v = valueStack.pop()! as Uint8Array;
-                        const out = new Uint8Array(v);
+                        const out = new Uint8Array(valueStack.pop()! as Uint8Array);
                         new DataView(out.buffer).setInt32(lane * 4, x, true);
                         valueStack.push(out);
                         break;
                     }
                     case 29: { // i64x2.extract_lane
                         const lane = code[pc++]!;
-                        const v = valueStack.pop()! as Uint8Array;
-                        valueStack.push(readV128I64Lane(new DataView(v.buffer, v.byteOffset, 16), lane * 8));
+                        valueStack.push(readI64Lane(dvOf(valueStack.pop()! as Uint8Array), lane * 8));
                         break;
                     }
                     case 30: { // i64x2.replace_lane
                         const lane = code[pc++]!;
                         const x = valueStack.pop()! as bigint;
-                        const v = valueStack.pop()! as Uint8Array;
-                        const out = new Uint8Array(v);
-                        writeV128I64Lane(new DataView(out.buffer), lane * 8, x);
+                        const out = new Uint8Array(valueStack.pop()! as Uint8Array);
+                        writeI64Lane(new DataView(out.buffer), lane * 8, x);
                         valueStack.push(out);
                         break;
                     }
                     case 31: { // f32x4.extract_lane
                         const lane = code[pc++]!;
-                        const v = valueStack.pop()! as Uint8Array;
-                        valueStack.push(new DataView(v.buffer, v.byteOffset, 16).getFloat32(lane * 4, true));
+                        valueStack.push(dvOf(valueStack.pop()! as Uint8Array).getFloat32(lane * 4, true));
                         break;
                     }
                     case 32: { // f32x4.replace_lane
                         const lane = code[pc++]!;
                         const x = valueStack.pop()! as number;
-                        const v = valueStack.pop()! as Uint8Array;
-                        const out = new Uint8Array(v);
+                        const out = new Uint8Array(valueStack.pop()! as Uint8Array);
                         new DataView(out.buffer).setFloat32(lane * 4, x, true);
                         valueStack.push(out);
                         break;
                     }
                     case 33: { // f64x2.extract_lane
                         const lane = code[pc++]!;
-                        const v = valueStack.pop()! as Uint8Array;
-                        valueStack.push(new DataView(v.buffer, v.byteOffset, 16).getFloat64(lane * 8, true));
+                        valueStack.push(dvOf(valueStack.pop()! as Uint8Array).getFloat64(lane * 8, true));
                         break;
                     }
                     case 34: { // f64x2.replace_lane
                         const lane = code[pc++]!;
                         const x = valueStack.pop()! as number;
-                        const v = valueStack.pop()! as Uint8Array;
-                        const out = new Uint8Array(v);
+                        const out = new Uint8Array(valueStack.pop()! as Uint8Array);
                         new DataView(out.buffer).setFloat64(lane * 8, x, true);
                         valueStack.push(out);
                         break;
                     }
-                    case 35: { // i8x16.eq
-                        const b = valueStack.pop()! as Uint8Array;
-                        const a = valueStack.pop()! as Uint8Array;
-                        const out = new Uint8Array(16);
-                        for (let i = 0; i < 16; i++) out[i] = a[i] === b[i] ? 0xFF : 0;
-                        valueStack.push(out);
-                        break;
-                    }
-                    case 36: { // i8x16.ne
-                        const b = valueStack.pop()! as Uint8Array;
-                        const a = valueStack.pop()! as Uint8Array;
-                        const out = new Uint8Array(16);
-                        for (let i = 0; i < 16; i++) out[i] = a[i] !== b[i] ? 0xFF : 0;
-                        valueStack.push(out);
-                        break;
-                    }
-                    case 55: { // i32x4.eq
-                        const b = valueStack.pop()! as Uint8Array;
-                        const a = valueStack.pop()! as Uint8Array;
-                        const dvA = new DataView(a.buffer, a.byteOffset, 16);
-                        const dvB = new DataView(b.buffer, b.byteOffset, 16);
-                        const out = new Uint8Array(16);
-                        const dvO = new DataView(out.buffer);
-                        for (let i = 0; i < 4; i++) {
-                            dvO.setInt32(i * 4, dvA.getInt32(i * 4, true) === dvB.getInt32(i * 4, true) ? -1 : 0, true);
-                        }
-                        valueStack.push(out);
-                        break;
-                    }
-                    case 56: { // i32x4.ne
-                        const b = valueStack.pop()! as Uint8Array;
-                        const a = valueStack.pop()! as Uint8Array;
-                        const dvA = new DataView(a.buffer, a.byteOffset, 16);
-                        const dvB = new DataView(b.buffer, b.byteOffset, 16);
-                        const out = new Uint8Array(16);
-                        const dvO = new DataView(out.buffer);
-                        for (let i = 0; i < 4; i++) {
-                            dvO.setInt32(i * 4, dvA.getInt32(i * 4, true) !== dvB.getInt32(i * 4, true) ? -1 : 0, true);
-                        }
-                        valueStack.push(out);
-                        break;
-                    }
-                    case 77: { // v128.not
-                        const a = valueStack.pop()! as Uint8Array;
-                        const out = new Uint8Array(16);
-                        for (let i = 0; i < 16; i++) out[i] = (~a[i]!) & 0xFF;
-                        valueStack.push(out);
-                        break;
-                    }
-                    case 78: { // v128.and
-                        const b = valueStack.pop()! as Uint8Array;
-                        const a = valueStack.pop()! as Uint8Array;
-                        const out = new Uint8Array(16);
-                        for (let i = 0; i < 16; i++) out[i] = a[i]! & b[i]!;
-                        valueStack.push(out);
-                        break;
-                    }
-                    case 79: { // v128.andnot (a & ~b)
-                        const b = valueStack.pop()! as Uint8Array;
-                        const a = valueStack.pop()! as Uint8Array;
-                        const out = new Uint8Array(16);
-                        for (let i = 0; i < 16; i++) out[i] = a[i]! & ((~b[i]!) & 0xFF);
-                        valueStack.push(out);
-                        break;
-                    }
-                    case 80: { // v128.or
-                        const b = valueStack.pop()! as Uint8Array;
-                        const a = valueStack.pop()! as Uint8Array;
-                        const out = new Uint8Array(16);
-                        for (let i = 0; i < 16; i++) out[i] = a[i]! | b[i]!;
-                        valueStack.push(out);
-                        break;
-                    }
-                    case 81: { // v128.xor
-                        const b = valueStack.pop()! as Uint8Array;
-                        const a = valueStack.pop()! as Uint8Array;
-                        const out = new Uint8Array(16);
-                        for (let i = 0; i < 16; i++) out[i] = a[i]! ^ b[i]!;
-                        valueStack.push(out);
-                        break;
-                    }
-                    case 82: { // v128.bitselect(v1, v2, c) = (v1 & c) | (v2 & ~c)
-                        const c = valueStack.pop()! as Uint8Array;
-                        const v2 = valueStack.pop()! as Uint8Array;
-                        const v1 = valueStack.pop()! as Uint8Array;
-                        const out = new Uint8Array(16);
-                        for (let i = 0; i < 16; i++) {
-                            out[i] = (v1[i]! & c[i]!) | (v2[i]! & ((~c[i]!) & 0xFF));
-                        }
-                        valueStack.push(out);
-                        break;
-                    }
-                    case 83: { // v128.any_true
-                        const a = valueStack.pop()! as Uint8Array;
-                        let any = 0;
-                        for (let i = 0; i < 16; i++) {
-                            if (a[i] !== 0) { any = 1; break; }
-                        }
-                        valueStack.push(any);
-                        break;
-                    }
                     case 84: case 85: case 86: case 87: { // v128.load{8,16,32,64}_lane
-                        const offset = readSimdMemOffset();
+                        const { memIdx, offset } = readMemArg();
                         const lane = code[pc++]!;
                         const width = 1 << (subOp - 84);
                         const vec = valueStack.pop()! as Uint8Array;
-                        const base = (valueStack.pop()! as number) >>> 0;
-                        const addr = base + offset;
-                        const mem = getMemU8();
+                        const addr = ((valueStack.pop()! as number) >>> 0) + offset;
+                        const mem = getMemU8(memIdx);
                         if (addr + width > mem.length) throw new Error("wasm_trap: out of bounds memory access");
                         const out = new Uint8Array(vec);
                         out.set(mem.subarray(addr, addr + width), lane * width);
@@ -1358,156 +1913,30 @@ function execute(
                         break;
                     }
                     case 88: case 89: case 90: case 91: { // v128.store{8,16,32,64}_lane
-                        const offset = readSimdMemOffset();
+                        const { memIdx, offset } = readMemArg();
                         const lane = code[pc++]!;
                         const width = 1 << (subOp - 88);
                         const vec = valueStack.pop()! as Uint8Array;
-                        const base = (valueStack.pop()! as number) >>> 0;
-                        const addr = base + offset;
-                        const mem = getMemU8();
+                        const addr = ((valueStack.pop()! as number) >>> 0) + offset;
+                        const mem = getMemU8(memIdx);
                         if (addr + width > mem.length) throw new Error("wasm_trap: out of bounds memory access");
                         mem.set(vec.subarray(lane * width, lane * width + width), addr);
                         break;
                     }
-                    case 92: { // v128.load32_zero
-                        const offset = readSimdMemOffset();
-                        const base = (valueStack.pop()! as number) >>> 0;
-                        const addr = base + offset;
-                        const mem = getMemU8();
-                        if (addr + 4 > mem.length) throw new Error("wasm_trap: out of bounds memory access");
+                    case 92: case 93: { // v128.load{32,64}_zero
+                        const { memIdx, offset } = readMemArg();
+                        const width = subOp === 92 ? 4 : 8;
+                        const addr = ((valueStack.pop()! as number) >>> 0) + offset;
+                        const mem = getMemU8(memIdx);
+                        if (addr + width > mem.length) throw new Error("wasm_trap: out of bounds memory access");
                         const out = new Uint8Array(16);
-                        out.set(mem.subarray(addr, addr + 4), 0);
-                        valueStack.push(out);
-                        break;
-                    }
-                    case 93: { // v128.load64_zero
-                        const offset = readSimdMemOffset();
-                        const base = (valueStack.pop()! as number) >>> 0;
-                        const addr = base + offset;
-                        const mem = getMemU8();
-                        if (addr + 8 > mem.length) throw new Error("wasm_trap: out of bounds memory access");
-                        const out = new Uint8Array(16);
-                        out.set(mem.subarray(addr, addr + 8), 0);
-                        valueStack.push(out);
-                        break;
-                    }
-                    case 99: { // i8x16.all_true
-                        const a = valueStack.pop()! as Uint8Array;
-                        let all = 1;
-                        for (let i = 0; i < 16; i++) {
-                            if (a[i] === 0) { all = 0; break; }
-                        }
-                        valueStack.push(all);
-                        break;
-                    }
-                    case 100: { // i8x16.bitmask
-                        const a = valueStack.pop()! as Uint8Array;
-                        let mask = 0;
-                        for (let i = 0; i < 16; i++) {
-                            if ((a[i]! & 0x80) !== 0) mask |= (1 << i);
-                        }
-                        valueStack.push(mask);
-                        break;
-                    }
-                    case 163: { // i32x4.all_true
-                        const a = valueStack.pop()! as Uint8Array;
-                        const dv = new DataView(a.buffer, a.byteOffset, 16);
-                        let all = 1;
-                        for (let i = 0; i < 4; i++) {
-                            if (dv.getInt32(i * 4, true) === 0) { all = 0; break; }
-                        }
-                        valueStack.push(all);
-                        break;
-                    }
-                    case 164: { // i32x4.bitmask
-                        const a = valueStack.pop()! as Uint8Array;
-                        const dv = new DataView(a.buffer, a.byteOffset, 16);
-                        let mask = 0;
-                        for (let i = 0; i < 4; i++) {
-                            if (dv.getInt32(i * 4, true) < 0) mask |= (1 << i);
-                        }
-                        valueStack.push(mask);
-                        break;
-                    }
-                    case 174: { // i32x4.add
-                        const b = valueStack.pop()! as Uint8Array;
-                        const a = valueStack.pop()! as Uint8Array;
-                        const dvA = new DataView(a.buffer, a.byteOffset, 16);
-                        const dvB = new DataView(b.buffer, b.byteOffset, 16);
-                        const out = new Uint8Array(16);
-                        const dvO = new DataView(out.buffer);
-                        for (let i = 0; i < 4; i++) {
-                            dvO.setInt32(i * 4, (dvA.getInt32(i * 4, true) + dvB.getInt32(i * 4, true)) | 0, true);
-                        }
-                        valueStack.push(out);
-                        break;
-                    }
-                    case 177: { // i32x4.sub
-                        const b = valueStack.pop()! as Uint8Array;
-                        const a = valueStack.pop()! as Uint8Array;
-                        const dvA = new DataView(a.buffer, a.byteOffset, 16);
-                        const dvB = new DataView(b.buffer, b.byteOffset, 16);
-                        const out = new Uint8Array(16);
-                        const dvO = new DataView(out.buffer);
-                        for (let i = 0; i < 4; i++) {
-                            dvO.setInt32(i * 4, (dvA.getInt32(i * 4, true) - dvB.getInt32(i * 4, true)) | 0, true);
-                        }
-                        valueStack.push(out);
-                        break;
-                    }
-                    case 181: { // i32x4.mul
-                        const b = valueStack.pop()! as Uint8Array;
-                        const a = valueStack.pop()! as Uint8Array;
-                        const dvA = new DataView(a.buffer, a.byteOffset, 16);
-                        const dvB = new DataView(b.buffer, b.byteOffset, 16);
-                        const out = new Uint8Array(16);
-                        const dvO = new DataView(out.buffer);
-                        for (let i = 0; i < 4; i++) {
-                            dvO.setInt32(i * 4, Math.imul(dvA.getInt32(i * 4, true), dvB.getInt32(i * 4, true)), true);
-                        }
-                        valueStack.push(out);
-                        break;
-                    }
-                    case 236: case 237: case 239: { // f64x2.{abs,neg,sqrt}
-                        const a = valueStack.pop()! as Uint8Array;
-                        const dvA = new DataView(a.buffer, a.byteOffset, 16);
-                        const out = new Uint8Array(16);
-                        const dvO = new DataView(out.buffer);
-                        for (let i = 0; i < 2; i++) {
-                            const x = dvA.getFloat64(i * 8, true);
-                            const r = subOp === 236 ? Math.abs(x) : subOp === 237 ? -x : Math.sqrt(x);
-                            dvO.setFloat64(i * 8, r, true);
-                        }
-                        valueStack.push(out);
-                        break;
-                    }
-                    case 240: case 241: case 242: case 243: case 244: case 245: case 246: case 247: {
-                        // f64x2.{add,sub,mul,div,min,max,pmin,pmax}
-                        const b = valueStack.pop()! as Uint8Array;
-                        const a = valueStack.pop()! as Uint8Array;
-                        const dvA = new DataView(a.buffer, a.byteOffset, 16);
-                        const dvB = new DataView(b.buffer, b.byteOffset, 16);
-                        const out = new Uint8Array(16);
-                        const dvO = new DataView(out.buffer);
-                        for (let i = 0; i < 2; i++) {
-                            const x = dvA.getFloat64(i * 8, true);
-                            const y = dvB.getFloat64(i * 8, true);
-                            let r: number;
-                            if (subOp === 240) r = x + y;
-                            else if (subOp === 241) r = x - y;
-                            else if (subOp === 242) r = x * y;
-                            else if (subOp === 243) r = x / y;
-                            else if (subOp === 244) r = Math.min(x, y);
-                            else if (subOp === 245) r = Math.max(x, y);
-                            else if (subOp === 246) r = y < x ? y : x;
-                            else r = x < y ? y : x;
-                            dvO.setFloat64(i * 8, r, true);
-                        }
+                        out.set(mem.subarray(addr, addr + width), 0);
                         valueStack.push(out);
                         break;
                     }
                     default:
-                        throw new Error("wasm_trap: unimplemented 0xfd sub-opcode " + subOp);
+                        execSimdPureOp(subOp, valueStack);
+                        break;
                 }
                 break;
             }
@@ -1568,9 +1997,13 @@ function instrLength(code: Uint8Array, pos: number): number {
         case 0xB7: case 0xB9: case 0xBD: case 0xBF:
             return 1;
 
-        // block/loop/if: opcode + blocktype byte; memory.size/grow: opcode + 0x00
-        case 0x02: case 0x03: case 0x04: case 0x3F: case 0x40:
-            return 2;
+        // block/loop/if: opcode + blocktype byte
+        case 0x02: case 0x03: case 0x04:
+            return 1 + lebLength(code, pos + 1);
+
+        // memory.size/grow: opcode + memIdx(u32)
+        case 0x3F: case 0x40:
+            return 1 + lebLength(code, pos + 1);
 
         // br, br_if, call: opcode + LEB128 u32
         case 0x0C: case 0x0D: case 0x10:
@@ -1594,11 +2027,14 @@ function instrLength(code: Uint8Array, pos: number): number {
         case 0x44:
             return 9;
 
-        // Memory ops: opcode + align(u32) + offset(u32)
-        case 0x28: case 0x29: case 0x2B: case 0x2D:
-        case 0x36: case 0x37: case 0x39: case 0x3A: {
+        // Memory ops (0x28..0x3E): opcode + align(u32) + [memIdx(u32) if align&0x40] + offset(u32)
+        case 0x28: case 0x29: case 0x2A: case 0x2B: case 0x2C: case 0x2D: case 0x2E: case 0x2F:
+        case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35:
+        case 0x36: case 0x37: case 0x38: case 0x39: case 0x3A: case 0x3B: case 0x3C: case 0x3D: case 0x3E: {
             let p = pos + 1;
-            p += lebLength(code, p); // align
+            const [rawAlign, alignLen] = readU32At(code, p);
+            p += alignLen;
+            if ((rawAlign & 0x40) !== 0) p += lebLength(code, p); // multi-memory index
             p += lebLength(code, p); // offset
             return p - pos;
         }
@@ -1713,38 +2149,35 @@ export function wasmInstantiate(
         });
     }
 
-    // --- Memory ---
-    let memory: ArrayBuffer | null = null;
-    const maxMemoryPages = mod.memoryMax > 0 ? mod.memoryMax : 65536;
-    const memoryObj: { buffer: ArrayBuffer; grow: (delta: number) => number } = {
-        buffer: null as any,
-        grow(delta: number): number {
-            if (!memoryObj.buffer || delta < 0) return -1;
-            const oldPages = (memoryObj.buffer.byteLength / 65536) | 0;
-            const newPages = oldPages + delta;
-            if (newPages > maxMemoryPages) return -1;
-            if (delta === 0) return oldPages;
-            const next = new ArrayBuffer(newPages * 65536);
-            new Uint8Array(next).set(new Uint8Array(memoryObj.buffer));
-            memoryObj.buffer = next;
-            memory = next;
-            return oldPages;
-        },
-    };
-    if (mod.hasMemory) {
-        memory = new ArrayBuffer(mod.memoryInitial * 65536);
-        memoryObj.buffer = memory;
-    }
-    // Check for imported memory
+    // --- Memories (imported memories first, then defined memories) ---
+    const memories: RuntimeMemory[] = [];
     for (const imp of mod.imports) {
         if (imp.kind === 2) {
             const ns = importObject?.[imp.module];
-            const mem = ns?.[imp.name] as { buffer: ArrayBuffer } | undefined;
-            if (mem && mem.buffer) {
-                memory = mem.buffer;
-                memoryObj.buffer = memory;
+            const mem = ns?.[imp.name] as RuntimeMemory | undefined;
+            if (!mem || !mem.buffer) {
+                throw new Error(`wasm_link: missing import ${imp.module}.${imp.name}`);
             }
+            memories.push(mem);
         }
+    }
+    for (const def of mod.memories) {
+        const maxPages = def.max !== undefined ? def.max : 65536;
+        const mem: RuntimeMemory = {
+            buffer: new ArrayBuffer(def.initial * 65536),
+            grow(delta: number): number {
+                const d = delta >>> 0;
+                const oldPages = (mem.buffer.byteLength / 65536) | 0;
+                const newPages = oldPages + d;
+                if (newPages > maxPages) return -1;
+                if (d === 0) return oldPages;
+                const next = new ArrayBuffer(newPages * 65536);
+                new Uint8Array(next).set(new Uint8Array(mem.buffer));
+                mem.buffer = next;
+                return oldPages;
+            },
+        };
+        memories.push(mem);
     }
 
     // --- Globals ---
@@ -1767,12 +2200,16 @@ export function wasmInstantiate(
     }
 
     // --- Initialize data segments ---
-    if (memory) {
-        const u8 = new Uint8Array(memory);
-        for (const seg of mod.dataSegments) {
-            const offset = Number(evalConstExpr(seg.offsetExpr));
-            u8.set(seg.data, offset);
+    for (const seg of mod.dataSegments) {
+        if (!seg.offsetExpr) continue; // passive data segment
+        const mem = memories[seg.memIdx];
+        if (!mem) throw new Error(`wasm_trap: no memory ${seg.memIdx}`);
+        const offset = Number(evalConstExpr(seg.offsetExpr)) >>> 0;
+        const u8 = new Uint8Array(mem.buffer);
+        if (offset + seg.data.length > u8.length) {
+            throw new Error("wasm_trap: out of bounds memory access");
         }
+        u8.set(seg.data, offset);
     }
 
     // --- Build exports ---
@@ -1787,10 +2224,12 @@ export function wasmInstantiate(
                     if (paramType === TYPE_I64) return BigInt(a as number);
                     return a as number;
                 });
-                return execute(func, wasmArgs, allFuncs, memory, memoryObj, globals, table, mod.types, stepsRemaining);
+                return execute(func, wasmArgs, allFuncs, memories, globals, table, mod.types, stepsRemaining);
             };
         } else if (exp.kind === 2) { // memory export
-            exports[exp.name] = memoryObj;
+            const mem = memories[exp.index];
+            if (!mem) throw new Error(`wasm_invalid: unknown memory index ${exp.index}`);
+            exports[exp.name] = mem;
         }
     }
 

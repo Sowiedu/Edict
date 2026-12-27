@@ -73,7 +73,7 @@ npx edict-lang          # start MCP server
 
 ```bash
 npm install
-npm test          # 3197 tests across 264 files
+npm test          # 3208 tests across 265 files
 npm run mcp       # start MCP server (stdio transport)
 ```
 
