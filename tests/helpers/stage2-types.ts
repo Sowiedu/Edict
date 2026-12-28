@@ -8,13 +8,24 @@ import type { TypeExpr } from "../../src/ast/types.js";
 
 const compilerModule = new WebAssembly.Module(readFileSync(resolve(process.cwd(), "dist/compiler.wasm")));
 
-/** Stage 2's checker table for a module: nodeId -> type, plus the checker error. */
-export function stage2Types(moduleJson: string): { types: Map<string, string>; err: string } {
+/** Runs one compiler export on a module; returns its exit code and output state. */
+function runExport(moduleJson: string, exportName: string): { rc: number; state: RuntimeState } {
     const state: RuntimeState = { outputParts: [], instance: null, rawBytesOut: true };
     const adapter = { readFile: () => ({ ok: true as const, data: moduleJson }) } as unknown as EdictHostAdapter;
     const inst = new WebAssembly.Instance(compilerModule, createHostImports(state, adapter));
     state.instance = inst;
-    (inst.exports.typecheck_dump as () => number)();
+    return { rc: (inst.exports[exportName] as () => number)(), state };
+}
+
+/** Stage 2's bytes for a module from `main` (full check) or `compile_checked` (record-only). */
+export function stage2Compile(moduleJson: string, exportName: "main" | "compile_checked"): Uint8Array | null {
+    const { rc, state } = runExport(moduleJson, exportName);
+    return rc === 0 && state.outputBytes ? state.outputBytes : null;
+}
+
+/** Stage 2's checker table for a module: nodeId -> type, plus the checker error. */
+export function stage2Types(moduleJson: string): { types: Map<string, string>; err: string } {
+    const { state } = runExport(moduleJson, "typecheck_dump");
     const types = new Map<string, string>();
     let err = "";
     for (const line of state.outputParts.join("").split("\n")) {

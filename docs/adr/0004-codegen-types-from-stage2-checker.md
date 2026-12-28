@@ -1,0 +1,134 @@
+# ADR-0004: Codegen types come from Stage 2's checker
+
+- **Status:** Accepted
+- **Date:** 2026-12-28
+- **Area:** Stage 2 checker and codegen (`bootstrap/compiler.edict.json`)
+
+## Context
+
+Stage 2 codegen picked WASM types and element types with its own inference
+(`infer_expr_edict`, `scan_expr_edict` and 13 helpers). It ran beside the
+checker and guessed where the checker already knew the answer. The guesses
+went wrong in the same places again and again: a map is an untyped handle,
+and a guess from one write or one lambda says nothing about the rest.
+ADR-0003 lists the bugs this caused.
+
+The Stage 2 checker itself left many types as `Any`: generic builtin
+results, local lambda calls, `map_get`, lambda parameters inside builtin
+calls, and block and branch results.
+
+## Decision
+
+1. The Stage 2 checker resolves those types and records the type of every
+   expression node in one side table, keyed by node id.
+   - A generic builtin unifies its type variables from the arguments and
+     the expected type. The 29 generic signatures live in the builtin
+     table.
+   - A lambda passed to a builtin takes its parameter types from that
+     builtin's signature.
+   - `if`, `match` and array literals join their branch or element types.
+2. The checker runs once per compile, before codegen, in both entry
+   points. `main` (check and compile) reuses the same pass for its checks.
+   `compile_checked` (`compile()`) runs it in record-only mode: it records
+   types and reports nothing.
+3. Codegen reads every type from that table through `ty_of`. The second
+   inference is gone: `infer_expr_edict` and `scan_expr_edict` are now
+   lookups in the table, and the 13 helpers behind them are deleted.
+4. A node without a type compiles as the 32-bit default, as an unknown
+   type did before. There is no fallback inference. A node has no type
+   when a type variable stays free (no argument or expected type fixes
+   it), or when record-only mode hit a check error earlier in the same
+   function.
+
+Three small pieces stay outside the table, each for a stated reason:
+
+- `sld_is_int` and `sld_is_if` give types to the nodes that the
+  string-literal dispatch rewrite (ADR-0003) creates. Those nodes do not
+  exist when the checker runs, so the table has no entry for them.
+- `ty_of_node` types a literal that has no table entry from its own
+  value. Codegen creates such literals (a lowered site's `0`, for
+  example), and without a type `0` would count as a possible String.
+- `acs_elem` takes the element type for `array_contains` from the
+  needle's checker type when the array's type is partial, such as the
+  `Arr:Any` that `map_values` returns.
+
+A differential test (`tests/checker/stage2-type-parity.test.ts`) checks
+that Stage 2's types equal the TypeScript checker's types per node, over a
+corpus of 1,913 modules from the test suite and all examples. It also
+checks that record-only mode records the same types as the full check.
+
+## The unsound case: a map with mixed value types
+
+A map is an untyped handle. `map_get`, `map_values` and the other map
+builtins type their value from the call site: the default argument, the
+expected type, or a lambda annotation. Nothing ties two call sites on the
+same map together.
+
+A program that stores a String under one key and an Int under another,
+then reads both, type-checks. Each read is compiled with the type its call
+site names. A read that names the wrong type reinterprets the stored
+value: an Int read of a String value gives the string's address, and a
+String read of an Int value reads memory at that number. Both checkers
+accept this program today. Fixing it needs a typed map, which is a
+language change and out of scope here.
+
+## Consequences
+
+- The fixed bugs, each with a test that fails on 7d022c3
+  (`tests/codegen/checker-types-codegen.test.ts`):
+  - `map_get` with a String default compares and interpolates as text.
+  - `array_contains` sees the element type of an array that an
+    unannotated local lambda returns.
+  - `array_contains` works when the array and the needle come from
+    untyped parameters of nested lambdas.
+- User modules that do not hit those bugs compile to the same bytes as
+  before. Examples and the three bootstrap tools are byte-identical to
+  7d022c3 in both entry points.
+- `compile()` on a module that fails the checker can produce different
+  bytes, because record-only typing stops at the first error in a
+  function. Such input was never supported; `check()` rejects it.
+- Compile cost rises. The checker now runs inside `compile()`, and it
+  records a type for every node.
+
+## Alternatives considered
+
+- **Extend codegen's own inference.** Rejected. It is a second type system
+  that has to agree with the checker on every construct. Each gap it had
+  was a place where it disagreed, and maps cannot be inferred locally at
+  all.
+- **A type table from the TypeScript checker.** Rejected. The compiler is
+  self-hosted (ADR-0001): `compiler.wasm` must compile a module without
+  TypeScript. A TypeScript table would also give the WASM and native
+  entry points different inputs.
+
+## Evidence
+
+Measured against 7d022c3 on 3,129 modules captured from the test suite,
+the 72 example files and the three bootstrap tools, in both entry points.
+
+- Examples and bootstrap tools: same bytes, same errors.
+- Corpus, `main`: 4 modules change bytes, all TS-valid, all with the same
+  results. Two drop an unneeded unbox (-2 B). Two move an unbox from
+  `map_values` to its use site (same size).
+- Corpus, `compile_checked`: those 4, plus 11 modules that `check()`
+  rejects. Ten keep the same results. One, `[if true then 1.5 else y]`
+  with `y` undefined, now gives invalid WASM: the `if` has no type after
+  the error.
+- Errors, all from the checker change: 15 messages keep the same error on
+  the same node with a more precise type (14 `Fn` become `Fn(...)>R`, one
+  `Named:Option` becomes `Opt:Any`). One module that `check()` accepts
+  now compiles; two that it rejects now fail. The codegen change alters
+  no error.
+- Differential test: 60,116 of 60,117 nodes agree. The one difference is
+  an allowlisted `if` without `else`: TypeScript types it `Option<Void>`,
+  Stage 2 types it `Void`. Over 1,500 modules that `check()` accepts give
+  the same bytes from `main` and `compile_checked`.
+- Compile cost, in interpreter steps for the three bootstrap tools and a
+  300-arm String `match`, against 7d022c3 (bridge-gen, tools, disassembler,
+  match):
+  - `main`: +12%, +9%, +13%, +7%. The checker already ran here; it now
+    records a type per node.
+  - `compile_checked`: +23%, +19%, +27%, +13%. The checker now runs here
+    too, once.
+  - Commit A alone: `main` +10%, +8%, +10%, +5%; `compile_checked` +21%,
+    +18%, +24%, +11%.

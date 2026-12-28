@@ -20,7 +20,7 @@ import { check } from "../../src/check.js";
 import { BUILTIN_FUNCTIONS } from "../../src/builtins/registry.js";
 import { containsTypeVars } from "../../src/checker/unify.js";
 import type { TypeExpr } from "../../src/ast/types.js";
-import { stage2Types, stage2Spelling } from "../helpers/stage2-types.js";
+import { stage2Types, stage2Spelling, stage2Compile } from "../helpers/stage2-types.js";
 
 const ROOT = process.cwd();
 
@@ -83,6 +83,26 @@ describe("Stage 2 checker types match the TypeScript checker", () => {
         expect(nodes).toBeGreaterThan(50_000);
         expect(mismatches.slice(0, 20)).toEqual([]);
     }, 300_000);
+
+    // compile_checked (behind compile()) runs the checker in record-only mode: it records
+    // types and reports nothing. main (behind checkAndCompileWithSelfHosted()) runs the
+    // full check. Codegen reads only the type table, so a module that check() accepts
+    // must compile to the same bytes in both.
+    it("record-only mode resolves the same types as the full check", async () => {
+        const differ: string[] = [];
+        let modules = 0;
+        for (const { name, ast } of corpus()) {
+            if (!(await check(ast)).ok) continue;
+            const json = JSON.stringify(ast);
+            const full = stage2Compile(json, "main");
+            const rec = stage2Compile(json, "compile_checked");
+            if (!full) continue;
+            modules++;
+            if (!rec || !Buffer.from(full).equals(Buffer.from(rec))) differ.push(name);
+        }
+        expect(modules).toBeGreaterThan(1500);
+        expect(differ.slice(0, 20)).toEqual([]);
+    }, 600_000);
 
     it("Stage 2's generic builtin signatures equal the TypeScript registry", () => {
         const enc = (t: TypeExpr): string => {

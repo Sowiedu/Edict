@@ -102,13 +102,16 @@ const cases: [string, () => [N, string], string][] = [
         const m = mod(fn("f", [], T("Float"), [let_("t", tuple(lit(1), lit(2.5))), access(id("t"), "1", "target")]));
         return [m, "target"];
     }, "Float"],
-    ["map_values on an untyped map handle keeps T free", () => {
-        const m = mod(fn("f", [["m", T("Int")]], T("Int"), [call("array_length", [call("map_values", [id("m")], "target")])]));
-        return [m, "target"];
-    }, "(unknown)"],
+
 ];
 
 describe("Stage 2 checker resolves the types the TypeScript checker resolves", () => {
+    it("map_values on an untyped map handle keeps T free", async () => {
+        // TypeScript leaves the whole call untyped; Stage 2 knows it is an array, element unknown.
+        const m = mod(fn("f", [["m", T("Int")]], T("Int"), [call("array_length", [call("map_values", [id("m")], "target")])]));
+        expect(await typesOf(m, "target")).toEqual({ ts: "(unknown)", stage2: "Arr:Any" });
+    });
+
     for (const [name, build, want] of cases) {
         it(name, async () => {
             const [m, node] = build();
