@@ -7,8 +7,9 @@
 
 import { describe, it, expect } from "vitest";
 import { check } from "../../src/check.js";
+import { VALID_BINARY_OPS } from "../../src/ast/nodes.js";
 import { compile } from "../../src/codegen/codegen.js";
-import { checkAndCompileWithSelfHosted } from "../../src/codegen/self-hosted-compiler.js";
+import { checkAndCompileWithSelfHosted, compileWithSelfHosted } from "../../src/codegen/self-hosted-compiler.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 
 let seq = 0;
@@ -88,4 +89,103 @@ describe("codegen takes types from Stage 2's checker", () => {
         ];
         expect(await run(main("Int", body), "Int")).toBe(2);
     });
+});
+
+// Every binary operator, with each operand typed by the 2.3.0 inference (I: a let-bound value),
+// by the type table (G: map_get, typed by its default) or by neither (U: a value of an untyped
+// map, read through map_values), in all nine pairings. The scan links the string comparison
+// helper when either operand is a String, which is the test the compile step uses. On d3576eb
+// the scan asked the 2.3.0 inference only, so an ordered comparison with a table-typed side
+// called a helper that was not linked: invalid WASM.
+//
+// Two operands that nothing types (U with U) are compared and added as 32-bit numbers, as on
+// 2.3.0. For Strings that compares addresses: a limit of 2.3.0 that this change keeps.
+describe("binary operators over operands typed by the type table", () => {
+    type V = string | number | boolean;
+    const kinds = ["I", "G", "U"] as const;
+    const operand = (kind: (typeof kinds)[number], side: string, zero: V): N =>
+        kind === "I" ? id(side) : kind === "G" ? call("map_get", id(`m${side}`), lit("k"), lit(zero)) : call("array_get", call("map_values", id(`m${side}`)), lit(0));
+    // Strings are built at runtime. In the first pair, equal texts have two addresses. In the
+    // second, the left text is allocated first and sorts last, so text order and address order
+    // disagree.
+    const families: { ops: Record<string, (a: never, b: never) => V>; zero: V; pairs: [V, V][]; value: (v: V, side: string) => N }[] = [
+        {
+            zero: "", pairs: [["q!", "q!"], ["z!", "a!"]],
+            value: (v, side) => call("string_concat", id(`p${side}`), lit(String(v).slice(1))),
+            ops: {
+                "+": (a: string, b: string) => a + b, "==": (a: string, b: string) => a === b, "!=": (a: string, b: string) => a !== b,
+                "<": (a: string, b: string) => a < b, ">": (a: string, b: string) => a > b, "<=": (a: string, b: string) => a <= b, ">=": (a: string, b: string) => a >= b,
+            },
+        },
+        {
+            zero: 0, pairs: [[7, 3], [3, 7], [-7, 3], [5, 5]],
+            value: (v) => lit(v),
+            ops: {
+                "+": (a: number, b: number) => a + b, "-": (a: number, b: number) => a - b, "*": (a: number, b: number) => a * b,
+                "/": (a: number, b: number) => Math.trunc(a / b), "%": (a: number, b: number) => a % b,
+                "==": (a: number, b: number) => a === b, "!=": (a: number, b: number) => a !== b,
+                "<": (a: number, b: number) => a < b, ">": (a: number, b: number) => a > b, "<=": (a: number, b: number) => a <= b, ">=": (a: number, b: number) => a >= b,
+            },
+        },
+        {
+            zero: false, pairs: [[true, true], [true, false], [false, true], [false, false]],
+            value: (v) => lit(v),
+            ops: {
+                "and": (a: boolean, b: boolean) => a && b, "or": (a: boolean, b: boolean) => a || b, "implies": (a: boolean, b: boolean) => !a || b,
+                "==": (a: boolean, b: boolean) => a === b, "!=": (a: boolean, b: boolean) => a !== b,
+            },
+        },
+    ];
+
+    /** main() from both entry points, in V8 and in the interpreter: one value, or what failed. */
+    function runBoth(m: N, ret: string): unknown {
+        const built = [compileWithSelfHosted(structuredClone(m) as never), checkAndCompileWithSelfHosted(structuredClone(m) as never)];
+        const out = new Set<unknown>();
+        for (const r of built) {
+            if (!r?.ok) return `rejected: ${JSON.stringify(r?.errors).slice(0, 120)}`;
+            let mod: WebAssembly.Module;
+            try { mod = new WebAssembly.Module(r.wasm as BufferSource); } catch (e) { return `invalid WASM: ${String((e as Error).message).slice(0, 120)}`; }
+            for (const inst of [new WebAssembly.Instance(mod), wasmInstantiate(r.wasm, {}, { maxSteps: 10_000_000 }).instance]) {
+                const v = (inst.exports.main as () => number)();
+                const mem = inst.exports.memory as WebAssembly.Memory;
+                out.add(ret === "String" ? new TextDecoder().decode(new Uint8Array(mem.buffer, v + 4, new DataView(mem.buffer).getInt32(v, true))) : v);
+            }
+        }
+        return out.size === 1 ? [...out][0] : [...out];
+    }
+
+    it("covers every binary operator of the language", () => {
+        expect([...new Set(families.flatMap((f) => Object.keys(f.ops)))].sort()).toEqual([...VALID_BINARY_OPS].sort());
+    });
+
+    for (const { ops, zero, pairs, value } of families) {
+        for (const [op, expected] of Object.entries(ops)) {
+            it(`${typeof zero} ${op}: nine pairings of inferred, table-typed and untyped operands`, () => {
+                const got: Record<string, unknown> = {};
+                const want: Record<string, unknown> = {};
+                for (const [x, y] of pairs) {
+                    const right = (expected as (a: V, b: V) => V)(x, y);
+                    const ret = typeof right === "string" ? "String" : typeof right === "number" ? "Int" : "Bool";
+                    for (const l of kinds) for (const r of kinds) {
+                        const byAddress = typeof zero === "string" && l === "U" && r === "U";
+                        // Adding two addresses gives no String, and their order is the allocator's business.
+                        if (byAddress && op !== "==" && op !== "!=") continue;
+                        // Allocation order: left value, left map value, right value, right map value.
+                        const body = ["l", "r"].flatMap((side) => {
+                            const v = side === "l" ? x : y;
+                            return [
+                                let_(`p${side}`, lit(String(v).slice(0, 1))),
+                                let_(side, value(v, side)),
+                                let_(`m${side}`, call("map_set", call("map_new"), lit("k"), value(v, side))),
+                            ];
+                        });
+                        const key = `${JSON.stringify(x)} ${op} ${JSON.stringify(y)} as ${l} ${op} ${r}`;
+                        got[key] = runBoth(main(ret, [...body, bin(op, operand(l, "l", zero), operand(r, "r", zero))]), ret);
+                        want[key] = byAddress ? Number(op === "!=") : typeof right === "boolean" ? Number(right) : right;
+                    }
+                }
+                expect(got).toEqual(want);
+            });
+        }
+    }
 });
