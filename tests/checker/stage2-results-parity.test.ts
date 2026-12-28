@@ -27,6 +27,11 @@
 // that an earlier version rejected: recursive type aliases, and a unit value next to a value
 // of no known type.
 //
+// Codegen loads a field of a value whose layout it does not know from offset 0. A module with
+// such a read is built without the table, so its results are those of 2.3.0. The programs of
+// the eighth review (`review8/...`) are that read on every path to a use, and the controls where
+// the table is right.
+//
 // The check also accepts modules that the check of 2.3.0 rejected. Where `main` builds one of
 // them now, its `main()` must return the right value. `ACCEPTED_WRONG` names the exceptions.
 //
@@ -47,7 +52,7 @@ const reviewed = JSON.parse(readFileSync("tests/fixtures/stage2-review-results.j
 const noTypesExceptions = JSON.parse(readFileSync("tests/fixtures/stage2-no-types-exceptions.json", "utf8")) as Record<string, string>;
 
 /** Modules that 2.3.0 built and whose bytes the type table changes: (b) above. */
-const TABLE_CHANGES_AT_MOST = 363;
+const TABLE_CHANGES_AT_MOST = 392;
 
 /** Modules that the check of 2.3.0 rejected and that `main` builds now with a wrong value, with the reason. */
 const ACCEPTED_WRONG: Record<string, string> = {

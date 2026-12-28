@@ -17,6 +17,7 @@ import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { createHostImports } from "../../src/builtins/registry.js";
 import type { EdictHostAdapter } from "../../src/codegen/host-adapter.js";
 import type { RuntimeState } from "../../src/builtins/host-helpers.js";
+import { readBrotliJson, tryCompile, type CorpusModule } from "../helpers/stage2-results.js";
 
 const FIX = resolve(process.cwd(), "tests/fixtures/stage2-regressions");
 type Ret = "Int" | "Float" | "Int64" | "Bool" | "String";
@@ -450,6 +451,79 @@ describe("Stage 2: after an error of the checker, the verdict of 2.3.0's type ch
             callE("addTo", money(3)),
         ]);
         expect(run(modOf(main))).toBe("8");
+    });
+});
+
+// Codegen loads a field of a value whose layout it does not know from offset 0, whatever the
+// field: 2.3.0 did the same. The type table still names the type of that field, so with the
+// table codegen followed those bytes as a String or a tuple. A module with such a read is built
+// without the table (ADR 0004, "A read that codegen cannot place").
+describe("Stage 2: a module with a read that codegen cannot place is built without the type table", () => {
+    const reviews = readBrotliJson("tests/fixtures/stage2-review-programs.json.br") as { name: string; ast: CorpusModule; right?: string }[];
+    const probe = (name: string): string => JSON.stringify(reviews.find((r) => r.name === `review8/gen/${name}`)!.ast);
+    /** main() from `main` and from `compile_checked`, in V8 and in the interpreter, and whether the table changed the bytes. */
+    const run = (src: string): { results: string[]; table: boolean } => {
+        const bare = tryCompile(src, "compile_no_types");
+        const results: string[] = [];
+        let table = false;
+        for (const entry of ["main", "compile_checked"] as const) {
+            const wasm = tryCompile(src, entry);
+            if (typeof wasm === "string" || typeof bare === "string") { results.push(`${entry}: ${String(wasm)}`); continue; }
+            if (!Buffer.from(wasm).equals(Buffer.from(bare))) table = true;
+            for (const engine of ["v8", "interp"] as const) {
+                try {
+                    const ex = engine === "v8"
+                        ? new WebAssembly.Instance(new WebAssembly.Module(wasm as BufferSource)).exports as Record<string, unknown>
+                        : wasmInstantiate(new Uint8Array(wasm), {}, { maxSteps: 2_000_000_000 }).instance.exports as Record<string, unknown>;
+                    results.push(call(ex, "main", [], "Int"));
+                } catch (e) {
+                    results.push(`${entry}/${engine}: ${String((e as Error).message).slice(0, 80)}`);
+                }
+            }
+        }
+        return { results, table };
+    };
+    const four = (v: string) => [v, v, v, v];
+
+    // Some((3, 1.5, "a")) and Some((4, 2.5, "b")), matched to t and u, then t.2 == u.2. The table
+    // refuses the tuple because of the wide field, so codegen loads slot 0 for t.2.
+    it.each([
+        ["unplaced-read-1-tuple-float-string-eq.json", "1"],
+        ["unplaced-read-2-tuple-int64-string-eq-trap.json", "1"],
+        ["unplaced-read-3-reduce-tuple-float-string-ne.json", "2"],
+        ["unplaced-read-4-reduce-tuple-int64-string-ne-trap.json", "2"],
+        // 2.3.0's answer, and it is wrong: the two Strings are equal, so the right value is 0.
+        // Codegen compares slot 0 of the two tuples, 3 and 4. Reading slot 2 belongs to the
+        // change that lets codegen know the width of a tuple field (ADR 0004).
+        ["unplaced-read-5-equal-strings.json", "1"],
+    ])("%s returns what it returned on 2.3.0: %s", (file, want) => {
+        const r = run(readFileSync(resolve(FIX, file), "utf8"));
+        expect(r.results).toEqual(four(want));
+        expect(r.table, "built with the type table").toBe(false);
+    });
+
+    // The read reaches its use through a let, an if, a match, a block, a lambda, an operator.
+    const shapes = ["eq", "let", "ifpass", "matchpass", "blockpass", "concat", "interp", "lamarg", "lamcap", "lamread", "len", "matchread", "arrmap", "redcat"];
+    // The second field of the tuple: a Float, an Int64, a lambda, a record.
+    it.each(["float", "int64", "lam", "rec"])("a tuple with a %s field: no path from the read to its use keeps the table", (field) => {
+        for (const shape of shapes) expect(run(probe(`${field}_${shape}`)).table, `${field}_${shape}`).toBe(false);
+    });
+
+    it("a record with the field name 0 is not a tuple", () => {
+        const r = run(probe("zero_record_field_named_0_eq"));
+        expect(r.results).toEqual(four("1"));
+        expect(r.table).toBe(false);
+    });
+
+    // The table is right in these, and 2.3.0 returned 0 for each.
+    it.each([
+        ["a tuple of known fields: t.2 + u.2", "narrow_concat"],
+        ["field 0 of a tuple with a Float is at offset 0", "zero_float_interp"],
+        ["field 0 of a tuple with a record, then a field of it", "zero_rec_inner"],
+    ])("the table stays in use: %s", (_what, name) => {
+        const r = run(probe(name));
+        expect(r.results).toEqual(four("1"));
+        expect(r.table).toBe(true);
     });
 });
 

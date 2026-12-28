@@ -58,7 +58,8 @@ only when all of these hold:
 In every other case codegen does what 2.3.0 did. One function applies the
 rule (`ty_pick`), from three places: the inference for an expression, the
 scan that sizes capture slots, and the type of a value after its code is
-emitted. No other code reads the table.
+emitted. One more function reads the table, to ask whether a value is
+a tuple: `ty_unplaced`, in the next section.
 
 A type is refused whole for one wide part, because the code that stored
 the value chose every width in it with the 2.3.0 inference. In the
@@ -67,6 +68,68 @@ programs invalid that 2.3.0 compiled right. Records and enums are refused
 for the same reason: such a type decides field offsets and payload
 widths. With an enum from the table, a `match` bound a payload as `f64`
 while the code that built it kept `i32`.
+
+### A read that codegen cannot place
+
+Codegen loads a tuple field or a record field in one place. For a tuple
+it knows, slot `i` is at offset `8 * i`. For a record it knows, the
+offset comes from its own field table. For every other target it loads
+offset 0 as a 32-bit value and calls the result `Int`. 2.3.0 did the
+same.
+
+The table refuses a tuple with a `Float`, an `Int64`, a record, an enum
+or a function inside, so such a tuple stays unknown to codegen when the
+inference does not know it either: for example behind `Some` and a
+`match`. The table still named the type of the field. For
+`Some((3, 1.5, "a"))` and `Some((4, 2.5, "b"))` matched to `t` and `u`,
+`t.2 == u.2` loaded slot 0 of each tuple, and the table called those
+bytes a String. The program returned 0 where 2.3.0 returned 1, and with
+an `Int64` in place of the `Float` it trapped.
+
+**A module with such a read is built without the table.** When codegen
+meets the read while the table is in use, it stops with the marker
+`\u0000ty`, the way `\u0000acs` stops a build. The driver
+(`compile_module_ex3`) then builds the module again with an empty table.
+The verdict is the same, and the bytes are those of `compile_no_types`:
+2.3.0's.
+
+The whole module loses the table, not the one node, because the value
+travels. A `let`, an `if`, a `match`, a block, an operator, a lambda
+that captures it: each has a node of its own that the table types as a
+String. With the table, 7 of 14 such paths returned a different value
+than 2.3.0 for a tuple with a `Float`, a record or a lambda inside, and
+6 for a tuple with an `Int64`. Following the value from
+node to node is a data-flow analysis across lambdas and calls. With no
+such read in the module, no value of the module is loaded from an
+unknown place, so every answer of the table is about bytes that are
+what the checker says.
+
+One such read is placed: field 0 of a value that the checker types as a
+tuple. Slot 0 is at offset 0, where codegen loads. `ty_unplaced` asks the
+table for that one fact. A record field with the name `0` does not
+count: the checker's type of the target must be a tuple.
+
+These are the reads in codegen, and why only this one stops the build:
+
+- **Tuple field and record field** of a target codegen does not know:
+  the read above.
+- **Payload of an enum variant, `Some`, `Ok` or `Err` in a `match`.**
+  The offset comes from the constructor that the pattern names, not from
+  the type of the target. A wide payload loaded as 32 bits has a wide
+  type, which the table refuses.
+- **Array element** (`array_get`). The step is 4 bytes, or 8 where
+  codegen knows a `Float` or `Int64` array. A wrong step needs a wide
+  element, and the table refuses its type.
+- **Map value** (`map_get`). A host call. The width comes from the
+  default.
+- **`unwrap`, `unwrapOr` and the like.** Host calls that return 32
+  bits.
+- **Length of an array or a String, the tag of a `match` target.**
+  Offset 0 by definition.
+- **Captures of a lambda.** Offsets and widths come from the capture
+  list that the same scan wrote.
+- **A lambda result, a `let`, an `if`, a `match`, a block.** They pass a
+  value on and load nothing.
 
 ### Where the two sources can disagree
 
@@ -80,7 +143,8 @@ and for a value it knows nothing about. These are the sites:
   plain function name.
 - The result of a generic builtin.
 - `map_get` whose default is not `Float` or `Int64`.
-- A tuple field or record field the inference cannot find.
+- A tuple field or record field the inference cannot find, where the
+  table knows the target. Where it does not, see the section above.
 - `if`, `match` and array literals, typed from their first branch or
   element.
 
@@ -237,17 +301,17 @@ A node id is free text, so no id may reach an entry that is not its own.
 
 `compile_no_types` is a debug export that compiles with the table
 withheld. Tests in `tests/checker/stage2-results-parity.test.ts` use it
-over the examples, the corpus, the programs of six reviews and 50
-probes: 4,086 modules that 2.3.0 compiled to valid WASM.
+over the examples, the corpus, the programs of seven reviews and 199
+probes: 4,240 modules that 2.3.0 compiled to valid WASM.
 
-- **Without the table, the bytes are 2.3.0's.** That holds for 4,078
+- **Without the table, the bytes are 2.3.0's.** That holds for 4,232
   modules. The other 8 are in
   `tests/fixtures/stage2-no-types-exceptions.json`, each with its reason:
   hostile type names and alias chains, which are fixed outside the table.
-- **The table changes the bytes of 363 modules.** The number is pinned in
+- **The table changes the bytes of 392 modules.** The number is pinned in
   the test. For these, the results comparison with 2.3.0 is the check.
 - **No entry point rejects a module that it built on 2.3.0.** 2.3.0's
-  `main` built 4,191 of the 4,493 modules. There is no exception.
+  `main` built 4,345 of the 4,647 modules. There is no exception.
 - **A module that 2.3.0 could not build and that runs now returns a
   written-down value.** 15 generated modules were invalid WASM from both
   entry points and run now, each with its known result.
@@ -256,7 +320,7 @@ probes: 4,086 modules that 2.3.0 compiled to valid WASM.
   probes return it. `corpus#390` and its probe do not, and the test
   names both: see the two limits on whole-number literals below.
 
-Where the 363 are:
+Where the 392 are:
 
 | Set | Modules | Table changes the bytes | Result differs from 2.3.0 |
 |---|---|---|---|
@@ -264,16 +328,21 @@ Where the 363 are:
 | Recorded test modules | 1,908 | 0 | 0 |
 | Generated corpus | 303 | 12 | 6 |
 | Review 3 | 16 | 0 | 0 |
-| Review 4 | 1,102 | 201 | 187 |
+| Review 4 | 1,102 | 191 | 185 |
 | Review 5 | 92 | 64 | 3 |
 | Literal probes | 36 | 0 | 0 |
-| Review 7 | 587 | 86 | 30 |
+| Review 7 | 587 | 85 | 29 |
+| Review 8 | 154 | 40 | 19 |
 
 The review programs were written to hit `map_get` with a String or Bool
 default and Strings in untyped containers, which is why the table touches
 so many of them. Every differing result is pinned with the old and the
 new value. The programs of review 7 are recursive type aliases and unit
-types: an earlier version of this change rejected 551 of them.
+types: an earlier version of this change rejected 551 of them. The
+programs of review 8 are a field read out of a value whose layout
+codegen does not know, on every path to a use, and controls where the
+table is right. Before that rule the table changed 11 more modules of
+the older sets (363 of 4,493): each has such a read.
 
 ## Known limits
 
@@ -314,6 +383,23 @@ types: an earlier version of this change rejected 551 of them.
   (`review4/intAsF`) has an `Int` where a `Float` is expected. This
   checker finds it and the TypeScript checker does too. 2.3.0's did not,
   so the module is accepted and the engine refuses it, as on 2.3.0.
+- **One read that codegen cannot place switches the table off for the
+  whole module.** Every result of the module is then 2.3.0's, the wrong
+  ones too. `array_map(people, (p) => p.name)` with no type on `p` loads
+  offset 0, so it is right only for the first field, as on 2.3.0. A
+  `String` in a tuple next to a `Float`, reached through `Some` and
+  `match`, prints as a number again unless it is field 0. One review
+  program that was right is wrong again as on 2.3.0
+  (`review7/gen/id-u1f`): its node id starts with the reserved
+  character, so the table cannot say that the target is a tuple.
+- **Such a read still loads offset 0.** For `Some((3, 1.5, "a"))` and
+  `Some((4, 2.5, "a"))`, `t.2 == u.2` compares 3 with 4 and is false, as
+  on 2.3.0
+  (`tests/fixtures/stage2-regressions/unplaced-read-5-equal-strings.json`).
+- **A module with such a read costs more to compile.** The build runs to
+  the read, then starts again without the table: 31% to 35% more steps
+  on five small programs from `main`, 10% from `compile()`. A module
+  without one costs the same as before.
 - **A module that both checkers reject costs more to reject.** 2.3.0's
   type check runs after this one: 1% to 11% more steps on seven rejected
   programs.
@@ -371,8 +457,12 @@ programs that 2.3.0 compiled right.
   elements, also with typed lambdas.
 - `if` without `else` over `Void` used as a value.
 - A record or an enum that only the checker knows.
-- A tuple of a String and a wide value through a capture. The String
-  half is right now, the wide half is wrong as on 2.3.0.
+- A tuple of a String and a wide value through a capture: both halves
+  print as on 2.3.0.
+- **Place the read.** A tuple slot is at `8 * i` whatever its fields
+  are, and a record's offsets are in codegen's own field table. The
+  checker's type of the target is enough to load the right bytes; the
+  width of the loaded field is the part that needs this change.
 
 The tests and fixtures for them are on the branch
 `room/checker-types-widths-parked`.
@@ -414,6 +504,15 @@ The tests and fixtures for them are on the branch
   would pay for two checks, and the modules that 2.3.0 rejected by
   mistake (alias chains, `t.1 / 4` on a `Float` tuple) would be rejected
   again.
+- **Refuse the table's answer at the read only,** or also at a name
+  bound to it. Rejected: see "A read that codegen cannot place". The
+  value reaches other nodes through a `let`, an `if`, a `match`, a
+  block, an operator and a captured name, and each of those reproduced
+  the fault.
+- **Switch the table off per function.** Rejected: a lambda returns the
+  value to the function around it, and a function passes it to another
+  through a parameter or a result whose type the inference does not
+  know.
 - **Track what a map holds in the checker,** so that `map_get` with a
   default of another type keeps 2.3.0's result. Rejected: a map is an
   untyped handle, and a guess from its writes says nothing about the
@@ -452,7 +551,7 @@ Tests:
   (`review6/...`), each with its right value. The 13 modules that
   2.3.0 compiled wrong are in
   `tests/fixtures/stage2-results-allowlist.json`, each with its reason.
-  The 220 review programs whose result differs from 2.3.0 are in
+  The 236 review programs whose result differs from 2.3.0 are in
   `tests/fixtures/stage2-review-results.json`, each with the old and the
   new value.
 - `tests/checker/stage2-kept-check.test.ts`: the type check of 2.3.0
@@ -462,7 +561,8 @@ Tests:
   inferred, a table-typed and an untyped operand.
 - `tests/codegen/stage2-regressions.test.ts`: the programs from the
   reviews, from both entry points, the reserved keys, the modules that
-  2.3.0's check accepted, and the cost bounds.
+  2.3.0's check accepted, the read that codegen cannot place on 14 paths
+  for four kinds of tuple, and the cost bounds.
 - `tests/checker/stage2-type-encoding.test.ts`: 200 random nested types
   over 19 hostile names, every component read back.
 
@@ -472,12 +572,12 @@ Compile cost in interpreter steps, 2.3.0 against this change:
 |---|---|---|---|
 | `edict-bridge-gen` | `main` | 191.46M | 211.37M (+10%) |
 | `edict-tools` | `main` | 219.59M | 246.15M (+12%) |
-| `wat-disassembler` | `main` | 208.02M | 234.91M (+13%) |
+| `wat-disassembler` | `main` | 208.02M | 234.92M (+13%) |
 | `edict-bridge-gen` | `compile_checked` | 159.77M | 204.25M (+28%) |
 | `edict-tools` | `compile_checked` | 179.92M | 236.04M (+31%) |
-| `wat-disassembler` | `compile_checked` | 168.43M | 228.85M (+36%) |
-| The compiler itself | `main` | 2,165.34M | 2,544.83M (+18%) |
-| The compiler itself | `compile_checked` | 1,774.82M | 2,483.78M (+40%) |
+| `wat-disassembler` | `compile_checked` | 168.43M | 228.87M (+36%) |
+| The compiler itself | `main` | 2,165.34M | 2,548.54M (+18%) |
+| The compiler itself | `compile_checked` | 1,774.82M | 2,487.28M (+40%) |
 
 The compiler's own source is 5.6% bigger with the kept definitions of
 2.3.0's check, which is 5 of the points in the last two rows. For any

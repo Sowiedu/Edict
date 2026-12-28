@@ -42,8 +42,9 @@ export const sha256 = (bytes: Uint8Array): string => createHash("sha256").update
  * Every module of the results test, in fixture order: the examples, the type corpus, then the
  * programs of the third, fourth and fifth review of ADR 0004 (`review3/...`, `review4/...`,
  * `review5/...`), the probes of a whole-number literal where a Float or an Int64 is declared
- * (`review6/...`), and the programs of the seventh review (`review7/...`): recursive type
- * aliases and unit types. A probe carries `right`: what its `main` must return. The review
+ * (`review6/...`), the programs of the seventh review (`review7/...`): recursive type
+ * aliases and unit types, and the programs of the eighth (`review8/...`): a field read out of
+ * a value whose layout codegen does not know. A probe carries `right`: what its `main` must return. The review
  * programs are a fixed set: tests/fixtures/stage2-review-programs.json.br is not regenerated.
  */
 export function resultsCorpus(): { name: string; ast: CorpusModule; right?: string }[] {
