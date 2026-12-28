@@ -1,0 +1,127 @@
+{
+  "kind": "module",
+  "id": "n1295",
+  "name": "m",
+  "imports": [],
+  "definitions": [
+    {
+      "kind": "type",
+      "id": "x107",
+      "name": "A",
+      "definition": {
+        "kind": "named",
+        "name": "B"
+      }
+    },
+    {
+      "kind": "type",
+      "id": "x108",
+      "name": "B",
+      "definition": {
+        "kind": "named",
+        "name": "C"
+      }
+    },
+    {
+      "kind": "type",
+      "id": "x109",
+      "name": "C",
+      "definition": {
+        "kind": "basic",
+        "name": "Int"
+      }
+    },
+    {
+      "kind": "fn",
+      "id": "n1293",
+      "name": "a",
+      "params": [],
+      "effects": [
+        "pure"
+      ],
+      "returnType": {
+        "kind": "named",
+        "name": "A"
+      },
+      "contracts": [],
+      "body": [
+        {
+          "kind": "literal",
+          "id": "n1292",
+          "value": 2
+        }
+      ],
+      "export": true
+    },
+    {
+      "kind": "fn",
+      "id": "n1294",
+      "name": "main",
+      "params": [],
+      "effects": [
+        "pure"
+      ],
+      "returnType": {
+        "kind": "basic",
+        "name": "Bool"
+      },
+      "contracts": [],
+      "body": [
+        {
+          "kind": "binop",
+          "id": "n1291",
+          "op": "==",
+          "left": {
+            "kind": "call",
+            "id": "n1288",
+            "fn": {
+              "kind": "ident",
+              "id": "n1289",
+              "name": "array_get"
+            },
+            "args": [
+              {
+                "kind": "array",
+                "id": "n1286",
+                "elements": [
+                  {
+                    "kind": "call",
+                    "id": "n1284",
+                    "fn": {
+                      "kind": "ident",
+                      "id": "n1285",
+                      "name": "string_concat"
+                    },
+                    "args": [
+                      {
+                        "kind": "literal",
+                        "id": "n1282",
+                        "value": "a"
+                      },
+                      {
+                        "kind": "literal",
+                        "id": "n1283",
+                        "value": "b"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "kind": "literal",
+                "id": "n1287",
+                "value": 0
+              }
+            ]
+          },
+          "right": {
+            "kind": "literal",
+            "id": "n1290",
+            "value": "ab"
+          }
+        }
+      ],
+      "export": true
+    }
+  ]
+}

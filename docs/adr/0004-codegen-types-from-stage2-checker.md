@@ -37,8 +37,15 @@ calls, and block and branch results.
 4. A node without a type compiles as the 32-bit default, as an unknown
    type did before. There is no fallback inference. A node has no type
    when a type variable stays free (no argument or expected type fixes
-   it), or when record-only mode hit a check error earlier in the same
-   function.
+   it), or when a check error came earlier in the same definition. An
+   error in one definition does not affect the others: the checker
+   records the first error and goes on to check the remaining
+   definitions.
+5. Type aliases resolve to a fixed point, in the checker and in codegen:
+   a pass over all aliases repeats until nothing changes, so an alias may
+   name one that is defined after it, at any chain length. The pass count
+   is capped at the number of aliases, which also ends cyclic aliases
+   (`A = B`, `B = A`, `S = [S]`); `check()` rejects those.
 
 Three small pieces stay outside the table, each for a stated reason:
 

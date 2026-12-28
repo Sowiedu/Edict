@@ -144,3 +144,31 @@ describe("Stage 2 learns a map's value type", () => {
         expect((await typesOf(m, "target")).stage2).toBe("Arr:Any");
     });
 });
+
+describe("Stage 2 checker after an error and over aliases", () => {
+    const alias = (name: string, definition: N): N => ({ kind: "type", id: uid(), name, definition });
+    it("keeps the types of later definitions when one definition fails", () => {
+        const m = mod(
+            fn("bad", [], T("Int"), [lit("not an int")]),
+            fn("good", [], T("Float"), [call("intToFloat", [lit(1)], "target")]));
+        const s2 = stage2Types(JSON.stringify(m));
+        expect(s2.err).toContain("type_mismatch");
+        expect(s2.types.get("target")).toBe("Float");
+    });
+    it("resolves an alias chain of length 4 in any definition order", () => {
+        const m = mod(
+            alias("A", { kind: "named", name: "B" }), alias("B", { kind: "named", name: "C" }),
+            alias("C", { kind: "named", name: "D" }), alias("D", arrT(T("Float"))),
+            fn("f", [["x", { kind: "named", name: "A" }]], T("Int"), [call("array_length", [id("x", "target")])]));
+        const s2 = stage2Types(JSON.stringify(m));
+        expect(s2.err).toBe("");
+        expect(s2.types.get("target")).toBe("Arr:Float");
+    });
+    it("stops on cyclic aliases", () => {
+        const m = mod(
+            alias("A", { kind: "named", name: "B" }), alias("B", { kind: "named", name: "A" }),
+            alias("S", arrT({ kind: "named", name: "S" })),
+            fn("f", [], T("Int"), [lit(1)]));
+        expect(stage2Types(JSON.stringify(m)).types).toBeDefined();
+    });
+});

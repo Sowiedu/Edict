@@ -1,0 +1,133 @@
+{
+  "kind": "module",
+  "id": "n1666",
+  "name": "m",
+  "imports": [],
+  "definitions": [
+    {
+      "kind": "type",
+      "id": "x140",
+      "name": "A",
+      "definition": {
+        "kind": "named",
+        "name": "B"
+      }
+    },
+    {
+      "kind": "type",
+      "id": "x141",
+      "name": "B",
+      "definition": {
+        "kind": "named",
+        "name": "C"
+      }
+    },
+    {
+      "kind": "type",
+      "id": "x142",
+      "name": "C",
+      "definition": {
+        "kind": "basic",
+        "name": "Int"
+      }
+    },
+    {
+      "kind": "fn",
+      "id": "n1664",
+      "name": "a",
+      "params": [],
+      "effects": [
+        "pure"
+      ],
+      "returnType": {
+        "kind": "named",
+        "name": "A"
+      },
+      "contracts": [],
+      "body": [
+        {
+          "kind": "literal",
+          "id": "n1663",
+          "value": 2
+        }
+      ],
+      "export": true
+    },
+    {
+      "kind": "fn",
+      "id": "n1665",
+      "name": "main",
+      "params": [],
+      "effects": [
+        "pure"
+      ],
+      "returnType": {
+        "kind": "basic",
+        "name": "Bool"
+      },
+      "contracts": [],
+      "body": [
+        {
+          "kind": "binop",
+          "id": "n1662",
+          "op": "==",
+          "left": {
+            "kind": "call",
+            "id": "n1657",
+            "fn": {
+              "kind": "ident",
+              "id": "n1658",
+              "name": "array_get"
+            },
+            "args": [
+              {
+                "kind": "array",
+                "id": "n1655",
+                "elements": [
+                  {
+                    "kind": "call",
+                    "id": "n1653",
+                    "fn": {
+                      "kind": "ident",
+                      "id": "n1654",
+                      "name": "intToInt64"
+                    },
+                    "args": [
+                      {
+                        "kind": "literal",
+                        "id": "n1652",
+                        "value": 42
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "kind": "literal",
+                "id": "n1656",
+                "value": 0
+              }
+            ]
+          },
+          "right": {
+            "kind": "call",
+            "id": "n1660",
+            "fn": {
+              "kind": "ident",
+              "id": "n1661",
+              "name": "intToInt64"
+            },
+            "args": [
+              {
+                "kind": "literal",
+                "id": "n1659",
+                "value": 42
+              }
+            ]
+          }
+        }
+      ],
+      "export": true
+    }
+  ]
+}

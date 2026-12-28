@@ -1,0 +1,111 @@
+{
+  "kind": "module",
+  "id": "n53965",
+  "name": "m",
+  "imports": [],
+  "definitions": [
+    {
+      "kind": "type",
+      "id": "x641",
+      "name": "A",
+      "definition": {
+        "kind": "named",
+        "name": "B"
+      }
+    },
+    {
+      "kind": "type",
+      "id": "x642",
+      "name": "B",
+      "definition": {
+        "kind": "named",
+        "name": "C"
+      }
+    },
+    {
+      "kind": "type",
+      "id": "x643",
+      "name": "C",
+      "definition": {
+        "kind": "basic",
+        "name": "Int"
+      }
+    },
+    {
+      "kind": "fn",
+      "id": "n53963",
+      "name": "a",
+      "params": [],
+      "effects": [
+        "pure"
+      ],
+      "returnType": {
+        "kind": "named",
+        "name": "A"
+      },
+      "contracts": [],
+      "body": [
+        {
+          "kind": "literal",
+          "id": "n53962",
+          "value": 2
+        }
+      ],
+      "export": true
+    },
+    {
+      "kind": "fn",
+      "id": "n53964",
+      "name": "main",
+      "params": [],
+      "effects": [
+        "pure"
+      ],
+      "returnType": {
+        "kind": "basic",
+        "name": "String"
+      },
+      "contracts": [],
+      "body": [
+        {
+          "kind": "string_interp",
+          "id": "x640",
+          "parts": [
+            {
+              "kind": "call",
+              "id": "n53940",
+              "fn": {
+                "kind": "ident",
+                "id": "n53941",
+                "name": "array_get"
+              },
+              "args": [
+                {
+                  "kind": "array",
+                  "id": "n53938",
+                  "elements": [
+                    {
+                      "kind": "literal",
+                      "id": "n53937",
+                      "value": 3.5,
+                      "type": {
+                        "kind": "basic",
+                        "name": "Float"
+                      }
+                    }
+                  ]
+                },
+                {
+                  "kind": "literal",
+                  "id": "n53939",
+                  "value": 0
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "export": true
+    }
+  ]
+}

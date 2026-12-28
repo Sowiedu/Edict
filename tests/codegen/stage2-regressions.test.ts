@@ -174,6 +174,24 @@ describe("Stage 2 regressions: results equal 2.3.0 from both entry points", () =
     it("map-values-array-set: array_set on the values of a Float map", async () => {
         expect(await results("map-values-array-set.json", "f", ["a"], "Int")).toEqual(["1", "1", "1", "1"]);
     });
+    it("err0: an alias chain A to B to C defined before its targets, Float", async () => {
+        expect(await results("err0.json", "main", [], "String")).toEqual(["3.5", "3.5", "3.5", "3.5"]);
+    });
+    it("err1: the same chain, String", async () => {
+        expect(await results("err1.json", "main", [], "String")).toEqual(["ab", "ab", "ab", "ab"]);
+    });
+    it("err2: the same chain, Bool", async () => {
+        expect(await results("err2.json", "main", [], "String")).toEqual(["true", "true", "true", "true"]);
+    });
+    it("err3: the same chain, Int64", async () => {
+        expect(await results("err3.json", "main", [], "String")).toEqual(["987", "987", "987", "987"]);
+    });
+    it("aliasSpills: the chain next to a String comparison", async () => {
+        expect(await results("aliasSpills.json", "main", [], "Bool")).toEqual(["1", "1", "1", "1"]);
+    });
+    it("aliasSpilll: the chain next to an Int64 comparison", async () => {
+        expect(await results("aliasSpilll.json", "main", [], "Bool")).toEqual(["1", "1", "1", "1"]);
+    });
 });
 
 // Budgets are twice the interpreter steps 2.3.0 (7d022c3) needs for the same input.
