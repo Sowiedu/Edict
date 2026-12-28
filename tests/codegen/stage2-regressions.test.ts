@@ -235,6 +235,17 @@ describe("Stage 2 regressions: results equal 2.3.0 from both entry points", () =
             }
         });
     }
+    // Some, Ok and Err store a Float or Int64 payload at its own width. 2.3.0 stored 32 bits
+    // and compiled each of these to invalid WASM.
+    it("wSome: Some(1.5) read back through a match", async () => {
+        expect(await results("wSome.json", "main", [], "Float")).toEqual(["1.5", "1.5", "1.5", "1.5"]);
+    });
+    it("wOk: Ok(1.5) read back through a match", async () => {
+        expect(await results("wOk.json", "main", [], "Float")).toEqual(["1.5", "1.5", "1.5", "1.5"]);
+    });
+    it("wErr: Err(5000000000) read back through a match", async () => {
+        expect(await results("wErr.json", "main", [], "Int64")).toEqual(["5000000000n", "5000000000n", "5000000000n", "5000000000n"]);
+    });
 });
 
 // Budgets are twice the interpreter steps 2.3.0 (7d022c3) needs for the same input.
