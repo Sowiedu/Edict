@@ -1,0 +1,103 @@
+{
+  "kind": "module",
+  "id": "n838",
+  "name": "m",
+  "imports": [],
+  "definitions": [
+    {
+      "kind": "fn",
+      "id": "n837",
+      "name": "main",
+      "params": [],
+      "effects": [
+        "pure"
+      ],
+      "returnType": {
+        "kind": "basic",
+        "name": "String"
+      },
+      "contracts": [],
+      "body": [
+        {
+          "kind": "let",
+          "id": "n832",
+          "name": "a",
+          "value": {
+            "kind": "call",
+            "id": "n830",
+            "fn": {
+              "kind": "ident",
+              "id": "n831",
+              "name": "map_values"
+            },
+            "args": [
+              {
+                "kind": "call",
+                "id": "n828",
+                "fn": {
+                  "kind": "ident",
+                  "id": "n829",
+                  "name": "map_set"
+                },
+                "args": [
+                  {
+                    "kind": "call",
+                    "id": "n824",
+                    "fn": {
+                      "kind": "ident",
+                      "id": "n825",
+                      "name": "map_new"
+                    },
+                    "args": []
+                  },
+                  {
+                    "kind": "literal",
+                    "id": "n826",
+                    "value": "a"
+                  },
+                  {
+                    "kind": "literal",
+                    "id": "n827",
+                    "value": 3.5,
+                    "type": {
+                      "kind": "basic",
+                      "name": "Float"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "kind": "string_interp",
+          "id": "x47",
+          "parts": [
+            {
+              "kind": "call",
+              "id": "n835",
+              "fn": {
+                "kind": "ident",
+                "id": "n836",
+                "name": "array_get"
+              },
+              "args": [
+                {
+                  "kind": "ident",
+                  "id": "n833",
+                  "name": "a"
+                },
+                {
+                  "kind": "literal",
+                  "id": "n834",
+                  "value": 0
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "export": true
+    }
+  ]
+}

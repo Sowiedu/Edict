@@ -1,0 +1,115 @@
+{
+  "kind": "module",
+  "id": "n53885",
+  "name": "m",
+  "imports": [],
+  "definitions": [
+    {
+      "kind": "fn",
+      "id": "n53884",
+      "name": "main",
+      "params": [],
+      "effects": [
+        "pure"
+      ],
+      "returnType": {
+        "kind": "basic",
+        "name": "String"
+      },
+      "contracts": [],
+      "body": [
+        {
+          "kind": "string_interp",
+          "id": "x630",
+          "parts": [
+            {
+              "kind": "call",
+              "id": "n53882",
+              "fn": {
+                "kind": "ident",
+                "id": "n53883",
+                "name": "array_get"
+              },
+              "args": [
+                {
+                  "kind": "array",
+                  "id": "n53880",
+                  "elements": [
+                    {
+                      "kind": "call",
+                      "id": "n53850",
+                      "fn": {
+                        "kind": "ident",
+                        "id": "n53851",
+                        "name": "array_get"
+                      },
+                      "args": [
+                        {
+                          "kind": "call",
+                          "id": "n53847",
+                          "fn": {
+                            "kind": "ident",
+                            "id": "n53848",
+                            "name": "map_values"
+                          },
+                          "args": [
+                            {
+                              "kind": "call",
+                              "id": "n53845",
+                              "fn": {
+                                "kind": "ident",
+                                "id": "n53846",
+                                "name": "map_set"
+                              },
+                              "args": [
+                                {
+                                  "kind": "call",
+                                  "id": "n53841",
+                                  "fn": {
+                                    "kind": "ident",
+                                    "id": "n53842",
+                                    "name": "map_new"
+                                  },
+                                  "args": []
+                                },
+                                {
+                                  "kind": "literal",
+                                  "id": "n53843",
+                                  "value": "a"
+                                },
+                                {
+                                  "kind": "literal",
+                                  "id": "n53844",
+                                  "value": 3.5,
+                                  "type": {
+                                    "kind": "basic",
+                                    "name": "Float"
+                                  }
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "kind": "literal",
+                          "id": "n53849",
+                          "value": 0
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "kind": "literal",
+                  "id": "n53881",
+                  "value": 0
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "export": true
+    }
+  ]
+}

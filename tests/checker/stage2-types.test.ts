@@ -119,3 +119,28 @@ describe("Stage 2 checker resolves the types the TypeScript checker resolves", (
         });
     }
 });
+
+// A map is an Int handle to both checkers. Stage 2 also tracks the value type of a map it
+// sees created, through let, map_set, map_delete and branches (ADR-0004, "Map value types").
+describe("Stage 2 learns a map's value type", () => {
+    const str = (v: string) => lit(v);
+    it("from a map_get default, for a later map_values", async () => {
+        const m = mod(fn("f", [], T("Int"), [
+            let_("m", call("map_new", [])), let_("x", call("map_get", [id("m"), str("a"), lit(1.5)])),
+            call("array_length", [call("map_values", [id("m")], "target")])]));
+        expect((await typesOf(m, "target")).stage2).toBe("Arr:Float");
+    });
+    it("through map_delete and an if branch", async () => {
+        const m = mod(fn("f", [], T("Int"), [
+            let_("m", call("map_set", [call("map_new", []), str("a"), lit(2, T("Int64"))])),
+            let_("d", { kind: "if", id: uid(), condition: lit(true), then: [call("map_delete", [id("m"), str("a")])], else: [id("m")] }),
+            call("array_length", [call("map_values", [id("d")], "target")])]));
+        expect((await typesOf(m, "target")).stage2).toBe("Arr:Int64");
+    });
+    it("not for a map that holds two value types", async () => {
+        const m = mod(fn("f", [], T("Int"), [
+            let_("m", call("map_set", [call("map_set", [call("map_new", []), str("a"), str("s")]), str("b"), lit(1)])),
+            call("array_length", [call("map_values", [id("m")], "target")])]));
+        expect((await typesOf(m, "target")).stage2).toBe("Arr:Any");
+    });
+});

@@ -150,6 +150,30 @@ describe("Stage 2 regressions: results equal 2.3.0 from both entry points", () =
     it("array-of-none: match on an element of an array of None", async () => {
         expect(await results("array-of-none.json", "f", ["a"], "String")).toEqual(["none", "none", "none", "none"]);
     });
+    it("mv0: map_values of a Float map, read in a string", async () => {
+        expect(await results("mv0.json", "main", [], "String")).toEqual(["3.5", "3.5", "3.5", "3.5"]);
+    });
+    it("mv3: map_values through an if branch", async () => {
+        expect(await results("mv3.json", "main", [], "String")).toEqual(["3.5", "3.5", "3.5", "3.5"]);
+    });
+    it("mvlet: map_values bound by let", async () => {
+        expect(await results("mvlet.json", "main", [], "String")).toEqual(["3.5", "3.5", "3.5", "3.5"]);
+    });
+    it("map64: map_values of an Int64 map", async () => {
+        expect(await results("map64.json", "main", [], "String")).toEqual(["654", "654", "654", "654"]);
+    });
+    it("freeAr0: a map value inside an array literal", async () => {
+        expect(await results("freeAr0.json", "main", [], "String")).toEqual(["3.5", "3.5", "3.5", "3.5"]);
+    });
+    it("map-values-float: a Float map read through let bindings", async () => {
+        expect(await results("map-values-float.json", "f", ["a"], "String")).toEqual(["1.5", "1.5", "1.5", "1.5"]);
+    });
+    it("map-values-int64: an Int64 map read through let bindings", async () => {
+        expect(await results("map-values-int64.json", "f", ["a"], "String")).toEqual(["5000000000", "5000000000", "5000000000", "5000000000"]);
+    });
+    it("map-values-array-set: array_set on the values of a Float map", async () => {
+        expect(await results("map-values-array-set.json", "f", ["a"], "Int")).toEqual(["1", "1", "1", "1"]);
+    });
 });
 
 // Budgets are twice the interpreter steps 2.3.0 (7d022c3) needs for the same input.

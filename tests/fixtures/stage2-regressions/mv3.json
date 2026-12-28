@@ -1,0 +1,111 @@
+{
+  "kind": "module",
+  "id": "n780",
+  "name": "m",
+  "imports": [],
+  "definitions": [
+    {
+      "kind": "fn",
+      "id": "n779",
+      "name": "main",
+      "params": [],
+      "effects": [
+        "pure"
+      ],
+      "returnType": {
+        "kind": "basic",
+        "name": "String"
+      },
+      "contracts": [],
+      "body": [
+        {
+          "kind": "string_interp",
+          "id": "x43",
+          "parts": [
+            {
+              "kind": "call",
+              "id": "n777",
+              "fn": {
+                "kind": "ident",
+                "id": "n778",
+                "name": "array_get"
+              },
+              "args": [
+                {
+                  "kind": "if",
+                  "id": "n703",
+                  "condition": {
+                    "kind": "literal",
+                    "id": "n693",
+                    "value": true
+                  },
+                  "then": [
+                    {
+                      "kind": "call",
+                      "id": "n700",
+                      "fn": {
+                        "kind": "ident",
+                        "id": "n701",
+                        "name": "map_values"
+                      },
+                      "args": [
+                        {
+                          "kind": "call",
+                          "id": "n698",
+                          "fn": {
+                            "kind": "ident",
+                            "id": "n699",
+                            "name": "map_set"
+                          },
+                          "args": [
+                            {
+                              "kind": "call",
+                              "id": "n694",
+                              "fn": {
+                                "kind": "ident",
+                                "id": "n695",
+                                "name": "map_new"
+                              },
+                              "args": []
+                            },
+                            {
+                              "kind": "literal",
+                              "id": "n696",
+                              "value": "a"
+                            },
+                            {
+                              "kind": "literal",
+                              "id": "n697",
+                              "value": 3.5,
+                              "type": {
+                                "kind": "basic",
+                                "name": "Float"
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ],
+                  "else": [
+                    {
+                      "kind": "array",
+                      "id": "n702",
+                      "elements": []
+                    }
+                  ]
+                },
+                {
+                  "kind": "literal",
+                  "id": "n776",
+                  "value": 0
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "export": true
+    }
+  ]
+}

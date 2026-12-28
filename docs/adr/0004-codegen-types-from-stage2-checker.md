@@ -121,6 +121,29 @@ test: 200 seeded random types, nested up to 5 deep, over 19 hostile names,
 with every component read back through access, `unwrap`, `unwrapOk`,
 `unwrapErr` and `array_get`.
 
+## Map value types
+
+A map is an `Int` handle to both checkers, and the language has no typed
+map. Stage 2 still tracks the value type of a map whose creation it sees,
+so `map_values` and `map_get` know what comes out. Codegen guesses
+nothing; it reads the result types.
+
+- `map_new()` starts a map with an unknown value type. `map_set(m, k, v)`
+  joins `v`'s type into it, and `map_delete` keeps it. `let`, identifiers,
+  `if`, `match` and blocks carry it to the next read.
+- A write or a `map_get` default on a `let`-bound map also teaches that
+  binding, so a later `map_values(m)` sees it.
+- `map_values(m)` gets `Arr:V`; `map_get(m, k, d)` gets `V` when `d` does
+  not fix the type.
+- A map that receives two value types that do not join (`String` and
+  `Int`) has an unknown value type, and each read takes its type from its
+  own call site, as before.
+- The tracking lives under internal keys in the checker's side table
+  (prefixed with U+0001), so the recorded type of the handle stays `Int`,
+  and errors and the type dump are unchanged.
+- Not tracked: a map passed in as a parameter or returned from a
+  function. Its reads type from the call site, as before.
+
 ## The unsound case: a map with mixed value types
 
 A map is an untyped handle. `map_get`, `map_values` and the other map
