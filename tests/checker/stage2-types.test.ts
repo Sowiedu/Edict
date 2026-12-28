@@ -102,7 +102,21 @@ const cases: [string, () => [N, string], string][] = [
         const m = mod(fn("f", [], T("Float"), [let_("t", tuple(lit(1), lit(2.5))), access(id("t"), "1", "target")]));
         return [m, "target"];
     }, "Float"],
-
+    ["a call to a lambda taken from a tuple", () => {
+        const m = mod(fn("f", [], T("Float"), [
+            let_("t", tuple(lam([], [lit(2.25)]), lam([], [lit(-0.5)]))),
+            let_("g", access(id("t"), "1")),
+            call("g", [], "target")]));
+        return [m, "target"];
+    }, "Float"],
+    ["a call to a lambda bound from Some", () => {
+        const m = mod(fn("f", [], T("Int"), [
+            let_("o", some(lam([], [lit(3)]))),
+            { kind: "match", id: uid(), target: id("o"), arms: [
+                { kind: "arm", id: uid(), pattern: { kind: "constructor", name: "Some", fields: [{ kind: "binding", name: "h" }] }, body: [call("h", [], "target")] },
+                { kind: "arm", id: uid(), pattern: { kind: "wildcard" }, body: [lit(0)] }] }]));
+        return [m, "target"];
+    }, "Int"],
 ];
 
 describe("Stage 2 checker resolves the types the TypeScript checker resolves", () => {

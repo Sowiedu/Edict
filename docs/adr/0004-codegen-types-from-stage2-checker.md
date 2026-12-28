@@ -123,6 +123,12 @@ Unknown is per component. `None` is `Opt:Any`, and a tuple holding it is
   resolves, codegen reports `match_target_unknown`. It no longer falls
   back to tag 0, which is the `None` tag.
 
+- A function type is not a table entry that codegen reads, but the checker
+  still needs it to type what holds the function. It records `Fn(...)>R`
+  under an internal key (U+0001 prefix), and tuples, `Some`, `Ok` and
+  `Err` read it from there. So `(() => 2.25, () => -0.5).1()` is `Float`,
+  not unknown.
+
 `tests/checker/stage2-type-encoding.test.ts` is the round-trip property
 test: 200 seeded random types, nested up to 5 deep, over 19 hostile names,
 with every component read back through access, `unwrap`, `unwrapOk`,
