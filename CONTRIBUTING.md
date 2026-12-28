@@ -8,7 +8,7 @@ Edict is a programming language designed for AI agents — and contributions fro
 git clone https://github.com/Sowiedu/Edict.git
 cd Edict
 npm install
-npm test          # vitest list finds 3212 tests across 266 files before dynamic cases
+npm test          # run the full Vitest suite
 ```
 
 **Requirements**: Node.js ≥ 26.0.0
@@ -84,7 +84,7 @@ npm run test:coverage # coverage report
 - Keep PRs focused — one feature or fix per PR
 - Fill out the PR template
 - All CI checks must pass (tests + example compilation on Node 22 and 24)
-- Test/example counts in docs are auto-updated by the pre-commit hook — don't update manually
+- Example counts in docs are auto-updated by the pre-commit hook — don't update manually. Don't add test counts to docs; CI reports them
 - Link the related issue if one exists
 
 ## For Agent Contributors
