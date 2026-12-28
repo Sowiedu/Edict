@@ -326,6 +326,46 @@ function nest(n: number, wrap: (e: unknown) => unknown): string {
 const someOf = (e: unknown) => ({ kind: "enum_constructor", id: uid(), enumName: "Option", variant: "Some", fields: [{ kind: "field_init", name: "value", value: e }] });
 const arrOf = (e: unknown) => ({ kind: "array", id: uid(), elements: [e] });
 
+// The check infers more than the check of 2.3.0 did: the result type of a generic builtin, and
+// the parameter types of a lambda from the call around it. Those types go to the type table.
+// They never reject a module: each program here gets the verdict of 2.3.0 (7d022c3) from the
+// full check, and compile() builds every one of them, as on 2.3.0. Before this rule the
+// check rejected twelve of the fourteen that 2.3.0 accepted.
+describe("Stage 2: the check accepts what 2.3.0 accepted", () => {
+    const none = () => ({ kind: "enum_constructor", id: uid(), enumName: "Option", variant: "None", fields: [] });
+    const some = (e: unknown) => ({ kind: "enum_constructor", id: uid(), enumName: "Option", variant: "Some", fields: [{ kind: "field_init", name: "value", value: e }] });
+    const arr = (...elements: unknown[]) => ({ kind: "array", id: uid(), elements });
+    const bin = (op: string, left: unknown, right: unknown) => ({ kind: "binop", id: uid(), op, left, right });
+    const i64 = () => ({ kind: "literal", id: uid(), value: "5", type: T("Int64") });
+    const mapOver = (elem: unknown, body: unknown) => callE("array_map", arr(elem), lam(["y"], body));
+    const pair = { kind: "tuple", elements: [T("Bool"), T("Bool")] };
+    const programs: [string, boolean, unknown, unknown[]][] = [
+        ["unwrapOr(None, 1) returned as a tuple", true, pair, [callE("unwrapOr", none(), lit(1))]],
+        ["unwrapOr(None, 1) returned as a String", true, T("String"), [callE("unwrapOr", none(), lit(1))]],
+        ["unwrapOr(Some(2), 1) returned as a String", true, T("String"), [callE("unwrapOr", some(lit(2)), lit(1))]],
+        ["a let bound to unwrapOr(None, 1), returned as a String", true, T("String"), [{ kind: "let", id: uid(), name: "x", value: callE("unwrapOr", none(), lit(1)) }, ident("x")]],
+        ["unwrapOr(None, \"a\") + 1", true, T("Int"), [bin("+", callE("unwrapOr", none(), lit("a")), lit(1))]],
+        ["map_get with an Int default returned as a String", true, T("String"), [callE("map_get", callE("map_new"), lit("k"), lit(1))]],
+        ["a lambda over Int64 that builds [y, 1]", true, T("Int"), [callE("array_length", callE("array_get", mapOver(i64(), arr(ident("y"), lit(1))), lit(0)))]],
+        ["a lambda over Int64 that builds [y, \"s\"]", true, T("Int"), [callE("array_length", callE("array_get", mapOver(i64(), arr(ident("y"), lit("s"))), lit(0)))]],
+        ["a lambda over String that returns y - 1", true, T("Int"), [callE("array_length", mapOver(lit("a"), bin("-", ident("y"), lit(1))))]],
+        ["a lambda over String with an if of y and 1", true, T("Int"), [callE("array_length", mapOver(lit("a"), { kind: "if", id: uid(), condition: lit(true), then: [ident("y")], else: [lit(1)] }))]],
+        ["array_filter with a lambda that returns its String", true, T("Int"), [callE("array_length", callE("array_filter", arr(lit("a")), lam(["y"], ident("y"))))]],
+        ["a lambda over Int64 that returns y + 1", true, T("Int"), [callE("array_length", mapOver(i64(), bin("+", ident("y"), lit(1))))]],
+        ["a lambda over Float that builds [y, 1]", true, T("Int"), [callE("array_length", callE("array_get", mapOver(lit(1.5), arr(ident("y"), lit(1))), lit(0)))]],
+        ["array_reduce that adds a String to an Int", true, T("Int"), [callE("array_reduce", arr(lit("a")), lit(0), lam(["acc", "y"], bin("+", ident("acc"), ident("y"))))]],
+        ["array_get of an Int array returned as a String", false, T("String"), [callE("array_get", arr(lit(1), lit(2)), lit(0))]],
+        ["string_length of y * 2 inside a lambda over String", false, T("Int"), [callE("array_length", mapOver(lit("a"), callE("string_length", bin("*", ident("y"), lit(2)))))]],
+    ];
+    for (const [what, accepts, ret, body] of programs) {
+        it(`${what}: ${accepts ? "accepted" : "rejected"}, as on 2.3.0`, () => {
+            const mod = modOf(fnDef("main", [], ret, body));
+            expect(checkAndCompileWithSelfHosted(JSON.parse(mod))?.ok).toBe(accepts);
+            expect(compileWithSelfHosted(JSON.parse(mod))?.ok).toBe(true);
+        });
+    }
+});
+
 // Budgets are twice the interpreter steps 2.3.0 (7d022c3) needs for the same input.
 describe("Stage 2 checker cost stays near 2.3.0", { timeout: 60_000 }, () => {
     it("a function with 300 parameters named as a value 300 times (2.3.0: 34.65M steps)", () => {

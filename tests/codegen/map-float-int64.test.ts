@@ -642,13 +642,15 @@ describe("Persistent Map - Float (f64) & Int64 (i64) Round Trips", () => {
         return { rc, state };
     };
 
-    it("rejects a whole-number map_get default for a Float let in raw Stage 2 main(), as check() does", async () => {
+    // check() rejects an Int default for a Float let. The check of Stage 2 accepts it, as on
+    // 2.3.0 (ADR 0004: it accepts what 2.3.0 accepted), and the let decides the width.
+    it("accepts a whole-number map_get default for a Float let in raw Stage 2 main(), as 2.3.0 did", async () => {
         const mod = gapModule(lit(0));
         const { rc, state } = runRawMain(mod);
-        expect(rc).toBe(1);
-        expect(JSON.parse(state.outputParts.join(""))).toMatchObject({ error: "type_mismatch", expected: "Float", actual: "Int" });
-        const ts = await check(mod);
-        expect(ts.ok).toBe(false);
+        expect(rc).toBe(0);
+        const emitted = new WebAssembly.Instance(new WebAssembly.Module(state.outputBytes! as BufferSource), {});
+        expect((emitted.exports.main as () => number)()).toBe(3);
+        expect((await check(mod)).ok).toBe(false);
     });
 
     it("handles raw Stage 2 main() Float map_get with a whole-number Float default (GAP 1 probe shape)", () => {

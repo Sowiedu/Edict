@@ -18,6 +18,9 @@
 //   (b) Where the table changes the bytes of such a module, the results comparison above is
 //       the check. The number of those modules is pinned: it is the risk surface of the table.
 //
+// The check accepts what the check of 2.3.0 accepted: no entry point answers a module with an
+// error that it built on 2.3.0. `STRICTER` names the exceptions.
+//
 // A mismatch is a regression, unless 2.3.0 was wrong. In that case, add the module to
 // tests/fixtures/stage2-results-allowlist.json with the reason. An allowlisted generated module
 // must still return its known correct value. A review program that 2.3.0 got wrong is listed in
@@ -36,6 +39,11 @@ const noTypesExceptions = JSON.parse(readFileSync("tests/fixtures/stage2-no-type
 
 /** Modules that 2.3.0 built and whose bytes the type table changes: (b) above. */
 const TABLE_CHANGES_AT_MOST = 213;
+
+/** Modules that 2.3.0 accepted and that the full check rejects now, with the reason. */
+const STRICTER: Record<string, string> = {
+    "review4/intAsF": "an Int where a Float is expected: check() rejects it too, and 2.3.0 built invalid WASM from it",
+};
 
 const short = (s: string): string => (s.length > 100 ? `${s.slice(0, 100)}...` : s);
 
@@ -68,6 +76,7 @@ describe("Stage 2 results match the 2.3.0 compiler", () => {
     const noTypesDiffers: string[] = [];
     const staleExceptions: string[] = [];
     const tableChanges: string[] = [];
+    const stricter: string[] = [];
     let noTypesSame = 0;
     let compared = 0;
     let sameBytes = 0;
@@ -83,6 +92,9 @@ describe("Stage 2 results match the 2.3.0 compiler", () => {
             const main = tryCompile(json, "main");
             const checked = tryCompile(json, "compile_checked");
             const same = typeof main !== "string" && typeof checked !== "string" && Buffer.from(main).equals(Buffer.from(checked));
+            for (const [entry, built] of [["main", main], ["compile_checked", checked]] as const) {
+                if (built === "compile_error" && !rec.rejected?.includes(entry)) stricter.push(entry === "main" ? name : `${name} (compile_checked)`);
+            }
             if (same) sameBytes++;
             else if (typeof main !== "string" && typeof checked !== "string") differentBytes.push(name);
             if (rec.sha) {
@@ -113,6 +125,10 @@ describe("Stage 2 results match the 2.3.0 compiler", () => {
     it("every module that ran on 2.3.0 returns the same results in V8 and in the interpreter", () => {
         expect(compared).toBeGreaterThan(2200);
         report("results differ from 2.3.0", mismatches);
+    });
+
+    it("no entry point rejects a module that it built on 2.3.0", () => {
+        expect(stricter.sort()).toEqual(Object.keys(STRICTER).sort());
     });
 
     it("main and compile_checked give the same bytes for every module both accept", () => {

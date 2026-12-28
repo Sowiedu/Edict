@@ -29,6 +29,8 @@ export type RecordedModule = {
     truth?: string;
     /** SHA-256 of the bytes of 2.3.0's `compile_checked`, when they are a valid module. */
     sha?: string;
+    /** Entry points of 2.3.0 that answered the module with an error; absent when both built it. */
+    rejected?: Entry[];
 };
 
 export type Entry = "main" | "compile_checked";
@@ -181,5 +183,7 @@ export function recordModule(name: string, ast: CorpusModule, compiler: WebAssem
     if (truth !== undefined && (out.failure || out.results?.main !== truth)) out.truth = truth;
     const checked = tryCompile(json, "compile_checked", compiler);
     if (typeof checked !== "string" && WebAssembly.validate(checked as BufferSource)) out.sha = sha256(checked);
+    const rejected = (["main", "compile_checked"] as const).filter((entry) => tryCompile(json, entry, compiler) === "compile_error");
+    if (rejected.length > 0) out.rejected = rejected;
     return out;
 }

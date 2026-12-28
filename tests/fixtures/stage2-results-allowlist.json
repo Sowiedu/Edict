@@ -11,6 +11,5 @@
   "gen_alias_let_3_Bool": "2.3.0 was wrong: a chain of three aliases stayed unknown; fixed by 475963f (aliases resolve to a fixed point)",
   "gen_alias_let_4_Float": "2.3.0 was wrong: a chain of four aliases stayed unknown; fixed by 475963f (aliases resolve to a fixed point)",
   "gen_alias_let_5_Int64": "2.3.0 was wrong: a chain of five aliases stayed unknown; fixed by 475963f (aliases resolve to a fixed point)",
-  "gen_alias_let_6_String": "2.3.0 was wrong: a chain of six aliases stayed unknown; fixed by 475963f (aliases resolve to a fixed point)",
-  "review4/rej": "2.3.0 was wrong: its check accepted a function that returns Int where a tuple is declared; main now rejects it, and compile_checked still builds it (d866a1d)"
+  "gen_alias_let_6_String": "2.3.0 was wrong: a chain of six aliases stayed unknown; fixed by 475963f (aliases resolve to a fixed point)"
 }
