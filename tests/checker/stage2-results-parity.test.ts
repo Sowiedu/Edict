@@ -23,6 +23,9 @@
 // The check accepts what the check of 2.3.0 accepted: no entry point answers a module with an
 // error that it built on 2.3.0. `STRICTER` names the exceptions.
 //
+// The check also accepts modules that the check of 2.3.0 rejected. Where `main` builds one of
+// them now, its `main()` must return the right value. `ACCEPTED_WRONG` names the exceptions.
+//
 // A mismatch is a regression, unless 2.3.0 was wrong. In that case, add the module to
 // tests/fixtures/stage2-results-allowlist.json with the reason. An allowlisted generated module
 // must still return its known correct value. A review program that 2.3.0 got wrong is listed in
@@ -45,6 +48,12 @@ const TABLE_CHANGES_AT_MOST = 277;
 /** Modules that 2.3.0 accepted and that the full check rejects now, with the reason. */
 const STRICTER: Record<string, string> = {
     "review4/intAsF": "an Int where a Float is expected: check() rejects it too, and 2.3.0 built invalid WASM from it",
+};
+
+/** Modules that the check of 2.3.0 rejected and that `main` builds now with a wrong value, with the reason. */
+const ACCEPTED_WRONG: Record<string, string> = {
+    "corpus#390": "a whole-number literal in a Float tuple slot is stored as an integer, as 2.3.0's compile() stored it; the check of 2.3.0 rejected `t.1 / 4`, not the tuple (ADR 0004)",
+    "review6/c390/a_c390_shape": "the function of corpus#390 on its own",
 };
 
 const short = (s: string): string => (s.length > 100 ? `${s.slice(0, 100)}...` : s);
@@ -80,6 +89,8 @@ describe("Stage 2 results match the 2.3.0 compiler", () => {
     const tableChanges: string[] = [];
     const stricter: string[] = [];
     const unpinned: string[] = [];
+    const acceptedWrong: string[] = [];
+    let newlyAccepted = 0;
     let newlyValid = 0;
     let noTypesSame = 0;
     let compared = 0;
@@ -89,7 +100,7 @@ describe("Stage 2 results match the 2.3.0 compiler", () => {
         const corpus = resultsCorpus();
         expect(recorded.map((r) => r.name), "stale fixture: run npx tsx scripts/pack-type-corpus.ts").toEqual(corpus.map((m) => m.name));
         const names = new Set(corpus.map((m) => m.name));
-        staleAllowlist.push(...[...Object.keys(allowlist), ...Object.keys(reviewed)].filter((n) => !names.has(n)));
+        staleAllowlist.push(...[...Object.keys(allowlist), ...Object.keys(reviewed), ...Object.keys(ACCEPTED_WRONG)].filter((n) => !names.has(n)));
         corpus.forEach(({ name, ast }, i) => {
             const rec = recorded[i]!;
             const json = JSON.stringify(ast);
@@ -98,6 +109,16 @@ describe("Stage 2 results match the 2.3.0 compiler", () => {
             const same = typeof main !== "string" && typeof checked !== "string" && Buffer.from(main).equals(Buffer.from(checked));
             for (const [entry, built] of [["main", main], ["compile_checked", checked]] as const) {
                 if (built === "compile_error" && !rec.rejected?.includes(entry)) stricter.push(entry === "main" ? name : `${name} (compile_checked)`);
+            }
+            if (rec.rejected?.includes("main") && rec.results && typeof main !== "string") {
+                // The check of 2.3.0 rejected the module and compile() built it. `main` builds it now.
+                const got = runModule(main, ast);
+                const listed = name in ACCEPTED_WRONG;
+                if (got) newlyAccepted++;
+                if (got && rec.truth === undefined && !listed) acceptedWrong.push(`${name}: no right value is written down`);
+                if (got && rec.truth !== undefined && (got.v8.main === rec.truth && got.interp.main === rec.truth) === listed) {
+                    acceptedWrong.push(listed ? `${name}: right now, remove it from ACCEPTED_WRONG` : `${name}: expected ${short(rec.truth)}, got ${short(got.v8.main ?? "no main")}`);
+                }
             }
             if (same) sameBytes++;
             else if (typeof main !== "string" && typeof checked !== "string") differentBytes.push(name);
@@ -151,6 +172,11 @@ describe("Stage 2 results match the 2.3.0 compiler", () => {
     it("every module that 2.3.0 could not build and that runs now returns a written-down value", () => {
         expect(newlyValid).toBeGreaterThan(10);
         report("modules run now and have no written-down value", unpinned);
+    });
+
+    it("every module that the check of 2.3.0 rejected and that main builds now returns the right value", () => {
+        expect(newlyAccepted).toBeGreaterThan(5);
+        report("modules that main accepts now return a wrong value", acceptedWrong);
     });
 
     it("main and compile_checked give the same bytes for every module both accept", () => {

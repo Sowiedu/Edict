@@ -63,7 +63,7 @@ for (const [shape, n] of counts) console.log(`${shape}: ${n.generated} generated
 write("tests/fixtures/stage2-type-corpus.json.br", [...recorded, ...generated]);
 
 const baseline = new WebAssembly.Module(execFileSync("git", ["show", `${BASELINE}:bootstrap/compiler.wasm`], { maxBuffer: 1 << 26 }));
-const results = resultsCorpus().map(({ name, ast }) => recordModule(name, ast, baseline, truths.get(name)));
+const results = resultsCorpus().map(({ name, ast, right }) => recordModule(name, ast, baseline, truths.get(name) ?? right));
 write("tests/fixtures/stage2-results-2.3.0.json.br", results);
 const tally = new Map<string, number>();
 for (const r of results) {

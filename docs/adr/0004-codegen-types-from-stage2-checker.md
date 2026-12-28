@@ -195,10 +195,10 @@ A node id is free text, so no id may reach an entry that is not its own.
 
 `compile_no_types` is a debug export that compiles with the table
 withheld. Tests in `tests/checker/stage2-results-parity.test.ts` use it
-over the examples, the corpus and the programs of all five reviews: 3,463
-modules that 2.3.0 compiled to valid WASM.
+over the examples, the corpus, the programs of all five reviews and 50
+probes: 3,499 modules that 2.3.0 compiled to valid WASM.
 
-- **Without the table, the bytes are 2.3.0's.** That holds for 3,455
+- **Without the table, the bytes are 2.3.0's.** That holds for 3,491
   modules. The other 8 are in
   `tests/fixtures/stage2-no-types-exceptions.json`, each with its reason:
   hostile type names and alias chains, which are fixed outside the table.
@@ -208,9 +208,11 @@ modules that 2.3.0 compiled to valid WASM.
   `review4/intAsF`.
 - **A module that 2.3.0 could not build and that runs now returns a
   written-down value.** 15 generated modules were invalid WASM from both
-  entry points and run now, each with its known result. From `main`, 7
-  more run that 2.3.0's check rejected: 6 alias chains, which return the
-  right value, and the `Float` tuple under Known limits, which does not.
+  entry points and run now, each with its known result.
+- **A module that the check of 2.3.0 rejected and that `main` builds now
+  returns the right value.** There are 10. The 6 alias chains and 2
+  probes return it. `corpus#390` and its probe do not, and the test
+  names both: see the two limits on whole-number literals below.
 
 Where the 277 are:
 
@@ -222,6 +224,7 @@ Where the 277 are:
 | Review 3 | 16 | 0 | 0 |
 | Review 4 | 1,102 | 201 | 187 |
 | Review 5 | 92 | 64 | 3 |
+| Literal probes | 36 | 0 | 0 |
 
 The review programs were written to hit `map_get` with a String or Bool
 default and Strings in untyped containers, which is why the table touches
@@ -247,11 +250,21 @@ new value.
   `array_map(map_values(m), (v) => "${v}?")` over String values prints a
   pointer, as on 2.3.0.
 - **Every width limit of 2.3.0 stays.** See the next section.
-- **`main` accepts a `Float` tuple written with whole-number literals,
-  and the value is wrong.** For `let t: (Float, Float) = (5, 10)`,
-  `t.0 + t.1 / 4` returns garbage. 2.3.0's `main` rejected the module
-  with a false `type_mismatch`; the TypeScript checker accepts it. 2.3.0's
-  `compile()` built the same wrong code, so `compile()` did not change.
+- **A whole-number literal is stored as an integer in a `Float` tuple
+  slot and in a `Some`, `Ok` or `Err` payload.** JSON does not tell `5`
+  from `5.0`. For `let t: (Float, Float) = (5, 10)`, `t.0 + t.1` returns
+  garbage from both entry points, as on 2.3.0. In a tuple, annotate the
+  literal as `Float`. A `let`, an array element, a record or enum field,
+  an argument, a return value and an `if` branch convert the literal.
+- **`main` builds some modules that the check of 2.3.0 rejected by
+  mistake, and gives what `compile()` gave on 2.3.0.** 2.3.0 did not know
+  the type of a tuple field, so `t.1 / 4` in a `Float` function was a
+  `type_mismatch`, also in a correct program. It also rejected an `Err`
+  of a `Result<Result<Int,Bool>,Float>`. Both false errors are gone.
+  Where such a module also has a width fault of 2.3.0, `main` now gives
+  what that fault gives: the wrong value of the tuple above
+  (`corpus#390`), or invalid WASM (`review6/nesting/nestingv` and
+  `nestingl`, and 9 generated modules).
 - **A type over 2,048 bytes is not read from the table.** That is about
   300 mixed tuple fields, or pairs nested 7 deep. The table has no answer
   for such a node, so it compiles as on 2.3.0. The checker still checks
@@ -286,6 +299,14 @@ must have one source at every site that touches the value. An earlier
 version of this change fixed them at three kinds of site and broke
 programs that 2.3.0 compiled right.
 
+- **First: convert a whole-number literal in a `Float` tuple slot and in
+  a `Some`, `Ok` or `Err` payload,** as a `let`, an array, a record, an
+  argument and a return value already do. Its tests are the probes
+  `review6/lit/*` and `review6/c390/*`, and `corpus#390`.
+- A `Float` or `Int64` `Err` payload of a `Result` whose `Ok` side is a
+  `Result` (`review6/nesting/nestingv`, `nestingl`): invalid WASM.
+- A whole-number literal passed to a local lambda with a `Float`
+  parameter: invalid WASM.
 - A `Float` or `Int64` through a lambda parameter without a type, a
   lambda result, or a capture.
 - A `Float` or `Int64` payload of `Some`, `Ok` or `Err` whose type the
@@ -364,7 +385,9 @@ Tests:
 - `tests/checker/stage2-results-parity.test.ts`: every example, corpus
   module and review program returns what it returned under 2.3.0, in V8
   and in the interpreter, and `main` and `compile_checked` give the same
-  bytes. It also holds the guarantee tests above. The 13 modules that
+  bytes. It also holds the guarantee tests above, and the 50 probes of a
+  whole-number literal where a `Float` or an `Int64` is declared
+  (`review6/...`), each with its right value. The 13 modules that
   2.3.0 compiled wrong are in
   `tests/fixtures/stage2-results-allowlist.json`, each with its reason.
   The 190 review programs whose result differs from 2.3.0 are in

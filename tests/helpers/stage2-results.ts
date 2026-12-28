@@ -25,7 +25,7 @@ export type RecordedModule = {
     results?: Record<string, string>;
     /** Functions where the interpreter did something else: its result, or `steps` at the step limit. */
     interp?: Record<string, string>;
-    /** Generated modules where 2.3.0 is wrong or fails: the value `main` must return. */
+    /** Generated modules and probes where 2.3.0 is wrong or fails: the value `main` must return. */
     truth?: string;
     /** SHA-256 of the bytes of 2.3.0's `compile_checked`, when they are a valid module. */
     sha?: string;
@@ -41,15 +41,16 @@ export const sha256 = (bytes: Uint8Array): string => createHash("sha256").update
 /**
  * Every module of the results test, in fixture order: the examples, the type corpus, then the
  * programs of the third, fourth and fifth review of ADR 0004 (`review3/...`, `review4/...`,
- * `review5/...`). The review programs are a fixed set: tests/fixtures/stage2-review-programs.json.br
- * is not regenerated.
+ * `review5/...`) and the probes of a whole-number literal where a Float or an Int64 is declared
+ * (`review6/...`). A probe carries `right`: what its `main` must return. The review programs are
+ * a fixed set: tests/fixtures/stage2-review-programs.json.br is not regenerated.
  */
-export function resultsCorpus(): { name: string; ast: CorpusModule }[] {
+export function resultsCorpus(): { name: string; ast: CorpusModule; right?: string }[] {
     const exDir = resolve(process.cwd(), "examples");
     const examples = readdirSync(exDir).filter((f) => f.endsWith(".edict.json")).sort()
         .map((f) => ({ name: `examples/${f}`, ast: JSON.parse(readFileSync(resolve(exDir, f), "utf8")) as CorpusModule }))
         .filter(({ ast }) => !Array.isArray(ast));
-    const reviews = readBrotliJson("tests/fixtures/stage2-review-programs.json.br") as { name: string; ast: CorpusModule }[];
+    const reviews = readBrotliJson("tests/fixtures/stage2-review-programs.json.br") as { name: string; ast: CorpusModule; right?: string }[];
     return [...examples, ...readTypeCorpus().map((ast, i) => ({ name: corpusName(ast, i), ast })), ...reviews];
 }
 
