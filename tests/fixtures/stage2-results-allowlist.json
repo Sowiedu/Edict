@@ -1,1 +1,25 @@
-{}
+{
+  "gen_optres_some_none_Float": "2.3.0 was wrong: an Option with an unknown inner type read the Some payload as Int; fixed by e6c6691 (keep known parts of partly unknown types)",
+  "gen_optres_some_none_Int64": "2.3.0 was wrong: an Option with an unknown inner type read the Some payload as Int; fixed by e6c6691 (keep known parts of partly unknown types)",
+  "gen_optres_some_none_String": "2.3.0 was wrong: an Option with an unknown inner type read the Some payload as Int; fixed by e6c6691 (keep known parts of partly unknown types)",
+  "gen_optres_some_none_Int": "2.3.0 was wrong: an Option with an unknown inner type took the wrong arm; fixed by e6c6691 (keep known parts of partly unknown types)",
+  "gen_optres_unwrap_or_String": "2.3.0 was wrong: unwrapOr over an array of Option printed a String pointer as Int; already right on a1caf77 (checker types from Stage 2)",
+  "gen_optres_unwrap_or_Bool": "2.3.0 was wrong: unwrapOr over an array of Option printed Bool as Int; already right on a1caf77 (checker types from Stage 2)",
+  "gen_names_07_find_String": "2.3.0 was wrong: a record named with type-string syntax (Arr:Int, :) was read as that type; already right on a1caf77 (checker types from Stage 2)",
+  "gen_names_13_find_Int": "2.3.0 was wrong: a record named with type-string syntax (Arr:Int, :) was read as that type; already right on a1caf77 (checker types from Stage 2)",
+  "gen_map_get_interp_String": "2.3.0 was wrong: map_get on a String map printed pointers as Int; already right on a1caf77 (checker types from Stage 2)",
+  "gen_map_tuple_get_String": "2.3.0 was wrong: map_get on a map of tuples printed a pointer as Int; already right on a1caf77 (checker types from Stage 2)",
+  "gen_lambda_local_String": "2.3.0 was wrong: the String result of a lambda call printed as Int; already right on a1caf77 (checker types from Stage 2)",
+  "gen_lambda_local_Bool": "2.3.0 was wrong: the Bool result of a lambda call printed as Int; already right on a1caf77 (checker types from Stage 2)",
+  "gen_alias_param_3_Int": "2.3.0 was wrong: a chain of three aliases stayed unknown; fixed by 475963f (aliases resolve to a fixed point)",
+  "gen_alias_let_3_Bool": "2.3.0 was wrong: a chain of three aliases stayed unknown; fixed by 475963f (aliases resolve to a fixed point)",
+  "gen_alias_let_4_Float": "2.3.0 was wrong: a chain of four aliases stayed unknown; fixed by 475963f (aliases resolve to a fixed point)",
+  "gen_alias_let_5_Int64": "2.3.0 was wrong: a chain of five aliases stayed unknown; fixed by 475963f (aliases resolve to a fixed point)",
+  "gen_alias_let_6_String": "2.3.0 was wrong: a chain of six aliases stayed unknown; fixed by 475963f (aliases resolve to a fixed point)",
+  "gen_capture_whole_tuple_interp_Float": "2.3.0 was wrong: a captured tuple with a Float field read it as Int; fixed by e6c6691 (keep known parts of partly unknown types)",
+  "gen_capture_whole_tuple_passed_Float": "2.3.0 was wrong: a captured tuple with a Float field read it as Int; fixed by e6c6691 (keep known parts of partly unknown types)",
+  "gen_capture_whole_values_interp_Float": "2.3.0 was wrong: captured map_values of a Float map read Int; fixed by fa89747 (map value types learned from writes)",
+  "gen_capture_whole_values_passed_Float": "2.3.0 was wrong: captured map_values of a Float map read Int; fixed by fa89747 (map value types learned from writes)",
+  "gen_capture_whole_tuple_interp_Int64": "2.3.0 was wrong: a captured tuple with an Int64 field read it as Int; already right on a1caf77 (checker types from Stage 2)",
+  "gen_capture_whole_tuple_passed_Int64": "2.3.0 was wrong: a captured tuple with an Int64 field read it as Int; already right on a1caf77 (checker types from Stage 2)"
+}
