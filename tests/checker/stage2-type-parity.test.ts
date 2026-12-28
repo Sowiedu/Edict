@@ -20,6 +20,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { brotliDecompressSync } from "node:zlib";
 import { check } from "../../src/check.js";
+import { typeCheck } from "../../src/checker/check.js";
 import { BUILTIN_FUNCTIONS } from "../../src/builtins/registry.js";
 import { containsTypeVars } from "../../src/checker/unify.js";
 import type { TypeExpr } from "../../src/ast/types.js";
@@ -85,10 +86,11 @@ describe("Stage 2 checker types match the TypeScript checker", () => {
         let voidIf = 0;
         for (const { name, ast } of corpus()) {
             const ck = await check(ast);
-            if (!ck.ok || !ck.typeInfo?.exprTypes) continue;
+            if (!ck.ok) continue;
+            const exprTypes = typeCheck(ck.module!, { recordExprTypes: true }).typeInfo.exprTypes!;
             modules++;
-            nodes += ck.typeInfo.exprTypes.size;
-            const found = compareModule(name, ck.module as unknown as Record<string, unknown>, ck.typeInfo.exprTypes);
+            nodes += exprTypes.size;
+            const found = compareModule(name, ck.module as unknown as Record<string, unknown>, exprTypes);
             if (found[0]?.kind === "stage2 rejects" && found[0].stage2.includes("Void") && rejectedBy230.has((ast as { name: string }).name)) voidIf++;
             else mismatches.push(...found);
         }

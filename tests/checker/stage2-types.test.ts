@@ -9,6 +9,7 @@
 
 import { describe, it, expect } from "vitest";
 import { check } from "../../src/check.js";
+import { typeCheck } from "../../src/checker/check.js";
 import { stage2Types, stage2Spelling } from "../helpers/stage2-types.js";
 
 let seq = 0;
@@ -40,7 +41,7 @@ const access = (target: N, field: string, nodeId = uid()): N => ({ kind: "access
 async function typesOf(m: N, nodeId: string): Promise<{ ts: string; stage2: string }> {
     const ck = await check(m);
     expect(ck.ok, ck.ok ? "" : JSON.stringify(ck.errors)).toBe(true);
-    const t = ck.typeInfo?.exprTypes?.get(nodeId);
+    const t = typeCheck(ck.module!, { recordExprTypes: true }).typeInfo.exprTypes?.get(nodeId);
     const ts = t ? stage2Spelling(t, {}) ?? "(fn)" : "(unknown)";
     const s2 = stage2Types(JSON.stringify(ck.module));
     expect(s2.err).toBe("");
@@ -132,6 +133,18 @@ describe("Stage 2 checker resolves the types the TypeScript checker resolves", (
             expect(await typesOf(m, node)).toEqual({ ts: STAGE2_ONLY.has(name) ? "(unknown)" : want, stage2: want });
         });
     }
+});
+
+// Recording a type per expression costs time on every check(), and nothing compiles from
+// the map: only these parity tests read it.
+describe("the TypeScript checker records expression types on request only", () => {
+    it("check() records none; typeCheck with recordExprTypes records them", async () => {
+        const ck = await check(mod(fn("main", [], T("Int"), [let_("x", lit(1)), add(id("x"), lit(2))])));
+        expect(ck.ok).toBe(true);
+        expect(ck.typeInfo?.exprTypes).toBeUndefined();
+        expect(typeCheck(ck.module!).typeInfo.exprTypes).toBeUndefined();
+        expect(typeCheck(ck.module!, { recordExprTypes: true }).typeInfo.exprTypes?.size).toBe(5);
+    });
 });
 
 describe("Stage 2 checker after an error and over aliases", () => {

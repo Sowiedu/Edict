@@ -60,11 +60,12 @@ export interface TypedModuleInfo {
     /** literalNodeId → coerced type (e.g. unannotated whole-number literal coerced to Float in binop) */
     inferredLiteralTypes?: Map<string, TypeExpr>;
     /**
-     * expressionNodeId → the type the checker resolved for that expression. Only fully
-     * known types are recorded (no `unknown`, no free type variables). When an expression
-     * is inferred more than once (a lambda re-checked with its call-site context), the
-     * last result wins. Nothing compiles from this map: codegen reads the Stage 2 checker's
-     * types (ADR-0004), and tests/checker/stage2-type-parity.test.ts compares the two.
+     * expressionNodeId → the type the checker resolved for that expression. Present only
+     * with `TypeCheckOptions.recordExprTypes`. Only fully known types are recorded (no
+     * `unknown`, no free type variables). When an expression is inferred more than once (a
+     * lambda re-checked with its call-site context), the last result wins. Nothing compiles
+     * from this map: codegen reads the Stage 2 checker's types (ADR-0004), and
+     * tests/checker/stage2-type-parity.test.ts compares the two.
      */
     exprTypes?: Map<string, TypeExpr>;
 }
@@ -80,6 +81,11 @@ export interface TypeCheckOptions {
     onlyDefs?: ReadonlySet<string>;
     /** Base TypedModuleInfo to shallow-clone and update when running incrementally. */
     baseTypeInfo?: TypedModuleInfo;
+    /**
+     * Record the resolved type of every expression in `typeInfo.exprTypes`. Off by default:
+     * the map costs time on every expression, and only the checker parity tests read it.
+     */
+    recordExprTypes?: boolean;
 }
 
 /**
@@ -104,7 +110,7 @@ export function typeCheck(module: EdictModule, options?: TypeCheckOptions): Type
             callArgCoercions: new Map(base.callArgCoercions),
             resolvedCallSiteEffects: new Map(base.resolvedCallSiteEffects),
             inferredLiteralTypes: new Map(base.inferredLiteralTypes),
-            exprTypes: new Map(base.exprTypes),
+            ...(options?.recordExprTypes ? { exprTypes: new Map(base.exprTypes) } : {}),
         }
         : {
             inferredReturnTypes: new Map(),
@@ -114,7 +120,7 @@ export function typeCheck(module: EdictModule, options?: TypeCheckOptions): Type
             callArgCoercions: new Map(),
             resolvedCallSiteEffects: new Map(),
             inferredLiteralTypes: new Map(),
-            exprTypes: new Map(),
+            ...(options?.recordExprTypes ? { exprTypes: new Map() } : {}),
         };
     const rootEnv = new TypeEnv();
 
@@ -335,11 +341,11 @@ function inferExpr(
     return type;
 }
 
-/** A type with no `unknown` part and no free type variable. */
+/** A type with no `unknown` part and no free type variable. One pass over the type. */
 function isFullyKnown(type: TypeExpr): boolean {
-    if (type.kind === "named" && type.name === "unknown") return false;
-    if (containsTypeVars(type)) return false;
     switch (type.kind) {
+        case "type_var": return false;
+        case "named": return type.name !== "unknown";
         case "array": return isFullyKnown(type.element);
         case "option": return isFullyKnown(type.inner);
         case "result": return isFullyKnown(type.ok) && isFullyKnown(type.err);
