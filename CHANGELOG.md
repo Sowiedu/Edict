@@ -1,5 +1,20 @@
 # Changelog
 
+## [2.3.0](https://github.com/Sowiedu/Edict/compare/v2.2.0...v2.3.0) (2026-12-28)
+
+
+### Features
+
+* **codegen,bootstrap:** pack string-literal dispatch into one table and lookup helper ([ccf0022](https://github.com/Sowiedu/Edict/commit/ccf0022776aca1947cab6ebc37fafe39a6830948))
+
+
+### Bug Fixes
+
+* **codegen,bootstrap:** compare String array elements by text in array_contains ([76ce034](https://github.com/Sowiedu/Edict/commit/76ce0345bfbf2728f918dc6901c2f239556a3c49))
+* **codegen,bootstrap:** support Float and Int64 map values in Stage 2 ([88ba14a](https://github.com/Sowiedu/Edict/commit/88ba14af55e8c4d303f31b1763b150a822652667))
+* **docs:** stop writing test counts into docs on every commit ([#310](https://github.com/Sowiedu/Edict/issues/310)) ([bf7491f](https://github.com/Sowiedu/Edict/commit/bf7491f2c9dd883d62ae8ba593517bba9a6589ae)), refs [#305](https://github.com/Sowiedu/Edict/issues/305)
+* **test:** rebuild AOT and native test binaries when the compiler changes ([#309](https://github.com/Sowiedu/Edict/issues/309)) ([fa0f519](https://github.com/Sowiedu/Edict/commit/fa0f5197eed68fb7edaf5d2f9eac3d8d3da28840)), refs [#308](https://github.com/Sowiedu/Edict/issues/308)
+
 ## [2.2.0](https://github.com/Sowiedu/Edict/compare/v2.1.0...v2.2.0) (2026-12-27)
 
 
