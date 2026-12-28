@@ -138,24 +138,66 @@ writes does that, as on 2.3.0.
 ### The verdict
 
 `main` accepts every module that 2.3.0's `main` accepted. The checker now
-infers more than 2.3.0's did, and with more types it found errors that
-2.3.0 never looked for. So each function and constant is checked in up to
-two passes:
+infers more than 2.3.0's did, and with more types it finds errors that
+2.3.0 never looked for: a recursive type alias is not equal to its own
+expansion, and a unit value does not fit a value of no known type. So the
+verdict has two steps:
 
-1. With everything the checker can infer. A definition that passes keeps
-   the full precision of the table.
-2. After an error, again the 2.3.0 way. A generic builtin call has the
-   result type that 2.3.0 gave it, and a lambda parameter takes no type
-   from the surrounding call. The verdict and the error of this pass
-   stand. The inferred type of a builtin call still goes to the table,
-   for that node only.
+1. The checker of this change, with everything it can infer. A module
+   that passes is accepted.
+2. After an error, the type check of 2.3.0 runs on the module as it came
+   in. Where it finds no error, the module is accepted. Where it finds
+   one too, the error of step 1 is reported.
 
-The mode is one field of the checker environment (`plain`).
+Step 2 is 2.3.0's check, not a copy of its behavior. 2.3.0's type check
+reaches 55 definitions. This change touched 32 of them, and each of those
+is kept unchanged under the name `v230_<name>` (`V230_` for a record).
+The other 23 are still byte-equal and are shared. One definition is new:
+`v230_check` builds the four maps of the module and the environment with
+2.3.0's own lines, on the module before type names are renamed, and
+starts the check.
+
+So `main` accepts a module when this checker or 2.3.0's accepts it. That
+holds for every module, by construction, and not only for the shapes a
+test names. `tests/checker/stage2-kept-check.test.ts` keeps it true: it
+compares the 55 definitions with hashes of 2.3.0's, checks that a kept
+definition reaches only kept or unchanged ones, and compares the builtin
+signatures they read with 2.3.0's. A change to a shared definition fails
+there.
+
+A definition that fails step 1 is checked once more with fewer inferred
+types: a generic builtin call has the result type that 2.3.0 gave it, and
+a lambda parameter takes no type from the surrounding call (`plain` in
+the checker environment). An earlier version of this change took the
+verdict from that pass. It was not 2.3.0's check: a tuple field and a
+call of a local lambda had a type in it, and a cyclic alias stayed a
+name, so it rejected modules that 2.3.0 accepted. It no longer decides
+anything. It fills the type table for the definition, and its error is
+the one that is reported. Removing it changes the table of such a
+definition, so that is a separate change.
+
 `compile_checked` gives no verdict, as before.
 
-One module that 2.3.0's `main` built is rejected now: `review4/intAsF`.
-2.3.0 built invalid WASM from it, and the TypeScript checker rejects it
-too. The results test pins it.
+Where the verdict of the whole of `main` can still differ from 2.3.0's:
+
+- **The other checks** (schema version, duplicate ids, complexity,
+  effects, contracts) run 2.3.0's definitions too: 102 of the 103 they
+  reach are byte-equal. The one that differs, `v3_type_str`, spells a
+  type: a function type and a tuple type in full, a unit name escaped.
+  These checks run on the module after type names are renamed, with this
+  change's environment. The contract verifier is the only one that reads
+  a type, and it only asks whether a type is `Int`, `Bool`, `String`,
+  `Any` or an array, which the spelling does not change. The answer
+  differs for one input: a chain of three or more aliases in which each
+  is defined after the one that names it. 2.3.0 did not resolve such a
+  chain and rejected the module. Of 154 probes with a contract over an
+  alias, 18 differ, and 2.3.0 rejected all 18.
+- **The name list for suggestions** is empty in step 2. It only fills
+  the `candidates` of an `undefined_reference`, and no error of step 2 is
+  reported.
+- **Codegen can still refuse a module.** The results test covers that:
+  no entry point rejects any of the 4,191 modules that 2.3.0's `main`
+  built.
 
 ### Type strings
 
@@ -195,17 +237,17 @@ A node id is free text, so no id may reach an entry that is not its own.
 
 `compile_no_types` is a debug export that compiles with the table
 withheld. Tests in `tests/checker/stage2-results-parity.test.ts` use it
-over the examples, the corpus, the programs of all five reviews and 50
-probes: 3,499 modules that 2.3.0 compiled to valid WASM.
+over the examples, the corpus, the programs of six reviews and 50
+probes: 4,086 modules that 2.3.0 compiled to valid WASM.
 
-- **Without the table, the bytes are 2.3.0's.** That holds for 3,491
+- **Without the table, the bytes are 2.3.0's.** That holds for 4,078
   modules. The other 8 are in
   `tests/fixtures/stage2-no-types-exceptions.json`, each with its reason:
   hostile type names and alias chains, which are fixed outside the table.
-- **The table changes the bytes of 277 modules.** The number is pinned in
+- **The table changes the bytes of 363 modules.** The number is pinned in
   the test. For these, the results comparison with 2.3.0 is the check.
-- **No entry point rejects a module that it built on 2.3.0,** except
-  `review4/intAsF`.
+- **No entry point rejects a module that it built on 2.3.0.** 2.3.0's
+  `main` built 4,191 of the 4,493 modules. There is no exception.
 - **A module that 2.3.0 could not build and that runs now returns a
   written-down value.** 15 generated modules were invalid WASM from both
   entry points and run now, each with its known result.
@@ -214,7 +256,7 @@ probes: 3,499 modules that 2.3.0 compiled to valid WASM.
   probes return it. `corpus#390` and its probe do not, and the test
   names both: see the two limits on whole-number literals below.
 
-Where the 277 are:
+Where the 363 are:
 
 | Set | Modules | Table changes the bytes | Result differs from 2.3.0 |
 |---|---|---|---|
@@ -225,11 +267,13 @@ Where the 277 are:
 | Review 4 | 1,102 | 201 | 187 |
 | Review 5 | 92 | 64 | 3 |
 | Literal probes | 36 | 0 | 0 |
+| Review 7 | 587 | 86 | 30 |
 
 The review programs were written to hit `map_get` with a String or Bool
 default and Strings in untyped containers, which is why the table touches
 so many of them. Every differing result is pinned with the old and the
-new value.
+new value. The programs of review 7 are recursive type aliases and unit
+types: an earlier version of this change rejected 551 of them.
 
 ## Known limits
 
@@ -265,6 +309,14 @@ new value.
   what that fault gives: the wrong value of the tuple above
   (`corpus#390`), or invalid WASM (`review6/nesting/nestingv` and
   `nestingl`, and 9 generated modules).
+- **`main` builds one module again that is invalid WASM.**
+  `fn main() -> Float { match Some(1) { Some(x) => x, None => 2.5 } }`
+  (`review4/intAsF`) has an `Int` where a `Float` is expected. This
+  checker finds it and the TypeScript checker does too. 2.3.0's did not,
+  so the module is accepted and the engine refuses it, as on 2.3.0.
+- **A module that both checkers reject costs more to reject.** 2.3.0's
+  type check runs after this one: 1% to 11% more steps on seven rejected
+  programs.
 - **A type over 2,048 bytes is not read from the table.** That is about
   300 mixed tuple fields, or pairs nested 7 deep. The table has no answer
   for such a node, so it compiles as on 2.3.0. The checker still checks
@@ -351,7 +403,17 @@ The tests and fixtures for them are on the branch
 - **Decide the verdict per call site.** Each generic builtin call and
   each lambda was checked the 2.3.0 way where the precise way failed.
   Rejected: the table lost the types of nested generic builtin calls. A
-  second pass per definition gives the same verdicts and keeps them.
+  second pass per definition keeps them.
+- **Take the verdict from that second pass,** and switch off in it each
+  thing that this checker infers and 2.3.0's did not. This was the
+  verdict rule until the seventh review. Rejected: it is as complete as
+  the list of differences. It had two entries, and the review found three
+  more (tuple fields, calls of a local lambda, cyclic aliases) in 551
+  programs. Keeping 2.3.0's definitions needs no list.
+- **Ask 2.3.0's check first, for every module.** Rejected: every compile
+  would pay for two checks, and the modules that 2.3.0 rejected by
+  mistake (alias chains, `t.1 / 4` on a `Float` tuple) would be rejected
+  again.
 - **Track what a map holds in the checker,** so that `map_get` with a
   default of another type keeps 2.3.0's result. Rejected: a map is an
   untyped handle, and a guess from its writes says nothing about the
@@ -390,9 +452,11 @@ Tests:
   (`review6/...`), each with its right value. The 13 modules that
   2.3.0 compiled wrong are in
   `tests/fixtures/stage2-results-allowlist.json`, each with its reason.
-  The 190 review programs whose result differs from 2.3.0 are in
+  The 220 review programs whose result differs from 2.3.0 are in
   `tests/fixtures/stage2-review-results.json`, each with the old and the
   new value.
+- `tests/checker/stage2-kept-check.test.ts`: the type check of 2.3.0
+  inside the compiler is 2.3.0's, definition by definition.
 - `tests/codegen/checker-types-codegen.test.ts`: limits of 2.3.0 that the
   table fixes, and every binary operator over every pairing of an
   inferred, a table-typed and an untyped operand.
@@ -412,8 +476,12 @@ Compile cost in interpreter steps, 2.3.0 against this change:
 | `edict-bridge-gen` | `compile_checked` | 159.77M | 204.25M (+28%) |
 | `edict-tools` | `compile_checked` | 179.92M | 236.04M (+31%) |
 | `wat-disassembler` | `compile_checked` | 168.43M | 228.85M (+36%) |
-| The compiler itself | `main` | 2,165.34M | 2,415.33M (+12%) |
-| The compiler itself | `compile_checked` | 1,774.82M | 2,357.13M (+33%) |
+| The compiler itself | `main` | 2,165.34M | 2,544.83M (+18%) |
+| The compiler itself | `compile_checked` | 1,774.82M | 2,483.78M (+40%) |
+
+The compiler's own source is 5.6% bigger with the kept definitions of
+2.3.0's check, which is 5 of the points in the last two rows. For any
+other accepted module, the kept check costs nothing.
 
 Worst cases, from `main`, each with a bound in the regression test:
 

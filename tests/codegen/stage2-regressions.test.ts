@@ -411,6 +411,48 @@ describe("Stage 2: the check accepts what 2.3.0 accepted", () => {
     }
 });
 
+// The checker of the compiler rejects both. 2.3.0 accepted them, and its type check is kept
+// unchanged for that question (ADR 0004, "The verdict").
+describe("Stage 2: after an error of the checker, the verdict of 2.3.0's type check stands", () => {
+    const named = (name: string) => ({ kind: "named", name });
+    const usd = { kind: "unit_type", base: "Int", unit: "usd" };
+    const some = (e: unknown) => ({ kind: "enum_constructor", id: uid(), enumName: "Option", variant: "Some", fields: [{ kind: "field_init", name: "value", value: e }] });
+    const none = () => ({ kind: "enum_constructor", id: uid(), enumName: "Option", variant: "None", fields: [] });
+    const bin = (op: string, left: unknown, right: unknown) => ({ kind: "binop", id: uid(), op, left, right });
+    const tup = (...elements: unknown[]) => ({ kind: "tuple_expr", id: uid(), elements });
+    const at = (target: unknown, field: number) => ({ kind: "access", id: uid(), target, field: String(field) });
+    const let_ = (name: string, value: unknown) => ({ kind: "let", id: uid(), name, value });
+    const money = (n: number) => ({ kind: "literal", id: uid(), value: n, type: usd });
+    const param = (name: string, type: unknown) => ({ kind: "param", id: uid(), name, type });
+    const run = (mod: string): string => {
+        const r = checkAndCompileWithSelfHosted(JSON.parse(mod));
+        expect(r?.ok, JSON.stringify(r?.errors ?? null).slice(0, 200)).toBe(true);
+        const ex = new WebAssembly.Instance(new WebAssembly.Module(r!.wasm! as BufferSource)).exports as Record<string, unknown>;
+        return call(ex, "main", [], "Int");
+    };
+
+    it("a type alias that names itself: type List = Option<(Int, List)>", () => {
+        const list = { kind: "type", id: uid(), name: "List", definition: { kind: "option", inner: { kind: "tuple", elements: [T("Int"), named("List")] } } };
+        const sum = fnDef("sum", [param("l", named("List"))], T("Int"), [{
+            kind: "match", id: uid(), target: ident("l"), arms: [
+                { kind: "arm", id: uid(), pattern: { kind: "constructor", name: "Some", fields: [{ kind: "binding", name: "c" }] }, body: [bin("+", at(ident("c"), 0), callE("sum", at(ident("c"), 1)))] },
+                { kind: "arm", id: uid(), pattern: { kind: "wildcard" }, body: [lit(0)] },
+            ],
+        }]);
+        const cons = fnDef("cons", [param("h", T("Int")), param("t", named("List"))], named("List"), [some(tup(ident("h"), ident("t")))]);
+        expect(run(modOf(list, sum, cons, fnDef("main", [], T("Int"), [callE("sum", callE("cons", lit(4), callE("cons", lit(5), none())))])))).toBe("9");
+    });
+
+    it("a unit value next to a value of no known type: line.0 + x in a lambda", () => {
+        const main = fnDef("main", [], usd, [
+            let_("line", tup(money(5), lit(2))),
+            let_("addTo", lam(["x"], bin("+", at(ident("line"), 0), ident("x")))),
+            callE("addTo", money(3)),
+        ]);
+        expect(run(modOf(main))).toBe("8");
+    });
+});
+
 // Budgets are twice the interpreter steps 2.3.0 (7d022c3) needs for the same input.
 describe("Stage 2 checker cost stays near 2.3.0", { timeout: 60_000 }, () => {
     it("a function with 300 parameters named as a value 300 times (2.3.0: 34.65M steps)", () => {
