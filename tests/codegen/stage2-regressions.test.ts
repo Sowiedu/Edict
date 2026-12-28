@@ -248,6 +248,43 @@ describe("Stage 2 regressions: results equal 2.3.0 from both entry points", () =
     });
 });
 
+// A lambda captures a Float or an Int64 at its width, whatever bound the name, and a call
+// through a function value passes and returns such values at their width. 2.3.0 compiled
+// every program here to invalid WASM or rejected it, except the last one.
+describe("Stage 2: Float and Int64 through lambdas", () => {
+    const kinds: [string, string][] = [
+        ["param", "a function parameter"],
+        ["let", "a let"],
+        ["letAnn", "a let with a type"],
+        ["lamParam", "a parameter of the enclosing lambda"],
+        ["patTop", "a match arm that binds the whole value"],
+        ["patSome", "the payload of Some"],
+        ["patOk", "the payload of Ok"],
+        ["patErr", "the payload of Err"],
+        ["patEnumFirst", "the first field of an enum variant"],
+        ["patEnumSecond", "the second field of an enum variant"],
+        ["patEnumViaLambda", "a field of an enum value that a lambda returned"],
+    ];
+    for (const [kind, what] of kinds) {
+        it(`a lambda captures ${what}`, async () => {
+            expect(await results(`captures/${kind}_Float.json`, "main", [], "Float")).toEqual(["1.5", "1.5", "1.5", "1.5"]);
+            expect(await results(`captures/${kind}_Int64.json`, "main", [], "Int64")).toEqual(["5000000000n", "5000000000n", "5000000000n", "5000000000n"]);
+        });
+    }
+    it("a lambda takes and returns a Float or an Int64", async () => {
+        expect(await results("lamParamFloat.json", "main", [], "Float")).toEqual(["3.75", "3.75", "3.75", "3.75"]);
+        expect(await results("lamParamInt64.json", "main", [], "Int64")).toEqual(["15000000000n", "15000000000n", "15000000000n", "15000000000n"]);
+    });
+    // The value is an A and the only arm is B, so no arm matches and the program traps.
+    // 2.3.0 did not know the type of the match target, tested the B arm against tag 0, took
+    // it for the A value and returned "a".
+    it("int64-pattern-capture: no arm matches, so the program traps", async () => {
+        const r = await results("int64-pattern-capture.json", "f", [0], "String");
+        expect(r).toHaveLength(4);
+        for (const x of r) expect(x).toMatch(/unreachable/);
+    });
+});
+
 // Budgets are twice the interpreter steps 2.3.0 (7d022c3) needs for the same input.
 describe("Stage 2 checker cost stays near 2.3.0", { timeout: 60_000 }, () => {
     it("lambdas nested 30 deep through a user function (2.3.0: 5.78M steps)", () => {
