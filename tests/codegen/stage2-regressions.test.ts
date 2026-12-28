@@ -11,7 +11,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
-import { checkAndCompileWithSelfHosted } from "../../src/codegen/self-hosted-compiler.js";
+import { checkAndCompileWithSelfHosted, compileWithSelfHosted } from "../../src/codegen/self-hosted-compiler.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { createHostImports } from "../../src/builtins/registry.js";
 import type { EdictHostAdapter } from "../../src/codegen/host-adapter.js";
@@ -192,6 +192,49 @@ describe("Stage 2 regressions: results equal 2.3.0 from both entry points", () =
     it("aliasSpilll: the chain next to an Int64 comparison", async () => {
         expect(await results("aliasSpilll.json", "main", [], "Bool")).toEqual(["1", "1", "1", "1"]);
     });
+    // An `if` without `else` over a Void branch is Option<Void>. 2.3.0 compiled every one of
+    // these to invalid WASM.
+    it("ifvoidl: match on an if without else over Void", async () => {
+        expect(await results("ifvoidl.json", "f", [], "Int")).toEqual(["1", "1", "1", "1"]);
+    });
+    it("void: an unused let bound to one", async () => {
+        expect(await results("void.json", "main", [], "Int")).toEqual(["42", "42", "42", "42"]);
+    });
+    it("voidUse2: match on one, as the function result", async () => {
+        expect(await results("voidUse2.json", "main", [], "Int")).toEqual(["1", "1", "1", "1"]);
+    });
+    it("voidspill: a let bound to one, next to a Float function", async () => {
+        expect(await results("voidspill.json", "main", [], "Float")).toEqual(["3.5", "3.5", "3.5", "3.5"]);
+    });
+    it("voidRetSome and voidRetNone: one returned from a function, both ways", async () => {
+        expect(await results("voidRetSome.json", "main", [], "Int")).toEqual(["7", "7", "7", "7"]);
+        expect(await results("voidRetNone.json", "main", [], "Int")).toEqual(["8", "8", "8", "8"]);
+    });
+    // A Void function may end in such an `if`. The TypeScript checker rejects that. Stage 2
+    // accepts it from both entry points, as 2.3.0 did, and runs the `if` as a statement.
+    // f(c, d, k) calls the imported emit(); each row is the arguments and what they emit.
+    const voidFns: Record<string, [number[], number[]][]> = {
+        fnResult: [[[1, 0, 0], [1]], [[0, 0, 0], []]],
+        block: [[[1, 0, 0], [1]], [[0, 0, 0], []]],
+        nestedThen: [[[1, 1, 0], [1]], [[1, 0, 0], []], [[0, 1, 0], [2]]],
+        nestedElse: [[[1, 1, 0], [2]], [[0, 1, 0], [1]], [[0, 0, 0], []]],
+        matchArm: [[[1, 0, 0], [1]], [[0, 0, 0], []], [[1, 0, 5], [2]]],
+        middle: [[[1, 0, 0], [1, 2]], [[0, 0, 0], [2]]],
+    };
+    for (const [shape, rows] of Object.entries(voidFns)) {
+        it(`voidfn/${shape}: a Void function that ends in an if without else`, () => {
+            const mod = JSON.parse(readFileSync(resolve(FIX, `voidfn/${shape}.json`), "utf8"));
+            for (const r of [checkAndCompileWithSelfHosted(structuredClone(mod)), compileWithSelfHosted(structuredClone(mod))]) {
+                expect(r?.ok, JSON.stringify(r?.errors)).toBe(true);
+                for (const [args, emitted] of rows) {
+                    const seen: number[] = [];
+                    const inst = new WebAssembly.Instance(new WebAssembly.Module(r!.wasm! as BufferSource), { sink: { emit: (n: number): void => { seen.push(n); } } });
+                    (inst.exports.f as (...a: number[]) => unknown)(...args);
+                    expect(seen, `${shape}(${args})`).toEqual(emitted);
+                }
+            }
+        });
+    }
 });
 
 // Budgets are twice the interpreter steps 2.3.0 (7d022c3) needs for the same input.

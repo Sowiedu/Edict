@@ -6,11 +6,12 @@
 // recorded test corpus that check() accepts, each expression the TypeScript checker
 // types must get the same type from Stage 2's checker (exported as typecheck_dump).
 //
-// Not compared: function types (Stage 2 keeps them out of its table), expressions inside
-// contracts and record invariants (codegen never compiles them), and one known spelling:
-// an `if` without `else` over a Void branch is Option<Void> in TypeScript and Void in
-// Stage 2, where codegen treats it as a statement. Types only Stage 2 resolves (it joins
-// Option and Result branches and takes T from annotated lambda parameters) are allowed.
+// A module that check() accepts and Stage 2 rejects is a failure, not a skip.
+//
+// Not compared: function types (Stage 2 keeps them out of its table) and expressions inside
+// contracts and record invariants (codegen never compiles them). Types only Stage 2 resolves
+// (it joins Option and Result branches and takes T from annotated lambda parameters) are
+// allowed.
 
 import { describe, it, expect } from "vitest";
 import { readFileSync, readdirSync } from "node:fs";
@@ -43,14 +44,15 @@ function compareModule(name: string, mod: Record<string, unknown>, exprTypes: Ma
         }
         for (const k of Object.keys(o)) walk(o[k], contract || k === "contracts" || k === "invariants");
     })(mod, false);
-    const { types } = stage2Types(JSON.stringify(mod));
+    const { types, err } = stage2Types(JSON.stringify(mod));
     const out: Mismatch[] = [];
+    // check() accepted the module, so Stage 2 must accept it too.
+    if (err !== "") out.push({ module: name, node: "(module)", kind: "stage2 rejects", ts: "accepted", stage2: err.slice(0, 160) });
     for (const [id, t] of exprTypes) {
         const want = stage2Spelling(t, aliases);
         if (want === null || inContract.has(id)) continue;
         const got = types.get(id) ?? "(unknown)";
         if (got === want) continue;
-        if (kinds.get(id) === "if" && want === "Opt:Void" && got === "Void") continue;
         out.push({ module: name, node: id, kind: kinds.get(id) ?? "?", ts: want, stage2: got });
     }
     return out;

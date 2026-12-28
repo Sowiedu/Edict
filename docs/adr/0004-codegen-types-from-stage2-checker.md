@@ -46,6 +46,16 @@ calls, and block and branch results.
    name one that is defined after it, at any chain length. The pass count
    is capped at the number of aliases, which also ends cyclic aliases
    (`A = B`, `B = A`, `S = [S]`); `check()` rejects those.
+6. An `if` without `else` is `Option<T>` of its branch, also when the
+   branch is `Void`, as in TypeScript. Codegen keeps such an `if` a plain
+   statement unless a value is wanted: a `let` value, a call argument, a
+   `match` target, a tuple, array, record or constructor element, or the
+   result of a function that returns an Option. There it builds
+   `Some`/`None` with no payload, and `Some(x)` over it binds nothing.
+   Statement `if`s keep their bytes. A `Void` function may still end in
+   such an `if`: Stage 2 treats `Void` and `Option<Void>` as compatible,
+   so it accepts what 2.3.0 accepted. The TypeScript checker rejects that
+   function; this is the one place where Stage 2 accepts more.
 
 Three small pieces stay outside the table, each for a stated reason:
 
@@ -219,10 +229,10 @@ the 72 example files and the three bootstrap tools, in both entry points.
   `Named:Option` becomes `Opt:Any`). One module that `check()` accepts
   now compiles; two that it rejects now fail. The codegen change alters
   no error.
-- Differential test: 60,116 of 60,117 nodes agree. The one difference is
-  an allowlisted `if` without `else`: TypeScript types it `Option<Void>`,
-  Stage 2 types it `Void`. Over 1,500 modules that `check()` accepts give
-  the same bytes from `main` and `compile_checked`.
+- Differential test: every node agrees, with no allowlist, and a module
+  that `check()` accepts and Stage 2 rejects fails the test. Over 1,500
+  modules that `check()` accepts give the same bytes from `main` and
+  `compile_checked`.
 - Compile cost, in interpreter steps for the three bootstrap tools and a
   300-arm String `match`, against 7d022c3 (bridge-gen, tools, disassembler,
   match):

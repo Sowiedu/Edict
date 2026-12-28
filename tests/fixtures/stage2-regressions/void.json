@@ -1,0 +1,72 @@
+{
+  "kind": "module",
+  "id": "n576",
+  "name": "m",
+  "imports": [],
+  "definitions": [
+    {
+      "kind": "fn",
+      "id": "n574",
+      "name": "noop",
+      "params": [],
+      "effects": [
+        "pure"
+      ],
+      "returnType": {
+        "kind": "basic",
+        "name": "Void"
+      },
+      "contracts": [],
+      "body": [],
+      "export": true
+    },
+    {
+      "kind": "fn",
+      "id": "n575",
+      "name": "main",
+      "params": [],
+      "effects": [
+        "pure"
+      ],
+      "returnType": {
+        "kind": "basic",
+        "name": "Int"
+      },
+      "contracts": [],
+      "body": [
+        {
+          "kind": "let",
+          "id": "n572",
+          "name": "foo",
+          "value": {
+            "kind": "if",
+            "id": "n571",
+            "condition": {
+              "kind": "literal",
+              "id": "n568",
+              "value": true
+            },
+            "then": [
+              {
+                "kind": "call",
+                "id": "n569",
+                "fn": {
+                  "kind": "ident",
+                  "id": "n570",
+                  "name": "noop"
+                },
+                "args": []
+              }
+            ]
+          }
+        },
+        {
+          "kind": "literal",
+          "id": "n573",
+          "value": 42
+        }
+      ],
+      "export": true
+    }
+  ]
+}
