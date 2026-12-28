@@ -4,7 +4,7 @@
 // Verifies:
 //   1. Stage 0 check() + Stage 0 compile() + Stage 2 compileWithSelfHosted() &
 //      checkAndCompileWithSelfHosted() with ZERO WASM imports
-//   2. Live zero-Node / zero-TS compilation via dist/edict-wasi.cwasm under wasmtime
+//   2. Live zero-Node / zero-TS compilation via a freshly linked edict-wasi.cwasm under wasmtime
 //      producing bit-for-bit identical WASM output
 //   3. Pure-JS wasm-interpreter execution parity
 //   4. Exact semantic parity against TypeScript lint(), applyPatches(), and compose()
@@ -12,9 +12,10 @@
 //   5. Performance benchmark: pure-Edict WASM vs TypeScript on real examples
 
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { describe, it, expect } from "vitest";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { describe, it, expect, onTestFinished } from "vitest";
 import type { EdictFragment, EdictModule } from "../../src/ast/nodes.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
@@ -47,8 +48,10 @@ function loadExample(fileName: string): EdictModule {
     return JSON.parse(loadExampleRaw(fileName)) as EdictModule;
 }
 
-function hasWasmtime(): boolean {
-    return spawnSync("wasmtime", ["--version"], { stdio: "ignore" }).status === 0;
+function hasWasiToolchain(): boolean {
+    return ["wasmtime", "wasm-tools"].every(
+        (cmd) => spawnSync(cmd, ["--version"], { stdio: "ignore" }).status === 0,
+    );
 }
 
 const textEncoder = new TextEncoder();
@@ -152,11 +155,14 @@ describe.skipIf(!isSelfHostedCompilerAvailable())(
             );
         });
 
-        it.skipIf(!hasWasmtime())("compiles live via dist/edict-wasi.cwasm (zero Node, zero TS) bit-for-bit", () => {
-            const cwasmPath = resolve(process.cwd(), "dist/edict-wasi.cwasm");
-            if (!existsSync(cwasmPath)) {
-                buildWasiCompilerArtifacts();
-            }
+        it.skipIf(!hasWasiToolchain())("compiles live via edict-wasi.cwasm (zero Node, zero TS) bit-for-bit", () => {
+            // Always relink (~0.2 s): a leftover dist/edict-wasi.cwasm may come from an older compiler.
+            const tempDir = mkdtempSync(join(tmpdir(), "edict-tools-wasi-"));
+            onTestFinished(() => rmSync(tempDir, { recursive: true, force: true }));
+            const { cwasmPath } = buildWasiCompilerArtifacts({
+                wasmOutPath: join(tempDir, "edict-wasi.wasm"),
+                cwasmOutPath: join(tempDir, "edict-wasi.cwasm"),
+            });
             const srcBytes = readFileSync(TOOLS_AST_PATH);
             const t0 = performance.now();
             const r = spawnSync(

@@ -5,7 +5,7 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it, expect, afterAll } from "vitest";
@@ -26,7 +26,8 @@ import {
     detectNativeToolchain,
     runNativeBinary,
 } from "../../src/codegen/native-binary.js";
-import { buildEdictNativeBinary } from "../../scripts/build-edict-native.js";
+import { buildEdictCliWasm } from "../../scripts/build-edict-cli.js";
+import { buildEdictNativeBinary, isEdictNativeFresh } from "../../scripts/build-edict-native.js";
 import { measureBestCpuMs } from "../helpers/bench-clock.js";
 
 // =============================================================================
@@ -875,16 +876,28 @@ describe("Native machine-code compiler (WASM 2.0 -> C11 -> Clang -O3)", () => {
     // =========================================================================
 
     it("verifies standalone native dist/edict-native (version, compile, lint, bridge, mcp, bit-for-bit self-compile)", () => {
-        const wasmPath = resolve("dist/edict.wasm");
         const nativePath = resolve("dist/edict-native");
-        if (!existsSync(wasmPath)) {
+        if (!existsSync(resolve("dist/edict.wasm"))) {
             // Skip gracefully if dist/edict.wasm hasn't been built yet
             return;
         }
 
-        // Reuse prebuilt dist/edict-native if present to keep test suite fast (< 15s);
+        // Relink edict.wasm from the current compiler (~0.1 s), because dist/edict.wasm can be stale too.
+        const readAst = (path: string) => JSON.parse(readFileSync(resolve(path), "utf-8")) as EdictModule;
+        const pkg = JSON.parse(readFileSync(resolve("package.json"), "utf-8")) as { version: string };
+        const { wasm } = buildEdictCliWasm(
+            new Uint8Array(readFileSync(resolve("dist/compiler.wasm"))),
+            readAst("bootstrap/wat-disassembler.edict.json"),
+            readAst("bootstrap/edict-tools.edict.json"),
+            readAst("bootstrap/edict-bridge-gen.edict.json"),
+            pkg.version,
+        );
+
+        // Reuse dist/edict-native only when it was built from the same source, to keep the suite fast (< 15s);
         // otherwise build it fresh via buildEdictNativeBinary() at -O1 for fast CI turnaround.
-        if (!existsSync(nativePath)) {
+        if (!isEdictNativeFresh(wasm, nativePath)) {
+            const wasmPath = join(makeTempDir("edict-native-relink-"), "edict.wasm");
+            writeFileSync(wasmPath, wasm);
             const built = buildEdictNativeBinary({
                 wasmPath,
                 outputPath: nativePath,

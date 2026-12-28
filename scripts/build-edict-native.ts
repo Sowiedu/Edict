@@ -18,7 +18,7 @@
 //   npx tsx scripts/build-edict-native.ts
 
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -26,6 +26,7 @@ import {
     runNativeBinary,
     type NativeBinaryOptions,
 } from "../src/codegen/native-binary.js";
+import { transpileWasmToC } from "../src/codegen/wasm-to-c.js";
 
 /** Options for building `dist/edict-native`. */
 export interface BuildEdictNativeOptions {
@@ -64,6 +65,36 @@ function sha256Hex(data: Uint8Array): string {
     return createHash("sha256").update(data).digest("hex");
 }
 
+function nativeStampPath(binaryPath: string): string {
+    return `${binaryPath}.sha256`;
+}
+
+// Hash the generated C, not the WASM, so transpiler changes also invalidate the binary.
+// Hash the binary too, because an older checkout can overwrite it without updating the stamp.
+function nativeStamp(wasmBytes: Uint8Array, binaryPath: string): string {
+    const sourceHash = sha256Hex(new TextEncoder().encode(transpileWasmToC(wasmBytes).cSource));
+    return `${sourceHash} ${sha256Hex(readFileSync(binaryPath))}\n`;
+}
+
+/**
+ * Check whether an existing native binary was built from the same generated C
+ * source that `wasmBytes` produces today, and was not replaced since. Binaries
+ * without a stamp are stale.
+ *
+ * @param wasmBytes Current unified `edict.wasm` bytes.
+ * @param binaryPath Path to the native executable. Default: `"dist/edict-native"`.
+ * @returns `true` when the binary can be reused without a rebuild.
+ */
+export function isEdictNativeFresh(
+    wasmBytes: Uint8Array,
+    binaryPath: string = "dist/edict-native",
+): boolean {
+    const resolved = resolve(binaryPath);
+    const stampPath = nativeStampPath(resolved);
+    if (!existsSync(resolved) || !existsSync(stampPath)) return false;
+    return readFileSync(stampPath, "utf-8") === nativeStamp(wasmBytes, resolved);
+}
+
 /**
  * Compile `dist/edict.wasm` into a standalone native Mach-O / ELF executable
  * (`dist/edict-native`) and optionally run end-to-end live verification.
@@ -84,6 +115,8 @@ export function buildEdictNativeBinary(
     }
 
     const wasmBytes = new Uint8Array(readFileSync(wasmPath));
+    // Drop the stamp first so a failed or interrupted build never looks fresh.
+    rmSync(nativeStampPath(outputPath), { force: true });
     const compiled = compileWasmToNativeBinary(wasmBytes, {
         outputPath,
         optLevel: options.optLevel ?? "3",
@@ -241,6 +274,7 @@ export function buildEdictNativeBinary(
         }
     }
 
+    writeFileSync(nativeStampPath(outputPath), nativeStamp(wasmBytes, outputPath));
     return result;
 }
 

@@ -6,7 +6,7 @@
 //   1. Full Stage 0 check() + Stage 0 compile() + Stage 2 compileWithSelfHosted()
 //      & checkAndCompileWithSelfHosted() with ZERO WASM imports
 //   2. Bit-for-bit parity with standalone WASI/Cranelift AOT compiler
-//      (dist/edict-wasi.cwasm via wasmtime, built on demand when absent)
+//      (dist/edict-wasi.cwasm via wasmtime, always relinked from dist/compiler.wasm)
 //   3. Structured JSON error responses for invalid JSON, non-module JSON, and
 //      invalid target strings
 //   4. Live E2E execution across 6 real Edict modules (scalar/fibonacci,
@@ -24,7 +24,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import * as esbuild from "esbuild";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { check } from "../../src/check.js";
@@ -875,20 +875,16 @@ describe.skipIf(!isSelfHostedCompilerAvailable())(
             );
         });
 
-        it.skipIf(!hasCommand("wasmtime"))(
-            "compiles via WASI Cranelift AOT (dist/edict-wasi.cwasm) with exact bit-for-bit parity to Stage 2",
+        it.skipIf(!hasCommand("wasmtime") || !hasCommand("wasm-tools"))(
+            "compiles via WASI Cranelift AOT (edict-wasi.cwasm) with exact bit-for-bit parity to Stage 2",
             () => {
-                let cwasmPath = resolve(process.cwd(), "dist/edict-wasi.cwasm");
-                if (!existsSync(cwasmPath)) {
-                    if (!hasCommand("wasm-tools")) return;
-                    wasiTempDir = mkdtempSync(join(tmpdir(), "edict-bridge-gen-wasi-"));
-                    const artifacts = buildWasiCompilerArtifacts({
-                        compilerWasmPath: resolve(process.cwd(), "dist/compiler.wasm"),
-                        wasmOutPath: join(wasiTempDir, "edict-wasi.wasm"),
-                        cwasmOutPath: join(wasiTempDir, "edict-wasi.cwasm"),
-                    });
-                    cwasmPath = artifacts.cwasmPath;
-                }
+                // Always relink (~0.2 s): a leftover dist/edict-wasi.cwasm may come from an older compiler.
+                wasiTempDir = mkdtempSync(join(tmpdir(), "edict-bridge-gen-wasi-"));
+                const { cwasmPath } = buildWasiCompilerArtifacts({
+                    compilerWasmPath: resolve(process.cwd(), "dist/compiler.wasm"),
+                    wasmOutPath: join(wasiTempDir, "edict-wasi.wasm"),
+                    cwasmOutPath: join(wasiTempDir, "edict-wasi.cwasm"),
+                });
 
                 const astBytes = readFileSync(BRIDGE_GEN_AST_PATH);
                 const r = spawnSync(
