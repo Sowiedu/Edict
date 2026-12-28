@@ -24,6 +24,8 @@ export default defineConfig({
                     pool: "threads",
                     isolate: false,
                     maxWorkers: UNIT_MAX_WORKERS,
+                    // EDICT_TYPE_CORPUS=<dir> records every checked module for the type-parity corpus.
+                    setupFiles: process.env.EDICT_TYPE_CORPUS ? ["./tests/helpers/capture-check-inputs.ts"] : [],
                 },
             },
             {

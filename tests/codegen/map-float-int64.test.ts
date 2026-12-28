@@ -610,9 +610,9 @@ describe("Persistent Map - Float (f64) & Int64 (i64) Round Trips", () => {
         expect(native).toBe(1);
     });
 
-    it("handles raw Stage 2 main() Float map_get with whole-number default (GAP 1 probe shape)", () => {
-        const compilerBytes = readFileSync(resolve(process.cwd(), "dist/compiler.wasm"));
-        const mod = {
+    // A whole-number default with a Float type (0.0 serializes as 0) compiles through raw
+    // Stage 2 main(). Without the type it is an Int, and both checkers reject the Float let.
+    const gapModule = (dflt: unknown) => ({
             k: "mod",
             n: "gap_float_raw_stage2",
             ds: [{
@@ -622,11 +622,13 @@ describe("Persistent Map - Float (f64) & Int64 (i64) Round Trips", () => {
                 rt: T_INT,
                 b: [
                     let_("m", T_INT, call("map_set", [call("map_new"), lit("pi"), lit(3.14)])),
-                    let_("v", T_FLOAT, call("map_get", [id("m"), lit("pi"), lit(0.0)])),
+                    let_("v", T_FLOAT, call("map_get", [id("m"), lit("pi"), dflt])),
                     call("floatToInt", [id("v")]),
                 ],
             }],
-        };
+        });
+    const runRawMain = (mod: unknown) => {
+        const compilerBytes = readFileSync(resolve(process.cwd(), "dist/compiler.wasm"));
         const state: RuntimeState = { outputParts: [], instance: null, rawBytesOut: true };
         const adapter = {
             readFile: () => ({ ok: true as const, data: JSON.stringify(mod) }),
@@ -637,6 +639,20 @@ describe("Persistent Map - Float (f64) & Int64 (i64) Round Trips", () => {
         );
         state.instance = compilerInst;
         const rc = (compilerInst.exports.main as () => number)();
+        return { rc, state };
+    };
+
+    it("rejects a whole-number map_get default for a Float let in raw Stage 2 main(), as check() does", async () => {
+        const mod = gapModule(lit(0));
+        const { rc, state } = runRawMain(mod);
+        expect(rc).toBe(1);
+        expect(JSON.parse(state.outputParts.join(""))).toMatchObject({ error: "type_mismatch", expected: "Float", actual: "Int" });
+        const ts = await check(mod);
+        expect(ts.ok).toBe(false);
+    });
+
+    it("handles raw Stage 2 main() Float map_get with a whole-number Float default (GAP 1 probe shape)", () => {
+        const { rc, state } = runRawMain(gapModule(lit(0, T_FLOAT)));
         expect(rc).toBe(0);
         expect(state.outputBytes).toBeDefined();
 

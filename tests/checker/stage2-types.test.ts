@@ -1,0 +1,118 @@
+// =============================================================================
+// Stage 2 checker: types it used to leave as Any
+// =============================================================================
+// Each case names one node and the type both checkers must give it: results of generic
+// builtins (T unified from the arguments), lambda parameters typed by the builtin they
+// are passed to, calls to local lambdas and function-typed parameters, map_get with its
+// default, Option/Result constructors and tuples. map_values on an untyped handle keeps
+// a free T, so neither checker types it.
+
+import { describe, it, expect } from "vitest";
+import { check } from "../../src/check.js";
+import { stage2Types, stage2Spelling } from "../helpers/stage2-types.js";
+
+let seq = 0;
+const uid = (p = "st") => `${p}_${++seq}`;
+type N = Record<string, unknown>;
+const T = (name: string) => ({ kind: "basic", name });
+const lit = (value: unknown, type?: N): N => ({ kind: "literal", id: uid(), value, ...(type ? { type } : {}) });
+const id = (name: string, nodeId = uid()): N => ({ kind: "ident", id: nodeId, name });
+const call = (fn: string, args: N[], nodeId = uid()): N => ({ kind: "call", id: nodeId, fn: { kind: "ident", id: uid(), name: fn }, args });
+const let_ = (name: string, value: N, type?: N): N => ({ kind: "let", id: uid(), name, value, ...(type ? { type } : {}) });
+const lam = (params: [string, N?][], body: N[]): N => ({
+    kind: "lambda", id: uid(), body,
+    params: params.map(([name, type]) => ({ kind: "param", id: uid(), name, ...(type ? { type } : {}) })),
+});
+const fn = (name: string, params: [string, N][], ret: N, body: N[]): N => ({
+    kind: "fn", id: uid(), name, effects: ["pure"], contracts: [], body, returnType: ret,
+    params: params.map(([n, t]) => ({ kind: "param", id: uid(), name: n, type: t })),
+});
+const mod = (...definitions: N[]): N => ({ kind: "module", id: uid(), name: "st", imports: [], definitions });
+const arrT = (e: N) => ({ kind: "array", element: e });
+const fnT = (params: N[], ret: N) => ({ kind: "fn_type", params, effects: ["pure"], returnType: ret });
+const block = (...body: N[]): N => ({ kind: "block", id: uid(), body });
+const add = (l: N, r: N): N => ({ kind: "binop", id: uid(), op: "+", left: l, right: r });
+const some = (v: N): N => ({ kind: "enum_constructor", id: uid(), enumName: "Option", variant: "Some", fields: [{ kind: "field_init", name: "value", value: v }] });
+const tuple = (...elements: N[]): N => ({ kind: "tuple_expr", id: uid(), elements });
+const access = (target: N, field: string, nodeId = uid()): N => ({ kind: "access", id: nodeId, target, field });
+
+/** Both checkers' type for node `nodeId`, in Stage 2's spelling ("(unknown)" when untyped). */
+async function typesOf(m: N, nodeId: string): Promise<{ ts: string; stage2: string }> {
+    const ck = await check(m);
+    expect(ck.ok, ck.ok ? "" : JSON.stringify(ck.errors)).toBe(true);
+    const t = ck.typeInfo?.exprTypes?.get(nodeId);
+    const ts = t ? stage2Spelling(t, {}) ?? "(fn)" : "(unknown)";
+    const s2 = stage2Types(JSON.stringify(ck.module));
+    expect(s2.err).toBe("");
+    return { ts, stage2: s2.types.get(nodeId) ?? "(unknown)" };
+}
+
+// The TypeScript checker types the result of a generic call, but not the expressions inside
+// an untyped lambda argument; Stage 2 types those from the builtin's signature. Stage 2
+// resolving more is allowed, the other way round is not (see stage2-type-parity.test.ts).
+const STAGE2_ONLY = new Set(["a lambda parameter typed by the builtin it is passed to", "a parameter of a nested untyped lambda"]);
+
+const cases: [string, () => [N, string], string][] = [
+    ["array_map with a Float lambda", () => {
+        const m = mod(fn("f", [["xs", arrT(T("Int"))]], arrT(T("Float")), [
+            call("array_map", [id("xs"), lam([["x"]], [call("intToFloat", [id("x")])])], "target")]));
+        return [m, "target"];
+    }, "Arr:Float"],
+    ["array_reduce with a Float accumulator", () => {
+        const m = mod(fn("f", [["xs", arrT(T("Float"))]], T("Float"), [
+            call("array_reduce", [id("xs"), lit(0.5), lam([["acc", T("Float")], ["x", T("Float")]], [add(id("acc"), id("x"))])], "target")]));
+        return [m, "target"];
+    }, "Float"],
+    ["a lambda parameter typed by the builtin it is passed to", () => {
+        const m = mod(fn("f", [["xs", arrT(T("Float"))]], arrT(T("Float")), [
+            call("array_map", [id("xs"), lam([["v"]], [id("v", "target")])])]));
+        return [m, "target"];
+    }, "Float"],
+    ["a parameter of a nested untyped lambda", () => {
+        const m = mod(fn("f", [["xs", arrT(arrT(T("Float")))]], arrT(arrT(T("Float"))), [
+            call("array_map", [id("xs"), lam([["row"]], [call("array_map", [id("row"), lam([["v"]], [id("v", "target")])])])])]));
+        return [m, "target"];
+    }, "Float"],
+    ["map_get with a String default", () => {
+        const m = mod(fn("f", [["m", T("Int")]], T("String"), [call("map_get", [id("m"), lit("k"), lit("")], "target")]));
+        return [m, "target"];
+    }, "String"],
+    ["a call to an unannotated local lambda", () => {
+        const m = mod(fn("f", [], arrT(T("Float")), [
+            let_("g", lam([["q", T("Int")]], [{ kind: "array", id: uid(), elements: [lit(1.5)] }])),
+            call("g", [lit(0)], "target")]));
+        return [m, "target"];
+    }, "Arr:Float"],
+    ["an inner local lambda shadows an outer one with the same name", () => {
+        const m = mod(fn("f", [], T("Int"), [
+            let_("g", lam([], [lit("ab")])),
+            block(let_("g", lam([], [lit(7)])), add(call("g", [], "target"), lit(7)))]));
+        return [m, "target"];
+    }, "Int"],
+    ["a call through a function-typed parameter", () => {
+        const m = mod(fn("apply", [["h", fnT([T("Int")], T("Float"))], ["x", T("Int")]], T("Float"), [call("h", [id("x")], "target")]));
+        return [m, "target"];
+    }, "Float"],
+    ["Some(1.5)", () => {
+        const s = some(lit(1.5));
+        const m = mod(fn("f", [], { kind: "option", inner: T("Float") }, [s]));
+        return [m, s.id as string];
+    }, "Opt:Float"],
+    ["a tuple element", () => {
+        const m = mod(fn("f", [], T("Float"), [let_("t", tuple(lit(1), lit(2.5))), access(id("t"), "1", "target")]));
+        return [m, "target"];
+    }, "Float"],
+    ["map_values on an untyped map handle keeps T free", () => {
+        const m = mod(fn("f", [["m", T("Int")]], T("Int"), [call("array_length", [call("map_values", [id("m")], "target")])]));
+        return [m, "target"];
+    }, "(unknown)"],
+];
+
+describe("Stage 2 checker resolves the types the TypeScript checker resolves", () => {
+    for (const [name, build, want] of cases) {
+        it(name, async () => {
+            const [m, node] = build();
+            expect(await typesOf(m, node)).toEqual({ ts: STAGE2_ONLY.has(name) ? "(unknown)" : want, stage2: want });
+        });
+    }
+});

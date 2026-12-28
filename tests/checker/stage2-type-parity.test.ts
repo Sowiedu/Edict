@@ -1,0 +1,118 @@
+// =============================================================================
+// Stage 2 checker types == TypeScript checker types
+// =============================================================================
+// Stage 2 codegen takes its types from Stage 2's own checker (ADR 0004). This guard
+// keeps the two checkers from drifting: for every module of the examples and of the
+// recorded test corpus that check() accepts, each expression the TypeScript checker
+// types must get the same type from Stage 2's checker (exported as typecheck_dump).
+//
+// Not compared: function types (Stage 2 keeps them out of its table), expressions inside
+// contracts and record invariants (codegen never compiles them), and one known spelling:
+// an `if` without `else` over a Void branch is Option<Void> in TypeScript and Void in
+// Stage 2, where codegen treats it as a statement. Types only Stage 2 resolves (it joins
+// Option and Result branches and takes T from annotated lambda parameters) are allowed.
+
+import { describe, it, expect } from "vitest";
+import { readFileSync, readdirSync } from "node:fs";
+import { resolve } from "node:path";
+import { brotliDecompressSync } from "node:zlib";
+import { check } from "../../src/check.js";
+import { BUILTIN_FUNCTIONS } from "../../src/builtins/registry.js";
+import { containsTypeVars } from "../../src/checker/unify.js";
+import type { TypeExpr } from "../../src/ast/types.js";
+import { stage2Types, stage2Spelling } from "../helpers/stage2-types.js";
+
+const ROOT = process.cwd();
+
+type Mismatch = { module: string; node: string; kind: string; ts: string; stage2: string };
+
+function compareModule(name: string, mod: Record<string, unknown>, exprTypes: Map<string, TypeExpr>): Mismatch[] {
+    const aliases: Record<string, TypeExpr> = {};
+    for (const d of mod.definitions as { kind: string; name: string; definition?: TypeExpr }[]) {
+        if (d.kind === "type" && d.definition) aliases[d.name] = d.definition;
+    }
+    const kinds = new Map<string, string>();
+    const inContract = new Set<string>();
+    (function walk(n: unknown, contract: boolean): void {
+        if (Array.isArray(n)) { for (const x of n) walk(x, contract); return; }
+        if (!n || typeof n !== "object") return;
+        const o = n as Record<string, unknown>;
+        if (typeof o.id === "string" && typeof o.kind === "string") {
+            kinds.set(o.id, o.kind);
+            if (contract) inContract.add(o.id);
+        }
+        for (const k of Object.keys(o)) walk(o[k], contract || k === "contracts" || k === "invariants");
+    })(mod, false);
+    const { types } = stage2Types(JSON.stringify(mod));
+    const out: Mismatch[] = [];
+    for (const [id, t] of exprTypes) {
+        const want = stage2Spelling(t, aliases);
+        if (want === null || inContract.has(id)) continue;
+        const got = types.get(id) ?? "(unknown)";
+        if (got === want) continue;
+        if (kinds.get(id) === "if" && want === "Opt:Void" && got === "Void") continue;
+        out.push({ module: name, node: id, kind: kinds.get(id) ?? "?", ts: want, stage2: got });
+    }
+    return out;
+}
+
+function corpus(): { name: string; ast: unknown }[] {
+    const out: { name: string; ast: unknown }[] = [];
+    const exDir = resolve(ROOT, "examples");
+    for (const f of readdirSync(exDir).filter((x) => x.endsWith(".edict.json"))) {
+        out.push({ name: `examples/${f}`, ast: JSON.parse(readFileSync(resolve(exDir, f), "utf8")) });
+    }
+    const packed = JSON.parse(brotliDecompressSync(readFileSync(resolve(ROOT, "tests/fixtures/stage2-type-corpus.json.br"))).toString("utf8")) as unknown[];
+    packed.forEach((ast, i) => out.push({ name: `corpus#${i}`, ast }));
+    return out;
+}
+
+describe("Stage 2 checker types match the TypeScript checker", () => {
+    it("on every example and every recorded test-corpus module that check() accepts", async () => {
+        const mismatches: Mismatch[] = [];
+        let modules = 0;
+        let nodes = 0;
+        for (const { name, ast } of corpus()) {
+            const ck = await check(ast);
+            if (!ck.ok || !ck.typeInfo?.exprTypes) continue;
+            modules++;
+            nodes += ck.typeInfo.exprTypes.size;
+            mismatches.push(...compareModule(name, ck.module as unknown as Record<string, unknown>, ck.typeInfo.exprTypes));
+        }
+        expect(modules).toBeGreaterThan(1900);
+        expect(nodes).toBeGreaterThan(50_000);
+        expect(mismatches.slice(0, 20)).toEqual([]);
+    }, 300_000);
+
+    it("Stage 2's generic builtin signatures equal the TypeScript registry", () => {
+        const enc = (t: TypeExpr): string => {
+            switch (t.kind) {
+                case "basic": return t.name;
+                case "type_var": return `$${t.name}`;
+                case "array": return `Arr:${enc(t.element)}`;
+                case "option": return `Opt:${enc(t.inner)}`;
+                case "result": return `Res:${enc(t.ok)}|${enc(t.err)}`;
+                case "tuple": return `Tuple<${t.elements.map(enc).join(",")}>`;
+                case "fn_type": return `Fn(${t.params.map(enc).join(",")})>${enc(t.returnType)}`;
+                case "named": return `Named:${t.name}`;
+                default: return "Any";
+            }
+        };
+        const want: Record<string, string> = {};
+        for (const [name, b] of BUILTIN_FUNCTIONS) {
+            const t = b.type;
+            if (t.kind !== "fn_type") continue;
+            if (!(containsTypeVars(t) || t.params.some((p) => p.kind === "fn_type"))) continue;
+            want[name] = `${t.params.map(enc).join(",")}>${enc(t.returnType)}`;
+        }
+        const src = readFileSync(resolve(ROOT, "bootstrap/compiler.edict.json"), "utf8");
+        const start = src.indexOf('"[[\\"print\\"');
+        expect(start).toBeGreaterThan(0);
+        let end = start + 1;
+        while (src[end] !== '"' || src[end - 1] === "\\") end++;
+        const table = JSON.parse(JSON.parse(src.slice(start, end + 1))) as unknown[][];
+        const got: Record<string, string> = {};
+        for (const e of table) if (typeof e[5] === "string") got[e[0] as string] = e[5];
+        expect(got).toEqual(want);
+    });
+});

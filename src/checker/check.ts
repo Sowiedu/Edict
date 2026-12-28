@@ -59,6 +59,13 @@ export interface TypedModuleInfo {
     resolvedCallSiteEffects: Map<string, ConcreteEffect[]>;
     /** literalNodeId → coerced type (e.g. unannotated whole-number literal coerced to Float in binop) */
     inferredLiteralTypes?: Map<string, TypeExpr>;
+    /**
+     * expressionNodeId → the type the checker resolved for that expression. Only fully
+     * known types are recorded (no `unknown`, no free type variables). When an expression
+     * is inferred more than once (a lambda re-checked with its call-site context), the
+     * last result wins. Codegen reads this instead of inferring types a second time.
+     */
+    exprTypes?: Map<string, TypeExpr>;
 }
 
 export interface TypeCheckResult {
@@ -96,6 +103,7 @@ export function typeCheck(module: EdictModule, options?: TypeCheckOptions): Type
             callArgCoercions: new Map(base.callArgCoercions),
             resolvedCallSiteEffects: new Map(base.resolvedCallSiteEffects),
             inferredLiteralTypes: new Map(base.inferredLiteralTypes),
+            exprTypes: new Map(base.exprTypes),
         }
         : {
             inferredReturnTypes: new Map(),
@@ -105,6 +113,7 @@ export function typeCheck(module: EdictModule, options?: TypeCheckOptions): Type
             callArgCoercions: new Map(),
             resolvedCallSiteEffects: new Map(),
             inferredLiteralTypes: new Map(),
+            exprTypes: new Map(),
         };
     const rootEnv = new TypeEnv();
 
@@ -315,6 +324,31 @@ function inferExprList(
 }
 
 function inferExpr(
+    expr: Expression,
+    env: TypeEnv,
+    errors: StructuredError[],
+    typeInfo: TypedModuleInfo,
+): TypeExpr {
+    const type = inferExprKind(expr, env, errors, typeInfo);
+    if (typeInfo.exprTypes && isFullyKnown(type)) typeInfo.exprTypes.set(expr.id, type);
+    return type;
+}
+
+/** A type with no `unknown` part and no free type variable. */
+function isFullyKnown(type: TypeExpr): boolean {
+    if (type.kind === "named" && type.name === "unknown") return false;
+    if (containsTypeVars(type)) return false;
+    switch (type.kind) {
+        case "array": return isFullyKnown(type.element);
+        case "option": return isFullyKnown(type.inner);
+        case "result": return isFullyKnown(type.ok) && isFullyKnown(type.err);
+        case "tuple": return type.elements.every(isFullyKnown);
+        case "fn_type": return type.params.every(isFullyKnown) && isFullyKnown(type.returnType);
+        default: return true;
+    }
+}
+
+function inferExprKind(
     expr: Expression,
     env: TypeEnv,
     errors: StructuredError[],
