@@ -185,5 +185,8 @@
   "review4/unw_ot_I": {"was": "trap", "now": "\"q5\""},
   "review4/unw_ot_S": {"was": "trap", "now": "\"qbob\""},
   "review4/unw_res_B": {"was": "\"1\"", "now": "\"true\""},
-  "review4/unw_res_S": {"was": "\"8\"", "now": "\"bob\""}
+  "review4/unw_res_S": {"was": "\"8\"", "now": "\"bob\""},
+  "review5/final/map-default-bool": {"was": "\"5\"", "now": "\"true\"", "why": "map_get has the type of its default. This map holds Ints and the default is not an Int, so the value is read as the default's type. 2.3.0 read it as an Int. Use a default of the value's type."},
+  "review5/final/map-default-str": {"was": "\"5\"", "now": "trap", "why": "map_get has the type of its default. This map holds Ints and the default is not an Int, so the value is read as the default's type. 2.3.0 read it as an Int. Use a default of the value's type."},
+  "review5/final/map-present-concat": {"was": "\"n=42\"", "now": "\"n=\"", "why": "map_get has the type of its default. This map holds Ints and the default is not an Int, so the value is read as the default's type. 2.3.0 read it as an Int. Use a default of the value's type."}
 }

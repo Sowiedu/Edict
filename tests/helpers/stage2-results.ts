@@ -40,8 +40,9 @@ export const sha256 = (bytes: Uint8Array): string => createHash("sha256").update
 
 /**
  * Every module of the results test, in fixture order: the examples, the type corpus, then the
- * programs of the third and fourth review of ADR 0004 (`review3/...`, `review4/...`). The review
- * programs are a fixed set: tests/fixtures/stage2-review-programs.json.br is not regenerated.
+ * programs of the third, fourth and fifth review of ADR 0004 (`review3/...`, `review4/...`,
+ * `review5/...`). The review programs are a fixed set: tests/fixtures/stage2-review-programs.json.br
+ * is not regenerated.
  */
 export function resultsCorpus(): { name: string; ast: CorpusModule }[] {
     const exDir = resolve(process.cwd(), "examples");

@@ -6,9 +6,11 @@
 // interpreter, and compares both with the results recorded from the 2.3.0 compiler. It also
 // asserts that `main` and `compile_checked` give the same bytes for every module both accept.
 //
-// Modules that 2.3.0 could not compile or run have no recorded result: only the bytes check
-// covers them. Where 2.3.0's `main` rejects a module that `compile_checked` builds, the
-// comparison uses `compile_checked`.
+// Modules that 2.3.0 could not compile, or compiled to invalid WASM or to a generated module
+// that traps, have no recorded result. One that runs now must return a value that is written down: the known correct
+// value of a generated module, or `now` in tests/fixtures/stage2-review-results.json. Where
+// 2.3.0's `main` rejects a module that `compile_checked` builds, the comparison uses
+// `compile_checked`.
 //
 // Codegen asks the 2.3.0 inference first and the checker's type table only where that has no
 // answer (ADR 0004). Two more assertions pin that down:
@@ -38,7 +40,7 @@ const reviewed = JSON.parse(readFileSync("tests/fixtures/stage2-review-results.j
 const noTypesExceptions = JSON.parse(readFileSync("tests/fixtures/stage2-no-types-exceptions.json", "utf8")) as Record<string, string>;
 
 /** Modules that 2.3.0 built and whose bytes the type table changes: (b) above. */
-const TABLE_CHANGES_AT_MOST = 213;
+const TABLE_CHANGES_AT_MOST = 277;
 
 /** Modules that 2.3.0 accepted and that the full check rejects now, with the reason. */
 const STRICTER: Record<string, string> = {
@@ -77,6 +79,8 @@ describe("Stage 2 results match the 2.3.0 compiler", () => {
     const staleExceptions: string[] = [];
     const tableChanges: string[] = [];
     const stricter: string[] = [];
+    const unpinned: string[] = [];
+    let newlyValid = 0;
     let noTypesSame = 0;
     let compared = 0;
     let sameBytes = 0;
@@ -105,7 +109,20 @@ describe("Stage 2 results match the 2.3.0 compiler", () => {
                 if (!equal && !(name in noTypesExceptions)) noTypesDiffers.push(name);
                 if (typeof bare === "string" || typeof checked === "string" || !Buffer.from(bare).equals(Buffer.from(checked))) tableChanges.push(name);
             }
-            if (!rec.results) return;
+            if (!rec.results) {
+                // 2.3.0 built no valid module. One that is valid now returns its written-down value.
+                const pin = reviewed[name];
+                if (pin && pin.was !== rec.failure) staleAllowlist.push(name);
+                const runs = typeof checked === "string" ? null : runModule(checked, ast);
+                // Not a valid module yet, or a generated module that trapped on 2.3.0 and still traps.
+                if (!runs || (rec.failure === "trap" && runs.v8.main === "trap")) return;
+                newlyValid++;
+                const want = pin?.now ?? rec.truth;
+                if (want === undefined) { unpinned.push(name); return; }
+                const now = { name, results: { main: want } };
+                mismatches.push(...differences(now, ast, "compile_checked", checked), ...(typeof main === "string" || same ? [] : differences(now, ast, "main", main)));
+                return;
+            }
             compared++;
             // Equal bytes give equal results, so `compile_checked` runs only when they differ.
             const diff = (r: RecordedModule): string[] => [
@@ -129,6 +146,11 @@ describe("Stage 2 results match the 2.3.0 compiler", () => {
 
     it("no entry point rejects a module that it built on 2.3.0", () => {
         expect(stricter.sort()).toEqual(Object.keys(STRICTER).sort());
+    });
+
+    it("every module that 2.3.0 could not build and that runs now returns a written-down value", () => {
+        expect(newlyValid).toBeGreaterThan(10);
+        report("modules run now and have no written-down value", unpinned);
     });
 
     it("main and compile_checked give the same bytes for every module both accept", () => {
