@@ -39,7 +39,7 @@ function mkLiteral(value: number | string | boolean, id = "l-1"): Expression {
 function mkCall(fn: string, args: Expression[], id = "c-1"): Expression {
     return {
         kind: "call", id,
-        fn: { kind: "ident", id: `i-${fn}`, name: fn },
+        fn: { kind: "ident", id: `i-${fn}-${id}`, name: fn },
         args,
     };
 }
@@ -224,13 +224,13 @@ describe("writeFile builtin", () => {
                     value: mkCall("writeFile", [
                         mkLiteral(filePath, "l-path"),
                         mkLiteral("roundtrip-data", "l-content"),
-                    ]),
+                    ], "c-write"),
                 },
                 // Read it back
                 {
                     kind: "let", id: "let-r", name: "r",
                     type: { kind: "named", name: "Result" },
-                    value: mkCall("readFile", [mkLiteral(filePath, "l-path2")]),
+                    value: mkCall("readFile", [mkLiteral(filePath, "l-path2")], "c-read"),
                 },
                 {
                     kind: "let", id: "let-body", name: "body",

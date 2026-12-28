@@ -12,6 +12,7 @@ import { resolve } from "node:path";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
 import { checkAndCompileWithSelfHosted, compileWithSelfHosted } from "../../src/codegen/self-hosted-compiler.js";
+import { compileMultiModule } from "../../src/multi-module.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { createHostImports } from "../../src/builtins/registry.js";
 import type { EdictHostAdapter } from "../../src/codegen/host-adapter.js";
@@ -286,6 +287,42 @@ describe("Stage 2: Float and Int64 through lambdas", () => {
 });
 
 // Budgets are twice the interpreter steps 2.3.0 (7d022c3) needs for the same input.
+// The type table is keyed by node id, so two nodes with one id would share a type. Both
+// entry points reject such input. 2.3.0 rejected it from the full check only; compile()
+// accepted it. The multi-module pipeline is not affected: its merge step gives every node
+// a new id.
+describe("Stage 2: duplicate node ids", () => {
+    const load = (file: string): unknown[] => JSON.parse(readFileSync(resolve(FIX, file), "utf8")) as unknown[];
+    const dup = (r: { ok: boolean; errors?: unknown[] } | null | undefined): unknown => r?.ok ? "compiled" : (r?.errors?.[0] as { error?: string })?.error;
+    for (const file of ["multi-module-same-ids.json", "sameid0.json"]) {
+        it(`${file}: two modules that share ids are rejected by both entry points`, () => {
+            expect(dup(compileWithSelfHosted(load(file) as never))).toBe("duplicate_id");
+            expect(dup(checkAndCompileWithSelfHosted(load(file) as never))).toBe("duplicate_id");
+        });
+    }
+    it("one module with an Int and a String under one id is rejected by both entry points", () => {
+        const mod = {
+            kind: "module", id: "m", name: "m", imports: [], definitions: [{
+                kind: "fn", id: "f", name: "main", params: [], effects: ["pure"], returnType: { kind: "basic", name: "Int" }, contracts: [], export: true,
+                body: [
+                    { kind: "let", id: "a", name: "a", value: { kind: "literal", id: "same", value: 1 } },
+                    { kind: "let", id: "b", name: "b", value: { kind: "literal", id: "same", value: "x" } },
+                    { kind: "ident", id: "r", name: "a" },
+                ],
+            }],
+        };
+        expect(dup(compileWithSelfHosted(structuredClone(mod) as never))).toBe("duplicate_id");
+        expect(dup(checkAndCompileWithSelfHosted(structuredClone(mod) as never))).toBe("duplicate_id");
+    });
+    it("multi-module-same-ids: the multi-module pipeline still returns the 2.3.0 result", async () => {
+        const r = await compileMultiModule(load("multi-module-same-ids.json"));
+        expect(r.ok, JSON.stringify(r.errors).slice(0, 200)).toBe(true);
+        const v8 = new WebAssembly.Instance(new WebAssembly.Module(r.wasm! as BufferSource)).exports as Record<string, unknown>;
+        const interp = wasmInstantiate(new Uint8Array(r.wasm!), {}, { maxSteps: 2_000_000_000 }).instance.exports as Record<string, unknown>;
+        expect([call(v8, "f", [1], "Int"), call(interp, "f", [1], "Int")]).toEqual(["4", "4"]);
+    });
+});
+
 describe("Stage 2 checker cost stays near 2.3.0", { timeout: 60_000 }, () => {
     it("lambdas nested 30 deep through a user function (2.3.0: 5.78M steps)", () => {
         expect(compileUnderBudget(nestUser(30), 11_600_000)).toBe(0);

@@ -1,0 +1,91 @@
+[
+  {
+    "kind": "module",
+    "id": "n54035",
+    "name": "lib",
+    "imports": [],
+    "definitions": [
+      {
+        "kind": "fn",
+        "id": "n54034",
+        "name": "make",
+        "params": [],
+        "effects": [
+          "pure"
+        ],
+        "returnType": {
+          "kind": "basic",
+          "name": "Float"
+        },
+        "contracts": [],
+        "body": [
+          {
+            "kind": "literal",
+            "id": "n54032",
+            "value": 8.5,
+            "type": {
+              "kind": "basic",
+              "name": "Float"
+            }
+          }
+        ],
+        "export": true
+      }
+    ]
+  },
+  {
+    "kind": "module",
+    "id": "n54039",
+    "name": "m",
+    "imports": [
+      {
+        "kind": "import",
+        "id": "x659",
+        "module": "lib",
+        "names": [
+          "make"
+        ]
+      }
+    ],
+    "definitions": [
+      {
+        "kind": "fn",
+        "id": "n54038",
+        "name": "main",
+        "params": [],
+        "effects": [
+          "pure"
+        ],
+        "returnType": {
+          "kind": "basic",
+          "name": "String"
+        },
+        "contracts": [],
+        "body": [
+          {
+            "kind": "literal",
+            "id": "n54032",
+            "value": 0
+          },
+          {
+            "kind": "string_interp",
+            "id": "x658",
+            "parts": [
+              {
+                "kind": "call",
+                "id": "n54036",
+                "fn": {
+                  "kind": "ident",
+                  "id": "n54037",
+                  "name": "make"
+                },
+                "args": []
+              }
+            ]
+          }
+        ],
+        "export": true
+      }
+    ]
+  }
+]

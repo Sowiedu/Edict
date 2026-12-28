@@ -178,6 +178,31 @@ nothing; it reads the result types.
 - Not tracked: a map passed in as a parameter or returned from a
   function. Its reads type from the call site, as before.
 
+## Node ids are unique
+
+The table is keyed by node id, so two nodes with one id share one type.
+With an `Int` and a `String` under the same id, codegen compiled one of
+them with the other's type: two modules that reused the ids `n1` to `n15`
+returned 40 where 2.3.0 returned 4.
+
+Decision: both entry points reject input in which two nodes have the same
+id, with `duplicate_id`. `main` already did. `compile_checked` now runs
+the same check during its scan.
+
+- The check covers one module and a module array alike, so no input
+  reaches the table with a shared id. There is no wrong-code path.
+- The multi-module pipeline (`compileMultiModule`) is not affected. Its
+  merge step gives every node a new id before it calls `compile()`.
+- `check()` rejects a duplicate id in one module, so `compile()` after
+  `check()` never sees one.
+- What changes: `compile()` or `compileWithSelfHosted()` called directly
+  with a module array, or with unchecked input, that repeats an id. 2.3.0
+  compiled it; this compiler rejects it.
+
+Rejected: keying the table by module and id. It separates two modules of
+an array, but two nodes with one id inside one module still collide, so a
+wrong-code path stays. It also adds a module key to every lookup.
+
 ## The unsound case: a map with mixed value types
 
 A map is an untyped handle. `map_get`, `map_values` and the other map

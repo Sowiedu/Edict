@@ -52,7 +52,7 @@ async function compileAndRun(mod: EdictModule) {
 function mkCall(fn: string, args: Expression[], id = "c-1"): Expression {
     return {
         kind: "call", id,
-        fn: { kind: "ident", id: `i-${fn}`, name: fn },
+        fn: { kind: "ident", id: `i-${fn}-${id}`, name: fn },
         args,
     };
 }
