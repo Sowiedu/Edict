@@ -9,17 +9,17 @@ import type { TypeExpr } from "../../src/ast/types.js";
 const compilerModule = new WebAssembly.Module(readFileSync(resolve(process.cwd(), "dist/compiler.wasm")));
 
 /** Runs one compiler export on a module; returns its exit code and output state. */
-function runExport(moduleJson: string, exportName: string): { rc: number; state: RuntimeState } {
+function runExport(moduleJson: string, exportName: string, compiler = compilerModule): { rc: number; state: RuntimeState } {
     const state: RuntimeState = { outputParts: [], instance: null, rawBytesOut: true };
     const adapter = { readFile: () => ({ ok: true as const, data: moduleJson }) } as unknown as EdictHostAdapter;
-    const inst = new WebAssembly.Instance(compilerModule, createHostImports(state, adapter));
+    const inst = new WebAssembly.Instance(compiler, createHostImports(state, adapter));
     state.instance = inst;
     return { rc: (inst.exports[exportName] as () => number)(), state };
 }
 
 /** Stage 2's bytes for a module from `main` (full check) or `compile_checked` (record-only). */
-export function stage2Compile(moduleJson: string, exportName: "main" | "compile_checked"): Uint8Array | null {
-    const { rc, state } = runExport(moduleJson, exportName);
+export function stage2Compile(moduleJson: string, exportName: "main" | "compile_checked", compiler?: WebAssembly.Module): Uint8Array | null {
+    const { rc, state } = runExport(moduleJson, exportName, compiler);
     return rc === 0 && state.outputBytes ? state.outputBytes : null;
 }
 
