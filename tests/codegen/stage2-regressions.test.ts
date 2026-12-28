@@ -361,7 +361,34 @@ function wideTuple(n: number): string {
     return modOf(fnDef("main", [], T("Int"), [...body, lit(1)]));
 }
 
+const aliasDef = (i: number, definition: unknown) => ({ kind: "type", id: uid(), name: `T${i}`, definition });
+const aliasRef = (i: number) => ({ kind: "named", name: `T${i}` });
+
+/** type T0 = T1; type T1 = T2; ...; type T(n-1) = <last>: every alias names one declared after it. */
+function aliasChain(n: number, last: string): string {
+    const defs = Array.from({ length: n }, (_, i) => aliasDef(i, i === n - 1 ? T(last) : aliasRef(i + 1)));
+    return modOf(...defs, fnDef("main", [], aliasRef(0), [lit(last === "Float" ? 1.5 : 1)]));
+}
+
+/** type T0 = (T1, T1); ...; type T(n-1) = Int: T0 spells out to 2^(n-1) leaves. */
+function aliasTree(n: number): string {
+    const defs = Array.from({ length: n }, (_, i) => aliasDef(i, i === n - 1 ? T("Int") : { kind: "tuple", elements: [aliasRef(i + 1), aliasRef(i + 1)] }));
+    return modOf(...defs, fnDef("main", [], T("Int"), [lit(1)]));
+}
+
 describe("Stage 2 checker cost stays near 2.3.0", { timeout: 60_000 }, () => {
+    it("200 aliases, each naming the next (2.3.0: 9.25M steps, and it rejects the module)", () => {
+        expect(compileUnderBudget(aliasChain(200, "Int"), 33_000_000)).toBe(0);
+    });
+    it("20 aliases, each a pair of the next (2.3.0: 3.06M steps)", () => {
+        expect(compileUnderBudget(aliasTree(20), 9_200_000)).toBe(0);
+    });
+    it("a chain of 3,000 aliases to Float compiles and keeps the width", () => {
+        const r = checkAndCompileWithSelfHosted(JSON.parse(aliasChain(3000, "Float")));
+        expect(r?.ok, JSON.stringify(r?.errors ?? null).slice(0, 200)).toBe(true);
+        const ex = new WebAssembly.Instance(new WebAssembly.Module(r!.wasm! as BufferSource)).exports as Record<string, unknown>;
+        expect(call(ex, "main", [], "Float")).toBe("1.5");
+    });
     it("lambdas nested 30 deep through a user function (2.3.0: 5.78M steps)", () => {
         expect(compileUnderBudget(nestUser(30), 11_600_000)).toBe(0);
     });
