@@ -411,3 +411,50 @@ describe("WASM interpreter — Edict integration", () => {
     });
 });
 
+
+// ===========================================================================
+// Branches drop the values a block leaves behind (br, br_if, br_table)
+// ===========================================================================
+
+/** A module exporting `test: () -> i32` whose body is `body` (without the final `end`). */
+function rawI32Fn(body: number[]): Uint8Array {
+    const code = [0x00, ...body, 0x0b];
+    return new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x00,
+        0x07, 0x08, 0x01, 0x04, 0x74, 0x65, 0x73, 0x74, 0x00, 0x00,
+        0x0a, code.length + 2, 0x01, code.length, ...code,
+    ]);
+}
+const runV8 = (b: Uint8Array) => (new WebAssembly.Instance(new WebAssembly.Module(b)).exports.test as () => number)();
+const runInterp = (b: Uint8Array) => (wasmInstantiate(b).instance.exports.test as () => number)();
+
+describe("WASM interpreter — branch stack height", () => {
+    const BLOCK = 0x02, END = 0x0b, I32 = 0x7f, VOID = 0x40, CONST = 0x41, BR = 0x0c, BR_IF = 0x0d, BR_TABLE = 0x0e, DROP = 0x1a;
+    const cases: [string, number[], number][] = [
+        // i32.const 1 block i32.const 2 i32.const 0 br_table 0 0 end
+        ["br_table out of a void block", [CONST, 1, BLOCK, VOID, CONST, 2, CONST, 0, BR_TABLE, 1, 0, 0, END], 1],
+        ["br out of a void block", [CONST, 1, BLOCK, VOID, CONST, 2, BR, 0, END], 1],
+        ["br_if out of a void block", [CONST, 1, BLOCK, VOID, CONST, 2, CONST, 1, BR_IF, 0, DROP, END], 1],
+        // block (result i32) i32.const 9 i32.const 5 br 0 end: the 9 is dropped, 5 is the result
+        ["br keeps a block result", [BLOCK, I32, CONST, 9, CONST, 5, BR, 0, END], 5],
+        ["br_table keeps a block result", [BLOCK, I32, CONST, 9, CONST, 5, CONST, 3, BR_TABLE, 1, 0, 0, END], 5],
+    ];
+    for (const [name, body, want] of cases) {
+        it(name, () => {
+            const b = rawI32Fn(body);
+            expect(runV8(b)).toBe(want);
+            expect(runInterp(b)).toBe(want);
+        });
+    }
+    it("br_table picks the label for each index, and the default past the end", () => {
+        // result = block(result i32){ block{ block{ block{ br_table 0 1 2 (ix) } 10 br 2 } 20 br 1 } 30 }
+        for (const [ix, want] of [[0, 10], [1, 20], [2, 30], [9, 30]] as const) {
+            const b = rawI32Fn([BLOCK, I32, BLOCK, VOID, BLOCK, VOID, BLOCK, VOID, CONST, 99, CONST, ix,
+                BR_TABLE, 2, 0, 1, 2, END, CONST, 10, BR, 2, END, CONST, 20, BR, 1, END, CONST, 30, END]);
+            expect(runV8(b)).toBe(want);
+            expect(runInterp(b)).toBe(want);
+        }
+    });
+});

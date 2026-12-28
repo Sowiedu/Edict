@@ -1419,6 +1419,18 @@ function execute(
                 return undefined;
             }
 
+            case 0x0E: { // br_table
+                const n = readCodeU32();
+                const idx = (valueStack.pop()! as number) >>> 0;
+                let target = 0;
+                for (let i = 0; i <= n; i++) {
+                    const d = readCodeU32();
+                    if (i === idx || i === n) { target = d; if (i === idx) break; }
+                }
+                branchTo(target);
+                break;
+            }
+
             case 0x10: { // call
                 const funcIdx = readCodeU32();
                 const target = allFuncs[funcIdx]!;
@@ -1971,10 +1983,13 @@ function execute(
             controlStack.length = targetIdx + 1;
             valueStack.length = frame.stackHeight;
         } else {
-            // Branch to block/if = jump to end
+            // Branch to block/if = jump to end, keeping only the frame's results
             pc = frame.endPc + 1;
             // Pop frames above target
             controlStack.length = targetIdx;
+            const results = valueStack.slice(valueStack.length - frame.arity);
+            valueStack.length = frame.stackHeight;
+            for (const v of results) valueStack.push(v);
         }
     }
 }
@@ -2015,6 +2030,15 @@ function instrLength(code: Uint8Array, pos: number): number {
         // local.get/set/tee, global.get/set: opcode + LEB128 u32
         case 0x20: case 0x21: case 0x22: case 0x23: case 0x24:
             return 1 + lebLength(code, pos + 1);
+
+        // br_table: opcode + count + (count + 1) labels
+        case 0x0E: {
+            let p = pos + 1;
+            const [n, l] = readU32At(code, p);
+            p += l;
+            for (let i = 0; i <= n; i++) p += lebLength(code, p);
+            return p - pos;
+        }
 
         // i32.const: opcode + LEB128 i32
         case 0x41:
