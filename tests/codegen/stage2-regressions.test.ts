@@ -43,7 +43,10 @@ function call(ex: Record<string, unknown>, fn: string, args: unknown[], ret: Ret
 
 /** Result of fn(args) from both entry points, in V8 and the interpreter: four values. */
 async function results(file: string, fn: string, args: unknown[], ret: Ret): Promise<string[]> {
-    const src = readFileSync(resolve(FIX, file), "utf8");
+    return resultsOf(readFileSync(resolve(FIX, file), "utf8"), fn, args, ret);
+}
+
+async function resultsOf(src: string, fn: string, args: unknown[], ret: Ret): Promise<string[]> {
     const ck = await check(JSON.parse(src));
     expect(ck.ok, ck.ok ? "" : JSON.stringify(ck.errors)).toBe(true);
     const a = compile(ck.module!, { typeInfo: ck.typeInfo });
@@ -218,6 +221,48 @@ describe("Stage 2 regressions: results equal 2.3.0 from both entry points", () =
             }
         });
     }
+});
+
+// A node id is free text. The type table has entries of its own under keys that start with
+// U+0001: the function type of a lambda (f:<id>) and the signature of a function (s:<name>).
+// No writer stores a type under an id that starts with U+0001 and no reader looks one up, so
+// a node whose id spells a key keeps the type that 2.3.0 gave it. Both programs return these
+// values on 2.3.0. On 6a349ea the first is rejected and the second returns a bad String.
+describe("Stage 2: a node id is free text", () => {
+    it("resTupleElem: a tuple element whose id spells the key of a lambda's type", async () => {
+        expect(await results("resTupleElem.json", "main", [], "Int")).toEqual(["42", "42", "42", "42"]);
+    });
+    it("resArg: a function passed as an argument, under an id that spells the key of another lambda's type", async () => {
+        expect(await results("resArg.json", "main", [], "String")).toEqual(["41", "41", "41", "41"]);
+    });
+});
+
+// Pattern bindings have no entries in the type table: a binding takes the type that the 2.3.0
+// inference gives it, by scope. Two bindings named x, in two arms of one match and in two
+// matches, hold a String and an Int.
+describe("Stage 2: pattern bindings with one name and different types", () => {
+    it("x is a String in one arm or match and an Int in the next", async () => {
+        const field = (name: string, value: unknown) => ({ kind: "field_init", name, value });
+        const ctor = (enumName: string, variant: string, ...fields: unknown[]) => ({ kind: "enum_constructor", id: uid(), enumName, variant, fields });
+        const arm = (name: string, binds: string[], ...body: unknown[]) => ({ kind: "arm", id: uid(), pattern: { kind: "constructor", name, fields: binds.map((b) => ({ kind: "binding", name: b })) }, body });
+        const match = (target: unknown, ...arms: unknown[]) => ({ kind: "match", id: uid(), target, arms });
+        const bin = (op: string, left: unknown, right: unknown) => ({ kind: "binop", id: uid(), op, left, right });
+        const interp = (...parts: unknown[]) => ({ kind: "string_interp", id: uid(), parts });
+        const let_ = (name: string, value: unknown) => ({ kind: "let", id: uid(), name, value });
+        const variant = (name: string, type: string) => ({ kind: "variant", id: uid(), name, fields: [{ kind: "field", id: uid(), name: "x", type: T(type) }] });
+        const src = modOf(
+            { kind: "enum", id: uid(), name: "E", variants: [variant("A", "String"), variant("B", "Int")] },
+            fnDef("show", [{ kind: "param", id: uid(), name: "e", type: { kind: "named", name: "E" } }], T("String"), [
+                match(ident("e"), arm("A", ["x"], bin("+", ident("x"), lit("!"))), arm("B", ["x"], interp(bin("+", ident("x"), lit(1))))),
+            ]),
+            fnDef("main", [], T("String"), [
+                let_("a", match(ctor("Option", "Some", field("value", lit("q"))), arm("Some", ["x"], bin("+", ident("x"), lit("?"))), arm("None", [], lit("")))),
+                let_("b", match(ctor("Option", "Some", field("value", lit(41))), arm("Some", ["x"], bin("+", ident("x"), lit(1))), arm("None", [], lit(0)))),
+                interp(callE("show", ctor("E", "A", field("x", lit("s")))), callE("show", ctor("E", "B", field("x", lit(1)))), ident("a"), ident("b")),
+            ]),
+        );
+        expect(await resultsOf(src, "main", [], "String")).toEqual(["s!2q?42", "s!2q?42", "s!2q?42", "s!2q?42"]);
+    });
 });
 
 // The type table is keyed by node id, so two nodes with one id would share a type. Both
