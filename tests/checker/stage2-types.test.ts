@@ -135,7 +135,7 @@ describe("Stage 2 checker resolves the types the TypeScript checker resolves", (
 });
 
 // A map is an Int handle to both checkers. Stage 2 also tracks the value type of a map it
-// sees created, through let, map_set, map_delete and branches (ADR-0004, "Map value types").
+// sees created, through let, map_set, map_delete and branches (ADR-0004, "What the checker knows").
 describe("Stage 2 learns a map's value type", () => {
     const str = (v: string) => lit(v);
     it("from a map_get default, for a later map_values", async () => {

@@ -63,7 +63,8 @@ export interface TypedModuleInfo {
      * expressionNodeId → the type the checker resolved for that expression. Only fully
      * known types are recorded (no `unknown`, no free type variables). When an expression
      * is inferred more than once (a lambda re-checked with its call-site context), the
-     * last result wins. Codegen reads this instead of inferring types a second time.
+     * last result wins. Nothing compiles from this map: codegen reads the Stage 2 checker's
+     * types (ADR-0004), and tests/checker/stage2-type-parity.test.ts compares the two.
      */
     exprTypes?: Map<string, TypeExpr>;
 }

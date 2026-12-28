@@ -162,17 +162,18 @@ took their counts after the inner sites, 28 of them grew, by up to 132 B.
 
 These Stage 2 gaps showed up while reviewing this change and the map and
 `array_contains` fixes before it. ADR-0004 moved codegen to the checker's
-types, which fixed the first two: `map_get` with a String default, and
-`array_contains` over an array that an unannotated local lambda returns.
-These remain:
+types, which fixed three: `map_get` with a String default,
+`array_contains` over an array that an unannotated local lambda returns,
+and a lambda parameter over the values of a map the checker sees created
+(`array_map(map_values(m), (v) => "${v}?")` over String values). These
+remain:
 
 - A local lambda without a type annotation is called with i32 parameters
   and an i32 result, so a Float or Int64 parameter or scalar result gives
   invalid wasm. Neither checker infers a parameter type from a call site.
 - A lambda parameter without a type annotation does not get a type from
-  a map. In `array_map(map_values(m), (v) => "${v}?")` over String
-  values, `v` is treated as Int and interpolated as a number. A map is an
-  untyped handle (see ADR-0004).
+  a map that comes in as a parameter or from a function result. A map is
+  an untyped handle (see ADR-0004).
 - A match binding of an `Option<Float>` or `Option<Int64>`, and
   `array_map` over a Float or Int64 array, give invalid wasm when the
   result feeds `array_contains`.
