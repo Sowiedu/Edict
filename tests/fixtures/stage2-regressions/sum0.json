@@ -1,0 +1,66 @@
+{
+  "kind": "module",
+  "id": "n54304",
+  "name": "m",
+  "imports": [],
+  "definitions": [
+    {
+      "kind": "fn",
+      "id": "n54303",
+      "name": "main",
+      "params": [],
+      "effects": [
+        "pure"
+      ],
+      "returnType": {
+        "kind": "basic",
+        "name": "Float"
+      },
+      "contracts": [],
+      "body": [
+        {
+          "kind": "binop",
+          "id": "n54302",
+          "op": "+",
+          "left": {
+            "kind": "access",
+            "id": "x720",
+            "target": {
+              "kind": "tuple_expr",
+              "id": "x719",
+              "elements": [
+                {
+                  "kind": "enum_constructor",
+                  "id": "x714",
+                  "variant": "None",
+                  "enumName": "Option",
+                  "fields": []
+                },
+                {
+                  "kind": "literal",
+                  "id": "n54300",
+                  "value": 5.5,
+                  "type": {
+                    "kind": "basic",
+                    "name": "Float"
+                  }
+                }
+              ]
+            },
+            "field": "1"
+          },
+          "right": {
+            "kind": "literal",
+            "id": "n54301",
+            "value": 0.5,
+            "type": {
+              "kind": "basic",
+              "name": "Float"
+            }
+          }
+        }
+      ],
+      "export": true
+    }
+  ]
+}

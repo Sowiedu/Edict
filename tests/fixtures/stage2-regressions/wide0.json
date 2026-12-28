@@ -1,0 +1,74 @@
+{
+  "kind": "module",
+  "id": "n54311",
+  "name": "m",
+  "imports": [],
+  "definitions": [
+    {
+      "kind": "fn",
+      "id": "n54310",
+      "name": "main",
+      "params": [],
+      "effects": [
+        "pure"
+      ],
+      "returnType": {
+        "kind": "basic",
+        "name": "Float"
+      },
+      "contracts": [],
+      "body": [
+        {
+          "kind": "access",
+          "id": "x722",
+          "target": {
+            "kind": "call",
+            "id": "n54308",
+            "fn": {
+              "kind": "ident",
+              "id": "n54309",
+              "name": "array_get"
+            },
+            "args": [
+              {
+                "kind": "array",
+                "id": "n54306",
+                "elements": [
+                  {
+                    "kind": "tuple_expr",
+                    "id": "x721",
+                    "elements": [
+                      {
+                        "kind": "enum_constructor",
+                        "id": "x714",
+                        "variant": "None",
+                        "enumName": "Option",
+                        "fields": []
+                      },
+                      {
+                        "kind": "literal",
+                        "id": "n54305",
+                        "value": 5.5,
+                        "type": {
+                          "kind": "basic",
+                          "name": "Float"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "kind": "literal",
+                "id": "n54307",
+                "value": 0
+              }
+            ]
+          },
+          "field": "1"
+        }
+      ],
+      "export": true
+    }
+  ]
+}

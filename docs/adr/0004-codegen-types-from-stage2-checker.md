@@ -98,6 +98,24 @@ That touches about 150 places that read a name from the AST, and one
 missed place is a silent miscompile. A rename at the source covers all of
 them at once.
 
+Unknown is per component. `None` is `Opt:Any`, and a tuple holding it is
+`Tuple<Opt:Any,Float>`: the known parts stay known.
+
+- A generic type variable binds to a type even when parts of it are
+  unknown. A second binding of the same variable joins the two (`t_join`),
+  so `Opt:Any` and then `Opt:Float` give `Opt:Float`.
+- Codegen keeps an unknown top-level type partial (`Array`, `Option`), as
+  before. Inside a tuple or a `Result`, an unknown part compiles as the
+  32-bit default (`Int`, `Option:Int`, `__fn` for a function), as 2.3.0
+  did. Before this, one unknown element dropped the whole tuple type, and
+  a bare `Option` inside a tuple spelling read the next slot as its
+  payload.
+- `match` takes the enum from the variant name when the target's type
+  does not name it: `Some`/`None` mean Option, `Ok`/`Err` mean Result, and
+  any other name means the one user enum that has it. When no enum
+  resolves, codegen reports `match_target_unknown`. It no longer falls
+  back to tag 0, which is the `None` tag.
+
 `tests/checker/stage2-type-encoding.test.ts` is the round-trip property
 test: 200 seeded random types, nested up to 5 deep, over 19 hostile names,
 with every component read back through access, `unwrap`, `unwrapOk`,

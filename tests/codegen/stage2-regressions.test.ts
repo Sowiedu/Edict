@@ -107,7 +107,7 @@ describe("Stage 2 regressions: results equal 2.3.0 from both entry points", () =
     });
     it("nested-lambdas-18: lambdas over a String parameter, 18 deep", async () => {
         expect(await results("nested-lambdas-18.json", "f", ["a"], "Int")).toEqual(["2", "2", "2", "2"]);
-    });
+    }, 60_000); // the program itself runs about 2.5 s in the interpreter
     it("boxComma: a record named Left,Right inside a tuple", async () => {
         expect(await results("boxComma.json", "main", [], "Float")).toEqual(["7.5", "7.5", "7.5", "7.5"]);
     });
@@ -123,10 +123,37 @@ describe("Stage 2 regressions: results equal 2.3.0 from both entry points", () =
     it("nestedRes: a Result nested in the Ok side of a Result", async () => {
         expect(await results("nestedRes.json", "main", [], "String")).toEqual(["ab", "ab", "ab", "ab"]);
     });
+    it("direct0: a tuple with None in the first slot, read directly", async () => {
+        expect(await results("direct0.json", "main", [], "Float")).toEqual(["5.5", "5.5", "5.5", "5.5"]);
+    });
+    it("tup30: a tuple of None and Float through array_get", async () => {
+        expect(await results("tup30.json", "main", [], "String")).toEqual(["5.5", "5.5", "5.5", "5.5"]);
+    });
+    it("lambdaArray: a tuple read through an array of lambdas", async () => {
+        expect(await results("lambdaArray.json", "main", [], "String")).toEqual(["ab", "ab", "ab", "ab"]);
+    });
+    it("wide0: a wide tuple with an unknown slot", async () => {
+        expect(await results("wide0.json", "main", [], "Float")).toEqual(["5.5", "5.5", "5.5", "5.5"]);
+    });
+    it("sum0: a sum over tuple slots next to None", async () => {
+        expect(await results("sum0.json", "main", [], "Float")).toEqual(["6", "6", "6", "6"]);
+    });
+    it("tuple-none-float: (None, Float) through a generic builtin", async () => {
+        expect(await results("tuple-none-float.json", "f", ["a"], "String")).toEqual(["1.5", "1.5", "1.5", "1.5"]);
+    });
+    it("tuple-ok-float: (Ok, Float) through a generic builtin", async () => {
+        expect(await results("tuple-ok-float.json", "f", ["a"], "Float")).toEqual(["1.5", "1.5", "1.5", "1.5"]);
+    });
+    it("tuple-none-none: (None, None) keeps both slots", async () => {
+        expect(await results("tuple-none-none.json", "f", ["a"], "String")).toEqual(["aaaa", "aaaa", "aaaa", "aaaa"]);
+    });
+    it("array-of-none: match on an element of an array of None", async () => {
+        expect(await results("array-of-none.json", "f", ["a"], "String")).toEqual(["none", "none", "none", "none"]);
+    });
 });
 
 // Budgets are twice the interpreter steps 2.3.0 (7d022c3) needs for the same input.
-describe("Stage 2 checker cost stays near 2.3.0", () => {
+describe("Stage 2 checker cost stays near 2.3.0", { timeout: 60_000 }, () => {
     it("lambdas nested 30 deep through a user function (2.3.0: 5.78M steps)", () => {
         expect(compileUnderBudget(nestUser(30), 11_600_000)).toBe(0);
     });

@@ -1,0 +1,107 @@
+{
+  "kind": "module",
+  "id": "n54419",
+  "name": "m",
+  "imports": [],
+  "definitions": [
+    {
+      "kind": "fn",
+      "id": "n54418",
+      "name": "main",
+      "params": [],
+      "effects": [
+        "pure"
+      ],
+      "returnType": {
+        "kind": "basic",
+        "name": "String"
+      },
+      "contracts": [],
+      "body": [
+        {
+          "kind": "string_interp",
+          "id": "x766",
+          "parts": [
+            {
+              "kind": "access",
+              "id": "x765",
+              "target": {
+                "kind": "call",
+                "id": "n54416",
+                "fn": {
+                  "kind": "ident",
+                  "id": "n54417",
+                  "name": "array_get"
+                },
+                "args": [
+                  {
+                    "kind": "array",
+                    "id": "n54414",
+                    "elements": [
+                      {
+                        "kind": "tuple_expr",
+                        "id": "x764",
+                        "elements": [
+                          {
+                            "kind": "lambda",
+                            "id": "n54408",
+                            "params": [
+                              {
+                                "kind": "param",
+                                "id": "n54409",
+                                "name": "v",
+                                "type": {
+                                  "kind": "basic",
+                                  "name": "Int"
+                                }
+                              }
+                            ],
+                            "body": [
+                              {
+                                "kind": "ident",
+                                "id": "n54407",
+                                "name": "v"
+                              }
+                            ]
+                          },
+                          {
+                            "kind": "call",
+                            "id": "n54412",
+                            "fn": {
+                              "kind": "ident",
+                              "id": "n54413",
+                              "name": "string_concat"
+                            },
+                            "args": [
+                              {
+                                "kind": "literal",
+                                "id": "n54410",
+                                "value": "a"
+                              },
+                              {
+                                "kind": "literal",
+                                "id": "n54411",
+                                "value": "b"
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "kind": "literal",
+                    "id": "n54415",
+                    "value": 0
+                  }
+                ]
+              },
+              "field": "1"
+            }
+          ]
+        }
+      ],
+      "export": true
+    }
+  ]
+}
