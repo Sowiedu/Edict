@@ -115,6 +115,19 @@ That touches about 150 places that read a name from the AST, and one
 missed place is a silent miscompile. A rename at the source covers all of
 them at once.
 
+A unit name is free text too, and it sits inside the type string
+(`Unit:Float:usd`). It is spelled in one place, so it is escaped there, not
+renamed: `,`, `>`, `|`, `)`, `"`, `\` and U+0001 become U+0001 plus one
+letter. Errors and the type dump reverse it, and an error writes the name
+as escaped JSON. A name without those characters is spelled as written, so
+`m/s` and `°C` cost one scan of the name and nothing else. A unit named
+`a,b>` inside a tuple was parsed as two tuple fields before
+(`type_mismatch expected String actual b`).
+
+Rejected: renaming units with the type-name pass. Finding the unit types
+needs a walk over the whole module, which added 10% to the compile of the
+compiler itself (2,447M to 2,683M interpreter steps).
+
 Unknown is per component. `None` is `Opt:Any`, and a tuple holding it is
 `Tuple<Opt:Any,Float>`: the known parts stay known.
 

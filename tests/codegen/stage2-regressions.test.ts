@@ -323,6 +323,20 @@ describe("Stage 2: duplicate node ids", () => {
     });
 });
 
+describe("Stage 2: a unit name is free text", () => {
+    it("unitHostile: a unit named a,b> inside a tuple", async () => {
+        expect(await results("unitHostile.json", "main", [], "Int")).toEqual(["5", "5", "5", "5"]);
+    });
+    it("unitUtf8: a unit named \u00b0C inside a tuple", async () => {
+        expect(await results("unitUtf8.json", "main", [], "Int")).toEqual(["5", "5", "5", "5"]);
+    });
+    it("unitErr: an error names the unit as written, in valid JSON", () => {
+        const mod = (): never => JSON.parse(readFileSync(resolve(FIX, "unitErr.json"), "utf8")) as never;
+        const want = { error: "unit_mismatch", nodeId: "c1", expected: "String", actual: "Unit:Float:a,b>|)\"\\\u0001z" };
+        expect(checkAndCompileWithSelfHosted(mod())?.errors?.[0]).toEqual(want);
+    });
+});
+
 describe("Stage 2 checker cost stays near 2.3.0", { timeout: 60_000 }, () => {
     it("lambdas nested 30 deep through a user function (2.3.0: 5.78M steps)", () => {
         expect(compileUnderBudget(nestUser(30), 11_600_000)).toBe(0);
