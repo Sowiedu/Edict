@@ -337,11 +337,41 @@ describe("Stage 2: a unit name is free text", () => {
     });
 });
 
+// Types spelled in more than 2,048 bytes are not read from the type table (ADR 0004).
+describe("Stage 2: types too big for the type table", () => {
+    it("wideTupleInt64: field 498 of a 500-field tuple of Int, Float, Int64 and String", async () => {
+        expect(await results("wideTupleInt64.json", "main", [], "Int64")).toEqual(["5000000498n", "5000000498n", "5000000498n", "5000000498n"]);
+    });
+    it("wideTupleInArray: a Float field of a 500-field tuple read through array_get", async () => {
+        expect(await results("wideTupleInArray.json", "main", [], "Float")).toEqual(["497.5", "497.5", "497.5", "497.5"]);
+    });
+});
+
+/** let t0 = 1; let t1 = (t0, t0); ... let tn = (t(n-1), t(n-1)): the type doubles at every step. */
+function nestPairs(n: number): string {
+    const body: unknown[] = [{ kind: "let", id: uid(), name: "t0", value: lit(1) }];
+    for (let i = 1; i <= n; i++) body.push({ kind: "let", id: uid(), name: `t${i}`, value: { kind: "tuple_expr", id: uid(), elements: [ident(`t${i - 1}`), ident(`t${i - 1}`)] } });
+    return modOf(fnDef("main", [], T("Int"), [...body, lit(1)]));
+}
+
+/** let t = (0, 1, ..., n-1); let x0 = t.0; ... let x(n-1) = t.(n-1): every field of a wide tuple is read. */
+function wideTuple(n: number): string {
+    const body: unknown[] = [{ kind: "let", id: uid(), name: "t", value: { kind: "tuple_expr", id: uid(), elements: Array.from({ length: n }, (_, i) => lit(i)) } }];
+    for (let i = 0; i < n; i++) body.push({ kind: "let", id: uid(), name: `x${i}`, value: { kind: "access", id: uid(), target: ident("t"), field: String(i) } });
+    return modOf(fnDef("main", [], T("Int"), [...body, lit(1)]));
+}
+
 describe("Stage 2 checker cost stays near 2.3.0", { timeout: 60_000 }, () => {
     it("lambdas nested 30 deep through a user function (2.3.0: 5.78M steps)", () => {
         expect(compileUnderBudget(nestUser(30), 11_600_000)).toBe(0);
     });
     it("lambdas nested 30 deep through array_map (2.3.0: 22.17M steps)", () => {
         expect(compileUnderBudget(nestBuiltin(30), 44_400_000)).toBe(0);
+    });
+    it("pairs nested 20 deep, a type of a million leaves (2.3.0: 3.03M steps)", () => {
+        expect(compileUnderBudget(nestPairs(20), 9_100_000)).toBe(0);
+    });
+    it("a tuple of 300 fields with every field read (2.3.0: 745.33M steps)", () => {
+        expect(compileUnderBudget(wideTuple(300), 190_000_000)).toBe(0);
     });
 });

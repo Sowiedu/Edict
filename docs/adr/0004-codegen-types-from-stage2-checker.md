@@ -168,6 +168,40 @@ test: 200 seeded random types, nested up to 5 deep, over 19 hostile names,
 with every component read back through access, `unwrap`, `unwrapOk`,
 `unwrapErr` and `array_get`.
 
+## Cost of reading a type
+
+A type is a string, and every read parses it. `string_charCodeAt` and
+`substring` walk a string from its start, so a scan by character position
+was quadratic: a tuple of 80 fields cost 931M interpreter steps where
+2.3.0 needs 24M.
+
+Decision: keep the string, and read it in bytes.
+
+- The type-string helpers read with `string_byte_at` and
+  `string_byte_length`, which are O(1), and cut with a byte slice. The
+  delimiters are ASCII, so this is exact for any UTF-8 name.
+- A tuple access walks to its field and cuts only that field.
+- One pass (`tc_go`) turns the checker's spelling into codegen's.
+- A type spelled in more than 2,048 bytes is not read from the table. A
+  type that long is always a heap value, so its node compiles as a 32-bit
+  pointer, and every scalar read out of it is a node with its own entry.
+  A tuple access whose target has no type reads its own entry. The checker
+  still checks with the full type. 2,048 bytes is about 300 mixed fields,
+  or pairs nested 7 deep.
+
+Bounds, in interpreter steps from `main`, each a test in
+`tests/codegen/stage2-regressions.test.ts`:
+
+| Program | 2.3.0 | Now | Test bound |
+|---|---|---|---|
+| Lambdas nested 30 deep, user function | 5.78M | under the bound | 11.6M (2x) |
+| Lambdas nested 30 deep, `array_map` | 22.17M | under the bound | 44.4M (2x) |
+| Pairs nested 20 deep | 3.03M | 6.93M | 9.1M (3x) |
+| Tuple of 300 fields, every field read | 745.33M | 127.55M | 190M (a quarter) |
+
+Rejected: types as ids into a table of structures. Every read becomes
+O(1), but it replaces every place that builds, compares or prints a type.
+
 ## Map value types
 
 A map is an `Int` handle to both checkers, and the language has no typed
