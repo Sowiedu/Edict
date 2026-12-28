@@ -1,9 +1,9 @@
 // =============================================================================
 // Map domain — pure WASM-native persistent immutable string-keyed maps
 // =============================================================================
-// Implemented in pure WASM linear memory as a 64-bucket FNV-1a persistent hash
-// table with per-entry insertion sequence numbers so map_keys / map_values
-// preserve deterministic insertion order while leaving prior handles untouched.
+// A persistent 16-way radix trie stores 32-bit values and pointers to immutable
+// Float and Int64 cells. Insertion sequence numbers preserve enumeration order.
+// Handles remain Int. Use the same value type for writes, defaults, and reads.
 
 import type { BuiltinDef } from "../builtin-types.js";
 import {
