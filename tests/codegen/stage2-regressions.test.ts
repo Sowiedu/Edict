@@ -291,6 +291,12 @@ describe("Stage 2: Float and Int64 through lambdas", () => {
 // entry points reject such input. 2.3.0 rejected it from the full check only; compile()
 // accepted it. The multi-module pipeline is not affected: its merge step gives every node
 // a new id.
+describe("Stage 2: a node id is free text", () => {
+    it("idReserved: a literal whose id spells the type table's key for a lambda", async () => {
+        expect(await results("idReserved.json", "main", [], "Float")).toEqual(["1.5", "1.5", "1.5", "1.5"]);
+    });
+});
+
 describe("Stage 2: duplicate node ids", () => {
     const load = (file: string): unknown[] => JSON.parse(readFileSync(resolve(FIX, file), "utf8")) as unknown[];
     const dup = (r: { ok: boolean; errors?: unknown[] } | null | undefined): unknown => r?.ok ? "compiled" : (r?.errors?.[0] as { error?: string })?.error;
