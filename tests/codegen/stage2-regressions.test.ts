@@ -295,6 +295,9 @@ describe("Stage 2: a node id is free text", () => {
     it("idReserved: a literal whose id spells the type table's key for a lambda", async () => {
         expect(await results("idReserved.json", "main", [], "Float")).toEqual(["1.5", "1.5", "1.5", "1.5"]);
     });
+    it("idReservedSig: a literal whose id spells the type table's key for a function's signature", async () => {
+        expect(await results("idReservedSig.json", "main", [], "Float")).toEqual(["1.5", "1.5", "1.5", "1.5"]);
+    });
 });
 
 describe("Stage 2: duplicate node ids", () => {
@@ -382,7 +385,34 @@ function aliasTree(n: number): string {
     return modOf(...defs, fnDef("main", [], T("Int"), [lit(1)]));
 }
 
+/** fn f(p0..p(n-1)); fn ap(g: (Int, ...) => Int); let x0 = ap(f); ...: a function with n parameters named as a value n times. */
+function wideSig(n: number): string {
+    const ps = Array.from({ length: n }, (_, i) => ({ kind: "param", id: uid(), name: `p${i}`, type: T("Int") }));
+    const ft = { kind: "fn_type", params: Array.from({ length: n }, () => T("Int")), returnType: T("Int"), effects: ["pure"] };
+    const body = Array.from({ length: n }, (_, i) => ({ kind: "let", id: uid(), name: `x${i}`, value: callE("ap", ident("f")) }));
+    return modOf(fnDef("f", ps, T("Int"), [lit(1)]), fnDef("ap", [{ kind: "param", id: uid(), name: "g", type: ft }], T("Int"), [lit(1)]), fnDef("main", [], T("Int"), [...body, lit(1)]));
+}
+
+/** let a = wrap(wrap(... 1)), depth n. */
+function nest(n: number, wrap: (e: unknown) => unknown): string {
+    let e: unknown = lit(1);
+    for (let i = 0; i < n; i++) e = wrap(e);
+    return modOf(fnDef("main", [], T("Int"), [{ kind: "let", id: uid(), name: "a", value: e }, lit(1)]));
+}
+const someOf = (e: unknown) => ({ kind: "enum_constructor", id: uid(), enumName: "Option", variant: "Some", fields: [{ kind: "field_init", name: "value", value: e }] });
+const arrOf = (e: unknown) => ({ kind: "array", id: uid(), elements: [e] });
+
 describe("Stage 2 checker cost stays near 2.3.0", { timeout: 60_000 }, () => {
+    it("a function with 300 parameters named as a value 300 times (2.3.0: 34.65M steps)", () => {
+        expect(compileUnderBudget(wideSig(300), 49_000_000)).toBe(0);
+    });
+    // The type of a nested Some grows with its depth, so the cost is not linear (ADR 0004).
+    it("Some nested 200 deep (2.3.0: 7.21M steps)", () => {
+        expect(compileUnderBudget(nest(200, someOf), 28_000_000)).toBe(0);
+    });
+    it("arrays nested 400 deep (2.3.0: 23.16M steps)", () => {
+        expect(compileUnderBudget(nest(400, arrOf), 23_200_000)).toBe(0);
+    });
     it("200 aliases, each naming the next (2.3.0: 9.25M steps, and it rejects the module)", () => {
         expect(compileUnderBudget(aliasChain(200, "Int"), 33_000_000)).toBe(0);
     });
