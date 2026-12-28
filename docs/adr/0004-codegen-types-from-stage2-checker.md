@@ -13,18 +13,29 @@ in most of those places, and left other types unknown: generic builtin
 results, local lambda calls, `map_get`, lambda parameters inside builtin
 calls, and block and branch results.
 
-The first version of this change deleted codegen's inference and read
-every type from the checker. Four reviews found programs that then
-returned other values than 2.3.0. The inference knew things the checker
-did not, such as what a map holds after a write, and every gap was a
-silent wrong value. That design is rejected below.
+Two earlier versions of this change went too far. Five reviews showed
+where:
+
+- **The first deleted codegen's inference** and read every type from the
+  checker. The inference knew things the checker did not, such as what a
+  map holds after a write, and every gap was a silent wrong value.
+- **The second kept the inference and let the table set widths** (`Float`,
+  `Int64`, `Void`) at three kinds of site. One value passes many sites.
+  Where one site took its width from the table and the next kept
+  2.3.0's, the module was invalid WASM, and programs that 2.3.0 compiled
+  right broke.
+
+Both are rejected below.
 
 ## Decision
 
 Codegen keeps the 2.3.0 inference, unchanged. The Stage 2 checker types
 every expression one time per compile and records each known type in a
 table keyed by node id. Codegen asks the table only where its own
-inference has no answer.
+inference has no answer, and only for how a 32-bit value is treated.
+
+**The table never decides a width.** Every width, field offset and enum
+tag is what 2.3.0 chose.
 
 Both entry points run the checker: `main` (check and compile) reports its
 errors, and `compile_checked` (`compile()`) runs it in record-only mode.
@@ -37,17 +48,25 @@ That answer stands unless it is weak: `Int`, nothing, or a bare `Array`,
 only when all of these hold:
 
 - It is fully known: no component is unknown.
-- It is not `Float`, `Int64` or `Void`. The code that stored the value
-  chose its width with the 2.3.0 inference, so a read with another width
-  traps or returns garbage. The table may still say what a container
-  holds.
+- It is built only from `String`, `Bool` and `Int`, alone or inside
+  `Array`, `Option`, `Result` and `Tuple`. A type with `Float`, `Int64`,
+  `Void`, a record, an enum or a function anywhere inside is refused. A
+  unit type counts as its base type.
 - For a bare `Array`, `Option`, `Result` or `Tuple`, it is the same kind.
 - The node is not a literal. A literal is typed from its value.
 
 In every other case codegen does what 2.3.0 did. One function applies the
 rule (`ty_pick`), from three places: the inference for an expression, the
 scan that sizes capture slots, and the type of a value after its code is
-emitted.
+emitted. No other code reads the table.
+
+A type is refused whole for one wide part, because the code that stored
+the value chose every width in it with the 2.3.0 inference. In the
+version before this rule, `Array<Float>` from the table made three review
+programs invalid that 2.3.0 compiled right. Records and enums are refused
+for the same reason: such a type decides field offsets and payload
+widths. With an enum from the table, a `match` bound a payload as `f64`
+while the code that built it kept `i32`.
 
 ### Where the two sources can disagree
 
@@ -66,24 +85,31 @@ and for a value it knows nothing about. These are the sites:
   element.
 
 At all of them the rule above decides, the same way. The table wins when
-it names a 32-bit type other than `Int`: a `String`, a `Bool`, a record,
-a container with known contents. 2.3.0's `Int` wins when the table says
-`Float`, `Int64` or `Void`. So the table can change how a 32-bit value is
-treated (text compare instead of pointer compare, text instead of a
-number in an interpolation, which enum a `match` reads), and never how
-wide it is.
+it names a `String`, a `Bool`, or a container of `String`, `Bool` and
+`Int` with known contents. 2.3.0's answer wins in every other case. So
+the table can change how a 32-bit value is treated (text compare instead
+of pointer compare, text instead of a number in an interpolation), and
+never how wide it is or where a field sits.
 
-### Direct reads of the table
+### String comparison
 
-Three kinds of site read the table without the pick rule. Each one fixes
-programs that 2.3.0 compiled to invalid WASM:
+A comparison of two Strings calls a helper, and the scan must link the
+helper before the code is emitted. The scan and the compile step use one
+test: a side is a String by the pick rule. An earlier version of this
+change asked only the 2.3.0 inference in the scan, so `<`, `>`, `<=` and
+`>=` with a table-typed side called a helper that was not linked:
+invalid WASM.
 
-- **Function values.** A lambda and a call through a function value take
-  `Float` and `Int64` parameter and result widths from the checked
-  function type.
-- **Pattern bindings.** The scan that sets up the names a `match` arm
-  binds takes their recorded types.
-- **`if` without `else` over `Void`.** It is `Option<Void>`.
+This is what changes against 2.3.0:
+
+- **Both sides typed by the table.** For
+  `map_get(m, "a", "") < map_get(m, "b", "")`, 2.3.0 typed both sides
+  `Int` and compared the two addresses. Now the text is compared.
+- **One side a String, the other untyped.** An ordered comparison was
+  invalid WASM on 2.3.0. Now the text is compared.
+- **Neither side typed.** Two values read from `map_values(m)` of an
+  untyped map compare by address, as on 2.3.0. Neither checker types
+  them.
 
 ### What the checker knows
 
@@ -95,19 +121,41 @@ programs that 2.3.0 compiled to invalid WASM:
 - **Unknown is per component.** `None` is `Opt:Any`, and a tuple holding
   it is `Tuple<Opt:Any,Float>`: the known parts stay known.
 - **Function types.** The checker keeps `Fn(...)>R` for lambdas, also
-  inside tuples, `Some`, `Ok` and `Err`. A named function's signature is
-  built one time and stored in the table.
-- **Pattern bindings.** Every name a `match` arm binds has a recorded type.
+  inside tuples, `Some`, `Ok` and `Err`. Each lambda is checked one time.
+  A named function's signature is built one time and stored in the
+  table.
 - **Aliases.** Each alias resolves one time, depth-first with an explicit
   stack, so an alias may name one defined after it. An alias that is still
   open when it is reached again is a cycle and stays a name.
-- **`if` without `else`.** It is `Option<T>` of its branch, also over
-  `Void`.
+- **`if` without `else`.** It is `Option<T>` of its branch. Over `Void`
+  it is `Void`, as in 2.3.0's check.
 - **After an error.** The checker records the first error and goes on to
   the other definitions.
 
 The checker does not track what a map holds. Codegen's own tracking of map
 writes does that, as on 2.3.0.
+
+### The verdict
+
+`main` accepts every module that 2.3.0's `main` accepted. The checker now
+infers more than 2.3.0's did, and with more types it found errors that
+2.3.0 never looked for. So each function and constant is checked in up to
+two passes:
+
+1. With everything the checker can infer. A definition that passes keeps
+   the full precision of the table.
+2. After an error, again the 2.3.0 way. A generic builtin call has the
+   result type that 2.3.0 gave it, and a lambda parameter takes no type
+   from the surrounding call. The verdict and the error of this pass
+   stand. The inferred type of a builtin call still goes to the table,
+   for that node only.
+
+The mode is one field of the checker environment (`plain`).
+`compile_checked` gives no verdict, as before.
+
+One module that 2.3.0's `main` built is rejected now: `review4/intAsF`.
+2.3.0 built invalid WASM from it, and the TypeScript checker rejects it
+too. The results test pins it.
 
 ### Type strings
 
@@ -124,51 +172,93 @@ A type is a string, so nothing a user writes may be read as syntax.
   `string_charCodeAt` and `substring` walk from the start of the string.
   A tuple access cuts only its own field. One pass converts a spelling.
 
-### Node ids
+### Node ids and table keys
+
+A node id is free text, so no id may reach an entry that is not its own.
 
 - **Ids are unique.** Two nodes with one id would share one type. Both
   entry points reject such input with `duplicate_id`; `main` already did.
-- **Reserved ids.** The table keeps its own entries under keys that start
-  with U+0001. A node whose id starts with that byte is neither recorded
-  nor read, and compiles as on 2.3.0.
+- **Reserved keys.** The table keeps two kinds of entry of its own, under
+  keys that start with U+0001: `\u0001f:<id>` is the function type of the
+  lambda with that id, and `\u0001s:<name>` is the signature of a named
+  function. Only the checker reads them.
+- **A node whose id starts with U+0001 is neither recorded nor read,** at
+  every writer and every reader. It compiles as on 2.3.0.
+- **No entries for pattern bindings.** An earlier version recorded the
+  type of each name a `match` arm binds, under a key built from the
+  name, and an unrelated node could read it. Only the width sites read
+  those entries, so they went with the widths.
+- **The refused mark.** While a type is converted for codegen, U+0001
+  stands for a refused part. A converted type that holds it is dropped.
 
 ## The guarantee
 
 `compile_no_types` is a debug export that compiles with the table
-withheld. Two tests in `tests/checker/stage2-results-parity.test.ts` use
-it over the corpus, the examples and the review programs: 3,371 modules
-that 2.3.0 compiled to valid WASM.
+withheld. Tests in `tests/checker/stage2-results-parity.test.ts` use it
+over the examples, the corpus and the programs of all five reviews: 3,463
+modules that 2.3.0 compiled to valid WASM.
 
-- **Without the table, the bytes are 2.3.0's.** That holds for 3,363
+- **Without the table, the bytes are 2.3.0's.** That holds for 3,455
   modules. The other 8 are in
   `tests/fixtures/stage2-no-types-exceptions.json`, each with its reason:
   hostile type names and alias chains, which are fixed outside the table.
-- **The table changes the bytes of 219 modules.** The number is pinned in
+- **The table changes the bytes of 277 modules.** The number is pinned in
   the test. For these, the results comparison with 2.3.0 is the check.
+- **No entry point rejects a module that it built on 2.3.0,** except
+  `review4/intAsF`.
+- **A module that 2.3.0 could not build and that runs now returns a
+  written-down value.** 15 generated modules were invalid WASM from both
+  entry points and run now, each with its known result. From `main`, 7
+  more run that 2.3.0's check rejected: 6 alias chains, which return the
+  right value, and the `Float` tuple under Known limits, which does not.
+
+Where the 277 are:
+
+| Set | Modules | Table changes the bytes | Result differs from 2.3.0 |
+|---|---|---|---|
+| Examples | 42 | 0 | 0 |
+| Recorded test modules | 1,908 | 0 | 0 |
+| Generated corpus | 303 | 12 | 6 |
+| Review 3 | 16 | 0 | 0 |
+| Review 4 | 1,102 | 201 | 187 |
+| Review 5 | 92 | 64 | 3 |
+
+The review programs were written to hit `map_get` with a String or Bool
+default and Strings in untyped containers, which is why the table touches
+so many of them. Every differing result is pinned with the old and the
+new value.
 
 ## Known limits
 
-- **A type over 2,048 bytes is not read from the table.** That is about
-  300 mixed tuple fields, or pairs nested 7 deep. The table has no answer
-  for such a node, so it compiles as on 2.3.0. The checker still checks
-  the full type.
-- **Builtins that take a lambda are unreliable over `Float` and `Int64`
-  arrays.** `array_map` and the others can return garbage or invalid WASM
-  for such elements, also with typed lambdas. 2.3.0 did the same.
-- **A lambda parameter without a type is 32-bit.** A `Float` or `Int64`
-  argument gives invalid WASM. Neither checker infers a parameter type
-  from a call site.
-- **A lambda parameter over a map's values is typed `Int`.**
-  `array_map(map_values(m), (v) => "${v}?")` over String values prints a
-  pointer, as on 2.3.0.
+- **`map_get` has the type of its default. This is a change from 2.3.0.**
+  2.3.0 read the result as an `Int` unless the default was a `Float` or
+  an `Int64`. On a map of Ints, `map_get(m, k, "")` printed `5` on 2.3.0
+  and is a bad String pointer now, and `map_get(m, k, false)` printed `5`
+  and prints `true` now. Use a default of the value's type. A map whose
+  values do not have the type of the default was never sound.
 - **A map with mixed value types is unsound.** A map that holds a String
   under one key and an Int under another type-checks, and each read
   compiles with the type its call site names. Both checkers accept this.
   The fix is a typed map, which is a language change.
+- **Two values of an untyped map compare by address.**
+  `array_get(map_values(m), 0) == array_get(map_values(m), 1)` over
+  String values compares the pointers, as on 2.3.0.
+- **A lambda parameter over a map's values is typed `Int`.**
+  `array_map(map_values(m), (v) => "${v}?")` over String values prints a
+  pointer, as on 2.3.0.
+- **Every width limit of 2.3.0 stays.** See the next section.
+- **`main` accepts a `Float` tuple written with whole-number literals,
+  and the value is wrong.** For `let t: (Float, Float) = (5, 10)`,
+  `t.0 + t.1 / 4` returns garbage. 2.3.0's `main` rejected the module
+  with a false `type_mismatch`; the TypeScript checker accepts it. 2.3.0's
+  `compile()` built the same wrong code, so `compile()` did not change.
+- **A type over 2,048 bytes is not read from the table.** That is about
+  300 mixed tuple fields, or pairs nested 7 deep. The table has no answer
+  for such a node, so it compiles as on 2.3.0. The checker still checks
+  the full type.
 - **An `Option` whose inner type is unknown where it is built.** For
   `let o = Some(None)`, the inner `match` takes the wrong arm or reads the
-  payload as `Int`, as on 2.3.0. The same holds for `map_values` of a
-  `Float` map that a lambda captures and reads.
+  payload as `Int`, as on 2.3.0.
 - **`compile()` rejects a repeated node id.** 2.3.0 compiled a module
   array that reused ids. `compileMultiModule` is not affected: it gives
   every node a new id first.
@@ -176,7 +266,7 @@ that 2.3.0 compiled to valid WASM.
   `else`.** The TypeScript checker rejects it. 2.3.0 accepted it, so this
   stays.
 - **`compile()` on input that fails `check()` can give different bytes
-  than 2.3.0.** Typing stops at the first error in a definition.
+  than 2.3.0.** The table holds what the checker typed before the error.
 - **Deep nesting has the depth limits of 2.3.0.** The compiler recurses
   per level, and the engine's stack ends it. A fresh V8 instance traps
   from about 300 levels of `Some` or of arrays. After V8 has optimized
@@ -184,9 +274,35 @@ that 2.3.0 compiled to valid WASM.
   1,010; deeper input fails as `invalid_json`. 2.3.0 has the same limits.
 - **A nested `Some` costs more than on 2.3.0.** Its type grows with its
   depth, so the cost is not linear up to the 2,048-byte limit: 200 deep
-  costs 23.47M steps against 7.21M.
+  costs 23.55M steps against 7.21M.
 - **Compile cost rises.** The checker now runs inside `compile()` and
   records a type per node. See the numbers below.
+
+## Left for a second change
+
+These programs were invalid WASM, trapped or returned garbage on 2.3.0,
+and do the same now. Each needs a width from the checker, and a width
+must have one source at every site that touches the value. An earlier
+version of this change fixed them at three kinds of site and broke
+programs that 2.3.0 compiled right.
+
+- A `Float` or `Int64` through a lambda parameter without a type, a
+  lambda result, or a capture.
+- A `Float` or `Int64` payload of `Some`, `Ok` or `Err` whose type the
+  inference does not know.
+- A `match` binding of an `Option<Float>` or `Option<Int64>` that feeds
+  `array_contains`, and `array_contains` over a `Float` or `Int64` array
+  that an unannotated local lambda returns.
+- Builtins that take a lambda, over `Float` and `Int64` arrays.
+  `array_map` and the others can return garbage or invalid WASM for such
+  elements, also with typed lambdas.
+- `if` without `else` over `Void` used as a value.
+- A record or an enum that only the checker knows.
+- A tuple of a String and a wide value through a capture. The String
+  half is right now, the wide half is wrong as on 2.3.0.
+
+The tests and fixtures for them are on the branch
+`room/checker-types-widths-parked`.
 
 ## Alternatives considered
 
@@ -200,9 +316,25 @@ that 2.3.0 compiled to valid WASM.
   Rejected: a read took the table's width while the write, in a lambda
   the inference typed, kept 32 bits. `array_reduce` over floats trapped
   or returned a wrong value where 2.3.0 was right.
-- **Never use a table type that has `Float` or `Int64` anywhere inside.**
-  Rejected: it turned programs that were invalid on 2.3.0 into valid ones
-  with wrong results, and lost 32 fixes.
+- **Let the table set widths at three kinds of site** (function values,
+  pattern bindings, `if` without `else` over `Void`) **and name wide
+  contents of a container.** This was the second version. Rejected: it
+  fixed programs that were invalid on 2.3.0, and two reviews found others
+  that 2.3.0 compiled right and that became invalid WASM, because another
+  site still used 2.3.0's width for the same value.
+- **Take records and enums from the table.** Rejected: see the pick
+  rule.
+- **Give pattern bindings a key that nothing else can produce.** Not
+  needed: with widths gone, nothing reads those entries, so they are
+  deleted.
+- **Decide the verdict per call site.** Each generic builtin call and
+  each lambda was checked the 2.3.0 way where the precise way failed.
+  Rejected: the table lost the types of nested generic builtin calls. A
+  second pass per definition gives the same verdicts and keeps them.
+- **Track what a map holds in the checker,** so that `map_get` with a
+  default of another type keeps 2.3.0's result. Rejected: a map is an
+  untyped handle, and a guess from its writes says nothing about the
+  rest.
 - **Extend codegen's own inference.** Rejected: a second type system that
   must agree with the checker on every construct.
 - **A type table from the TypeScript checker.** Rejected: the compiler is
@@ -226,20 +358,24 @@ Tests:
 
 - `tests/checker/stage2-type-parity.test.ts`: Stage 2's types equal the
   TypeScript checker's per node, over more than 1,900 modules, and
-  record-only mode records the same types as the full check.
+  record-only mode records the same types as the full check. `if`
+  without `else` over `Void` is the pinned exception: 20 modules that
+  both 2.3.0's check and this one reject.
 - `tests/checker/stage2-results-parity.test.ts`: every example, corpus
   module and review program returns what it returned under 2.3.0, in V8
   and in the interpreter, and `main` and `compile_checked` give the same
-  bytes. It also holds the two guarantee tests above. The 18 modules that
+  bytes. It also holds the guarantee tests above. The 13 modules that
   2.3.0 compiled wrong are in
   `tests/fixtures/stage2-results-allowlist.json`, each with its reason.
-  The review programs that 2.3.0 got wrong are in
+  The 190 review programs whose result differs from 2.3.0 are in
   `tests/fixtures/stage2-review-results.json`, each with the old and the
   new value.
 - `tests/codegen/checker-types-codegen.test.ts`: limits of 2.3.0 that the
-  table fixes. Every test in it fails on 2.3.0.
-- `tests/codegen/stage2-regressions.test.ts`: the programs from the first
-  two reviews, from both entry points, and the cost bounds.
+  table fixes, and every binary operator over every pairing of an
+  inferred, a table-typed and an untyped operand.
+- `tests/codegen/stage2-regressions.test.ts`: the programs from the
+  reviews, from both entry points, the reserved keys, the modules that
+  2.3.0's check accepted, and the cost bounds.
 - `tests/checker/stage2-type-encoding.test.ts`: 200 random nested types
   over 19 hostile names, every component read back.
 
@@ -247,23 +383,30 @@ Compile cost in interpreter steps, 2.3.0 against this change:
 
 | Program | Entry | 2.3.0 | Now |
 |---|---|---|---|
-| `edict-bridge-gen` | `main` | 191.46M | 210.45M (+10%) |
-| `edict-tools` | `main` | 219.59M | 245.13M (+12%) |
-| `wat-disassembler` | `main` | 208.02M | 233.30M (+12%) |
-| `edict-bridge-gen` | `compile_checked` | 159.77M | 203.33M (+27%) |
-| `edict-tools` | `compile_checked` | 179.92M | 235.02M (+31%) |
-| `wat-disassembler` | `compile_checked` | 168.43M | 227.24M (+35%) |
+| `edict-bridge-gen` | `main` | 191.46M | 211.37M (+10%) |
+| `edict-tools` | `main` | 219.59M | 246.15M (+12%) |
+| `wat-disassembler` | `main` | 208.02M | 234.91M (+13%) |
+| `edict-bridge-gen` | `compile_checked` | 159.77M | 204.25M (+28%) |
+| `edict-tools` | `compile_checked` | 179.92M | 236.04M (+31%) |
+| `wat-disassembler` | `compile_checked` | 168.43M | 228.85M (+36%) |
+| The compiler itself | `main` | 2,165.34M | 2,415.33M (+12%) |
+| The compiler itself | `compile_checked` | 1,774.82M | 2,357.13M (+33%) |
 
 Worst cases, from `main`, each with a bound in the regression test:
 
 | Program | 2.3.0 | Now | Test bound |
 |---|---|---|---|
-| Lambdas nested 30 deep, user function | 5.78M | 6.76M | 11.6M |
-| Lambdas nested 30 deep, `array_map` | 22.18M | 26.86M | 44.4M |
-| Pairs nested 20 deep | 3.03M | 4.50M | 9.1M |
-| Tuple of 300 fields, every field read | 745.33M | 63.88M | 190M |
-| 200 aliases, each naming the next | 9.25M (rejects) | 16.61M | 33M |
+| Lambdas nested 30 deep, user function | 5.79M | 6.74M | 11.6M |
+| Lambdas nested 30 deep, `array_map` | 22.20M | 27.19M | 44.4M |
+| Pairs nested 20 deep | 3.03M | 4.52M | 9.1M |
+| Tuple of 300 fields, every field read | 745.33M | 63.92M | 190M |
+| 200 aliases, each naming the next | 9.27M (rejects) | 16.63M | 33M |
 | 20 aliases, each a pair of the next | 3.06M | 4.59M | 9.2M |
-| Function with 300 parameters, named 300 times | 34.65M | 40.55M | 49M |
-| `Some` nested 200 deep | 7.21M | 23.47M | 28M |
-| Arrays nested 400 deep | 23.16M | 17.41M | 23.2M |
+| Function with 300 parameters, named 300 times | 34.65M | 40.60M | 49M |
+| `Some` nested 200 deep | 7.21M | 23.55M | 28M |
+| Arrays nested 400 deep | 23.16M | 17.42M | 23.2M |
+
+The TypeScript checker records a type per expression only on request
+(`recordExprTypes`), for the parity tests. With recording off, `check()`
+costs what it cost on 2.3.0 (0.99x to 1.03x on four bootstrap modules).
+With recording on for every call, it cost 1.48x to 1.83x.

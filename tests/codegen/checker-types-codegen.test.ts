@@ -3,7 +3,8 @@
 // =============================================================================
 // Bugs that came from codegen guessing a type the checker already knew (ADR 0004). Each
 // program compiles through both entry points to the same bytes, runs on V8 and the
-// interpreter, and returns the result check() implies. All of them fail on 7d022c3.
+// interpreter, and returns the result check() implies. Each test fails on 7d022c3, except
+// the one that says it is a guard.
 
 import { describe, it, expect } from "vitest";
 import { check } from "../../src/check.js";
@@ -73,6 +74,8 @@ describe("codegen takes types from Stage 2's checker", () => {
         expect(await run(main("String", [...maps(), interp(call("map_get", id("m"), lit("a"), lit("")))]), "String")).toBe("q!");
     });
 
+    // A guard: this passes on 7d022c3 too. 2.3.0 failed here for Float and Int64 elements only,
+    // and the table decides no width (ADR 0004).
     it("array_contains on an array of Strings returned by an unannotated local lambda", async () => {
         const h = let_("h", lam([["k", T("Int")]], [call("string_split", lit("ab cd"), lit(" "))]));
         expect(await run(main("Bool", [h, call("array_contains", call("h", lit(0)), call("string_concat", lit("c"), lit("d")))]), "Bool")).toBe(1);
