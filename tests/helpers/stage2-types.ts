@@ -17,8 +17,11 @@ function runExport(moduleJson: string, exportName: string, compiler = compilerMo
     return { rc: (inst.exports[exportName] as () => number)(), state };
 }
 
-/** Stage 2's bytes for a module from `main` (full check) or `compile_checked` (record-only). */
-export function stage2Compile(moduleJson: string, exportName: "main" | "compile_checked", compiler?: WebAssembly.Module): Uint8Array | null {
+/**
+ * Stage 2's bytes for a module from `main` (full check), `compile_checked` (record-only), or
+ * `compile_no_types` (record-only, with the checker's type table withheld from codegen).
+ */
+export function stage2Compile(moduleJson: string, exportName: "main" | "compile_checked" | "compile_no_types", compiler?: WebAssembly.Module): Uint8Array | null {
     const { rc, state } = runExport(moduleJson, exportName, compiler);
     return rc === 0 && state.outputBytes ? state.outputBytes : null;
 }

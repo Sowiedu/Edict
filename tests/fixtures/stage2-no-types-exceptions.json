@@ -1,0 +1,10 @@
+{
+  "gen_names_07_find_String": "a record named with type-string syntax (Arr:Int, :) is no longer read as that type (a325e39)",
+  "gen_names_13_find_Int": "a record named with type-string syntax (Arr:Int, :) is no longer read as that type (a325e39)",
+  "gen_alias_param_3_Int": "a chain of three aliases resolves fully; 2.3.0 left it unknown (475963f)",
+  "gen_alias_let_3_Bool": "a chain of three aliases resolves fully; 2.3.0 left it unknown (475963f)",
+  "gen_alias_param_4_Bool": "a chain of four aliases resolves fully; 2.3.0 left it unknown (475963f)",
+  "gen_alias_let_4_Float": "a chain of four aliases resolves fully; 2.3.0 left it unknown (475963f)",
+  "gen_alias_let_5_Int64": "a chain of five aliases resolves fully; 2.3.0 left it unknown (475963f)",
+  "gen_alias_let_6_String": "a chain of six aliases resolves fully; 2.3.0 left it unknown (475963f)"
+}

@@ -10,17 +10,32 @@
 // covers them. Where 2.3.0's `main` rejects a module that `compile_checked` builds, the
 // comparison uses `compile_checked`.
 //
+// Codegen asks the 2.3.0 inference first and the checker's type table only where that has no
+// answer (ADR 0004). Two more assertions pin that down:
+//   (a) `compile_no_types` withholds the table. For every module that 2.3.0 compiled to a valid
+//       module, it must give 2.3.0's bytes. tests/fixtures/stage2-no-types-exceptions.json lists
+//       the modules where a fix outside the table changes them, with the reason.
+//   (b) Where the table changes the bytes of such a module, the results comparison above is
+//       the check. The number of those modules is pinned: it is the risk surface of the table.
+//
 // A mismatch is a regression, unless 2.3.0 was wrong. In that case, add the module to
 // tests/fixtures/stage2-results-allowlist.json with the reason. An allowlisted generated module
-// must still return its known correct value. After a change to an example or to the generator,
-// run `npx tsx scripts/pack-type-corpus.ts`.
+// must still return its known correct value. A review program that 2.3.0 got wrong is listed in
+// tests/fixtures/stage2-review-results.json instead, with what 2.3.0 returned (`was`) and what
+// it must return (`now`). After a change to an example or to the generator, run
+// `npx tsx scripts/pack-type-corpus.ts`.
 
 import { beforeAll, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
-import { isGenerated, readBrotliJson, resultsCorpus, runModule, tryCompile, type CorpusModule, type Entry, type RecordedModule } from "../helpers/stage2-results.js";
+import { isGenerated, readBrotliJson, resultsCorpus, runModule, sha256, tryCompile, type CorpusModule, type Entry, type RecordedModule } from "../helpers/stage2-results.js";
 
 const recorded = readBrotliJson("tests/fixtures/stage2-results-2.3.0.json.br") as RecordedModule[];
 const allowlist = JSON.parse(readFileSync("tests/fixtures/stage2-results-allowlist.json", "utf8")) as Record<string, string>;
+const reviewed = JSON.parse(readFileSync("tests/fixtures/stage2-review-results.json", "utf8")) as Record<string, { was: string; now: string }>;
+const noTypesExceptions = JSON.parse(readFileSync("tests/fixtures/stage2-no-types-exceptions.json", "utf8")) as Record<string, string>;
+
+/** Modules that 2.3.0 built and whose bytes the type table changes: (b) above. */
+const TABLE_CHANGES_AT_MOST = 219;
 
 const short = (s: string): string => (s.length > 100 ? `${s.slice(0, 100)}...` : s);
 
@@ -50,6 +65,10 @@ describe("Stage 2 results match the 2.3.0 compiler", () => {
     const mismatches: string[] = [];
     const differentBytes: string[] = [];
     const staleAllowlist: string[] = [];
+    const noTypesDiffers: string[] = [];
+    const staleExceptions: string[] = [];
+    const tableChanges: string[] = [];
+    let noTypesSame = 0;
     let compared = 0;
     let sameBytes = 0;
 
@@ -57,7 +76,7 @@ describe("Stage 2 results match the 2.3.0 compiler", () => {
         const corpus = resultsCorpus();
         expect(recorded.map((r) => r.name), "stale fixture: run npx tsx scripts/pack-type-corpus.ts").toEqual(corpus.map((m) => m.name));
         const names = new Set(corpus.map((m) => m.name));
-        staleAllowlist.push(...Object.keys(allowlist).filter((n) => !names.has(n)));
+        staleAllowlist.push(...[...Object.keys(allowlist), ...Object.keys(reviewed)].filter((n) => !names.has(n)));
         corpus.forEach(({ name, ast }, i) => {
             const rec = recorded[i]!;
             const json = JSON.stringify(ast);
@@ -66,6 +85,14 @@ describe("Stage 2 results match the 2.3.0 compiler", () => {
             const same = typeof main !== "string" && typeof checked !== "string" && Buffer.from(main).equals(Buffer.from(checked));
             if (same) sameBytes++;
             else if (typeof main !== "string" && typeof checked !== "string") differentBytes.push(name);
+            if (rec.sha) {
+                const bare = tryCompile(json, "compile_no_types");
+                const equal = typeof bare !== "string" && sha256(bare) === rec.sha;
+                if (equal) noTypesSame++;
+                if (equal && name in noTypesExceptions) staleExceptions.push(name);
+                if (!equal && !(name in noTypesExceptions)) noTypesDiffers.push(name);
+                if (typeof bare === "string" || typeof checked === "string" || !Buffer.from(bare).equals(Buffer.from(checked))) tableChanges.push(name);
+            }
             if (!rec.results) return;
             compared++;
             // Equal bytes give equal results, so `compile_checked` runs only when they differ.
@@ -74,7 +101,10 @@ describe("Stage 2 results match the 2.3.0 compiler", () => {
                 ...(same && !rec.failure ? [] : differences(r, ast, "compile_checked", checked)),
             ];
             const lines = diff(rec);
-            if (!(name in allowlist)) mismatches.push(...lines);
+            const pinned = reviewed[name];
+            if (pinned && (lines.length === 0 || pinned.was !== rec.results.main)) staleAllowlist.push(name);
+            else if (pinned) mismatches.push(...diff({ name, results: { main: pinned.now } }));
+            else if (!(name in allowlist)) mismatches.push(...lines);
             else if (lines.length === 0) staleAllowlist.push(name);
             else if (isGenerated(ast)) mismatches.push(...diff({ name, results: { main: rec.truth ?? rec.results.main! } }));
         });
@@ -92,5 +122,16 @@ describe("Stage 2 results match the 2.3.0 compiler", () => {
 
     it("every allowlist entry names a module whose result differs from 2.3.0", () => {
         report("allowlist entries are not needed", staleAllowlist);
+    });
+
+    it("without the type table, every module that 2.3.0 built compiles to the bytes of 2.3.0", () => {
+        expect(noTypesSame).toBeGreaterThan(3000);
+        report("modules differ from 2.3.0 without the type table", noTypesDiffers);
+        report("exceptions are not needed", [...staleExceptions, ...Object.keys(noTypesExceptions).filter((n) => !recorded.some((r) => r.name === n))]);
+    });
+
+    it("the type table changes the bytes of a pinned number of modules that 2.3.0 built", () => {
+        if (tableChanges.length > TABLE_CHANGES_AT_MOST) report(`modules change with the type table (pinned: ${TABLE_CHANGES_AT_MOST})`, tableChanges);
+        expect(tableChanges.length, "fewer modules change: lower TABLE_CHANGES_AT_MOST").toBe(TABLE_CHANGES_AT_MOST);
     });
 });

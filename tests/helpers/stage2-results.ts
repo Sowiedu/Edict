@@ -1,5 +1,6 @@
 // Runs compiled corpus modules in V8 and in the interpreter and records what they return.
 // Shared by scripts/pack-type-corpus.ts (records 2.3.0) and stage2-results-parity.test.ts.
+import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { brotliDecompressSync } from "node:zlib";
@@ -26,18 +27,27 @@ export type RecordedModule = {
     interp?: Record<string, string>;
     /** Generated modules where 2.3.0 is wrong or fails: the value `main` must return. */
     truth?: string;
+    /** SHA-256 of the bytes of 2.3.0's `compile_checked`, when they are a valid module. */
+    sha?: string;
 };
 
 export type Entry = "main" | "compile_checked";
 type Results = { v8: Record<string, string>; interp: Record<string, string> };
 
-/** Every module of the results test, in fixture order: the examples, then the type corpus. */
+export const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
+
+/**
+ * Every module of the results test, in fixture order: the examples, the type corpus, then the
+ * programs of the third and fourth review of ADR 0004 (`review3/...`, `review4/...`). The review
+ * programs are a fixed set: tests/fixtures/stage2-review-programs.json.br is not regenerated.
+ */
 export function resultsCorpus(): { name: string; ast: CorpusModule }[] {
     const exDir = resolve(process.cwd(), "examples");
     const examples = readdirSync(exDir).filter((f) => f.endsWith(".edict.json")).sort()
         .map((f) => ({ name: `examples/${f}`, ast: JSON.parse(readFileSync(resolve(exDir, f), "utf8")) as CorpusModule }))
         .filter(({ ast }) => !Array.isArray(ast));
-    return [...examples, ...readTypeCorpus().map((ast, i) => ({ name: corpusName(ast, i), ast }))];
+    const reviews = readBrotliJson("tests/fixtures/stage2-review-programs.json.br") as { name: string; ast: CorpusModule }[];
+    return [...examples, ...readTypeCorpus().map((ast, i) => ({ name: corpusName(ast, i), ast })), ...reviews];
 }
 
 /** The packed type corpus: recorded modules first, then generated ones. */
@@ -145,7 +155,7 @@ export function runModule(bytes: Uint8Array, ast: CorpusModule, v8Only: Readonly
 }
 
 /** stage2Compile, with a crash of the compiler itself reported instead of thrown. */
-export function tryCompile(json: string, entry: Entry, compiler?: WebAssembly.Module): Uint8Array | "compile_error" | "compiler_crash" {
+export function tryCompile(json: string, entry: Entry | "compile_no_types", compiler?: WebAssembly.Module): Uint8Array | "compile_error" | "compiler_crash" {
     try { return stage2Compile(json, entry, compiler) ?? "compile_error"; } catch { return "compiler_crash"; }
 }
 
@@ -169,5 +179,7 @@ export function recordModule(name: string, ast: CorpusModule, compiler: WebAssem
         if (other.length > 0) out.interp = Object.fromEntries(other);
     }
     if (truth !== undefined && (out.failure || out.results?.main !== truth)) out.truth = truth;
+    const checked = tryCompile(json, "compile_checked", compiler);
+    if (typeof checked !== "string" && WebAssembly.validate(checked as BufferSource)) out.sha = sha256(checked);
     return out;
 }
