@@ -1,0 +1,105 @@
+{
+  "kind": "module",
+  "id": "n54193",
+  "name": "m",
+  "imports": [],
+  "definitions": [
+    {
+      "kind": "record",
+      "name": "AnyBox",
+      "id": "x670",
+      "fields": [
+        {
+          "kind": "field",
+          "id": "x671",
+          "name": "v",
+          "type": {
+            "kind": "basic",
+            "name": "Float"
+          }
+        }
+      ]
+    },
+    {
+      "kind": "fn",
+      "id": "n54192",
+      "name": "main",
+      "params": [],
+      "effects": [
+        "pure"
+      ],
+      "returnType": {
+        "kind": "basic",
+        "name": "Int"
+      },
+      "contracts": [],
+      "body": [
+        {
+          "kind": "call",
+          "id": "n54190",
+          "fn": {
+            "kind": "ident",
+            "id": "n54191",
+            "name": "array_length"
+          },
+          "args": [
+            {
+              "kind": "array",
+              "id": "n54189",
+              "elements": [
+                {
+                  "kind": "access",
+                  "id": "x669",
+                  "target": {
+                    "kind": "call",
+                    "id": "n54187",
+                    "fn": {
+                      "kind": "ident",
+                      "id": "n54188",
+                      "name": "array_get"
+                    },
+                    "args": [
+                      {
+                        "kind": "array",
+                        "id": "n54185",
+                        "elements": [
+                          {
+                            "kind": "record_expr",
+                            "name": "AnyBox",
+                            "id": "x668",
+                            "fields": [
+                              {
+                                "kind": "field_init",
+                                "name": "v",
+                                "value": {
+                                  "kind": "literal",
+                                  "id": "n54184",
+                                  "value": 3.5,
+                                  "type": {
+                                    "kind": "basic",
+                                    "name": "Float"
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "literal",
+                        "id": "n54186",
+                        "value": 0
+                      }
+                    ]
+                  },
+                  "field": "v"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "export": true
+    }
+  ]
+}

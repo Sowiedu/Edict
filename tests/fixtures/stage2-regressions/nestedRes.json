@@ -1,0 +1,146 @@
+{
+  "kind": "module",
+  "id": "n871",
+  "name": "m",
+  "imports": [],
+  "definitions": [
+    {
+      "kind": "fn",
+      "id": "n869",
+      "name": "f",
+      "params": [],
+      "effects": [
+        "pure"
+      ],
+      "returnType": {
+        "kind": "result",
+        "ok": {
+          "kind": "result",
+          "ok": {
+            "kind": "basic",
+            "name": "Int"
+          },
+          "err": {
+            "kind": "basic",
+            "name": "Bool"
+          }
+        },
+        "err": {
+          "kind": "basic",
+          "name": "String"
+        }
+      },
+      "contracts": [],
+      "body": [
+        {
+          "kind": "enum_constructor",
+          "id": "x49",
+          "variant": "Err",
+          "enumName": "Result",
+          "fields": [
+            {
+              "kind": "field_init",
+              "name": "error",
+              "value": {
+                "kind": "call",
+                "id": "n867",
+                "fn": {
+                  "kind": "ident",
+                  "id": "n868",
+                  "name": "string_concat"
+                },
+                "args": [
+                  {
+                    "kind": "literal",
+                    "id": "n865",
+                    "value": "a"
+                  },
+                  {
+                    "kind": "literal",
+                    "id": "n866",
+                    "value": "b"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "export": true
+    },
+    {
+      "kind": "fn",
+      "id": "n870",
+      "name": "main",
+      "params": [],
+      "effects": [
+        "pure"
+      ],
+      "returnType": {
+        "kind": "basic",
+        "name": "String"
+      },
+      "contracts": [],
+      "body": [
+        {
+          "kind": "match",
+          "id": "n864",
+          "target": {
+            "kind": "call",
+            "id": "n858",
+            "fn": {
+              "kind": "ident",
+              "id": "n859",
+              "name": "f"
+            },
+            "args": []
+          },
+          "arms": [
+            {
+              "kind": "arm",
+              "id": "n861",
+              "pattern": {
+                "kind": "constructor",
+                "name": "Err",
+                "fields": [
+                  {
+                    "kind": "binding",
+                    "name": "x"
+                  }
+                ]
+              },
+              "body": [
+                {
+                  "kind": "string_interp",
+                  "id": "x48",
+                  "parts": [
+                    {
+                      "kind": "ident",
+                      "id": "n860",
+                      "name": "x"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "kind": "arm",
+              "id": "n863",
+              "pattern": {
+                "kind": "wildcard"
+              },
+              "body": [
+                {
+                  "kind": "literal",
+                  "id": "n862",
+                  "value": "ok"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "export": true
+    }
+  ]
+}

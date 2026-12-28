@@ -1,0 +1,77 @@
+{
+  "kind": "module",
+  "id": "n54454",
+  "name": "m",
+  "imports": [],
+  "definitions": [
+    {
+      "kind": "record",
+      "name": "Left,Right",
+      "id": "x772",
+      "fields": [
+        {
+          "kind": "field",
+          "id": "x773",
+          "name": "v",
+          "type": {
+            "kind": "basic",
+            "name": "Int"
+          }
+        }
+      ]
+    },
+    {
+      "kind": "fn",
+      "id": "n54453",
+      "name": "main",
+      "params": [],
+      "effects": [
+        "pure"
+      ],
+      "returnType": {
+        "kind": "basic",
+        "name": "Float"
+      },
+      "contracts": [],
+      "body": [
+        {
+          "kind": "access",
+          "id": "x771",
+          "target": {
+            "kind": "tuple_expr",
+            "id": "x770",
+            "elements": [
+              {
+                "kind": "record_expr",
+                "name": "Left,Right",
+                "id": "x769",
+                "fields": [
+                  {
+                    "kind": "field_init",
+                    "name": "v",
+                    "value": {
+                      "kind": "literal",
+                      "id": "n54451",
+                      "value": 9
+                    }
+                  }
+                ]
+              },
+              {
+                "kind": "literal",
+                "id": "n54452",
+                "value": 7.5,
+                "type": {
+                  "kind": "basic",
+                  "name": "Float"
+                }
+              }
+            ]
+          },
+          "field": "1"
+        }
+      ],
+      "export": true
+    }
+  ]
+}

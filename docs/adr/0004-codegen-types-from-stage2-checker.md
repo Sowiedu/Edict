@@ -57,6 +57,52 @@ that Stage 2's types equal the TypeScript checker's types per node, over a
 corpus of 1,913 modules from the test suite and all examples. It also
 checks that record-only mode records the same types as the full check.
 
+## Type strings and type names
+
+The checker spells types as strings: `Int`, `Arr:T`, `Opt:T`, `Res:A|B`,
+`Tuple<A,B>`, `Fn(A)>R`, `Named:R`, and `Any` for unknown. Codegen has its
+own spelling (`Array:T`, `Tuple:2:A:B`, bare record names). Type names are
+any string, so a name can hold the delimiters (`Left,Right`, `a|b`), a
+builtin spelling (`Int`, `Array`), or `Any` itself.
+
+Decision: a type name never reaches a type string unless it is plain.
+
+- At entry, after the AST is expanded and migrated, one pass renames every
+  user type (record, enum, alias) whose name is not plain. Plain means
+  letters, digits and `_`, not starting with a digit, and not a builtin
+  spelling (`Int`, `Array`, `Any`, `Named`, `Fn` and the rest).
+  `Option` and `Result` keep their names, because the TypeScript checker
+  rejects records with those names. The pass rewrites the definitions and
+  every reference: named types, record literals, enum constructors and
+  import lists.
+- The new name is a token `~n~`. The marker is one `~` more than the
+  longest run of `~` in any string of the module, so no name, id or
+  literal can contain it.
+- Errors and the type dump translate tokens back to the original names.
+  Inside an error, the original name is written as an escaped JSON string,
+  so a name with a quote no longer breaks the error JSON.
+- With plain names inside, both spellings parse by structure. The parsers
+  (`t_end`, `t_list`, `edict_type_end`) skip a whole component, so nesting
+  works at any depth. The old `string_contains(t, "Any")` and
+  split-at-the-first-`|` reads are replaced by `t_has_any`, `t_res_ok` and
+  `t_res_err`. `ty_partial` walks the codegen spelling.
+- Unknown is the bare string `Any`. A user name only appears behind
+  `Named:`, and `Any` is a reserved spelling, so the two cannot meet.
+
+Cost: a module with only plain type names skips the pass, and type names
+never reach the WASM bytes (renaming every type in 400 corpus modules gave
+identical bytes). Such modules compile exactly as before.
+
+Rejected: escaping names inside every printer and at every lookup key.
+That touches about 150 places that read a name from the AST, and one
+missed place is a silent miscompile. A rename at the source covers all of
+them at once.
+
+`tests/checker/stage2-type-encoding.test.ts` is the round-trip property
+test: 200 seeded random types, nested up to 5 deep, over 19 hostile names,
+with every component read back through access, `unwrap`, `unwrapOk`,
+`unwrapErr` and `array_get`.
+
 ## The unsound case: a map with mixed value types
 
 A map is an untyped handle. `map_get`, `map_values` and the other map

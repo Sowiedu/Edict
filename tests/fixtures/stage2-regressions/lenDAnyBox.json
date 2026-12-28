@@ -1,0 +1,128 @@
+{
+  "kind": "module",
+  "id": "n54229",
+  "name": "m",
+  "imports": [],
+  "definitions": [
+    {
+      "kind": "record",
+      "name": "AnyBox",
+      "id": "x683",
+      "fields": [
+        {
+          "kind": "field",
+          "id": "x684",
+          "name": "v",
+          "type": {
+            "kind": "basic",
+            "name": "String"
+          }
+        }
+      ]
+    },
+    {
+      "kind": "fn",
+      "id": "n54228",
+      "name": "main",
+      "params": [],
+      "effects": [
+        "pure"
+      ],
+      "returnType": {
+        "kind": "basic",
+        "name": "String"
+      },
+      "contracts": [],
+      "body": [
+        {
+          "kind": "string_interp",
+          "id": "x682",
+          "parts": [
+            {
+              "kind": "call",
+              "id": "n54226",
+              "fn": {
+                "kind": "ident",
+                "id": "n54227",
+                "name": "array_get"
+              },
+              "args": [
+                {
+                  "kind": "array",
+                  "id": "n54224",
+                  "elements": [
+                    {
+                      "kind": "access",
+                      "id": "x681",
+                      "target": {
+                        "kind": "call",
+                        "id": "n54222",
+                        "fn": {
+                          "kind": "ident",
+                          "id": "n54223",
+                          "name": "array_get"
+                        },
+                        "args": [
+                          {
+                            "kind": "array",
+                            "id": "n54220",
+                            "elements": [
+                              {
+                                "kind": "record_expr",
+                                "name": "AnyBox",
+                                "id": "x680",
+                                "fields": [
+                                  {
+                                    "kind": "field_init",
+                                    "name": "v",
+                                    "value": {
+                                      "kind": "call",
+                                      "id": "n54218",
+                                      "fn": {
+                                        "kind": "ident",
+                                        "id": "n54219",
+                                        "name": "string_concat"
+                                      },
+                                      "args": [
+                                        {
+                                          "kind": "literal",
+                                          "id": "n54216",
+                                          "value": "a"
+                                        },
+                                        {
+                                          "kind": "literal",
+                                          "id": "n54217",
+                                          "value": "b"
+                                        }
+                                      ]
+                                    }
+                                  }
+                                ]
+                              }
+                            ]
+                          },
+                          {
+                            "kind": "literal",
+                            "id": "n54221",
+                            "value": 0
+                          }
+                        ]
+                      },
+                      "field": "v"
+                    }
+                  ]
+                },
+                {
+                  "kind": "literal",
+                  "id": "n54225",
+                  "value": 0
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "export": true
+    }
+  ]
+}

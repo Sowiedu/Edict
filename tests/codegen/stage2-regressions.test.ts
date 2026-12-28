@@ -108,6 +108,21 @@ describe("Stage 2 regressions: results equal 2.3.0 from both entry points", () =
     it("nested-lambdas-18: lambdas over a String parameter, 18 deep", async () => {
         expect(await results("nested-lambdas-18.json", "f", ["a"], "Int")).toEqual(["2", "2", "2", "2"]);
     });
+    it("boxComma: a record named Left,Right inside a tuple", async () => {
+        expect(await results("boxComma.json", "main", [], "Float")).toEqual(["7.5", "7.5", "7.5", "7.5"]);
+    });
+    it("lenAnyBox: a record whose name contains Any, through a generic builtin", async () => {
+        expect(await results("lenAnyBox.json", "main", [], "Int")).toEqual(["1", "1", "1", "1"]);
+    });
+    it("lenDAnyBox: the same, returning String", async () => {
+        expect(await results("lenDAnyBox.json", "main", [], "String")).toEqual(["ab", "ab", "ab", "ab"]);
+    });
+    it("record-AnyEvt: array_find and array_reduce over records named AnyEvt", async () => {
+        expect(await results("record-AnyEvt.json", "f", ["a"], "String")).toEqual(["ax1.5", "ax1.5", "ax1.5", "ax1.5"]);
+    });
+    it("nestedRes: a Result nested in the Ok side of a Result", async () => {
+        expect(await results("nestedRes.json", "main", [], "String")).toEqual(["ab", "ab", "ab", "ab"]);
+    });
 });
 
 // Budgets are twice the interpreter steps 2.3.0 (7d022c3) needs for the same input.
