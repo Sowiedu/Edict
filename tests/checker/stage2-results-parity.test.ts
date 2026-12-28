@@ -22,7 +22,7 @@
 // tests/fixtures/stage2-results-allowlist.json with the reason. An allowlisted generated module
 // must still return its known correct value. A review program that 2.3.0 got wrong is listed in
 // tests/fixtures/stage2-review-results.json instead, with what 2.3.0 returned (`was`) and what
-// it must return (`now`). After a change to an example or to the generator, run
+// it must return (`now`). `why` is set where `now` is not the right value either. After a change to an example or to the generator, run
 // `npx tsx scripts/pack-type-corpus.ts`.
 
 import { beforeAll, describe, expect, it } from "vitest";
@@ -31,11 +31,11 @@ import { isGenerated, readBrotliJson, resultsCorpus, runModule, sha256, tryCompi
 
 const recorded = readBrotliJson("tests/fixtures/stage2-results-2.3.0.json.br") as RecordedModule[];
 const allowlist = JSON.parse(readFileSync("tests/fixtures/stage2-results-allowlist.json", "utf8")) as Record<string, string>;
-const reviewed = JSON.parse(readFileSync("tests/fixtures/stage2-review-results.json", "utf8")) as Record<string, { was: string; now: string }>;
+const reviewed = JSON.parse(readFileSync("tests/fixtures/stage2-review-results.json", "utf8")) as Record<string, { was: string; now: string; why?: string }>;
 const noTypesExceptions = JSON.parse(readFileSync("tests/fixtures/stage2-no-types-exceptions.json", "utf8")) as Record<string, string>;
 
 /** Modules that 2.3.0 built and whose bytes the type table changes: (b) above. */
-const TABLE_CHANGES_AT_MOST = 219;
+const TABLE_CHANGES_AT_MOST = 213;
 
 const short = (s: string): string => (s.length > 100 ? `${s.slice(0, 100)}...` : s);
 

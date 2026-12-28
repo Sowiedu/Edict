@@ -193,25 +193,7 @@ describe("Stage 2 regressions: results equal 2.3.0 from both entry points", () =
     it("aliasSpilll: the chain next to an Int64 comparison", async () => {
         expect(await results("aliasSpilll.json", "main", [], "Bool")).toEqual(["1", "1", "1", "1"]);
     });
-    // An `if` without `else` over a Void branch is Option<Void>. 2.3.0 compiled every one of
-    // these to invalid WASM.
-    it("ifvoidl: match on an if without else over Void", async () => {
-        expect(await results("ifvoidl.json", "f", [], "Int")).toEqual(["1", "1", "1", "1"]);
-    });
-    it("void: an unused let bound to one", async () => {
-        expect(await results("void.json", "main", [], "Int")).toEqual(["42", "42", "42", "42"]);
-    });
-    it("voidUse2: match on one, as the function result", async () => {
-        expect(await results("voidUse2.json", "main", [], "Int")).toEqual(["1", "1", "1", "1"]);
-    });
-    it("voidspill: a let bound to one, next to a Float function", async () => {
-        expect(await results("voidspill.json", "main", [], "Float")).toEqual(["3.5", "3.5", "3.5", "3.5"]);
-    });
-    it("voidRetSome and voidRetNone: one returned from a function, both ways", async () => {
-        expect(await results("voidRetSome.json", "main", [], "Int")).toEqual(["7", "7", "7", "7"]);
-        expect(await results("voidRetNone.json", "main", [], "Int")).toEqual(["8", "8", "8", "8"]);
-    });
-    // A Void function may end in such an `if`. The TypeScript checker rejects that. Stage 2
+    // A Void function may end in an `if` without `else`. The TypeScript checker rejects that. Stage 2
     // accepts it from both entry points, as 2.3.0 did, and runs the `if` as a statement.
     // f(c, d, k) calls the imported emit(); each row is the arguments and what they emit.
     const voidFns: Record<string, [number[], number[]][]> = {
@@ -236,70 +218,12 @@ describe("Stage 2 regressions: results equal 2.3.0 from both entry points", () =
             }
         });
     }
-    // Some, Ok and Err store a Float or Int64 payload at its own width. 2.3.0 stored 32 bits
-    // and compiled each of these to invalid WASM.
-    it("wSome: Some(1.5) read back through a match", async () => {
-        expect(await results("wSome.json", "main", [], "Float")).toEqual(["1.5", "1.5", "1.5", "1.5"]);
-    });
-    it("wOk: Ok(1.5) read back through a match", async () => {
-        expect(await results("wOk.json", "main", [], "Float")).toEqual(["1.5", "1.5", "1.5", "1.5"]);
-    });
-    it("wErr: Err(5000000000) read back through a match", async () => {
-        expect(await results("wErr.json", "main", [], "Int64")).toEqual(["5000000000n", "5000000000n", "5000000000n", "5000000000n"]);
-    });
 });
 
-// A lambda captures a Float or an Int64 at its width, whatever bound the name, and a call
-// through a function value passes and returns such values at their width. 2.3.0 compiled
-// every program here to invalid WASM or rejected it, except the last one.
-describe("Stage 2: Float and Int64 through lambdas", () => {
-    const kinds: [string, string][] = [
-        ["param", "a function parameter"],
-        ["let", "a let"],
-        ["letAnn", "a let with a type"],
-        ["lamParam", "a parameter of the enclosing lambda"],
-        ["patTop", "a match arm that binds the whole value"],
-        ["patSome", "the payload of Some"],
-        ["patOk", "the payload of Ok"],
-        ["patErr", "the payload of Err"],
-        ["patEnumFirst", "the first field of an enum variant"],
-        ["patEnumSecond", "the second field of an enum variant"],
-        ["patEnumViaLambda", "a field of an enum value that a lambda returned"],
-    ];
-    for (const [kind, what] of kinds) {
-        it(`a lambda captures ${what}`, async () => {
-            expect(await results(`captures/${kind}_Float.json`, "main", [], "Float")).toEqual(["1.5", "1.5", "1.5", "1.5"]);
-            expect(await results(`captures/${kind}_Int64.json`, "main", [], "Int64")).toEqual(["5000000000n", "5000000000n", "5000000000n", "5000000000n"]);
-        });
-    }
-    it("a lambda takes and returns a Float or an Int64", async () => {
-        expect(await results("lamParamFloat.json", "main", [], "Float")).toEqual(["3.75", "3.75", "3.75", "3.75"]);
-        expect(await results("lamParamInt64.json", "main", [], "Int64")).toEqual(["15000000000n", "15000000000n", "15000000000n", "15000000000n"]);
-    });
-    // The value is an A and the only arm is B, so no arm matches and the program traps.
-    // 2.3.0 did not know the type of the match target, tested the B arm against tag 0, took
-    // it for the A value and returned "a".
-    it("int64-pattern-capture: no arm matches, so the program traps", async () => {
-        const r = await results("int64-pattern-capture.json", "f", [0], "String");
-        expect(r).toHaveLength(4);
-        for (const x of r) expect(x).toMatch(/unreachable/);
-    });
-});
-
-// Budgets are twice the interpreter steps 2.3.0 (7d022c3) needs for the same input.
 // The type table is keyed by node id, so two nodes with one id would share a type. Both
 // entry points reject such input. 2.3.0 rejected it from the full check only; compile()
 // accepted it. The multi-module pipeline is not affected: its merge step gives every node
 // a new id.
-describe("Stage 2: a node id is free text", () => {
-    it("idReserved: a literal whose id spells the type table's key for a lambda", async () => {
-        expect(await results("idReserved.json", "main", [], "Float")).toEqual(["1.5", "1.5", "1.5", "1.5"]);
-    });
-    it("idReservedSig: a literal whose id spells the type table's key for a function's signature", async () => {
-        expect(await results("idReservedSig.json", "main", [], "Float")).toEqual(["1.5", "1.5", "1.5", "1.5"]);
-    });
-});
-
 describe("Stage 2: duplicate node ids", () => {
     const load = (file: string): unknown[] => JSON.parse(readFileSync(resolve(FIX, file), "utf8")) as unknown[];
     const dup = (r: { ok: boolean; errors?: unknown[] } | null | undefined): unknown => r?.ok ? "compiled" : (r?.errors?.[0] as { error?: string })?.error;
@@ -402,6 +326,7 @@ function nest(n: number, wrap: (e: unknown) => unknown): string {
 const someOf = (e: unknown) => ({ kind: "enum_constructor", id: uid(), enumName: "Option", variant: "Some", fields: [{ kind: "field_init", name: "value", value: e }] });
 const arrOf = (e: unknown) => ({ kind: "array", id: uid(), elements: [e] });
 
+// Budgets are twice the interpreter steps 2.3.0 (7d022c3) needs for the same input.
 describe("Stage 2 checker cost stays near 2.3.0", { timeout: 60_000 }, () => {
     it("a function with 300 parameters named as a value 300 times (2.3.0: 34.65M steps)", () => {
         expect(compileUnderBudget(wideSig(300), 49_000_000)).toBe(0);

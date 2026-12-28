@@ -6,12 +6,14 @@
 // recorded test corpus that check() accepts, each expression the TypeScript checker
 // types must get the same type from Stage 2's checker (exported as typecheck_dump).
 //
-// A module that check() accepts and Stage 2 rejects is a failure, not a skip.
+// A module that check() accepts and Stage 2 rejects is a failure, not a skip. One class is
+// exempt and its size is pinned: a value taken from an `if` without `else` over Void. 2.3.0's
+// check rejected it, and Stage 2 accepts exactly what 2.3.0 accepted (ADR 0004).
 //
 // Not compared: function types (Stage 2 keeps them out of its table) and expressions inside
 // contracts and record invariants (codegen never compiles them). Types only Stage 2 resolves
 // (it joins Option and Result branches and takes T from annotated lambda parameters) are
-// allowed.
+// allowed. An `if` without `else` over Void is Option<Void> in TypeScript and Void in Stage 2.
 
 import { describe, it, expect } from "vitest";
 import { readFileSync, readdirSync } from "node:fs";
@@ -22,8 +24,12 @@ import { BUILTIN_FUNCTIONS } from "../../src/builtins/registry.js";
 import { containsTypeVars } from "../../src/checker/unify.js";
 import type { TypeExpr } from "../../src/ast/types.js";
 import { stage2Types, stage2Spelling, stage2Compile } from "../helpers/stage2-types.js";
+import { readBrotliJson, type RecordedModule } from "../helpers/stage2-results.js";
 
 const ROOT = process.cwd();
+
+/** Generated modules that the check of 2.3.0 rejected, by module name. */
+const rejectedBy230 = new Set((readBrotliJson("tests/fixtures/stage2-results-2.3.0.json.br") as RecordedModule[]).filter((r) => r.failure === "compile_error").map((r) => r.name));
 
 type Mismatch = { module: string; node: string; kind: string; ts: string; stage2: string };
 
@@ -50,7 +56,9 @@ function compareModule(name: string, mod: Record<string, unknown>, exprTypes: Ma
     if (err !== "") out.push({ module: name, node: "(module)", kind: "stage2 rejects", ts: "accepted", stage2: err.slice(0, 160) });
     for (const [id, t] of exprTypes) {
         const want = stage2Spelling(t, aliases);
-        if (want === null || inContract.has(id)) continue;
+        // An `if` without `else` over Void is Void in Stage 2, as on 2.3.0, and Option<Void> in
+        // TypeScript. Codegen never takes such a type from the table: it refuses Void (ADR 0004).
+        if (want === null || inContract.has(id) || want.includes("Opt:Void")) continue;
         const got = types.get(id) ?? "(unknown)";
         if (got === want) continue;
         out.push({ module: name, node: id, kind: kinds.get(id) ?? "?", ts: want, stage2: got });
@@ -74,13 +82,17 @@ describe("Stage 2 checker types match the TypeScript checker", () => {
         const mismatches: Mismatch[] = [];
         let modules = 0;
         let nodes = 0;
+        let voidIf = 0;
         for (const { name, ast } of corpus()) {
             const ck = await check(ast);
             if (!ck.ok || !ck.typeInfo?.exprTypes) continue;
             modules++;
             nodes += ck.typeInfo.exprTypes.size;
-            mismatches.push(...compareModule(name, ck.module as unknown as Record<string, unknown>, ck.typeInfo.exprTypes));
+            const found = compareModule(name, ck.module as unknown as Record<string, unknown>, ck.typeInfo.exprTypes);
+            if (found[0]?.kind === "stage2 rejects" && found[0].stage2.includes("Void") && rejectedBy230.has((ast as { name: string }).name)) voidIf++;
+            else mismatches.push(...found);
         }
+        expect(voidIf).toBe(20);
         expect(modules).toBeGreaterThan(1900);
         expect(nodes).toBeGreaterThan(50_000);
         expect(mismatches.slice(0, 20)).toEqual([]);

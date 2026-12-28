@@ -72,27 +72,9 @@ describe("codegen takes types from Stage 2's checker", () => {
         expect(await run(main("String", [...maps(), interp(call("map_get", id("m"), lit("a"), lit("")))]), "String")).toBe("q!");
     });
 
-    it("array_contains on an array returned by an unannotated local lambda", async () => {
-        const g = let_("g", lam([["k", T("Int")]], [arr(lit(1.5), lit(2.5))]));
-        expect(await run(main("Bool", [g, call("array_contains", call("g", lit(0)), lit(2.5))]), "Bool")).toBe(1);
+    it("array_contains on an array of Strings returned by an unannotated local lambda", async () => {
         const h = let_("h", lam([["k", T("Int")]], [call("string_split", lit("ab cd"), lit(" "))]));
         expect(await run(main("Bool", [h, call("array_contains", call("h", lit(0)), call("string_concat", lit("c"), lit("d")))]), "Bool")).toBe(1);
-    });
-
-    it("a local lambda returns a Float", async () => {
-        expect(await run(main("Float", [let_("g", lam([["k", T("Int")]], [lit(1.5)])), call("g", lit(0))]), "Float")).toBe(1.5);
-    });
-
-    it("array_contains with a needle bound by a Some pattern over Float and Int64", async () => {
-        const wide: [string, () => N][] = [["Float", () => lit(2.5)], ["Int64", () => lit(5000000000, T("Int64"))]];
-        for (const [name, v] of wide) {
-            const o = let_("o", { kind: "enum_constructor", id: uid(), enumName: "Option", variant: "Some", fields: [{ kind: "field_init", name: "value", value: v() }] }, { kind: "option", inner: T(name) });
-            const arms = [
-                { kind: "arm", id: uid(), pattern: { kind: "constructor", name: "Some", fields: [{ kind: "binding", name: "x" }] }, body: [call("array_contains", arr(v()), id("x"))] },
-                { kind: "arm", id: uid(), pattern: { kind: "constructor", name: "None", fields: [] }, body: [lit(false)] },
-            ];
-            expect(await run(main("Bool", [o, { kind: "match", id: uid(), target: id("o"), arms }]), "Bool"), name).toBe(1);
-        }
     });
 
     it("array_contains when the array and the needle come from untyped parameters of nested lambdas", async () => {

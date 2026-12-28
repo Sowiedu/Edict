@@ -12,9 +12,5 @@
   "gen_alias_let_4_Float": "2.3.0 was wrong: a chain of four aliases stayed unknown; fixed by 475963f (aliases resolve to a fixed point)",
   "gen_alias_let_5_Int64": "2.3.0 was wrong: a chain of five aliases stayed unknown; fixed by 475963f (aliases resolve to a fixed point)",
   "gen_alias_let_6_String": "2.3.0 was wrong: a chain of six aliases stayed unknown; fixed by 475963f (aliases resolve to a fixed point)",
-  "gen_capture_whole_tuple_interp_Float": "2.3.0 was wrong: a captured tuple with a Float field read it as Int; fixed by e6c6691 (keep known parts of partly unknown types)",
-  "gen_capture_whole_tuple_passed_Float": "2.3.0 was wrong: a captured tuple with a Float field read it as Int; fixed by e6c6691 (keep known parts of partly unknown types)",
-  "gen_capture_whole_tuple_interp_Int64": "2.3.0 was wrong: a captured tuple with an Int64 field read it as Int; already right on a1caf77 (checker types from Stage 2)",
-  "gen_capture_whole_tuple_passed_Int64": "2.3.0 was wrong: a captured tuple with an Int64 field read it as Int; already right on a1caf77 (checker types from Stage 2)",
   "review4/rej": "2.3.0 was wrong: its check accepted a function that returns Int where a tuple is declared; main now rejects it, and compile_checked still builds it (d866a1d)"
 }
