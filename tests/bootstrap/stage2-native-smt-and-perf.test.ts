@@ -1,7 +1,7 @@
 // =============================================================================
 // Stage 2 Native Tier-1 Symbolic Contract Verification & Checker Perf Tests
 // =============================================================================
-// Proves that dist/edict-wasi.cwasm (zero Node, zero TS, zero Z3) natively:
+// Proves that edict-wasi.cwasm (zero Node, zero TS, zero Z3) natively:
 //   1. Verifies & compiles linear/interval/difference-bound contracted modules
 //      WITHOUT --checked (abs, clamp, safe_div, bounds-safe array_get,
 //      string_byte_at, bytes_byte_at, UTF-8 length axioms, arithmetic, let SSA).
@@ -13,7 +13,7 @@
 //      polymorphic array calls.
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -28,10 +28,7 @@ import type {
 } from "../../src/ast/nodes.js";
 import type { TypeExpr } from "../../src/ast/types.js";
 import { runDirect } from "../../src/codegen/runner.js";
-import {
-    buildWasiCompilerArtifacts,
-    type BuildWasiCompilerResult,
-} from "../../scripts/build-wasi-compiler.js";
+import { buildWasiCompilerArtifacts } from "../../scripts/build-wasi-compiler.js";
 
 const TInt: TypeExpr = { kind: "basic", name: "Int" };
 const TFloat: TypeExpr = { kind: "basic", name: "Float" };
@@ -123,22 +120,16 @@ describe("Stage 2 Native Tier-1 Symbolic Contract Verifier & Checker Perf (Zero-
     const canRunWasmtime = hasCommand("wasmtime") && hasCommand("wasm-tools");
     let tempDir = "";
     let cwasmPath = "";
-    let artifacts: BuildWasiCompilerResult | null = null;
 
     beforeAll(() => {
         if (!canRunWasmtime) return;
-        const prebuilt = resolve("dist/edict-wasi.cwasm");
-        if (existsSync(prebuilt)) {
-            cwasmPath = prebuilt;
-        } else {
-            tempDir = mkdtempSync(join(tmpdir(), "edict-m2b-smt-"));
-            artifacts = buildWasiCompilerArtifacts({
-                compilerWasmPath: resolve("dist/compiler.wasm"),
-                wasmOutPath: join(tempDir, "edict-wasi.wasm"),
-                cwasmOutPath: join(tempDir, "edict-wasi.cwasm"),
-            });
-            cwasmPath = artifacts.cwasmPath;
-        }
+        // Always relink (~0.2 s): a leftover dist/edict-wasi.cwasm may come from an older compiler.
+        tempDir = mkdtempSync(join(tmpdir(), "edict-m2b-smt-"));
+        cwasmPath = buildWasiCompilerArtifacts({
+            compilerWasmPath: resolve("dist/compiler.wasm"),
+            wasmOutPath: join(tempDir, "edict-wasi.wasm"),
+            cwasmOutPath: join(tempDir, "edict-wasi.cwasm"),
+        }).cwasmPath;
     });
 
     afterAll(() => {

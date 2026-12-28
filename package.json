@@ -11,6 +11,7 @@
     "dist",
     "!dist/*.cwasm",
     "!dist/edict-native",
+    "!dist/edict-native.sha256",
     "schema",
     "examples",
     "cjs-error.cjs"
