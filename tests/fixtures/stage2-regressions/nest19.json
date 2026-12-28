@@ -1,0 +1,416 @@
+{
+  "kind": "module",
+  "id": "n2036",
+  "name": "m",
+  "imports": [],
+  "definitions": [
+    {
+      "kind": "fn",
+      "id": "n2033",
+      "name": "apply",
+      "params": [
+        {
+          "kind": "param",
+          "id": "n2034",
+          "name": "f",
+          "type": {
+            "kind": "fn_type",
+            "params": [],
+            "returnType": {
+              "kind": "basic",
+              "name": "Int"
+            },
+            "effects": [
+              "pure"
+            ]
+          }
+        }
+      ],
+      "effects": [
+        "pure"
+      ],
+      "returnType": {
+        "kind": "basic",
+        "name": "Int"
+      },
+      "contracts": [],
+      "body": [
+        {
+          "kind": "call",
+          "id": "n2031",
+          "fn": {
+            "kind": "ident",
+            "id": "n2032",
+            "name": "f"
+          },
+          "args": []
+        }
+      ],
+      "export": true
+    },
+    {
+      "kind": "fn",
+      "id": "n2035",
+      "name": "main",
+      "params": [],
+      "effects": [
+        "pure"
+      ],
+      "returnType": {
+        "kind": "basic",
+        "name": "Int"
+      },
+      "contracts": [],
+      "body": [
+        {
+          "kind": "call",
+          "id": "n2029",
+          "fn": {
+            "kind": "ident",
+            "id": "n2030",
+            "name": "apply"
+          },
+          "args": [
+            {
+              "kind": "lambda",
+              "id": "n2028",
+              "params": [],
+              "body": [
+                {
+                  "kind": "call",
+                  "id": "n2026",
+                  "fn": {
+                    "kind": "ident",
+                    "id": "n2027",
+                    "name": "apply"
+                  },
+                  "args": [
+                    {
+                      "kind": "lambda",
+                      "id": "n2025",
+                      "params": [],
+                      "body": [
+                        {
+                          "kind": "call",
+                          "id": "n2023",
+                          "fn": {
+                            "kind": "ident",
+                            "id": "n2024",
+                            "name": "apply"
+                          },
+                          "args": [
+                            {
+                              "kind": "lambda",
+                              "id": "n2022",
+                              "params": [],
+                              "body": [
+                                {
+                                  "kind": "call",
+                                  "id": "n2020",
+                                  "fn": {
+                                    "kind": "ident",
+                                    "id": "n2021",
+                                    "name": "apply"
+                                  },
+                                  "args": [
+                                    {
+                                      "kind": "lambda",
+                                      "id": "n2019",
+                                      "params": [],
+                                      "body": [
+                                        {
+                                          "kind": "call",
+                                          "id": "n2017",
+                                          "fn": {
+                                            "kind": "ident",
+                                            "id": "n2018",
+                                            "name": "apply"
+                                          },
+                                          "args": [
+                                            {
+                                              "kind": "lambda",
+                                              "id": "n2016",
+                                              "params": [],
+                                              "body": [
+                                                {
+                                                  "kind": "call",
+                                                  "id": "n2014",
+                                                  "fn": {
+                                                    "kind": "ident",
+                                                    "id": "n2015",
+                                                    "name": "apply"
+                                                  },
+                                                  "args": [
+                                                    {
+                                                      "kind": "lambda",
+                                                      "id": "n2013",
+                                                      "params": [],
+                                                      "body": [
+                                                        {
+                                                          "kind": "call",
+                                                          "id": "n2011",
+                                                          "fn": {
+                                                            "kind": "ident",
+                                                            "id": "n2012",
+                                                            "name": "apply"
+                                                          },
+                                                          "args": [
+                                                            {
+                                                              "kind": "lambda",
+                                                              "id": "n2010",
+                                                              "params": [],
+                                                              "body": [
+                                                                {
+                                                                  "kind": "call",
+                                                                  "id": "n2008",
+                                                                  "fn": {
+                                                                    "kind": "ident",
+                                                                    "id": "n2009",
+                                                                    "name": "apply"
+                                                                  },
+                                                                  "args": [
+                                                                    {
+                                                                      "kind": "lambda",
+                                                                      "id": "n2007",
+                                                                      "params": [],
+                                                                      "body": [
+                                                                        {
+                                                                          "kind": "call",
+                                                                          "id": "n2005",
+                                                                          "fn": {
+                                                                            "kind": "ident",
+                                                                            "id": "n2006",
+                                                                            "name": "apply"
+                                                                          },
+                                                                          "args": [
+                                                                            {
+                                                                              "kind": "lambda",
+                                                                              "id": "n2004",
+                                                                              "params": [],
+                                                                              "body": [
+                                                                                {
+                                                                                  "kind": "call",
+                                                                                  "id": "n2002",
+                                                                                  "fn": {
+                                                                                    "kind": "ident",
+                                                                                    "id": "n2003",
+                                                                                    "name": "apply"
+                                                                                  },
+                                                                                  "args": [
+                                                                                    {
+                                                                                      "kind": "lambda",
+                                                                                      "id": "n2001",
+                                                                                      "params": [],
+                                                                                      "body": [
+                                                                                        {
+                                                                                          "kind": "call",
+                                                                                          "id": "n1999",
+                                                                                          "fn": {
+                                                                                            "kind": "ident",
+                                                                                            "id": "n2000",
+                                                                                            "name": "apply"
+                                                                                          },
+                                                                                          "args": [
+                                                                                            {
+                                                                                              "kind": "lambda",
+                                                                                              "id": "n1998",
+                                                                                              "params": [],
+                                                                                              "body": [
+                                                                                                {
+                                                                                                  "kind": "call",
+                                                                                                  "id": "n1996",
+                                                                                                  "fn": {
+                                                                                                    "kind": "ident",
+                                                                                                    "id": "n1997",
+                                                                                                    "name": "apply"
+                                                                                                  },
+                                                                                                  "args": [
+                                                                                                    {
+                                                                                                      "kind": "lambda",
+                                                                                                      "id": "n1995",
+                                                                                                      "params": [],
+                                                                                                      "body": [
+                                                                                                        {
+                                                                                                          "kind": "call",
+                                                                                                          "id": "n1993",
+                                                                                                          "fn": {
+                                                                                                            "kind": "ident",
+                                                                                                            "id": "n1994",
+                                                                                                            "name": "apply"
+                                                                                                          },
+                                                                                                          "args": [
+                                                                                                            {
+                                                                                                              "kind": "lambda",
+                                                                                                              "id": "n1992",
+                                                                                                              "params": [],
+                                                                                                              "body": [
+                                                                                                                {
+                                                                                                                  "kind": "call",
+                                                                                                                  "id": "n1990",
+                                                                                                                  "fn": {
+                                                                                                                    "kind": "ident",
+                                                                                                                    "id": "n1991",
+                                                                                                                    "name": "apply"
+                                                                                                                  },
+                                                                                                                  "args": [
+                                                                                                                    {
+                                                                                                                      "kind": "lambda",
+                                                                                                                      "id": "n1989",
+                                                                                                                      "params": [],
+                                                                                                                      "body": [
+                                                                                                                        {
+                                                                                                                          "kind": "call",
+                                                                                                                          "id": "n1987",
+                                                                                                                          "fn": {
+                                                                                                                            "kind": "ident",
+                                                                                                                            "id": "n1988",
+                                                                                                                            "name": "apply"
+                                                                                                                          },
+                                                                                                                          "args": [
+                                                                                                                            {
+                                                                                                                              "kind": "lambda",
+                                                                                                                              "id": "n1986",
+                                                                                                                              "params": [],
+                                                                                                                              "body": [
+                                                                                                                                {
+                                                                                                                                  "kind": "call",
+                                                                                                                                  "id": "n1984",
+                                                                                                                                  "fn": {
+                                                                                                                                    "kind": "ident",
+                                                                                                                                    "id": "n1985",
+                                                                                                                                    "name": "apply"
+                                                                                                                                  },
+                                                                                                                                  "args": [
+                                                                                                                                    {
+                                                                                                                                      "kind": "lambda",
+                                                                                                                                      "id": "n1983",
+                                                                                                                                      "params": [],
+                                                                                                                                      "body": [
+                                                                                                                                        {
+                                                                                                                                          "kind": "call",
+                                                                                                                                          "id": "n1981",
+                                                                                                                                          "fn": {
+                                                                                                                                            "kind": "ident",
+                                                                                                                                            "id": "n1982",
+                                                                                                                                            "name": "apply"
+                                                                                                                                          },
+                                                                                                                                          "args": [
+                                                                                                                                            {
+                                                                                                                                              "kind": "lambda",
+                                                                                                                                              "id": "n1980",
+                                                                                                                                              "params": [],
+                                                                                                                                              "body": [
+                                                                                                                                                {
+                                                                                                                                                  "kind": "call",
+                                                                                                                                                  "id": "n1978",
+                                                                                                                                                  "fn": {
+                                                                                                                                                    "kind": "ident",
+                                                                                                                                                    "id": "n1979",
+                                                                                                                                                    "name": "apply"
+                                                                                                                                                  },
+                                                                                                                                                  "args": [
+                                                                                                                                                    {
+                                                                                                                                                      "kind": "lambda",
+                                                                                                                                                      "id": "n1977",
+                                                                                                                                                      "params": [],
+                                                                                                                                                      "body": [
+                                                                                                                                                        {
+                                                                                                                                                          "kind": "call",
+                                                                                                                                                          "id": "n1975",
+                                                                                                                                                          "fn": {
+                                                                                                                                                            "kind": "ident",
+                                                                                                                                                            "id": "n1976",
+                                                                                                                                                            "name": "apply"
+                                                                                                                                                          },
+                                                                                                                                                          "args": [
+                                                                                                                                                            {
+                                                                                                                                                              "kind": "lambda",
+                                                                                                                                                              "id": "n1974",
+                                                                                                                                                              "params": [],
+                                                                                                                                                              "body": [
+                                                                                                                                                                {
+                                                                                                                                                                  "kind": "literal",
+                                                                                                                                                                  "id": "n1973",
+                                                                                                                                                                  "value": 7
+                                                                                                                                                                }
+                                                                                                                                                              ]
+                                                                                                                                                            }
+                                                                                                                                                          ]
+                                                                                                                                                        }
+                                                                                                                                                      ]
+                                                                                                                                                    }
+                                                                                                                                                  ]
+                                                                                                                                                }
+                                                                                                                                              ]
+                                                                                                                                            }
+                                                                                                                                          ]
+                                                                                                                                        }
+                                                                                                                                      ]
+                                                                                                                                    }
+                                                                                                                                  ]
+                                                                                                                                }
+                                                                                                                              ]
+                                                                                                                            }
+                                                                                                                          ]
+                                                                                                                        }
+                                                                                                                      ]
+                                                                                                                    }
+                                                                                                                  ]
+                                                                                                                }
+                                                                                                              ]
+                                                                                                            }
+                                                                                                          ]
+                                                                                                        }
+                                                                                                      ]
+                                                                                                    }
+                                                                                                  ]
+                                                                                                }
+                                                                                              ]
+                                                                                            }
+                                                                                          ]
+                                                                                        }
+                                                                                      ]
+                                                                                    }
+                                                                                  ]
+                                                                                }
+                                                                              ]
+                                                                            }
+                                                                          ]
+                                                                        }
+                                                                      ]
+                                                                    }
+                                                                  ]
+                                                                }
+                                                              ]
+                                                            }
+                                                          ]
+                                                        }
+                                                      ]
+                                                    }
+                                                  ]
+                                                }
+                                              ]
+                                            }
+                                          ]
+                                        }
+                                      ]
+                                    }
+                                  ]
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "export": true
+    }
+  ]
+}

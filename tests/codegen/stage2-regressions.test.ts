@@ -1,0 +1,121 @@
+// =============================================================================
+// Stage 2 regressions found in review of the checker-types change (ADR 0004)
+// =============================================================================
+// Each program gave a result on 2.3.0 that the change broke. Every program must give
+// that result from compile() and from checkAndCompileWithSelfHosted(), in V8 and in the
+// interpreter. The cost tests compile under the interpreter with a step budget, so a
+// checker that turns superlinear fails deterministically, not by wall-clock time.
+
+import { describe, it, expect } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { check } from "../../src/check.js";
+import { compile } from "../../src/codegen/codegen.js";
+import { checkAndCompileWithSelfHosted } from "../../src/codegen/self-hosted-compiler.js";
+import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
+import { createHostImports } from "../../src/builtins/registry.js";
+import type { EdictHostAdapter } from "../../src/codegen/host-adapter.js";
+import type { RuntimeState } from "../../src/builtins/host-helpers.js";
+
+const FIX = resolve(process.cwd(), "tests/fixtures/stage2-regressions");
+type Ret = "Int" | "Float" | "Int64" | "Bool" | "String";
+
+function writeStr(ex: Record<string, unknown>, s: string): number {
+    const e = new TextEncoder().encode(s);
+    const p = (ex.__alloc as (n: number) => number)(4 + e.length);
+    const mem = ex.memory as WebAssembly.Memory;
+    new DataView(mem.buffer).setInt32(p, e.length, true);
+    new Uint8Array(mem.buffer, p + 4, e.length).set(e);
+    return p;
+}
+
+function call(ex: Record<string, unknown>, fn: string, args: unknown[], ret: Ret): string {
+    const a = args.map((x) => (typeof x === "string" ? writeStr(ex, x) : x));
+    const v = (ex[fn] as (...xs: unknown[]) => unknown)(...a);
+    if (ret === "String") {
+        const mem = ex.memory as WebAssembly.Memory;
+        const p = v as number;
+        return new TextDecoder().decode(new Uint8Array(mem.buffer, p + 4, new DataView(mem.buffer).getInt32(p, true)));
+    }
+    return typeof v === "bigint" ? `${v}n` : String(v);
+}
+
+/** Result of fn(args) from both entry points, in V8 and the interpreter: four values. */
+async function results(file: string, fn: string, args: unknown[], ret: Ret): Promise<string[]> {
+    const src = readFileSync(resolve(FIX, file), "utf8");
+    const ck = await check(JSON.parse(src));
+    expect(ck.ok, ck.ok ? "" : JSON.stringify(ck.errors)).toBe(true);
+    const a = compile(ck.module!, { typeInfo: ck.typeInfo });
+    const b = checkAndCompileWithSelfHosted(JSON.parse(src));
+    const out: string[] = [];
+    for (const [label, r] of [["compile", a], ["self", b]] as const) {
+        if (!r?.ok) { out.push(`${label}: ${JSON.stringify(r?.errors).slice(0, 200)}`, `${label}: (no wasm)`); continue; }
+        for (const engine of ["v8", "interp"] as const) {
+            try {
+                const ex = engine === "v8"
+                    ? new WebAssembly.Instance(new WebAssembly.Module(r.wasm)).exports as Record<string, unknown>
+                    : wasmInstantiate(r.wasm, {}, { maxSteps: 2_000_000_000 }).instance.exports as Record<string, unknown>;
+                out.push(call(ex, fn, args, ret));
+            } catch (e) {
+                out.push(`${label}/${engine}: ${String((e as Error).message).slice(0, 160)}`);
+            }
+        }
+    }
+    return out;
+}
+
+// Copy out of the Buffer pool: the interpreter needs an 8-byte-aligned buffer.
+const compilerBytes = new Uint8Array(readFileSync(resolve(process.cwd(), "dist/compiler.wasm")));
+
+/** Compiles a module with dist/compiler.wasm inside the interpreter; throws past maxSteps. */
+function compileUnderBudget(moduleJson: string, maxSteps: number): number {
+    const state: RuntimeState = { outputParts: [], instance: null, rawBytesOut: true };
+    const adapter = { readFile: () => ({ ok: true as const, data: moduleJson }) } as unknown as EdictHostAdapter;
+    const inst = wasmInstantiate(compilerBytes, createHostImports(state, adapter), { maxSteps }).instance;
+    state.instance = inst as unknown as WebAssembly.Instance;
+    return (inst.exports.main as () => number)();
+}
+
+let seq = 0;
+const uid = () => `rg${++seq}`;
+const lit = (value: unknown) => ({ kind: "literal", id: uid(), value });
+const ident = (name: string) => ({ kind: "ident", id: uid(), name });
+const callE = (f: string, ...args: unknown[]) => ({ kind: "call", id: uid(), fn: ident(f), args });
+const lam = (ps: string[], body: unknown) => ({ kind: "lambda", id: uid(), params: ps.map((name) => ({ kind: "param", id: uid(), name })), body: [body] });
+const T = (name: string) => ({ kind: "basic", name });
+const fnDef = (name: string, params: unknown[], ret: unknown, body: unknown[]) => ({ kind: "fn", id: uid(), name, params, effects: ["pure"], returnType: ret, contracts: [], body });
+const modOf = (...definitions: unknown[]) => JSON.stringify({ kind: "module", id: uid(), name: "m", imports: [], definitions });
+
+/** apply(() => apply(() => ... 1)), depth n: lambdas passed to a user function. */
+function nestUser(n: number): string {
+    let e: unknown = lit(1);
+    for (let i = 0; i < n; i++) e = callE("apply", lam([], e));
+    const ft = { kind: "fn_type", params: [], returnType: T("Int"), effects: ["pure"] };
+    return modOf(fnDef("apply", [{ kind: "param", id: uid(), name: "f", type: ft }], T("Int"), [callE("f")]), fnDef("main", [], T("Int"), [e]));
+}
+
+/** array_get(array_map([1], (y1) => array_get(array_map([1], (y2) => ...), 0)), 0), depth n. */
+function nestBuiltin(n: number): string {
+    let e: unknown = ident(`y${n}`);
+    for (let i = n; i >= 1; i--) e = callE("array_get", callE("array_map", { kind: "array", id: uid(), elements: [lit(1)] }, lam([`y${i}`], e)), lit(0));
+    return modOf(fnDef("main", [], T("Int"), [e]));
+}
+
+describe("Stage 2 regressions: results equal 2.3.0 from both entry points", () => {
+    it("nest19: lambdas nested 19 deep", async () => {
+        expect(await results("nest19.json", "main", [], "Int")).toEqual(["7", "7", "7", "7"]);
+    });
+    it("nested-lambdas-18: lambdas over a String parameter, 18 deep", async () => {
+        expect(await results("nested-lambdas-18.json", "f", ["a"], "Int")).toEqual(["2", "2", "2", "2"]);
+    });
+});
+
+// Budgets are twice the interpreter steps 2.3.0 (7d022c3) needs for the same input.
+describe("Stage 2 checker cost stays near 2.3.0", () => {
+    it("lambdas nested 30 deep through a user function (2.3.0: 5.78M steps)", () => {
+        expect(compileUnderBudget(nestUser(30), 11_600_000)).toBe(0);
+    });
+    it("lambdas nested 30 deep through array_map (2.3.0: 22.17M steps)", () => {
+        expect(compileUnderBudget(nestBuiltin(30), 44_400_000)).toBe(0);
+    });
+});
