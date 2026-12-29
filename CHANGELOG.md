@@ -1,5 +1,48 @@
 # Changelog
 
+## [2.4.0](https://github.com/Sowiedu/Edict/compare/v2.3.0...v2.4.0) (2026-12-29)
+
+
+### Features
+
+* **checker,bootstrap:** Stage 2 checker resolves the types it left as Any ([1515004](https://github.com/Sowiedu/Edict/commit/15150048d0ceef3206edc74870afee29ece3a215))
+* **codegen,bootstrap:** Stage 2 codegen reads its types from the checker ([5f1fffd](https://github.com/Sowiedu/Edict/commit/5f1fffdf858e551d793bd1f12a14ee0b5e30bf11))
+
+
+### Bug Fixes
+
+* **checker,bootstrap:** accept every module that the check of 2.3.0 accepted ([83c72bd](https://github.com/Sowiedu/Edict/commit/83c72bd66983f3769fe26c81a039c05a49ebc7b9))
+* **checker,bootstrap:** after an error, the verdict is 2.3.0's own type check ([8b28768](https://github.com/Sowiedu/Edict/commit/8b2876842d63719252e6b81d6810cc653124c57f))
+* **checker,bootstrap:** check each lambda once ([f55af8c](https://github.com/Sowiedu/Edict/commit/f55af8ccb74e7374cea873ce65d318f10993d5f0))
+* **checker,bootstrap:** escape grammar characters in a unit name ([ec2fbbb](https://github.com/Sowiedu/Edict/commit/ec2fbbb34e0e3462b4b7c4d72008266d4ad6bb74))
+* **checker,bootstrap:** keep function types inside tuples and constructors ([5783fb9](https://github.com/Sowiedu/Edict/commit/5783fb939a6c0eab3cbeff965bd1e65756050463))
+* **checker,bootstrap:** keep type names out of type-string syntax ([3501770](https://github.com/Sowiedu/Edict/commit/350177009e0142c148b2bd5d876855aac6c61973))
+* **checker,bootstrap:** learn a map's value type from its writes ([402c9a7](https://github.com/Sowiedu/Edict/commit/402c9a7b070beb4c18c5a5f05f24a9111d352318))
+* **checker,bootstrap:** no reader of the type table looks up a reserved key ([8ab2c48](https://github.com/Sowiedu/Edict/commit/8ab2c48778238646d8def7a775bdf2707bdac115))
+* **checker,bootstrap:** resolve aliases to a fixed point and keep typing after an error ([2e92114](https://github.com/Sowiedu/Edict/commit/2e92114381504789eed216bae5a24ec03ff4c598))
+* **checker,codegen,bootstrap:** keep every width that 2.3.0 chose ([0faae26](https://github.com/Sowiedu/Edict/commit/0faae260d471384eaaf1480a67ccdc1f0fbceb12))
+* **checker,codegen,bootstrap:** keep Float and Int64 wide through lambdas ([b54bdb0](https://github.com/Sowiedu/Edict/commit/b54bdb0d8571e4df70aca05324cd2655c50b0f23))
+* **checker,codegen,bootstrap:** keep known parts of partly unknown types ([c950986](https://github.com/Sowiedu/Edict/commit/c950986e1a3fed694c319d0a3549a334ca7b0609))
+* **checker,codegen,bootstrap:** keep reserved node ids out of the type table ([a0ffc9a](https://github.com/Sowiedu/Edict/commit/a0ffc9ad284968c0e8554d810eefc7e9038a376e))
+* **checker,codegen,bootstrap:** type an if without else over Void as Option&lt;Void&gt; ([e13b6aa](https://github.com/Sowiedu/Edict/commit/e13b6aaede7bcdc1a442f55289db3239421e6c76))
+* **codegen,bootstrap:** a module with a read that codegen cannot place is built without the type table ([ad1ca0f](https://github.com/Sowiedu/Edict/commit/ad1ca0f09deb9175777454d8b2796080ae3857d4))
+* **codegen,bootstrap:** link the string comparison when either operand is a String ([8f5b891](https://github.com/Sowiedu/Edict/commit/8f5b89112f0eea4abe9d01e5bcfecb6824dbbf59))
+* **codegen,bootstrap:** reject duplicate node ids from compile() too ([d35d1a1](https://github.com/Sowiedu/Edict/commit/d35d1a15c9a6dbceebe8155e7af5f6a6431570e7))
+* **codegen,bootstrap:** store a Float or Int64 payload of Some, Ok and Err at its width ([96ea8c7](https://github.com/Sowiedu/Edict/commit/96ea8c702ef8a410050864a9158a74bc4b428626))
+* **codegen,checker,bootstrap:** ask the 2.3.0 inference first, the type table second ([d96a4fa](https://github.com/Sowiedu/Edict/commit/d96a4fa44f3c96c4d66a706bd5dd31eb51e36d49))
+* **tests:** cut stage2-regressions from 331M to 36M interpreted steps ([0ecb546](https://github.com/Sowiedu/Edict/commit/0ecb5461a71a55e218d53c0af61df185a6ae5a93))
+* **tests:** use per-thread CPU timing in remaining Round 16-21 microbenchmarks ([#318](https://github.com/Sowiedu/Edict/issues/318)) ([7f177cb](https://github.com/Sowiedu/Edict/commit/7f177cb55a02cc6c8c260b2335048fb773ff6702))
+* **tooling:** order pre-push compiler build and share perf sign-off across worktrees ([#316](https://github.com/Sowiedu/Edict/issues/316)) ([d2f94b2](https://github.com/Sowiedu/Edict/commit/d2f94b2e1f90baf5870fd4443d6e9f74f44f464d))
+
+
+### Performance Improvements
+
+* **checker,bootstrap:** build a function's signature one time ([9d4b2bd](https://github.com/Sowiedu/Edict/commit/9d4b2bdbc86946db505ec7f74982512406e4ca9f))
+* **checker,bootstrap:** the 2.3.0-way pass is a field of the checker environment ([470f2a3](https://github.com/Sowiedu/Edict/commit/470f2a3282f3cb2c23bb7998466d3380158b5780))
+* **checker,codegen,bootstrap:** read type strings in bytes, one pass per conversion ([04534d2](https://github.com/Sowiedu/Edict/commit/04534d23e31f825c3b6e98ffb2509b1175c94e9b))
+* **checker,codegen,bootstrap:** resolve each type alias one time ([5591275](https://github.com/Sowiedu/Edict/commit/55912756422eec01f57ede3167ce8938a36ec8a6))
+* **checker:** record expression types on request only ([805d33f](https://github.com/Sowiedu/Edict/commit/805d33f06c8cf444ffc6b209a175102a4831c737))
+
 ## [2.3.0](https://github.com/Sowiedu/Edict/compare/v2.2.0...v2.3.0) (2026-12-28)
 
 
