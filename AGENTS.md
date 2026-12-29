@@ -2,6 +2,14 @@
 
 > Standard agent-facing entry point for AI agents working with this repository.
 
+## Implementation plan review
+
+Edict requires two passes before presenting an implementation plan. Follow
+[the review checklist](.agent/workflows/review.md) first for correctness,
+then for missed requirements and the effects of any fixes. This local rule
+covers plans only. If slash commands or `notify_user` are unavailable,
+read the checklist directly and present the reviewed plan in chat.
+
 ## What is Edict?
 
 Edict is a programming language designed **exclusively for AI agents**. Programs are JSON ASTs — no text syntax, no parser. The compiler validates structure, resolves names, checks types and effects, verifies contracts via Z3, and compiles to WebAssembly.
