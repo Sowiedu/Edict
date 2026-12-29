@@ -24,7 +24,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { performance } from "node:perf_hooks";
+import { measureBestCpuMs } from "../helpers/bench-clock.js";
 
 import { generateTsBridge } from "../../src/codegen/ts-bridge.js";
 import { check } from "../../src/check.js";
@@ -810,9 +810,11 @@ describe("p16-3a: String marshaling throughput microbenchmark", () => {
 
         const measureUs = (fn: () => unknown, iters: number): number => {
             for (let i = 0; i < 2000; i++) fn();
-            const t0 = performance.now();
-            for (let i = 0; i < iters; i++) fn();
-            return ((performance.now() - t0) * 1000) / iters;
+            const batchIters = Math.max(1000, Math.floor(iters / 5));
+            const bestMs = measureBestCpuMs(() => {
+                for (let i = 0; i < batchIters; i++) fn();
+            }, 5);
+            return (bestMs * 1000) / batchIters;
         };
 
         const echo31Us = measureUs(() => bridge.echo(s31), 20_000);

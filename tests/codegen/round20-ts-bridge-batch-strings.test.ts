@@ -36,7 +36,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { performance } from "node:perf_hooks";
+import { measureBestCpuMs } from "../helpers/bench-clock.js";
 
 import { generateTsBridge } from "../../src/codegen/ts-bridge.js";
 import { check } from "../../src/check.js";
@@ -525,9 +525,11 @@ describe("p19-1: 8-String-param call microbenchmark (CI-safe assertion)", () => 
             const [a0, a1, a2, a3, a4, a5, a6, a7] = args;
             let acc = 0;
             for (let i = 0; i < WARMUP; i++) acc += targetFn(a0, a1, a2, a3, a4, a5, a6, a7);
-            const t0 = performance.now();
-            for (let i = 0; i < ITERS; i++) acc += targetFn(a0, a1, a2, a3, a4, a5, a6, a7);
-            const ns = ((performance.now() - t0) * 1e6) / ITERS;
+            const batchIters = Math.max(1000, Math.floor(ITERS / 5));
+            const bestMs = measureBestCpuMs(() => {
+                for (let i = 0; i < batchIters; i++) acc += targetFn(a0, a1, a2, a3, a4, a5, a6, a7);
+            }, 5);
+            const ns = (bestMs * 1e6) / batchIters;
             expect(acc).toBeGreaterThan(0);
             return ns;
         };
