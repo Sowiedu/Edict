@@ -26,7 +26,7 @@ printf '%s' "$refs_input" | node scripts/hooks/pre-push-perf-gate.mjs --git-hook
 }
 
 echo "🔍 Running fast pre-push CI..."
-npm run ci:prepush || {
+EDICT_PREPUSH_PERF_GATE_PASSED=1 npm run ci:prepush || {
   echo "❌ Pre-push CI failed. Push aborted."
   exit 1
 }

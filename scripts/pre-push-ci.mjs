@@ -11,8 +11,10 @@
 // and in GitHub Actions CI.
 
 import { spawn, execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { evaluateGate, getUncommittedPerfFiles } from "./hooks/pre-push-perf-gate.mjs";
 
 const ROOT = process.cwd();
 
@@ -72,44 +74,90 @@ function runInherited(label, cmd, args, env = process.env) {
     });
 }
 
-async function main() {
-    const tAll = performance.now();
-    const changed = getChangedFiles();
-
+export function buildPrePushPlan(root, changed) {
     const needsBrowser =
         changed === null ||
-        !existsSync(resolve(ROOT, "dist/browser.bundle.js")) ||
+        !existsSync(resolve(root, "dist/browser.bundle.js")) ||
+        !existsSync(resolve(root, "dist/browser-full.bundle.js")) ||
         changed.some((f) =>
             f.startsWith("src/browser") ||
             f === "src/check-browser.ts" ||
             f === "src/check-browser-full.ts" ||
-            f === "scripts/build-browser.ts",
+            f === "scripts/build-browser.ts" ||
+            f.startsWith("bootstrap/"),
         );
 
     const needsQuickjs =
         changed === null ||
-        !existsSync(resolve(ROOT, "dist/edict-quickjs-check.js")) ||
+        !existsSync(resolve(root, "dist/edict-quickjs-check.js")) ||
         changed.some((f) =>
             f.startsWith("src/quickjs/") ||
             f === "scripts/build-quickjs-bundle.ts",
         );
 
-    // Phase 1: Parallel static checks + compilation
-    await Promise.all([
-        runCmd("typecheck", "npm", ["run", "typecheck"]),
-        runCmd("check:jsdoc", "npm", ["run", "check:jsdoc"]),
-        runCmd("sync-server-json", "npm", ["run", "sync-server-json"]),
-        runCmd("tsc", "npx", ["tsc"]),
-    ]);
-
-    // Phase 2: Cached Stage 2 compiler check + conditional browser/QuickJS bundles + example validation in parallel
-    const phase2 = [
-        runCmd("build:compiler", "npm", ["run", "build:compiler"]),
-        runCmd("validate-examples", "npm", ["run", "validate-examples"]),
+    // Phase 1: Parallel static checks, TypeScript emit, and Stage 2 compiler WASM build.
+    // build:compiler reads bootstrap/* + src/* via tsx and writes dist/compiler.wasm +
+    // dist/wat-disassembler.wasm, so running it in Phase 1 guarantees both dist/*.js and
+    // dist/*.wasm exist before Phase 2 starts build:browser and validate-examples.
+    const phase1 = [
+        { label: "typecheck", cmd: "npm", args: ["run", "typecheck"] },
+        { label: "check:jsdoc", cmd: "npm", args: ["run", "check:jsdoc"] },
+        { label: "sync-server-json", cmd: "npm", args: ["run", "sync-server-json"] },
+        { label: "tsc", cmd: "npx", args: ["tsc"] },
+        { label: "build:compiler", cmd: "npm", args: ["run", "build:compiler"] },
     ];
-    if (needsBrowser) phase2.push(runCmd("build:browser", "npm", ["run", "build:browser"]));
-    if (needsQuickjs) phase2.push(runCmd("build:quickjs", "npm", ["run", "build:quickjs"]));
-    await Promise.all(phase2);
+
+    // Phase 2: Example validation and conditional browser/QuickJS bundles (all depend on Phase 1 outputs)
+    const phase2 = [
+        { label: "validate-examples", cmd: "npm", args: ["run", "validate-examples"] },
+    ];
+    if (needsBrowser) phase2.push({ label: "build:browser", cmd: "npm", args: ["run", "build:browser"] });
+    if (needsQuickjs) phase2.push({ label: "build:quickjs", cmd: "npm", args: ["run", "build:quickjs"] });
+
+    return { phase1, phase2, needsBrowser, needsQuickjs };
+}
+
+export function formatPerfGateNotice(root, env = process.env) {
+    if (env.EDICT_PREPUSH_PERF_GATE_PASSED === "1") {
+        return null;
+    }
+    const gate = evaluateGate(root);
+    if (!gate.allow && gate.info) {
+        const shortSha = gate.info.head.slice(0, 7);
+        const fileList = gate.info.perfFiles.slice(0, 12).map((f) => `  - ${f}`).join("\n");
+        const more = gate.info.perfFiles.length > 12 ? `\n  ... (+${gate.info.perfFiles.length - 12} more)` : "";
+        return [
+            `⚠ 100x perf gate PENDING for HEAD ${shortSha} (${gate.info.perfFiles.length} perf file(s)):`,
+            fileList + more,
+            `  git push will block until you audit these hot paths and run:`,
+            `    npm run perf:check`,
+            `    npm run perf:signoff -- "<what you audited and why nothing worthwhile is left>"`,
+        ].join("\n");
+    }
+    const lines = [`  ✓ perf-gate (${gate.reason})`];
+    const dirty = getUncommittedPerfFiles(root);
+    if (dirty.length > 0) {
+        const fileList = dirty.slice(0, 12).map((f) => `  - ${f}`).join("\n");
+        const more = dirty.length > 12 ? `\n  ... (+${dirty.length - 12} more)` : "";
+        lines.push(
+            `ℹ 100x perf gate may arm after committing ${dirty.length} uncommitted perf file(s):`,
+            fileList + more,
+            `  Run \`npm run perf:check\` after committing.`,
+        );
+    }
+    return lines.join("\n");
+}
+
+async function main() {
+    const tAll = performance.now();
+    const changed = getChangedFiles();
+    const { phase1, phase2 } = buildPrePushPlan(ROOT, changed);
+
+    // Phase 1: Parallel static checks + compilation + Stage 2 compiler WASM build
+    await Promise.all(phase1.map((step) => runCmd(step.label, step.cmd, step.args)));
+
+    // Phase 2: Example validation + conditional browser/QuickJS bundles in parallel
+    await Promise.all(phase2.map((step) => runCmd(step.label, step.cmd, step.args)));
 
     // Phase 3: Full Vitest suite (uninstrumented for speed & accurate microbenchmarks;
     // V8 --coverage runs in GitHub Actions CI and `npm run ci:local`).
@@ -121,11 +169,30 @@ async function main() {
     );
     await runInherited("vitest (full suite)", "npx", ["vitest", "run", "--reporter=dot"], cleanTestEnv);
 
+    const perfNotice = formatPerfGateNotice(ROOT, process.env);
+    if (perfNotice) {
+        console.log(perfNotice);
+    }
+
     const totalSec = ((performance.now() - tAll) / 1000).toFixed(2);
     console.log(`✅ Fast pre-push CI passed in ${totalSec}s.`);
 }
 
-main().catch((err) => {
-    console.error(`❌ Pre-push CI failed: ${err.message}`);
-    process.exit(1);
-});
+function canonicalPath(p) {
+    try {
+        return realpathSync(p);
+    } catch {
+        return resolve(p);
+    }
+}
+
+const invokedDirectly =
+    typeof process.argv[1] === "string" &&
+    canonicalPath(resolve(process.argv[1])) === canonicalPath(fileURLToPath(import.meta.url));
+
+if (invokedDirectly) {
+    main().catch((err) => {
+        console.error(`❌ Pre-push CI failed: ${err.message}`);
+        process.exit(1);
+    });
+}

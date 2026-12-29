@@ -99,6 +99,7 @@
     "benchmark": "tsx scripts/benchmark.ts",
     "build:quickjs": "tsx scripts/build-quickjs-bundle.ts",
     "quickjs:test": "tsx scripts/quickjs-feasibility.ts",
+    "perf:check": "node scripts/hooks/pre-push-perf-gate.mjs --status",
     "perf:signoff": "node scripts/hooks/pre-push-perf-gate.mjs --signoff"
   },
   "devDependencies": {
