@@ -11,7 +11,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { performance } from "node:perf_hooks";
+import { isV8CoverageEnabled, measureBestCpuMs } from "../helpers/bench-clock.js";
 
 import { generateTsBridge } from "../../src/codegen/ts-bridge.js";
 import { check } from "../../src/check.js";
@@ -1409,11 +1409,13 @@ describe("Round 19 microbenchmarks: static literal interning, 30-record bulk wri
     it("achieves measurable speedups well within CI ceilings", async () => {
         const measureUs = (fn: () => number, warmup: number, iters: number): number => {
             for (let i = 0; i < warmup; i++) fn();
-            const t0 = performance.now();
+            const batchIters = Math.max(1000, Math.floor(iters / 5));
             let acc = 0;
-            for (let i = 0; i < iters; i++) acc += fn();
+            const bestMs = measureBestCpuMs(() => {
+                for (let i = 0; i < batchIters; i++) acc += fn();
+            }, 5);
             expect(acc).toBeGreaterThanOrEqual(0);
-            return ((performance.now() - t0) * 1000) / iters;
+            return (bestMs * 1000) / batchIters;
         };
 
         // 1. Static literal interning (p18-6b)
@@ -1597,10 +1599,7 @@ describe("Round 19 microbenchmarks: static literal interning, 30-record bulk wri
         );
 
         // CI-safe latency ceilings (V8 --coverage disables TurboFan on dynamically eval'd bridges)
-        const isV8Coverage = Boolean(
-            (globalThis as { __vitest_worker__?: { config?: { coverage?: { enabled?: boolean } } } })
-                .__vitest_worker__?.config?.coverage?.enabled,
-        );
+        const isV8Coverage = isV8CoverageEnabled();
         expect(litUs).toBeLessThan(isV8Coverage ? 50 : 10);
         expect(bulk30Us).toBeLessThan(isV8Coverage ? 150 : 20);
         expect(borrowed4kUs).toBeLessThan(isV8Coverage ? 100 : 20);

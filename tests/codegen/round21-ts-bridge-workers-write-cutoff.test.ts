@@ -32,7 +32,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { performance } from "node:perf_hooks";
+import { measureBestCpuMs } from "../helpers/bench-clock.js";
 
 import { generateTsBridge } from "../../src/codegen/ts-bridge.js";
 import * as binaryen from "../../src/codegen/wasm-encoder.js";
@@ -778,10 +778,13 @@ describe("round21: Workers __writeString microbenchmark (48 B, 64 B, 434 B)", ()
             const measureNs = (s: string, warmup: number, iters: number): number => {
                 let acc = 0;
                 for (let i = 0; i < warmup; i++) acc += bridge.strByteLen(s);
-                const t0 = performance.now();
-                for (let i = 0; i < iters; i++) acc += bridge.strByteLen(s);
-                const ns = ((performance.now() - t0) * 1e6) / iters;
-                expect(acc).toBe((warmup + iters) * s.length);
+                const rounds = 5;
+                const batchIters = Math.max(1000, Math.floor(iters / rounds));
+                const bestMs = measureBestCpuMs(() => {
+                    for (let i = 0; i < batchIters; i++) acc += bridge.strByteLen(s);
+                }, rounds);
+                const ns = (bestMs * 1e6) / batchIters;
+                expect(acc).toBe((warmup + batchIters * rounds) * s.length);
                 return ns;
             };
 

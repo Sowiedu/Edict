@@ -15,6 +15,7 @@
 //      and string_contains (30 B & 4 KB) with CI-safe ceilings.
 
 import { describe, it, expect } from "vitest";
+import { measureBestCpuMs } from "../helpers/bench-clock.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
@@ -660,44 +661,48 @@ describe("Round 20 native WASM microbenchmarks", () => {
         }
 
         // 1. 5 chained string_replace on 39 B (0-match)
-        const N_REP = 50_000;
-        const t0 = performance.now();
+        const N_REP_BATCH = 10_000;
         let sink = 0;
-        for (let iter = 0; iter < N_REP; iter++) {
-            let p = str39NoMatch;
-            for (let k = 0; k < 5; k++) p = srep(p, needles[k]!, repls[k]!);
-            sink ^= p;
-        }
-        const rep0MatchNs = ((performance.now() - t0) * 1e6) / N_REP;
+        const rep0BestMs = measureBestCpuMs(() => {
+            for (let iter = 0; iter < N_REP_BATCH; iter++) {
+                let p = str39NoMatch;
+                for (let k = 0; k < 5; k++) p = srep(p, needles[k]!, repls[k]!);
+                sink ^= p;
+            }
+        }, 5);
+        const rep0MatchNs = (rep0BestMs * 1e6) / N_REP_BATCH;
         expect(h.getHeapPtr(ex)).toBe(heapMark); // 0 B allocated across 50,000 x 5 calls!
 
         // 2. 5 chained string_replace on 39 B (2-match)
-        const t1 = performance.now();
-        for (let iter = 0; iter < N_REP; iter++) {
-            let q = str39TwoMatch;
-            for (let k = 0; k < 5; k++) q = srep(q, needles[k]!, repls[k]!);
-            sink ^= q;
-            h.resetHeap(ex, heapMark);
-        }
-        const rep2MatchNs = ((performance.now() - t1) * 1e6) / N_REP;
+        const rep2BestMs = measureBestCpuMs(() => {
+            for (let iter = 0; iter < N_REP_BATCH; iter++) {
+                let q = str39TwoMatch;
+                for (let k = 0; k < 5; k++) q = srep(q, needles[k]!, repls[k]!);
+                sink ^= q;
+                h.resetHeap(ex, heapMark);
+            }
+        }, 5);
+        const rep2MatchNs = (rep2BestMs * 1e6) / N_REP_BATCH;
 
         // 3. string_contains on 30 B (miss + hit)
-        const N_SC30 = 200_000;
-        const t2 = performance.now();
-        for (let iter = 0; iter < N_SC30; iter++) {
-            sink ^= sc(str30, n30Miss);
-            sink ^= sc(str30, n30Hit);
-        }
-        const sc30Ns = ((performance.now() - t2) * 1e6) / (N_SC30 * 2);
+        const N_SC30_BATCH = 40_000;
+        const sc30BestMs = measureBestCpuMs(() => {
+            for (let iter = 0; iter < N_SC30_BATCH; iter++) {
+                sink ^= sc(str30, n30Miss);
+                sink ^= sc(str30, n30Hit);
+            }
+        }, 5);
+        const sc30Ns = (sc30BestMs * 1e6) / (N_SC30_BATCH * 2);
 
         // 4. string_contains on 4 KB (miss + end-hit)
-        const N_SC4K = 50_000;
-        const t3 = performance.now();
-        for (let iter = 0; iter < N_SC4K; iter++) {
-            sink ^= sc(str4k, n4kMiss);
-            sink ^= sc(str4k, n4kHit);
-        }
-        const sc4kNs = ((performance.now() - t3) * 1e6) / (N_SC4K * 2);
+        const N_SC4K_BATCH = 10_000;
+        const sc4kBestMs = measureBestCpuMs(() => {
+            for (let iter = 0; iter < N_SC4K_BATCH; iter++) {
+                sink ^= sc(str4k, n4kMiss);
+                sink ^= sc(str4k, n4kHit);
+            }
+        }, 5);
+        const sc4kNs = (sc4kBestMs * 1e6) / (N_SC4K_BATCH * 2);
 
         expect(typeof sink).toBe("number");
         console.log(

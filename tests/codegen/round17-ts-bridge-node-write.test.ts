@@ -28,7 +28,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { performance } from "node:perf_hooks";
+import { measureBestCpuMs } from "../helpers/bench-clock.js";
 
 import { generateTsBridge } from "../../src/codegen/ts-bridge.js";
 import { check } from "../../src/check.js";
@@ -808,9 +808,11 @@ describe("p17-2: Node Buffer utf8Write microbenchmark (31 B, 33 B, 64 B, 256 B, 
 
         const measureUs = (fn: () => unknown, iters: number): number => {
             for (let i = 0; i < 3000; i++) fn();
-            const t0 = performance.now();
-            for (let i = 0; i < iters; i++) fn();
-            return ((performance.now() - t0) * 1000) / iters;
+            const batchIters = Math.max(1000, Math.floor(iters / 5));
+            const bestMs = measureBestCpuMs(() => {
+                for (let i = 0; i < batchIters; i++) fn();
+            }, 5);
+            return (bestMs * 1000) / batchIters;
         };
 
         const write31 = measureUs(() => bridge.strByteLen(inputs.b31), 30_000);

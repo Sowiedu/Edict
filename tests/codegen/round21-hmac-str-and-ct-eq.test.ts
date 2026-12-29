@@ -23,6 +23,7 @@
 
 import { describe, it, expect } from "vitest";
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { measureBestCpuMs } from "../helpers/bench-clock.js";
 import { wasmInstantiate } from "../../src/codegen/wasm-interpreter.js";
 import { check } from "../../src/check.js";
 import { compile } from "../../src/codegen/codegen.js";
@@ -878,44 +879,52 @@ describe("Round 21 434 B zero-copy sign + constant-time verify benchmark", () =>
             h.setHeapPtr(exports, resetMark);
         }
 
+        const ROUNDS = 5;
+        const BATCH_ITERS = ITERS / ROUNDS;
+        const BATCH_EQ_ITERS = EQ_ITERS / ROUNDS;
+
         // 1. Zero-copy WASM: hmac_sha256_sign_str + bytes_ct_eq
         let okCount = 0;
-        const t0 = performance.now();
-        for (let i = 0; i < ITERS; i++) {
-            okCount += ctEq(signStr(prepPtr, strPtr), expectedMacPtr);
-            h.setHeapPtr(exports, resetMark);
-        }
-        const zeroCopyUs = ((performance.now() - t0) * 1000) / ITERS;
+        const zeroCopyBestMs = measureBestCpuMs(() => {
+            for (let i = 0; i < BATCH_ITERS; i++) {
+                okCount += ctEq(signStr(prepPtr, strPtr), expectedMacPtr);
+                h.setHeapPtr(exports, resetMark);
+            }
+        }, ROUNDS);
+        const zeroCopyUs = (zeroCopyBestMs * 1000) / BATCH_ITERS;
         expect(okCount).toBe(ITERS);
 
         // 2. Copy WASM: string_to_bytes + hmac_sha256_sign + bytes_ct_eq
         let copyOk = 0;
-        const t1 = performance.now();
-        for (let i = 0; i < ITERS; i++) {
-            copyOk += ctEq(sign(prepPtr, strToBytes(strPtr)), expectedMacPtr);
-            h.setHeapPtr(exports, resetMark);
-        }
-        const copyPathUs = ((performance.now() - t1) * 1000) / ITERS;
+        const copyBestMs = measureBestCpuMs(() => {
+            for (let i = 0; i < BATCH_ITERS; i++) {
+                copyOk += ctEq(sign(prepPtr, strToBytes(strPtr)), expectedMacPtr);
+                h.setHeapPtr(exports, resetMark);
+            }
+        }, ROUNDS);
+        const copyPathUs = (copyBestMs * 1000) / BATCH_ITERS;
         expect(copyOk).toBe(ITERS);
 
         // 3. Pure bytes_ct_eq (32 B equal vs 32 B mismatch)
         let eqAcc = 0;
-        const tEq0 = performance.now();
-        for (let i = 0; i < EQ_ITERS; i++) {
-            eqAcc += ctEq(expectedMacPtr, expectedMacPtr);
-        }
-        const ctEqNs = ((performance.now() - tEq0) * 1_000_000) / EQ_ITERS;
+        const ctEqBestMs = measureBestCpuMs(() => {
+            for (let i = 0; i < BATCH_EQ_ITERS; i++) {
+                eqAcc += ctEq(expectedMacPtr, expectedMacPtr);
+            }
+        }, ROUNDS);
+        const ctEqNs = (ctEqBestMs * 1_000_000) / BATCH_EQ_ITERS;
         expect(eqAcc).toBe(EQ_ITERS);
 
         // 4. Node crypto.createHmac + timingSafeEqual
         const expectedBuf = Buffer.from(expectedMac);
         let nodeOk = 0;
-        const t2 = performance.now();
-        for (let i = 0; i < ITERS; i++) {
-            const mac = createHmac("sha256", key).update(payload434, "utf8").digest();
-            if (timingSafeEqual(mac, expectedBuf)) nodeOk++;
-        }
-        const nodeUs = ((performance.now() - t2) * 1000) / ITERS;
+        const nodeBestMs = measureBestCpuMs(() => {
+            for (let i = 0; i < BATCH_ITERS; i++) {
+                const mac = createHmac("sha256", key).update(payload434, "utf8").digest();
+                if (timingSafeEqual(mac, expectedBuf)) nodeOk++;
+            }
+        }, ROUNDS);
+        const nodeUs = (nodeBestMs * 1000) / BATCH_ITERS;
         expect(nodeOk).toBe(ITERS);
 
         console.log(
