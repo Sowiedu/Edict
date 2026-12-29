@@ -110,9 +110,13 @@ describe("Stage 2 regressions: results equal 2.3.0 from both entry points", () =
     it("nest19: lambdas nested 19 deep", async () => {
         expect(await results("nest19.json", "main", [], "Int")).toEqual(["7", "7", "7", "7"]);
     });
+    // The fault was in the compiler: it checked every lambda twice per level, and from 17 levels
+    // it trapped. So the depth stays at 18. Only the outermost array has two elements: with two
+    // at every level the program itself calls 2^18 lambdas, which is 63M interpreter steps per
+    // run and says nothing about the compiler. This one calls 36.
     it("nested-lambdas-18: lambdas over a String parameter, 18 deep", async () => {
         expect(await results("nested-lambdas-18.json", "f", ["a"], "Int")).toEqual(["2", "2", "2", "2"]);
-    }, 60_000); // the program itself runs about 2.5 s in the interpreter
+    });
     it("boxComma: a record named Left,Right inside a tuple", async () => {
         expect(await results("boxComma.json", "main", [], "Float")).toEqual(["7.5", "7.5", "7.5", "7.5"]);
     });
@@ -340,8 +344,8 @@ function wideTuple(n: number): string {
     return modOf(fnDef("main", [], T("Int"), [...body, lit(1)]));
 }
 
-const aliasDef = (i: number, definition: unknown) => ({ kind: "type", id: uid(), name: `T${i}`, definition });
-const aliasRef = (i: number) => ({ kind: "named", name: `T${i}` });
+const aliasDef = (i: number, definition: unknown, prefix = "T") => ({ kind: "type", id: uid(), name: `${prefix}${i}`, definition });
+const aliasRef = (i: number, prefix = "T") => ({ kind: "named", name: `${prefix}${i}` });
 
 /** type T0 = T1; type T1 = T2; ...; type T(n-1) = <last>: every alias names one declared after it. */
 function aliasChain(n: number, last: string): string {
@@ -349,25 +353,28 @@ function aliasChain(n: number, last: string): string {
     return modOf(...defs, fnDef("main", [], aliasRef(0), [lit(last === "Float" ? 1.5 : 1)]));
 }
 
-/** type T0 = (T1, T1); ...; type T(n-1) = Int: T0 spells out to 2^(n-1) leaves. */
+/** type U0 = (U1, U1); ...; type U(n-1) = Int: U0 spells out to 2^(n-1) leaves. */
 function aliasTree(n: number): string {
-    const defs = Array.from({ length: n }, (_, i) => aliasDef(i, i === n - 1 ? T("Int") : { kind: "tuple", elements: [aliasRef(i + 1), aliasRef(i + 1)] }));
+    const defs = Array.from({ length: n }, (_, i) => aliasDef(i, i === n - 1 ? T("Int") : { kind: "tuple", elements: [aliasRef(i + 1, "U"), aliasRef(i + 1, "U")] }, "U"));
     return modOf(...defs, fnDef("main", [], T("Int"), [lit(1)]));
 }
 
-/** fn f(p0..p(n-1)); fn ap(g: (Int, ...) => Int); let x0 = ap(f); ...: a function with n parameters named as a value n times. */
+/**
+ * fn f(p0..p(n-1)); let a = [f, f, ...]: a function with n parameters named as a value n times.
+ * An array element is the cheapest way to name a function. A let and a call per mention cost
+ * five times the steps, and the checker does the same work for either.
+ */
 function wideSig(n: number): string {
     const ps = Array.from({ length: n }, (_, i) => ({ kind: "param", id: uid(), name: `p${i}`, type: T("Int") }));
-    const ft = { kind: "fn_type", params: Array.from({ length: n }, () => T("Int")), returnType: T("Int"), effects: ["pure"] };
-    const body = Array.from({ length: n }, (_, i) => ({ kind: "let", id: uid(), name: `x${i}`, value: callE("ap", ident("f")) }));
-    return modOf(fnDef("f", ps, T("Int"), [lit(1)]), fnDef("ap", [{ kind: "param", id: uid(), name: "g", type: ft }], T("Int"), [lit(1)]), fnDef("main", [], T("Int"), [...body, lit(1)]));
+    const mentions = { kind: "array", id: uid(), elements: Array.from({ length: n }, () => ident("f")) };
+    return modOf(fnDef("f", ps, T("Int"), [lit(1)]), fnDef("main", [], T("Int"), [{ kind: "let", id: uid(), name: "a", value: mentions }, lit(1)]));
 }
 
-/** let a = wrap(wrap(... 1)), depth n. */
-function nest(n: number, wrap: (e: unknown) => unknown): string {
+/** let <name> = wrap(wrap(... 1)), depth n. */
+function nest(n: number, wrap: (e: unknown) => unknown, name = "a"): string {
     let e: unknown = lit(1);
     for (let i = 0; i < n; i++) e = wrap(e);
-    return modOf(fnDef("main", [], T("Int"), [{ kind: "let", id: uid(), name: "a", value: e }, lit(1)]));
+    return modOf(fnDef("main", [], T("Int"), [{ kind: "let", id: uid(), name, value: e }, lit(1)]));
 }
 const someOf = (e: unknown) => ({ kind: "enum_constructor", id: uid(), enumName: "Option", variant: "Some", fields: [{ kind: "field_init", name: "value", value: e }] });
 const arrOf = (e: unknown) => ({ kind: "array", id: uid(), elements: [e] });
@@ -527,23 +534,30 @@ describe("Stage 2: a module with a read that codegen cannot place is built witho
     });
 });
 
-// Budgets are twice the interpreter steps 2.3.0 (7d022c3) needs for the same input.
-describe("Stage 2 checker cost stays near 2.3.0", { timeout: 60_000 }, () => {
-    it("a function with 300 parameters named as a value 300 times (2.3.0: 34.65M steps)", () => {
-        expect(compileUnderBudget(wideSig(300), 49_000_000)).toBe(0);
+type Def = { name: string; body: unknown[] };
+/** One module with both programs: the statements of a's main run first in b's main. */
+function both(a: string, b: string): string {
+    const da = JSON.parse(a).definitions as Def[], db = JSON.parse(b).definitions as Def[];
+    const ma = da.find((d) => d.name === "main")!;
+    const head = [...ma.body.slice(0, -1), { kind: "let", id: uid(), name: "r0", value: ma.body[ma.body.length - 1] }];
+    return modOf(...da.filter((d) => d !== ma), ...db.map((d) => (d.name === "main" ? { ...d, body: [...head, ...d.body] } : d)));
+}
+
+// The CI runner interprets about 1.8M steps a second while the other test files run, and an
+// empty module already costs 3.24M steps. So the inputs are small, and two shapes that one
+// change fixed share a module. Each shape alone still hits the step limit on the compiler
+// before that change. A bound is the steps the compiler needs today plus 20% or 50%. ADR 0004
+// has the numbers.
+describe("Stage 2 checker cost stays near 2.3.0", () => {
+    it("a function with 100 parameters named as a value 100 times (2.3.0: 6.35M steps)", () => {
+        expect(compileUnderBudget(wideSig(100), 9_300_000)).toBe(0);
     });
     // The type of a nested Some grows with its depth, so the cost is not linear (ADR 0004).
-    it("Some nested 200 deep (2.3.0: 7.21M steps)", () => {
-        expect(compileUnderBudget(nest(200, someOf), 28_000_000)).toBe(0);
+    it("Some nested 50 deep and arrays nested 60 deep (2.3.0: 4.71M steps)", () => {
+        expect(compileUnderBudget(both(nest(50, someOf, "s"), nest(60, arrOf)), 8_100_000)).toBe(0);
     });
-    it("arrays nested 400 deep (2.3.0: 23.16M steps)", () => {
-        expect(compileUnderBudget(nest(400, arrOf), 23_200_000)).toBe(0);
-    });
-    it("200 aliases, each naming the next (2.3.0: 9.25M steps, and it rejects the module)", () => {
-        expect(compileUnderBudget(aliasChain(200, "Int"), 33_000_000)).toBe(0);
-    });
-    it("20 aliases, each a pair of the next (2.3.0: 3.06M steps)", () => {
-        expect(compileUnderBudget(aliasTree(20), 9_200_000)).toBe(0);
+    it("20 aliases, each a pair of the next, and 40 aliases, each naming the next (2.3.0 rejects the 40)", () => {
+        expect(compileUnderBudget(both(aliasTree(20), aliasChain(40, "Int")), 11_000_000)).toBe(0);
     });
     it("a chain of 3,000 aliases to Float compiles and keeps the width", () => {
         const r = checkAndCompileWithSelfHosted(JSON.parse(aliasChain(3000, "Float")));
@@ -551,16 +565,10 @@ describe("Stage 2 checker cost stays near 2.3.0", { timeout: 60_000 }, () => {
         const ex = new WebAssembly.Instance(new WebAssembly.Module(r!.wasm! as BufferSource)).exports as Record<string, unknown>;
         expect(call(ex, "main", [], "Float")).toBe("1.5");
     });
-    it("lambdas nested 30 deep through a user function (2.3.0: 5.78M steps)", () => {
-        expect(compileUnderBudget(nestUser(30), 11_600_000)).toBe(0);
+    it("lambdas nested 10 deep through a user function and 8 deep through array_map (2.3.0: 5.86M steps)", () => {
+        expect(compileUnderBudget(both(nestUser(10), nestBuiltin(8)), 11_000_000)).toBe(0);
     });
-    it("lambdas nested 30 deep through array_map (2.3.0: 22.17M steps)", () => {
-        expect(compileUnderBudget(nestBuiltin(30), 44_400_000)).toBe(0);
-    });
-    it("pairs nested 20 deep, a type of a million leaves (2.3.0: 3.03M steps)", () => {
-        expect(compileUnderBudget(nestPairs(20), 9_100_000)).toBe(0);
-    });
-    it("a tuple of 300 fields with every field read (2.3.0: 745.33M steps)", () => {
-        expect(compileUnderBudget(wideTuple(300), 190_000_000)).toBe(0);
+    it("pairs nested 20 deep, a type of a million leaves, and a tuple of 30 fields with every field read (2.3.0: 6.14M steps)", () => {
+        expect(compileUnderBudget(both(nestPairs(20), wideTuple(30)), 10_700_000)).toBe(0);
     });
 });

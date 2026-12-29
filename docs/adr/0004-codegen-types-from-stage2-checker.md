@@ -583,19 +583,38 @@ The compiler's own source is 5.6% bigger with the kept definitions of
 2.3.0's check, which is 5 of the points in the last two rows. For any
 other accepted module, the kept check costs nothing.
 
-Worst cases, from `main`, each with a bound in the regression test:
+Worst cases, from `main`:
 
-| Program | 2.3.0 | Now | Test bound |
-|---|---|---|---|
-| Lambdas nested 30 deep, user function | 5.79M | 6.74M | 11.6M |
-| Lambdas nested 30 deep, `array_map` | 22.20M | 27.19M | 44.4M |
-| Pairs nested 20 deep | 3.03M | 4.52M | 9.1M |
-| Tuple of 300 fields, every field read | 745.33M | 63.92M | 190M |
-| 200 aliases, each naming the next | 9.27M (rejects) | 16.63M | 33M |
-| 20 aliases, each a pair of the next | 3.06M | 4.59M | 9.2M |
-| Function with 300 parameters, named 300 times | 34.65M | 40.60M | 49M |
-| `Some` nested 200 deep | 7.21M | 23.55M | 28M |
-| Arrays nested 400 deep | 23.16M | 17.42M | 23.2M |
+| Program | 2.3.0 | Now |
+|---|---|---|
+| Lambdas nested 30 deep, user function | 5.79M | 6.74M |
+| Lambdas nested 30 deep, `array_map` | 22.20M | 27.19M |
+| Pairs nested 20 deep | 3.03M | 4.52M |
+| Tuple of 300 fields, every field read | 745.33M | 63.92M |
+| 200 aliases, each naming the next | 9.27M (rejects) | 16.63M |
+| 20 aliases, each a pair of the next | 3.06M | 4.59M |
+| Function with 300 parameters, passed to a call 300 times | 34.65M | 40.60M |
+| `Some` nested 200 deep | 7.21M | 23.55M |
+| Arrays nested 400 deep | 23.16M | 17.42M |
+
+The regression test bounds smaller inputs, and two shapes that one
+change fixed share a module. The CI runner interprets about 1.8M steps a
+second while the other test files run, and an empty module costs 3.24M
+steps, so the sizes above cost the test file more than a minute there.
+
+| Module in the test | 2.3.0 | Before the fix | Now | Test bound |
+|---|---|---|---|---|
+| Function with 100 parameters, named 100 times in an array | 6.35M | 14.29M | 7.76M | 9.3M |
+| `Some` nested 50 deep and arrays nested 60 deep | 4.71M | 36.53M | 6.71M | 8.1M |
+| 20 aliases, each a pair of the next, and 40 aliases, each naming the next | 4.31M (rejects) | traps | 7.30M | 11.0M |
+| Lambdas nested 10 deep through a user function and 8 deep through `array_map` | 5.86M | 59.00M | 7.32M | 11.0M |
+| Pairs nested 20 deep and a tuple of 30 fields, every field read | 6.14M | over 400M | 7.10M | 10.7M |
+
+"Before the fix" is the compiler of the commit before the fix that the
+bound guards; for `Some` and arrays that is the fix that reads type
+strings in bytes. Each shape alone also exceeds its module's bound on
+that compiler: next to a partner of size 1 it costs 14.50M steps or more
+(lambdas through a user function), and the alias pairs trap.
 
 The TypeScript checker records a type per expression only on request
 (`recordExprTypes`), for the parity tests. With recording off, `check()`
