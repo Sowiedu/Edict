@@ -17,7 +17,7 @@
 //   --status                 Print current gate status for HEAD
 //   (no args, stdin JSON)    Antigravity / Claude Code PreToolUse hook on git push
 
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, unlinkSync, realpathSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -25,6 +25,9 @@ import { fileURLToPath } from "node:url";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = resolve(HERE, "../..");
 const ZERO_SHA = "0000000000000000000000000000000000000000";
+const SHA_RE = /^[0-9a-f]{40,64}$/i;
+const SIGNOFF_DIR_NAME = "edict-perf-gate-signoffs";
+const LEGACY_STAMP_NAME = "edict-perf-gate-reviewed.json";
 
 const PERF_RELEVANT_PREFIXES = ["src/", "scripts/", "bootstrap/"];
 const NON_PERF_SCRIPT_PREFIXES = [
@@ -38,7 +41,7 @@ const NON_PERF_SCRIPT_PREFIXES = [
     "scripts/validate-examples",
 ];
 
-function git(args, cwd) {
+function gitRaw(args, cwd) {
     const env = {};
     for (const [k, v] of Object.entries(process.env)) {
         if (k !== "GIT_DIR" && k !== "GIT_WORK_TREE" && k !== "GIT_COMMON_DIR" && k !== "GIT_INDEX_FILE") {
@@ -51,7 +54,11 @@ function git(args, cwd) {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
         timeout: 5000,
-    }).trim();
+    });
+}
+
+function git(args, cwd) {
+    return gitRaw(args, cwd).trim();
 }
 
 function tryGit(args, cwd) {
@@ -59,6 +66,22 @@ function tryGit(args, cwd) {
         return git(args, cwd);
     } catch {
         return null;
+    }
+}
+
+function writeFileAtomic(filePath, content) {
+    mkdirSync(dirname(filePath), { recursive: true });
+    const tmpPath = `${filePath}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
+    try {
+        writeFileSync(tmpPath, content, "utf8");
+        renameSync(tmpPath, filePath);
+    } catch (err) {
+        try {
+            unlinkSync(tmpPath);
+        } catch {
+            // ignore cleanup error
+        }
+        throw err;
     }
 }
 
@@ -83,20 +106,82 @@ export function isGitPushCommand(cmd) {
     return true;
 }
 
-function getStampPath(cwd) {
-    const gitDir = tryGit(["rev-parse", "--git-dir"], cwd);
-    if (!gitDir) return null;
-    return resolve(cwd, gitDir, "edict-perf-gate-reviewed.json");
+export function getStampDir(cwd) {
+    const commonDir =
+        tryGit(["rev-parse", "--git-common-dir"], cwd) ||
+        tryGit(["rev-parse", "--git-dir"], cwd);
+    if (!commonDir) return null;
+    return resolve(cwd, commonDir, SIGNOFF_DIR_NAME);
 }
 
-function readStamp(cwd) {
-    const p = getStampPath(cwd);
-    if (!p || !existsSync(p)) return null;
+export function getStampPath(cwd, sha) {
+    if (!sha || !SHA_RE.test(sha)) return null;
+    const dir = getStampDir(cwd);
+    if (!dir) return null;
+    return resolve(dir, `${sha.toLowerCase()}.json`);
+}
+
+function readStampFile(filePath, expectedSha) {
+    if (!filePath || !existsSync(filePath)) return null;
     try {
-        return JSON.parse(readFileSync(p, "utf8"));
+        const parsed = JSON.parse(readFileSync(filePath, "utf8"));
+        if (
+            parsed &&
+            parsed.sha === expectedSha &&
+            typeof parsed.rationale === "string" &&
+            parsed.rationale.trim().length > 0
+        ) {
+            return parsed;
+        }
+        return null;
     } catch {
         return null;
     }
+}
+
+function readStamp(cwd, sha) {
+    const perCommit = readStampFile(getStampPath(cwd, sha), sha);
+    if (perCommit) return perCommit;
+
+    // Backwards-compatible fallback for pre-existing single-file stamps
+    const gitDir = tryGit(["rev-parse", "--git-dir"], cwd);
+    if (gitDir) {
+        const legacyLocal = readStampFile(resolve(cwd, gitDir, LEGACY_STAMP_NAME), sha);
+        if (legacyLocal) return legacyLocal;
+    }
+    const commonDir = tryGit(["rev-parse", "--git-common-dir"], cwd);
+    if (commonDir) {
+        const legacyCommon = readStampFile(resolve(cwd, commonDir, LEGACY_STAMP_NAME), sha);
+        if (legacyCommon) return legacyCommon;
+    }
+    return null;
+}
+
+export function getUncommittedPerfFiles(cwd) {
+    let raw;
+    try {
+        raw = gitRaw(["status", "--porcelain", "-z", "-uall"], cwd);
+    } catch {
+        return [];
+    }
+    if (!raw) return [];
+    const entries = raw.split("\0");
+    const files = new Set();
+    for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (!entry || entry.length < 4) continue;
+        const status = entry.slice(0, 2);
+        const filePath = entry.slice(3);
+        if (isPerfRelevantPath(filePath)) {
+            files.add(filePath);
+        }
+        // Renames/copies in -z mode emit an extra NUL-separated source path; skip it
+        // so the loop stays aligned and matches `git diff --name-only` destination paths.
+        if (status[0] === "R" || status[0] === "C" || status[1] === "R" || status[1] === "C") {
+            i++;
+        }
+    }
+    return [...files].sort();
 }
 
 function resolvePushRange(cwd, baseRefOverride) {
@@ -134,14 +219,14 @@ export function evaluateGate(cwd, baseRefOverride) {
     if (info.perfFiles.length === 0) {
         return { allow: true, reason: "no performance-relevant code files changed", info };
     }
-    const stamp = readStamp(cwd);
-    if (stamp && stamp.sha === info.head && typeof stamp.rationale === "string" && stamp.rationale.trim().length > 0) {
+    const stamp = readStamp(cwd, info.head);
+    if (stamp) {
         return { allow: true, reason: `signed off for ${info.head.slice(0, 7)}: ${stamp.rationale}`, info, stamp };
     }
     return { allow: false, info };
 }
 
-function formatBlockMessage(info) {
+export function formatBlockMessage(info) {
     const shortSha = info.head.slice(0, 7);
     const fileList = info.perfFiles.slice(0, 12).map((f) => `  - ${f}`).join("\n");
     const more = info.perfFiles.length > 12 ? `\n  ... (+${info.perfFiles.length - 12} more)` : "";
@@ -184,17 +269,22 @@ function runSignoff(cwd, rationale) {
         process.stderr.write("❌ Not inside a git repository.\n");
         process.exit(1);
     }
-    const stampPath = getStampPath(cwd);
+    const stampPath = getStampPath(cwd, info.head);
+    if (!stampPath) {
+        process.stderr.write("❌ Could not resolve git common directory for sign-off stamp.\n");
+        process.exit(1);
+    }
     const record = {
         sha: info.head,
         timestamp: new Date().toISOString(),
         rationale: trimmed,
         perfFiles: info.perfFiles,
     };
-    writeFileSync(stampPath, JSON.stringify(record, null, 2) + "\n", "utf8");
+    writeFileAtomic(stampPath, JSON.stringify(record, null, 2) + "\n");
     process.stdout.write(
         `✅ 100x performance gate signed off for HEAD ${info.head.slice(0, 7)} (${info.perfFiles.length} code file(s)).\n` +
-        `   Rationale: ${trimmed}\n`,
+        `   Rationale: ${trimmed}\n` +
+        `   Applies across all worktrees for commit ${info.head.slice(0, 7)}.\n`,
     );
 }
 
@@ -298,10 +388,18 @@ function runHookJson() {
     process.stdout.write("{}");
 }
 
+function canonicalPath(p) {
+    try {
+        return realpathSync(p);
+    } catch {
+        return resolve(p);
+    }
+}
+
 // Entrypoint (only when executed directly, not when imported by unit tests)
 const invokedDirectly =
     typeof process.argv[1] === "string" &&
-    resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+    canonicalPath(resolve(process.argv[1])) === canonicalPath(fileURLToPath(import.meta.url));
 
 if (invokedDirectly) {
     const args = process.argv.slice(2);
@@ -314,8 +412,18 @@ if (invokedDirectly) {
         const res = evaluateGate(cwd);
         if (res.allow) {
             process.stdout.write(`ALLOW: ${res.reason}\n`);
+            const dirty = getUncommittedPerfFiles(cwd);
+            if (dirty.length > 0) {
+                const listed = dirty.slice(0, 12).map((f) => `  - ${f}`).join("\n");
+                const more = dirty.length > 12 ? `\n  ... (+${dirty.length - 12} more)` : "";
+                process.stdout.write(
+                    `NOTE: ${dirty.length} uncommitted perf-relevant file(s) may arm the gate once committed:\n${listed}${more}\n`,
+                );
+            }
         } else {
-            process.stdout.write(`BLOCK: HEAD ${res.info.head.slice(0, 7)} (${res.info.perfFiles.length} perf file(s))\n`);
+            process.stdout.write(
+                `BLOCK: HEAD ${res.info.head.slice(0, 7)} (${res.info.perfFiles.length} perf file(s))\n\n${formatBlockMessage(res.info)}\n`,
+            );
             process.exit(1);
         }
     } else {

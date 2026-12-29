@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -7,6 +7,8 @@ import {
     isGitPushCommand,
     isPerfRelevantPath,
     evaluateGate,
+    getStampPath,
+    getUncommittedPerfFiles,
 } from "../../scripts/hooks/pre-push-perf-gate.mjs";
 
 const SCRIPT = resolve("scripts/hooks/pre-push-perf-gate.mjs");
@@ -180,5 +182,141 @@ describe("pre-push-perf-gate hook", () => {
         // 6. A new commit re-arms the gate automatically
         commitFile(repo, "src/codegen/hot.ts", "export const x = 2;\n", "perf: hot path v2");
         expect(evaluateGate(repo).allow).toBe(false);
+    });
+
+    it("stores sign-off stamps per commit in the common git dir so sign-off holds across linked worktrees without clobbering", () => {
+        const { repo } = mkTempGitRepo();
+        const env = cleanGitEnv();
+        const baseSha = execFileSync("git", ["rev-parse", "origin/main"], { cwd: repo, env, encoding: "utf8" }).trim();
+
+        const wtA = join(repo, "..", "wt-a");
+        const wtB = join(repo, "..", "wt-b");
+        const wtOther = join(repo, "..", "wt-other");
+
+        // Create branch A in worktree A with a perf-relevant commit
+        execFileSync("git", ["worktree", "add", "-b", "feat-a", wtA, "origin/main"], { cwd: repo, env, stdio: "ignore" });
+        const shaA = commitFile(wtA, "bootstrap/compiler.edict.json", "{\"v\":1}\n", "perf: compiler change A");
+
+        // Check out the exact same commit shaA in worktree B (detached)
+        execFileSync("git", ["worktree", "add", "--detach", wtB, shaA], { cwd: repo, env, stdio: "ignore" });
+
+        // Both worktrees start blocked before sign-off
+        expect(evaluateGate(wtA, baseSha).allow).toBe(false);
+        expect(evaluateGate(wtB, baseSha).allow).toBe(false);
+
+        // Sign off shaA in worktree A
+        const signOut = execFileSync(
+            "node",
+            [SCRIPT, "--signoff", "Audited compiler lookup path in worktree A; no further win"],
+            { cwd: wtA, env, encoding: "utf8" },
+        );
+        expect(signOut).toContain("Applies across all worktrees");
+
+        // Stamp lives in common git dir and both worktrees resolve the exact same path
+        const stampPathA = getStampPath(wtA, shaA);
+        const stampPathB = getStampPath(wtB, shaA);
+        expect(stampPathA).toBeTruthy();
+        expect(stampPathB).toBe(stampPathA);
+        expect(existsSync(stampPathA!)).toBe(true);
+
+        // Worktree B now passes evaluateGate, --git-hook, and --status for shaA
+        expect(evaluateGate(wtB, baseSha).allow).toBe(true);
+        const gitOutB = execFileSync("node", [SCRIPT, "--git-hook"], {
+            cwd: wtB,
+            env,
+            input: `refs/heads/feat-a ${shaA} refs/heads/feat-a ${baseSha}\n`,
+            encoding: "utf8",
+        });
+        expect(gitOutB).toContain("signed off");
+
+        const statusOutB = execFileSync("node", [SCRIPT, "--status"], {
+            cwd: wtB,
+            env,
+            encoding: "utf8",
+        });
+        expect(statusOutB).toContain("ALLOW:");
+
+        // Signing off a different commit shaOther in a third worktree must NOT clobber shaA
+        execFileSync("git", ["worktree", "add", "-b", "feat-other", wtOther, "origin/main"], { cwd: repo, env, stdio: "ignore" });
+        const shaOther = commitFile(wtOther, "src/codegen/other.ts", "export const y = 2;\n", "perf: other change");
+        execFileSync(
+            "node",
+            [SCRIPT, "--signoff", "Audited other.ts in third worktree; nothing left"],
+            { cwd: wtOther, env, encoding: "utf8" },
+        );
+
+        expect(evaluateGate(wtOther, baseSha).allow).toBe(true);
+        expect(evaluateGate(wtB, baseSha).allow).toBe(true);
+        expect(evaluateGate(wtA, baseSha).allow).toBe(true);
+        expect(shaOther).not.toBe(shaA);
+    });
+
+    it("falls back to legacy per-worktree stamp file when present", () => {
+        const { repo } = mkTempGitRepo();
+        const env = cleanGitEnv();
+        const sha = commitFile(repo, "src/codegen/legacy.ts", "export const z = 1;\n", "perf: legacy stamp test");
+        const gitDir = execFileSync("git", ["rev-parse", "--git-dir"], { cwd: repo, env, encoding: "utf8" }).trim();
+        writeFileSync(
+            resolve(repo, gitDir, "edict-perf-gate-reviewed.json"),
+            JSON.stringify({ sha, rationale: "Legacy signoff rationale", perfFiles: ["src/codegen/legacy.ts"] }),
+            "utf8",
+        );
+
+        const res = evaluateGate(repo);
+        expect(res.allow).toBe(true);
+        expect(res.reason).toContain("Legacy signoff rationale");
+    });
+
+    it("--status prints full actionable checklist when blocked and notes uncommitted perf files when allowed", () => {
+        const { repo } = mkTempGitRepo();
+        const env = cleanGitEnv();
+
+        // Dirty perf file before commit -> ALLOW with NOTE
+        mkdirSync(join(repo, "src/codegen"), { recursive: true });
+        writeFileSync(join(repo, "src/codegen/dirty.ts"), "export const d = 1;\n", "utf8");
+        writeFileSync(join(repo, "README.md"), "# dirty doc\n", "utf8");
+        expect(getUncommittedPerfFiles(repo)).toEqual(["src/codegen/dirty.ts"]);
+
+        const dirtyStatus = execFileSync("node", [SCRIPT, "--status"], { cwd: repo, env, encoding: "utf8" });
+        expect(dirtyStatus).toContain("ALLOW:");
+        expect(dirtyStatus).toContain("uncommitted perf-relevant file(s)");
+        expect(dirtyStatus).toContain("src/codegen/dirty.ts");
+
+        // Commit the perf file -> --status exits non-zero with full checklist & signoff command
+        execFileSync("git", ["add", "src/codegen/dirty.ts"], { cwd: repo, env });
+        execFileSync("git", ["commit", "-m", "perf: dirty.ts"], { cwd: repo, env, stdio: "ignore" });
+
+        let blockedOutput = "";
+        let failed = false;
+        try {
+            execFileSync("node", [SCRIPT, "--status"], { cwd: repo, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+        } catch (err) {
+            failed = true;
+            const e = err as { stdout?: string; stderr?: string };
+            blockedOutput = `${e.stdout ?? ""}${e.stderr ?? ""}`;
+        }
+        expect(failed).toBe(true);
+        expect(blockedOutput).toContain("BLOCK: HEAD");
+        expect(blockedOutput).toContain("src/codegen/dirty.ts");
+        expect(blockedOutput).toContain("npm run perf:signoff");
+
+        // Invoking via a symlinked script path must still execute the CLI entrypoint
+        const linkPath = join(repo, "..", "perf-gate-link.mjs");
+        symlinkSync(SCRIPT, linkPath);
+        let symlinkFailed = false;
+        let symlinkOut = "";
+        try {
+            execFileSync("node", [linkPath, "--status"], { cwd: repo, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+        } catch (err) {
+            symlinkFailed = true;
+            const e = err as { stdout?: string; stderr?: string };
+            symlinkOut = `${e.stdout ?? ""}${e.stderr ?? ""}`;
+        }
+        expect(symlinkFailed).toBe(true);
+        expect(symlinkOut).toContain("BLOCK: HEAD");
+
+        // Renaming a perf-relevant file to a non-perf path should NOT warn on the old source path
+        execFileSync("git", ["mv", "src/codegen/dirty.ts", "README-moved.md"], { cwd: repo, env });
+        expect(getUncommittedPerfFiles(repo)).toEqual([]);
     });
 });
