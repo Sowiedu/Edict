@@ -1,5 +1,25 @@
 # Changelog
 
+## [2.4.0](https://github.com/Sowiedu/Edict/compare/v2.3.0...v2.4.0) (2026-12-29)
+
+Strings read with `map_get` and a String default now compare and print as text. For example, two separately built strings with the same text now compare equal.
+
+### Before you upgrade
+
+* Match the default in `map_get` to the stored value. Use `0` for `Int`, `""` for `String`, and `false` for `Bool`. The default determines the result type. A mismatch can produce a wrong value or an invalid string reference.
+* Give each AST node a unique ID. Both compiler entry points now reject duplicates with `duplicate_id`.
+
+### Other fixes
+
+* The checker resolves long chains of type aliases and avoids repeated checks of nested lambdas.
+* The checker accepts more valid programs that read tuple fields.
+
+### Known limits
+
+* Some lambdas and `Some`, `Ok`, or `Err` payloads with `Float` or `Int64` values can still produce invalid WebAssembly.
+* Annotate whole-number literals in `Float` tuple fields as `Float` to avoid incorrect results.
+* Compiling the [bootstrap tools](https://github.com/Sowiedu/Edict/blob/v2.4.0/docs/adr/0004-codegen-types-from-stage2-checker.md) takes 10–36% more interpreter steps than in 2.3.0, depending on the tool and compiler entry point.
+
 ## [2.3.0](https://github.com/Sowiedu/Edict/compare/v2.2.0...v2.3.0) (2026-12-28)
 
 
