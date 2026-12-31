@@ -1,9 +1,10 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 import {
+    extractGitPushTargets,
     isGitPushCommand,
     isPerfRelevantPath,
     evaluateGate,
@@ -75,7 +76,83 @@ describe("pre-push-perf-gate hook", () => {
         expect(isGitPushCommand("git push --delete origin old-branch")).toBe(false);
         expect(isGitPushCommand("git push -d origin old-branch")).toBe(false);
         expect(isGitPushCommand("git push --dry-run origin main")).toBe(false);
+        expect(isGitPushCommand("git push -nu origin main")).toBe(false);
+        expect(isGitPushCommand("git push origin :old-branch")).toBe(false);
         expect(isGitPushCommand("echo 'git push'")).toBe(false);
+        expect(isGitPushCommand("# git push origin main")).toBe(false);
+        expect(isGitPushCommand("git commit -m 'fix git push hook'")).toBe(false);
+    });
+
+    it("resolves target directories across cd, pushd/popd, subshells, pipelines, git -C, git-dir, wrappers, and dynamic vars (#324)", () => {
+        const base = resolve("/workspace/primary");
+        const targets = (cmd: string) => extractGitPushTargets(cmd, base).map((t) => t.cwd);
+
+        expect(targets("git push origin main")).toEqual([base]);
+        expect(targets("git -C /tmp/wt push -u origin feat")).toEqual([resolve("/tmp/wt")]);
+        // Git rejects attached `-C<path>` as an unknown option before executing `push`.
+        expect(targets("git -C/tmp/wt push -u origin feat")).toEqual([]);
+        expect(targets('git -C "/tmp/my wt" push -u origin feat')).toEqual([resolve("/tmp/my wt")]);
+        expect(targets("git -C ../wt-a -C sub push")).toEqual([resolve(base, "../wt-a", "sub")]);
+        expect(targets("git -C \\\n/tmp/wt-cont push")).toEqual([resolve("/tmp/wt-cont")]);
+        expect(targets("cd ../wt-a && git push -u origin feat")).toEqual([resolve(base, "../wt-a")]);
+        expect(targets('cd "/tmp/my wt" && npm test && git push')).toEqual([resolve("/tmp/my wt")]);
+        expect(targets("cd /tmp/wt-a && git -C sub push")).toEqual([resolve("/tmp/wt-a/sub")]);
+        expect(targets("cd /tmp/wt-a\ngit push -u origin feat")).toEqual([resolve("/tmp/wt-a")]);
+        expect(targets("(cd /tmp/wt-a && git push) && git push")).toEqual([resolve("/tmp/wt-a"), base]);
+        // Pipeline stages and background commands run in subshells and must not mutate parent cwd.
+        expect(targets("cd /tmp/wt-pipe | cat; git push")).toEqual([base]);
+        expect(targets("cd /tmp/wt-a && git push | cat")).toEqual([resolve("/tmp/wt-a")]);
+        expect(targets("printf x | { cd /tmp/wt-grp; git push; }; git push")).toEqual([resolve("/tmp/wt-grp"), base]);
+        expect(targets("cd /tmp/wt-bg & wait; git push")).toEqual([base]);
+        // Failed `cd` followed by `|| git push` runs in the original cwd; `cd /wt || exit 1; git push` uses `/wt`.
+        expect(targets("cd /missing || git push")).toEqual([base]);
+        expect(targets("cd /tmp/wt-ok || exit 1; git push")).toEqual([resolve("/tmp/wt-ok")]);
+        expect(targets("pushd /tmp/wt-a && git push && popd && git push")).toEqual([resolve("/tmp/wt-a"), base]);
+        // `pushd -n` / `popd -n` modify the directory stack without changing cwd.
+        expect(targets("pushd -n /tmp/wt-a && git push && popd -n && git push")).toEqual([base, base]);
+        expect(targets("cd /tmp/wt-a && cd - && git push")).toEqual([base]);
+        expect(targets("cd ~/wt-home && git push")).toEqual([resolve(homedir(), "wt-home")]);
+        expect(targets('git -C "$PWD/../wt-pwd" push')).toEqual([resolve(base, "../wt-pwd")]);
+        expect(targets('WT=/tmp/wt-var && cd "$WT" && git push')).toEqual([resolve("/tmp/wt-var")]);
+        expect(targets('export WT=/tmp/wt-exp && cd "$WT" && git push')).toEqual([resolve("/tmp/wt-exp")]);
+        expect(targets('cd "$UNKNOWN_WT" && git push')).toEqual([null]);
+        expect(targets('git -C "$UNKNOWN_WT" push')).toEqual([null]);
+        expect(targets('cd "$UNKNOWN_WT" && git -C /tmp/abs-wt push')).toEqual([resolve("/tmp/abs-wt")]);
+        // `--work-tree` / `GIT_WORK_TREE` do not change which git repo `git push` publishes.
+        expect(targets("GIT_WORK_TREE=/tmp/wt-env git -C /tmp/repo-a push")).toEqual([resolve("/tmp/repo-a")]);
+        expect(extractGitPushTargets("git --git-dir=/tmp/one/.git --work-tree=/tmp/two push", base)).toEqual([
+            { cwd: base, gitDir: resolve("/tmp/one/.git") },
+        ]);
+        expect(extractGitPushTargets("export GIT_DIR=/tmp/exp/.git && git -C /tmp/other push", base)).toEqual([
+            { cwd: resolve("/tmp/other"), gitDir: resolve("/tmp/exp/.git") },
+        ]);
+        expect(extractGitPushTargets("export GIT_DIR; GIT_DIR=/tmp/exp2/.git; git push", base)).toEqual([
+            { cwd: base, gitDir: resolve("/tmp/exp2/.git") },
+        ]);
+        expect(extractGitPushTargets('export GIT_DIR="$UNKNOWN_GD" && git push', base)).toEqual([
+            { cwd: base, gitDir: null },
+        ]);
+        expect(extractGitPushTargets("git --git-dir=/tmp/repo/.git/worktrees/wt1 push", base)).toEqual([
+            { cwd: base, gitDir: resolve("/tmp/repo/.git/worktrees/wt1") },
+        ]);
+        expect(targets("env FOO=1 git -C /tmp/wt-wrapped push 2>&1")).toEqual([resolve("/tmp/wt-wrapped")]);
+        expect(targets("env --chdir /tmp/wt-chdir git push")).toEqual([resolve("/tmp/wt-chdir")]);
+        expect(targets("env --chdir=/tmp/wt-chdir2 git push")).toEqual([resolve("/tmp/wt-chdir2")]);
+        expect(targets("time -p nice -n5 git -C /tmp/wt-nice push")).toEqual([resolve("/tmp/wt-nice")]);
+        expect(targets("git push --delete origin old && git -C /tmp/wt-real push origin feat")).toEqual([
+            resolve("/tmp/wt-real"),
+        ]);
+        expect(targets("if true; then cd /tmp/wt-if && git push; fi")).toEqual([resolve("/tmp/wt-if")]);
+        // `git push origin :` pushes matching branches (NOT a deletion).
+        expect(targets("git push origin :")).toEqual([base]);
+        expect(targets("git push origin :old-branch feat")).toEqual([base]);
+        expect(targets("git push --tags origin :old-branch")).toEqual([base]);
+        expect(targets("git push -o ci.skip origin :old-branch")).toEqual([]);
+        // Heredoc bodies must not be interpreted as executable commands.
+        expect(targets("cat <<'EOF'\ngit push origin main\nEOF")).toEqual([]);
+        expect(targets("cat <<-EOF && git -C /tmp/wt-hd push\n\tgit push\n\tEOF")).toEqual([resolve("/tmp/wt-hd")]);
+        // Non-ASCII whitespace (e.g. NBSP) must not hang the tokenizer.
+        expect(targets("git\u00A0push")).toEqual([]);
     });
 
     it("classifies performance-relevant vs non-performance paths accurately", () => {
@@ -318,5 +395,115 @@ describe("pre-push-perf-gate hook", () => {
         // Renaming a perf-relevant file to a non-perf path should NOT warn on the old source path
         execFileSync("git", ["mv", "src/codegen/dirty.ts", "README-moved.md"], { cwd: repo, env });
         expect(getUncommittedPerfFiles(repo)).toEqual([]);
+    });
+
+    it("inspects the target linked worktree instead of the primary checkout for git -C and cd && git push (#324)", () => {
+        const { repo } = mkTempGitRepo();
+        const env = cleanGitEnv();
+
+        // Advance origin/main with a perf-relevant commit, then leave the primary checkout
+        // on a diverged older branch that has an unreviewed perf-relevant change.
+        const forkSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, env, encoding: "utf8" }).trim();
+        commitFile(repo, "scripts/pre-push-ci.mjs", "export const ci = 1;\n", "fix(ci): update prepush");
+        execFileSync("git", ["push", "origin", "main"], { cwd: repo, env, stdio: "ignore" });
+        execFileSync("git", ["checkout", "-b", "old-primary-branch", forkSha], { cwd: repo, env, stdio: "ignore" });
+        commitFile(repo, "src/codegen/old-primary.ts", "export const old = 1;\n", "feat: unreviewed primary change");
+
+        // Linked worktree cut from origin/main with a workflow-only commit
+        const wtWorkflow = join(repo, "..", "wt workflow");
+        execFileSync("git", ["worktree", "add", "-b", "fix-workflow", wtWorkflow, "origin/main"], {
+            cwd: repo,
+            env,
+            stdio: "ignore",
+        });
+        commitFile(wtWorkflow, ".github/workflows/release-please.yml", "name: release\n", "fix(ci): workflow only");
+
+        // Linked worktree cut BEFORE origin/main's perf commit with a workflow-only commit (diverged from origin/main)
+        const wtDiverged = join(repo, "..", "wt-diverged");
+        execFileSync("git", ["worktree", "add", "-b", "fix-diverged", wtDiverged, forkSha], {
+            cwd: repo,
+            env,
+            stdio: "ignore",
+        });
+        commitFile(wtDiverged, ".github/workflows/release-please.yml", "name: diverged\n", "fix(ci): diverged workflow only");
+
+        // Linked worktree with an unreviewed perf-relevant commit
+        const wtPerf = join(repo, "..", "wt-perf");
+        execFileSync("git", ["worktree", "add", "-b", "feat-perf", wtPerf, "origin/main"], {
+            cwd: repo,
+            env,
+            stdio: "ignore",
+        });
+        commitFile(wtPerf, "src/codegen/wt-hot.ts", "export const hot = 1;\n", "perf: worktree hot path");
+
+        const runClaudeHook = (command: string) =>
+            JSON.parse(
+                execFileSync("node", [SCRIPT], {
+                    cwd: repo,
+                    env,
+                    input: JSON.stringify({
+                        hook_event_name: "PreToolUse",
+                        cwd: repo,
+                        tool_input: { command },
+                    }),
+                    encoding: "utf8",
+                }),
+            );
+
+        const runAgyHook = (command: string) =>
+            JSON.parse(
+                execFileSync("node", [SCRIPT], {
+                    cwd: repo,
+                    env,
+                    input: JSON.stringify({
+                        hookEventName: "PreToolUse",
+                        cwd: repo,
+                        toolCall: { args: { CommandLine: command } },
+                    }),
+                    encoding: "utf8",
+                }),
+            );
+
+        // 1. Workflow-only worktree must be ALLOWED via both `git -C` and `cd && git push`,
+        //    even though primary checkout has unreviewed perf changes and paths contain spaces.
+        expect(runClaudeHook(`git -C "${wtWorkflow}" push -u origin fix-workflow`)).toEqual({});
+        expect(runClaudeHook(`cd "${wtWorkflow}" && git push -u origin fix-workflow`)).toEqual({});
+        expect(runAgyHook(`git -C "${wtWorkflow}" push -u origin fix-workflow`).decision).toBe("allow");
+        expect(runAgyHook(`cd "${wtWorkflow}" && git push -u origin fix-workflow`).decision).toBe("allow");
+
+        // 2. Diverged workflow-only worktree must NOT blame perf commits that only exist on origin/main.
+        expect(evaluateGate(wtDiverged).allow).toBe(true);
+        expect(runClaudeHook(`git -C "${wtDiverged}" push -u origin fix-diverged`)).toEqual({});
+
+        // 3. Worktree with an unreviewed perf commit must be BLOCKED citing the worktree's file,
+        //    even when primary checkout is clean on origin/main.
+        execFileSync("git", ["checkout", "main"], { cwd: repo, env, stdio: "ignore" });
+        const blockedC = runClaudeHook(`git -C "${wtPerf}" push -u origin feat-perf`);
+        expect(blockedC.hookSpecificOutput.permissionDecision).toBe("deny");
+        expect(blockedC.hookSpecificOutput.permissionDecisionReason).toContain("src/codegen/wt-hot.ts");
+
+        const blockedCd = runAgyHook(`cd "${wtPerf}" && git push -u origin feat-perf`);
+        expect(blockedCd.decision).toBe("deny");
+        expect(blockedCd.reason).toContain("src/codegen/wt-hot.ts");
+
+        // Linked worktree `--git-dir` and `export GIT_DIR=...` must inspect that worktree's HEAD directly.
+        const wtPerfGitDir = execFileSync("git", ["rev-parse", "--git-dir"], {
+            cwd: wtPerf,
+            env,
+            encoding: "utf8",
+        }).trim();
+        const blockedGitDir = runClaudeHook(`git --git-dir="${wtPerfGitDir}" push -u origin feat-perf`);
+        expect(blockedGitDir.hookSpecificOutput.permissionDecision).toBe("deny");
+        expect(blockedGitDir.hookSpecificOutput.permissionDecisionReason).toContain("src/codegen/wt-hot.ts");
+
+        const blockedExportGitDir = runClaudeHook(`export GIT_DIR="${wtPerfGitDir}" && git push -u origin feat-perf`);
+        expect(blockedExportGitDir.hookSpecificOutput.permissionDecision).toBe("deny");
+        expect(blockedExportGitDir.hookSpecificOutput.permissionDecisionReason).toContain("src/codegen/wt-hot.ts");
+
+        // 4. Unresolved shell variable target defers to .githooks/pre-push instead of inspecting primary checkout.
+        execFileSync("git", ["checkout", "old-primary-branch"], { cwd: repo, env, stdio: "ignore" });
+        expect(runClaudeHook('cd "$UNSET_WORKTREE" && git push -u origin feat')).toEqual({});
+        expect(runAgyHook('git -C "$UNSET_WORKTREE" push -u origin feat').decision).toBe("allow");
+        expect(runClaudeHook('export GIT_DIR="$UNSET_GIT_DIR" && git push -u origin feat')).toEqual({});
     });
 });
