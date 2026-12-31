@@ -1,0 +1,78 @@
+name: Notify Cloudroom PR review webhook
+
+on:
+  workflow_run:
+    workflows: ['CI']
+    types: [completed]
+
+permissions:
+  pull-requests: read
+
+jobs:
+  notify:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Send PR review trigger to Cloudroom webhook
+        env:
+          WEBHOOK_URL: ${{ secrets.CLOUDROOM_PR_REVIEW_WEBHOOK_URL }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          CI_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: |
+          set -euo pipefail
+
+          url=$(printf '%s' "${WEBHOOK_URL}" | tr -d '\r' | head -n 1 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+          if [ -z "${url}" ]; then
+            echo "CLOUDROOM_PR_REVIEW_WEBHOOK_URL secret is not configured; skipping."
+            exit 0
+          fi
+          printf '::add-mask::%s\n' "${url}"
+          case "${url}" in
+            https://*) ;;
+            *)
+              echo "Invalid webhook URL scheme (expected https://)" >&2
+              exit 1
+              ;;
+          esac
+
+          if ! printf '%s' "${HEAD_SHA}" | grep -Eq '^[0-9a-fA-F]{40}$'; then
+            echo "Invalid HEAD_SHA; skipping." >&2
+            exit 1
+          fi
+
+          prs_json=$(gh api "repos/${REPO}/pulls?state=open&per_page=100")
+          payload=$(jq -r \
+            --arg sha "${HEAD_SHA}" \
+            --arg concl "${CI_CONCLUSION}" \
+            --arg repo "${REPO}" \
+            '[.[] | select(.draft == false and .head.sha == $sha and .head.repo.full_name == $repo)]
+             | map("PR_NUMBER=\(.number)\nHEAD_SHA=\(.head.sha)\nPR_BRANCH=\(.head.ref)\nPR_URL=\(.html_url)\nCI_CONCLUSION=\($concl)")
+             | join("\n\n")' <<< "${prs_json}")
+
+          if [ -z "${payload}" ]; then
+            echo "No matching open non-draft PR for ${HEAD_SHA}; skipping."
+            exit 0
+          fi
+
+          http_code=$(curl -s --max-time 15 --retry 2 --retry-delay 2 \
+            -o /dev/null \
+            -w '%{http_code}' \
+            -H 'Content-Type: text/plain; charset=utf-8' \
+            -H 'User-Agent: edict-pr-review-webhook' \
+            --data-binary "${payload}" \
+            "${url}")
+
+          case "${http_code}" in
+            2[0-9][0-9])
+              echo "Delivered PR review webhook (HTTP ${http_code})."
+              ;;
+            *)
+              echo "Webhook delivery failed (HTTP ${http_code:-000})." >&2
+              exit 1
+              ;;
+          esac
