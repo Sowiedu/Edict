@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.4.1](https://github.com/Sowiedu/Edict/compare/v2.4.0...v2.4.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* **ci:** enforce slow-test budget in ci:prepush ([#321](https://github.com/Sowiedu/Edict/issues/321)) ([0a46044](https://github.com/Sowiedu/Edict/commit/0a46044c1b49bc901bdb60e5a966ebc9910a6327))
+* **ci:** use GitHub App token in release-please workflow ([#323](https://github.com/Sowiedu/Edict/issues/323)) ([768553b](https://github.com/Sowiedu/Edict/commit/768553b4b620d179220d46684f57501e8108d730))
+* **hooks:** inspect target worktree and merge-base diff in pre-push perf gate ([#324](https://github.com/Sowiedu/Edict/issues/324)) ([#325](https://github.com/Sowiedu/Edict/issues/325)) ([a53e0b2](https://github.com/Sowiedu/Edict/commit/a53e0b2f0950262f5d98978ad9c626764f090ad0))
+
 ## [2.4.0](https://github.com/Sowiedu/Edict/compare/v2.3.0...v2.4.0) (2026-12-29)
 
 Strings read with `map_get` and a String default now compare and print as text. For example, two separately built strings with the same text now compare equal.
